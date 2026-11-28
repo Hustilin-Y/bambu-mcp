@@ -552,3 +552,11 @@ def test_external_spool_lines_name_it():
     assert lines, "each case must produce a line"
     assert all("лот 0" not in line and "лоте 0" not in line and "лоту 0" not in line for line in lines), lines
     assert any("внешн" in line.lower() for line in lines)
+
+
+def test_drying_ams_blocks_the_start():
+    _only_blocking(_check(state=_state(drying=(0,))), "AMS 1", "сушит")
+
+
+def test_drying_is_not_reported_when_the_link_is_stale():
+    _only_blocking(_check(state=_state(drying=(0,)), fresh=False), "на связи")

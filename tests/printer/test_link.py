@@ -958,7 +958,7 @@ from bambu_mcp.printer.link import _is_allowed  # noqa: E402
 from bambu_profiles import load_profile  # noqa: E402
 
 P2S = load_profile("p2s")
-P2S_EXT = _replace(P2S, external_spool=True)  # the P2S once its external holder is checked live
+P2S_EXT = _replace(P2S, external_spool=True)  # the P2S with its external holder on
 A1 = load_profile("a1")
 EXT = {"ams": 255, "slot": 254}
 
@@ -995,13 +995,14 @@ def test_tray_setting_external_allowed():
     assert _is_allowed(tray_setting(**{**TRAY, **EXT}, profile=P2S_EXT), P2S_EXT)
 
 
-def test_p2s_refuses_the_external_spool_until_checked():
+def test_a_profile_without_an_external_spool_refuses_it():
+    p2s_no_ext = _replace(P2S, external_spool=False)
     with pytest.raises(ValueError, match="no external spool"):
-        tray_setting(**{**TRAY, **EXT})
+        tray_setting(**{**TRAY, **EXT}, profile=p2s_no_ext)
     with pytest.raises(ValueError, match="no external spool"):
-        project_file(**{**PROJECT, **EXT})
-    assert not _is_allowed(tray_setting(**{**TRAY, **EXT}, profile=P2S_EXT), P2S)
-    assert not _is_allowed(project_file(**{**PROJECT, **EXT}, profile=P2S_EXT), P2S)
+        project_file(**{**PROJECT, **EXT}, profile=p2s_no_ext)
+    assert not _is_allowed(tray_setting(**{**TRAY, **EXT}, profile=P2S_EXT), p2s_no_ext)
+    assert not _is_allowed(project_file(**{**PROJECT, **EXT}, profile=P2S_EXT), p2s_no_ext)
 
 
 @pytest.mark.synthetic

@@ -7,14 +7,14 @@ camera = "rtsps_322"
 storage = "usb"  # FTPS writes need a USB stick (docs/phase0-report.md, row 4)
 ams_units = 4
 ams_slots = 4
-external_spool = false  # ams 255 / tray 254: on after its own live check on the P2S
+external_spool = true  # ams 255 / tray 254: on for the owner, listed in `unverified` until a print from it succeeds
 nozzle_temp_range = [150, 320]
 heatup_kwh = 0.05
 filaments = ["Generic PETG @BBL P2S"]
 plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Smooth PEI Plate"]
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]  # PREPARE: heating and levelling
-unverified = []
+unverified = ["external_spool"]
 
 [machine_presets]
 "0.4" = "Bambu Lab P2S 0.4 nozzle"

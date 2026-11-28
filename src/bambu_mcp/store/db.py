@@ -29,7 +29,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 13
+_SCHEMA_VERSION = 14
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -119,6 +119,12 @@ _MIGRATIONS = {
     "    text TEXT NOT NULL,\n"
     "    sent_at REAL NOT NULL\n"
     ");",
+    # The owner's slot may be 0, the external spool: SQLite cannot change a CHECK, so the
+    # column is rebuilt (rows are read by column name, the new position does not matter).
+    14: "ALTER TABLE jobs RENAME COLUMN slot TO slot_1_16;\n"
+    "ALTER TABLE jobs ADD COLUMN slot INTEGER CHECK (slot BETWEEN 0 AND 16);\n"
+    "UPDATE jobs SET slot = slot_1_16;\n"
+    "ALTER TABLE jobs DROP COLUMN slot_1_16;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)

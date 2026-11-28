@@ -25,7 +25,7 @@ A printer model is a profile in `src/bambu_profiles/<model>.toml`, picked by `pr
 
 | Profile | Status |
 | --- | --- |
-| `p2s` | Verified live: MQTT, FTPS to a USB stick, RTSPS camera, AMS, slicing with Studio 02.08.02.61. The external spool holder (slot 0) stays off (`external_spool = false`) until it is checked live. |
+| `p2s` | Verified live: MQTT, FTPS to a USB stick, RTSPS camera, AMS, slicing with Studio 02.08.02.61. The external spool holder (slot 0) is on (`external_spool = true`) and listed in `unverified` until a print from it succeeds. |
 | `a1` | Best guesses from public sources (no AMS, external spool, microSD, JPEG camera on port 6000). Every field but the model name and bed size is listed as `unverified`. |
 
 For a new model, copy a profile, run `scripts/printer_check.py` (read-only, never prints) against the printer and move what it confirms out of `unverified`. Pull requests welcome.

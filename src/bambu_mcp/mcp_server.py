@@ -1257,7 +1257,7 @@ def build_mcp(
     async def prepare_print(job_id: int, plate: int = 1) -> dict[str, Any]:
         """Check a sliced job against the printer and send the print confirmation to Telegram.
 
-        Wakes the PC, fetches the sliced file and runs the pre-flight (idle printer, USB stick,
+        Wakes the PC, fetches the sliced file and runs the pre-flight (idle printer, no AMS drying, USB stick,
         nozzle, slot material, spool remainder, file unchanged). `plate` is the kit's plate,
         always 1 for a part. Starts nothing: the print starts only when the owner presses the
         button under the confirmation in Telegram, within 10 minutes. Returns the confirmation

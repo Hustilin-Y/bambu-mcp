@@ -1213,8 +1213,7 @@ def test_bad_slot_lists_the_usable_ones_and_wakes_nothing(jh):
             assert text == (
                 f"slot {slot} is empty or has no active spool with a filament preset, usable: 1 PETG white"
             )
-        for slot in (0, 17):  # 0, the external spool, is off for the P2S until its live check
-            assert jh.error(tool, job_id=job_id, slot=slot) == f"slot must be 1..16, got {slot}"
+        assert jh.error(tool, job_id=job_id, slot=17) == "slot must be 0 (external spool) or 1..16, got 17"
     assert jh.waker.calls == 0 and jh.slicer.requests == []
     assert jh.store.outbox_count() == 0
     job = jh.store.job(job_id)
@@ -1406,7 +1405,7 @@ def test_reset_settings_tool(jh):
 
 def test_printer_status_names_profile(h):
     status = h.call("printer_status")
-    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": []}
+    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": ["external_spool"]}
 
 
 def test_instructions_name_the_model(h):
@@ -1426,8 +1425,7 @@ def test_slot_zero_accepted_by_propose(h):
     from bambu_profiles import load_profile
 
     _check_slot_number(16, load_profile("p2s"))
-    with pytest.raises(ToolError, match="1..16"):
-        _check_slot_number(0, load_profile("p2s"))
+    _check_slot_number(0, load_profile("p2s"))
     _check_slot_number(0, load_profile("a1"))
     with pytest.raises(ToolError, match=r"0 \(external spool\)"):
         _check_slot_number(1, load_profile("a1"))

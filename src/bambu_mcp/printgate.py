@@ -311,6 +311,9 @@ def preflight(
             if level is not None:
                 code = md_literal(f"HMS_{hms_code(h)}")
                 blocking.append(f"Ошибка принтера {code} ({level}), сначала устрани её")
+        for unit in state.drying:
+            # The P2S answers project_file during drying with nothing at all (power limit).
+            blocking.append(f"AMS {unit + 1} сушит филамент, а во время сушки принтер не начинает печать: останови сушку")
         if state.sdcard is None:
             blocking.append(f"Нет данных о {_STORAGE[profile.storage][0]}, подожди отчёт принтера")
         elif not state.sdcard:
