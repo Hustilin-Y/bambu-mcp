@@ -66,6 +66,7 @@ def test_settings_defaults(tmp_path):
     s = Settings.load(toml)
     assert s.power_w == {"PLA": 200.0}
     assert s.heatup_kwh == 0.05
+    assert s.plate_cool_c == 35.0
     assert s.timezone == "Europe/Kyiv"
     assert s.tls_mode == "ca"
     assert s.ca_file is None
@@ -112,6 +113,7 @@ def test_settings_overrides(tmp_path):
         'tls_mode = "pin"\n'
         'cert_sha256 = "ab"\n'
         'ca_file = "/etc/ca.pem"\n'
+        "plate_cool_c = 40\n"
         "[power_w]\nPLA = 180\nPETG = 220.5\n"
     )
     s = Settings.load(toml)
@@ -120,6 +122,7 @@ def test_settings_overrides(tmp_path):
     assert s.tls_mode == "pin"
     assert s.ca_file == Path("/etc/ca.pem")
     assert s.power_w == {"PLA": 180.0, "PETG": 220.5}
+    assert s.plate_cool_c == 40.0
 
 
 @pytest.mark.parametrize(

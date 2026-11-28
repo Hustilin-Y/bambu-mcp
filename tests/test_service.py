@@ -895,6 +895,16 @@ async def test_running_to_idle_is_reported_as_failed(harness):
     assert not any(b.startswith("fit:") for i in range(len(harness.notifier.sent)) for b in harness.notifier.button_ids(i))
 
 
+async def test_cooled_plate_is_announced_once_after_a_finish(harness):
+    await harness.start()
+    await harness.feed("running_layer0", "running_layer2", "finish")
+    count = len(harness.notifier.sent)
+    for bed in (62.0, 48.0, 34.0, 31.0):
+        await harness.feed_report({"print": {"bed_temper": bed}})
+    (cooled,) = harness.notifier.sent[count:]
+    assert cooled["text"].startswith("🧊 Стол остыл, можно снимать") and "34 °C" in cooled["text"]
+
+
 async def test_normal_finish_then_restart_sends_nothing_more(harness):
     await harness.start()
     await harness.feed("running_layer0", "running_layer2", "finish")

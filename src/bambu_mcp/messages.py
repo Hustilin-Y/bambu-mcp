@@ -99,6 +99,7 @@ _TITLES: dict[EventKind, str] = {
     EventKind.FINISHED: "✅ Печать завершена",
     EventKind.FAILED: "❌ Печать прервана ошибкой",
     EventKind.CANCELLED: "🛑 Печать отменена",
+    EventKind.PLATE_COOLED: "🧊 Стол остыл, можно снимать",
 }
 
 
@@ -267,6 +268,8 @@ def render_event(
     if event.kind in (EventKind.PAUSED, EventKind.RESUMED, EventKind.FIRST_LAYER_DONE):
         if state.layer is not None and state.total_layers:
             lines.append(f"Слой {state.layer} из {state.total_layers}")
+    if event.kind is EventKind.PLATE_COOLED and state.bed_temp is not None:
+        lines.append(f"Стол: {state.bed_temp:g} °C")
     if duration_min is not None and event.kind in (
         EventKind.FINISHED,
         EventKind.FAILED,

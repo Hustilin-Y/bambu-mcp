@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
+from bambu_mcp.config import PLATE_COOL_C
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.state import Hms, PrinterState
 
@@ -25,6 +26,7 @@ class EventKind(StrEnum):
     FINISHED = "finished"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    PLATE_COOLED = "plate_cooled"
 
 
 def event_identity(state: PrinterState) -> tuple[str, str, str]:
@@ -62,8 +64,9 @@ class SeenStore(Protocol):
 class EventDetector:
     """Detects events between two states. Keeps the last known state across UNKNOWN blips."""
 
-    def __init__(self, seen: SeenStore) -> None:
+    def __init__(self, seen: SeenStore, plate_cool_c: float = PLATE_COOL_C) -> None:
         self._seen = seen
+        self._plate_cool_c = plate_cool_c
         self._last_known: PrinterState | None = None  # last state that was not UNKNOWN
         self._deferred_start = False  # a start whose job identity may still be the old job's
 
@@ -128,6 +131,10 @@ class EventDetector:
             elif sev == "common":
                 found.append((EventKind.HMS_WARNING, h, new))
 
+        # Once per finished job (the dedupe key): the bed has cooled enough to take the print off.
+        if now == "FINISH" and has_job and _cooled_past(prev.bed_temp, new.bed_temp, self._plate_cool_c):
+            found.append((EventKind.PLATE_COOLED, None, new))
+
         # Terminal events only for transitions seen while a print was active, so a FINISH
         # seen as the first state after start/reconnect (an older job) is not "finished";
         # the service reconciles those against the journal.
@@ -143,3 +150,7 @@ class EventDetector:
             elif now == "IDLE":
                 found.append((EventKind.FAILED, None, ended))
         return found
+
+
+def _cooled_past(before: float | None, after: float | None, limit: float) -> bool:
+    return before is not None and after is not None and before > limit >= after
