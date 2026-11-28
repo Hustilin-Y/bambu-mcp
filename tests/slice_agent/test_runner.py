@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 import shutil
 import signal
 import subprocess
@@ -149,6 +150,17 @@ def test_build_command_matches_recipe(tmp_path):
 def test_build_command_refuses_unsafe_out_name(tmp_path, bad):
     with pytest.raises(ValueError, match="out_name"):
         cmd(make_cfg(tmp_path), out_name=bad)
+
+
+def test_build_command_takes_the_nozzles_own_process_preset(tmp_path):
+    cfg = replace(make_cfg(tmp_path), machine={"0.4": "M 0.4", "0.6": "M 0.6"},
+                  process_sets={"standard": "P 0.4", "standard@0.6": "P 0.6"})
+    prof = cfg.profiles_dir
+    settings = lambda argv: argv[argv.index("--load-settings") + 1]  # noqa: E731
+    assert settings(cmd(cfg, nozzle="0.6", overrides=Overrides.parse({}, "0.6"))) == (
+        f"{prof / 'machine-0.6.json'};{prof / 'process-standard@0.6.json'}"
+    )
+    assert settings(cmd(cfg)) == f"{prof / 'machine-0.4.json'};{prof / 'process-standard.json'}"
 
 
 def test_build_command_refuses_unknown_names(tmp_path):

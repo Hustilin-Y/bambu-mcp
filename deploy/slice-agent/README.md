@@ -65,7 +65,7 @@ Start from `slice-agent.example.toml`. Without the file every key takes its defa
 | `listen` | `["0.0.0.0", 11436]` | `[host, port]` |
 | `filaments` | `["Generic PETG @BBL P2S"]` | filament presets to flatten |
 | `[machine]` | `"0.4" = "Bambu Lab P2S 0.4 nozzle"` | nozzle -> machine preset |
-| `[process_sets]` | `standard = "0.20mm Standard @BBL P2S"` | name -> process preset |
+| `[process_sets]` | `standard = "0.20mm Standard @BBL P2S"` | name -> process preset; `"<name>@<nozzle>"` is that set's preset for one nozzle (the A1 profile has `"standard@0.6"`) |
 
 TOML does not expand `%VARIABLES%`: write absolute paths, in single quotes so backslashes stay literal. Unknown keys are ignored without a warning, so check the spelling.
 

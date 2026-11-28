@@ -24,9 +24,11 @@ unverified = [
 
 [machine_presets]
 "0.4" = "Bambu Lab A1 0.4 nozzle"
+"0.6" = "Bambu Lab A1 0.6 nozzle"
 
-[process_sets]
+[process_sets]  # "<set>@<nozzle>": the set's preset for that nozzle
 standard = "0.20mm Standard @BBL A1"
+"standard@0.6" = "0.30mm Standard @BBL A1 0.6 nozzle"
 
 [layer_heights]
 "0.4" = [0.12, 0.16, 0.20, 0.24, 0.28]
