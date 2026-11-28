@@ -33,6 +33,8 @@ FILES = {  # action -> (what the tab shows when the picture is there)
 MODELS_KEPT = 80  # catalog entries the tab's state carries, newest first
 MODELS_MIN = 20  # kept before the snapshot's lists are cut
 MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
+CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
+FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
 NO_FILES = "Файлы недоступны: relay не принял картинку."
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
@@ -120,6 +122,8 @@ def chat_tab_action(user, action, values):
             answer = _file(user, action, values)
         elif action == "models":
             answer = _models(user)
+        elif action in FLOW:
+            answer = _flow(user, action, values)
         else:
             return {"error": f"Вкладка попросила {action!r}, такого действия нет."}
     except client.ServiceDown:
@@ -179,6 +183,57 @@ def _file(user, action, values):
                     *[f for f in person.files if f["name"] != name]][:FILES_KEPT]
     _put_state(user, person)
     return {"text": FILES[action]}
+
+
+def _flow(user, action, values):
+    """Build a PC model, make a job, slice, evaluate or choose a variant: the service answers at once,
+    the progress comes with the next reads."""
+    if action in ("build", "job"):
+        model = str(values.get("model") or "")
+        if not CATALOG_ID_RE.fullmatch(model):
+            return {"error": "Не понял, какая это модель."}
+        status, answer = _service().post(f"/v1/models/{model}/{action}")
+        if status == 200 and action == "job" and isinstance(answer.get("job_id"), int):
+            return {"text": f"Задание j{answer['job_id']} создано."}
+        if status in (200, 202):
+            return {"text": "Собираю на ПК…" if action == "build" else "Создаю задание, ПК просыпается…"}
+        return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+    job_id = _number(values.get("job_id"))
+    if job_id is None:
+        return {"error": "Не понял, какое задание."}
+    if action == "variant":
+        n = _number(values.get("n"))
+        if n is None:
+            return {"error": "Не понял, какой вариант."}
+        body, done = {"n": n}, f"Вариант {n} выбран, нарезаю…"
+    else:
+        body = _choice(user, values)
+        if body is None:
+            return {"error": "Не понял слот или цель."}
+        done = "Нарезаю…" if action == "slice" else "Подбираю варианты…"
+    status, answer = _service().post(f"/v1/jobs/{job_id}/{action}", body)
+    if status in (200, 202):
+        return {"text": done}
+    return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+
+
+def _choice(user, values):
+    """{slot?, goal?} from the tab's strings: an empty one is "not chosen". The goal must be one the
+    last snapshot listed. None when either is odd."""
+    body = {}
+    slot, goal = values.get("slot"), values.get("goal")
+    if slot not in (None, ""):
+        number = _number(slot, minimum=0)
+        if number is None:
+            return None
+        body["slot"] = number
+    if goal not in (None, ""):
+        person = _people.get(user.name)
+        goals = ((person.snapshot or {}).get("goals") or []) if person else []
+        if not any(isinstance(g, dict) and g.get("key") == goal for g in goals):
+            return None
+        body["goal"] = goal
+    return body
 
 
 def _models(user):

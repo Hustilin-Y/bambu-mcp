@@ -22,11 +22,13 @@ export function setViewerHooks(hooks) {
 }
 
 const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
+const CLAIMABLE = ["new", "sliced", "slice_failed"];  // a job that can be sliced or evaluated now
 
 /* What the tab shows for a state, without the DOM: the tests check this. */
 export function view(state) {
   const snap = state?.snapshot;
-  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models) };
+  const tasks = state?.snapshot?.tasks || {};
+  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models, tasks), tasks };
   if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null, ...pictures };
   const status = snap.status || {};
   const printer = snap.printer || {};
@@ -65,7 +67,17 @@ export function view(state) {
       material: s.spool?.material || s.tray_type || "пусто",
       grams: s.spool ? `${s.spool.remaining_g} г` : "",
     })),
-    jobs: (snap.jobs || []).map((j) => ({ id: j.id, name: j.name, status: j.status, plates: j.plates || [], model_id: j.model_id || null })),
+    jobs: (snap.jobs || []).map((j) => ({
+      id: j.id, name: j.name, status: j.status, plates: j.plates || [], model_id: j.model_id || null,
+      slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
+      onServer: Boolean(j.on_server), canSlice: CLAIMABLE.includes(j.status),
+      canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit",
+    })),
+    slotChoices: (snap.slots || []).map((s) => ({
+      value: s.slot === "external" ? "0" : String(s.slot),
+      label: `${s.slot === "external" ? "Внешняя" : `Слот ${s.slot}`}: ${s.spool?.material || s.tray_type || "пусто"}`,
+    })),
+    goals: snap.goals || [],
     history: (snap.history || []).map((h) => ({
       name: h.name, outcome: OUTCOMES[h.outcome] || h.outcome || "идёт", grams: h.grams, cost: h.cost,
     })),
@@ -93,12 +105,26 @@ function picturesOf(files) {
 }
 
 /* The 3D catalog as the router last listed it, each with where it comes from. null: not asked yet. */
-function modelsOf(models) {
+function modelsOf(models, tasks = {}) {
   if (!Array.isArray(models)) return null;
   return models.map((m) => ({
     ...m,
     badge: m.source === "pc" && m.synced_at ? `с ПК, синхронизировано ${clock(m.synced_at)}` : SOURCES[m.source] || m.source,
+    // what it takes to print it: a job at once, a build on the PC first, or the assistant (server builds)
+    next: m.source === "job" ? null : m.printable ? "job" : m.source === "pc" ? "build" : "assistant",
+    task: tasks[m.id] || null,
   }));
+}
+
+function elapsed(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function variantLine(x, symbol) {
+  if (!x.ok) return `${x.n}. не нарезался`;
+  return [`${x.n}.`, minutes(Math.round(x.minutes)), x.grams != null ? `${Math.round(x.grams)} г` : "",
+    x.cost != null ? `${x.cost} ${symbol}` : "", x.chosen ? "✓" : ""].filter(Boolean).join(" · ");
 }
 
 function clock(seconds) {
@@ -123,6 +149,9 @@ export function mount(root, api) {
   const loading = new Set();
   const body = el("div", {});
   const viewerBox = el("div", { className: "pt-viewer", hidden: true });  // kept across draws: the canvas lives here
+  const actionsBox = el("div", {});  // the opened model's way to a print, redrawn with every state
+  const choices = new Map();  // job id -> {slot, goal} the owner picked in the tab
+  const refreshed = new Set();  // finished builds the catalog was asked again for
   const sheet = el("div", { className: "pt-sheet", hidden: true });
   root.append(style(el), body, viewerBox, sheet);
   let modelsOpen = false;
@@ -169,7 +198,45 @@ export function mount(root, api) {
     body.replaceChildren(...parts);
     drawSheet(v.confirm);
     syncViewer(v);
+    drawActions(v);
+    refreshAfterBuilds(v);
     if (opened?.error) drawViewer();  // its picture may have come
+  }
+
+  /* A finished build makes its model printable: ask for the catalog again, once per build. */
+  function refreshAfterBuilds(v) {
+    for (const [id, task] of Object.entries(v.tasks || {})) {
+      const key = `${id}:${task.started_at}`;
+      if (task.kind !== "build" || task.state !== "done" || refreshed.has(key)) continue;
+      refreshed.add(key);
+      if (modelsOpen) api.request("models", {});
+    }
+  }
+
+  /* Under an opened model: build it on the PC, make a job, or say who builds it. */
+  function drawActions(v) {
+    const m = opened && (v.models || []).find((x) => x.id === opened.id);
+    if (!m || !m.next) return actionsBox.replaceChildren();
+    const t = m.task;
+    const parts = [];
+    if (t?.state === "running") parts.push(el("p", { className: "sub" }, t.kind === "build" ? `Сборка… ${elapsed(t.elapsed_s)}` : "Создаю задание…"));
+    if (t?.state === "failed") {
+      parts.push(el("p", { className: "pt-warn" }, t.error || "не получилось"));
+      if (t.log_tail) parts.push(el("details", {}, el("summary", {}, "Подробнее"), el("pre", { className: "pt-log" }, t.log_tail)));
+    }
+    if (t?.state === "done" && t.job_id) parts.push(el("p", { className: "sub" }, `Задание j${t.job_id} создано, оно в списке заданий.`));
+    const running = t?.state === "running";
+    if (m.next === "assistant") parts.push(el("p", { className: "sub" }, "Нет файла для печати. Собрать для печати можно через ассистента."));
+    if (m.next === "build") {
+      parts.push(el("p", { className: "sub" }, "Нет файла для печати."),
+        el("button", { className: "pt-button", disabled: busy || running || Boolean(v.down),
+          onclick: () => ask("build", { model: m.id }) }, "🛠 Собрать на ПК"));
+    }
+    if (m.next === "job") {
+      parts.push(el("button", { className: "pt-button primary", disabled: busy || running || Boolean(v.down),
+        onclick: () => ask("job", { model: m.id }) }, "➕ Создать задание"));
+    }
+    actionsBox.replaceChildren(...parts);
   }
 
   function modelsSection(v) {
@@ -190,6 +257,7 @@ export function mount(root, api) {
     // The file the state names now is the last opening's: wait for the one this opening asks for.
     const stale = view(state).modelFiles?.[id]?.key || null;
     opened = { id, name, hasPng, stale, key: null, handle: null, plates: [], plate: 0, error: null };
+    drawActions(view(state));
     drawViewer();
     const answer = await ask("model", { id });
     if (answer?.error) {
@@ -240,6 +308,7 @@ export function mount(root, api) {
     viewerBox.replaceChildren(
       el("div", { className: "pt-row" }, el("div", { className: "pt-title" }, opened.name),
         el("button", { className: "pt-button", onclick: closeModel }, "Закрыть")),
+      actionsBox,
       opened.error ? el("p", { className: "sub" }, opened.error) : null,
       opened.error && opened.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: opened.id }) }, "Показать картинку") : null,
       !opened.error && note ? el("p", { className: "sub" }, note) : null,
@@ -329,8 +398,42 @@ export function mount(root, api) {
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], `Стол ${p.index}`) : null));
     return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, `${j.name} (j${j.id})`),
       el("div", { className: "sub" }, j.status),
+      j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
       j.model_id ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates);
+        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates, ...flowOf(j, v));
+  }
+
+  /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
+  function flowOf(j, v) {
+    const parts = [];
+    if (j.progress) {
+      parts.push(el("p", { className: "sub" }, `Варианты ${j.progress.done}/${j.progress.total}`),
+        ...(j.progress.variants || []).map((x) => el("div", { className: "sub" }, variantLine(x, v.symbol))));
+    }
+    if (!j.canSlice) return parts;
+    // Shown: the stored slot and goal. Sent: only what the owner changed here, so a stored goal never
+    // comes back as a new one (that would drop the evaluation's winner, design 14.6).
+    const stored = { slot: j.slot == null ? "" : String(j.slot), goal: j.goal || "" };
+    const touched = choices.get(j.id) || {};
+    const pick = { ...stored, ...touched };
+    const off = busy || Boolean(v.down);
+    const select = (key, empty, options) => el("select", { className: "pt-select", disabled: off,
+      onchange: (event) => { choices.set(j.id, { ...(choices.get(j.id) || {}), [key]: event.target.value }); draw(); } },
+      el("option", { value: "", selected: pick[key] === "" }, empty),
+      ...options.map((o) => el("option", { value: o.value, selected: pick[key] === o.value }, o.label)));
+    parts.push(el("div", { className: "pt-row" },
+      select("slot", "Слот по материалу", v.slotChoices),
+      select("goal", "Цель задания", v.goals.map((g) => ({ value: g.key, label: g.label })))));
+    const values = { job_id: String(j.id), slot: touched.slot ?? "", goal: touched.goal ?? "" };
+    parts.push(el("div", { className: "pt-row" },
+      el("button", { className: "pt-button", disabled: off, onclick: () => ask("slice", values) }, "✂️ Нарезать"),
+      j.canEvaluate ? el("button", { className: "pt-button", disabled: off, onclick: () => ask("evaluate", values) }, "🔬 Подобрать варианты") : null));
+    for (const x of j.variants || []) {
+      parts.push(el("div", { className: "pt-row" }, el("span", { className: "sub" }, variantLine(x, v.symbol)),
+        x.ok && !x.chosen ? el("button", { className: "pt-button", disabled: off,
+          onclick: () => ask("variant", { job_id: String(j.id), n: String(x.n) }) }, "Выбрать") : null));
+    }
+    return parts;
   }
 
   function historyNode(h, v) {
@@ -406,5 +509,8 @@ function style(el) {
 .pt-model { display: block; width: 100%; text-align: left; min-height: 40px; margin: 4px 0; padding: 6px 10px;
   border: 1px solid var(--separator); border-radius: 10px; background: transparent; color: var(--text); }
 .pt-picture img { width: 100%; border-radius: 10px; display: block; }
+.pt-select { min-height: 40px; padding: 0 8px; border: 1px solid var(--separator); border-radius: 10px;
+  background: var(--card); color: var(--text); font: inherit; max-width: 100%; }
+.pt-log { white-space: pre-wrap; font-size: 12px; overflow-wrap: anywhere; }
 `);
 }

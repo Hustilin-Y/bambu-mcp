@@ -172,3 +172,12 @@ def test_models_reads_the_list(server):
     # the stub answers 404 for /v1/models: a refusal reads as service trouble
     with pytest.raises(ServiceDown):
         AppClient(server.url, TOKEN).models()
+
+
+def test_poll_every_is_quick_while_something_runs():
+    idle = _snapshot()
+    idle["status"]["gcode_state"] = "IDLE"
+    assert poll_every({**idle, "tasks": {"p-" + "a" * 16: {"state": "running"}}}) == 5
+    assert poll_every({**idle, "tasks": {"p-" + "a" * 16: {"state": "done"}}}) == 30
+    assert poll_every({**idle, "jobs": [{"id": 3, "status": "slicing"}]}) == 5
+    assert poll_every({**idle, "jobs": [{"id": 3, "status": "sliced"}]}) == 30

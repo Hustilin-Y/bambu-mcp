@@ -343,3 +343,152 @@ test("the search field stays the same field while typing and polling", async () 
   api.listeners[0]({ ...s, updated: 2 });
   assert.equal(find(root, (n) => n.tag === "input")[0], before);
 });
+
+// -- phase 4: from a model to a print (design 14.7) --------------------------------------------
+
+const PC = "p-00000000000000aa";
+const SRV = "s-0000000000000001";
+const FLOW_MODELS = [
+  { id: SRV, name: "lamp", folder: "parts/lamp", source: "server", built_at: 100, has_png: false, synced_at: null, printable: false },
+  { id: PC, name: "hook", folder: "parts/hook", source: "pc", built_at: 90, has_png: false, synced_at: 1764320400, printable: false },
+  { id: "p-00000000000000bb", name: "clip", folder: "parts/clip", source: "pc", built_at: 80, has_png: false, synced_at: 1, printable: true },
+];
+const GOALS = [{ key: "balanced", label: "Обычно" }, { key: "speed", label: "Быстро" }];
+const FLOW_SLOTS = [
+  { slot: 1, tray_type: "PLA", color_rgba: "FFFFFFFF", spool: { material: "PLA", color_hex: "#FFFFFF", remaining_g: 640 } },
+  { slot: "external", tray_type: "PETG", color_rgba: null, spool: null },
+];
+
+function flowState(extra = {}, models = FLOW_MODELS) {
+  const s = state("IDLE", { goals: GOALS, slots: FLOW_SLOTS, tasks: {}, ...extra });
+  s.models = models;
+  return s;
+}
+
+test("view says what a model needs before it prints", () => {
+  const v = view(flowState({ tasks: { [PC]: { kind: "build", state: "running", elapsed_s: 42 } } }));
+  const byId = Object.fromEntries(v.models.map((m) => [m.id, m]));
+  assert.equal(byId[SRV].next, "assistant");
+  assert.equal(byId[PC].next, "build");
+  assert.deepEqual(byId[PC].task, { kind: "build", state: "running", elapsed_s: 42 });
+  assert.equal(byId["p-00000000000000bb"].next, "job");
+  assert.deepEqual(v.slotChoices.map((c) => c.value), ["1", "0"]);
+  assert.deepEqual(v.goals, GOALS);
+});
+
+test("view gives a job its choices, progress and variants", () => {
+  const jobs = [
+    { id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: "speed", progress: null, variants: null, on_server: false },
+    { id: 4, name: "hook", kind: "part", status: "slicing", plates: [], slot: null, goal: null,
+      progress: { done: 2, total: 6, variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9 }] }, variants: null, on_server: false },
+    { id: 5, name: "lamp", kind: "kit", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }], slot: null, goal: null,
+      progress: null, variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }, { n: 2, ok: false, chosen: false }], on_server: true },
+  ];
+  const v = view(flowState({ jobs }));
+  assert.deepEqual(v.jobs.map((j) => [j.id, j.canSlice, j.canEvaluate]), [[3, true, true], [4, false, false], [5, true, false]]);
+  assert.equal(v.jobs[1].progress.done, 2);
+  assert.equal(v.jobs[2].onServer, true);
+  assert.equal(v.jobs[2].variants.length, 2);
+});
+
+test("an opened PC model offers a build, a printable one a job", async () => {
+  const { api, root } = fakeApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks({ bytes: async () => new ArrayBuffer(0), module: async () => ({ parse() { throw new Error("x"); }, mount() {} }) });
+  mount(root, api);
+  api.listeners[0](flowState());
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("🛠 Собрать на ПК"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("clip"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("➕ Создать задание"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  assert.ok(find(root, (n) => n.children?.some?.((c) => typeof c === "string" && c.includes("через ассистента"))).length);
+  assert.deepEqual(api.requests.filter(([a]) => a === "build" || a === "job"),
+    [["build", { model: PC }], ["job", { model: "p-00000000000000bb" }]]);
+});
+
+test("a running build shows its time, a failed one its reason, and a done one refreshes the list", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState());
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "running", elapsed_s: 65 } } }));
+  assert.ok(find(root, (n) => n.children?.includes?.("Сборка… 1:05")).length);
+  api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "failed", elapsed_s: 70, error: "сборка не прошла проверки модели", log_tail: "FAIL: wall" } } }));
+  assert.ok(find(root, (n) => n.children?.includes?.("сборка не прошла проверки модели")).length);
+  assert.ok(find(root, (n) => n.children?.includes?.("FAIL: wall")).length);
+  const before = api.requests.filter(([a]) => a === "models").length;
+  api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "done", elapsed_s: 80, started_at: 5 } } }));
+  await ticks();
+  api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "done", elapsed_s: 80, started_at: 5 } } }));
+  await ticks();
+  assert.equal(api.requests.filter(([a]) => a === "models").length, before + 1);  // once per finished build
+});
+
+test("a job sends its slot and goal with slice and evaluate, and a variant is chosen", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = [{ id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: null, progress: null,
+    variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }, { n: 2, ok: true, minutes: 52, grams: 15, cost: 7, chosen: false },
+      { n: 3, ok: false, minutes: null, grams: null, cost: null, chosen: false }], on_server: false }];
+  api.listeners[0](flowState({ jobs }));
+  const [slotSelect, goalSelect] = find(root, (n) => n.tag === "select");
+  slotSelect.props.onchange({ target: { value: "0" } });
+  goalSelect.props.onchange({ target: { value: "speed" } });
+  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("🔬 Подобрать варианты"))[0].props.onclick();
+  const choose = find(root, (n) => n.tag === "button" && n.children.includes("Выбрать"));
+  assert.equal(choose.length, 1);  // only the ok one that isn't chosen
+  await choose[0].props.onclick();
+  assert.deepEqual(api.requests, [
+    ["slice", { job_id: "3", slot: "0", goal: "speed" }],
+    ["evaluate", { job_id: "3", slot: "0", goal: "speed" }],
+    ["variant", { job_id: "3", n: "2" }],
+  ]);
+  for (const [, values] of api.requests) for (const v of Object.values(values)) assert.equal(typeof v, "string");
+});
+
+test("a slicing job shows its progress and offers nothing, a sliced one says whether the PC wakes", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const slicing = { id: 4, name: "hook", kind: "part", status: "slicing", plates: [], slot: null, goal: null,
+    progress: { done: 3, total: 6, variants: [] }, variants: null, on_server: false };
+  api.listeners[0](flowState({ jobs: [slicing] }));
+  assert.ok(find(root, (n) => n.children?.includes?.("Варианты 3/6")).length);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
+  const sliced = { ...slicing, status: "sliced", progress: null, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] };
+  api.listeners[0](flowState({ jobs: [{ ...sliced, on_server: true }] }));
+  assert.ok(find(root, (n) => n.children?.includes?.("печать без ПК")).length);
+  api.listeners[0](flowState({ jobs: [sliced] }));
+  assert.ok(find(root, (n) => n.children?.includes?.("печать разбудит ПК")).length);
+});
+
+test("print.js stays under its size budget", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { gzipSync } = await import("node:zlib");
+  const source = readFileSync(new URL("../../multiclaude/addon/relay-public/print.js", import.meta.url));
+  assert.ok(gzipSync(source).length < 60 * 1024);
+});
+
+
+test("slicing after an evaluation keeps its winner: the stored goal is not sent again", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = [{ id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: "speed", progress: null,
+    variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }], on_server: false }];
+  api.listeners[0](flowState({ jobs }));
+  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
+  const [, goalSelect] = find(root, (n) => n.tag === "select");
+  goalSelect.props.onchange({ target: { value: "balanced" } });
+  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
+  assert.deepEqual(api.requests, [
+    ["slice", { job_id: "3", slot: "", goal: "" }],
+    ["slice", { job_id: "3", slot: "", goal: "balanced" }],
+  ]);
+});

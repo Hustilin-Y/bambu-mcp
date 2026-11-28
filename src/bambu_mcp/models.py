@@ -35,6 +35,7 @@ PNG_MAX = 5 * 1024 * 1024
 SCAN_EVERY_S = 60
 SYNC_EVERY_S = 600
 JOB_PREVIEW = "preview.bin"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _JOB_ID = re.compile(r"[1-9][0-9]{0,9}")
 KINDS = ("preview.bin", "png")
@@ -62,22 +63,17 @@ class Catalog:
     def entries(self) -> list[dict[str, Any]]:
         """Every model, newest first: ``{id, name, folder, source, built_at, has_png, synced_at}``."""
         found = [
-            {"id": f"s-{m.id}", "name": m.name, "folder": m.folder, "source": "server", "built_at": m.built_at,
-             "has_png": m.png is not None, "synced_at": None}
-            for m in self._server() if m.preview_bytes <= PREVIEW_MAX
+            self._server_entry(m) for m in self._server() if m.preview_bytes <= PREVIEW_MAX
         ]
         index = self._pc_index()
-        found += [
-            {"id": f"p-{m['id']}", "name": m["name"], "folder": m["folder"], "source": "pc",
-             "built_at": m["built_at"], "has_png": bool(m.get("has_png")), "synced_at": index.get("synced_at")}
-            for m in index.get("models", [])
-        ]
+        found += [self._pc_entry(m, index) for m in index.get("models", [])]
         for job in self._store.jobs(50):
             path = job_dir(self._settings, job.id) / JOB_PREVIEW
             with contextlib.suppress(OSError):
                 if path.is_file():
                     found.append({"id": f"j-{job.id}", "name": job.name, "folder": None, "source": "job",
-                                  "built_at": path.stat().st_mtime, "has_png": False, "synced_at": None})
+                                  "built_at": path.stat().st_mtime, "has_png": False, "synced_at": None,
+                                  "printable": False, "file_sha256": None})
         return sorted(found, key=lambda e: e["built_at"] or 0, reverse=True)
 
     def file(self, model: str, kind: str) -> Path | None:
@@ -97,6 +93,33 @@ class Catalog:
             path = job_dir(self._settings, int(key)) / JOB_PREVIEW
             return path if path.is_file() else None
         return None
+
+    def resolve(self, model: str) -> dict[str, Any] | None:
+        """A server or PC model's entry plus ``manifest`` (the server model's manifest path, None
+        for a PC model or one without), None for an unknown id. Jobs are not models here."""
+        source, _, key = str(model).partition("-")
+        if not _HEX16.fullmatch(key):
+            return None
+        if source == "s":
+            m = next((m for m in self._server() if m.id == key), None)
+            return None if m is None else {**self._server_entry(m), "manifest": m.manifest}
+        if source == "p":
+            index = self._pc_index()
+            m = next((m for m in index.get("models", []) if isinstance(m, dict) and m.get("id") == key), None)
+            return None if m is None else {**self._pc_entry(m, index), "manifest": None}
+        return None
+
+    @staticmethod
+    def _server_entry(m: Any) -> dict[str, Any]:
+        return {"id": f"s-{m.id}", "name": m.name, "folder": m.folder, "source": "server", "built_at": m.built_at,
+                "has_png": m.png is not None, "synced_at": None, "printable": m.manifest is not None,
+                "file_sha256": m.file_sha256}
+
+    @staticmethod
+    def _pc_entry(m: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]:
+        return {"id": f"p-{m['id']}", "name": m["name"], "folder": m["folder"], "source": "pc",
+                "built_at": m["built_at"], "has_png": bool(m.get("has_png")), "synced_at": index.get("synced_at"),
+                "printable": bool(m.get("printable")), "file_sha256": m.get("file_sha256")}
 
     def job_model_id(self, job_id: int) -> str | None:
         path = job_dir(self._settings, job_id) / JOB_PREVIEW
@@ -139,6 +162,8 @@ async def sync_pc(catalog: Catalog, agent: ModelSource) -> bool:
         wanted[entry["id"]] = {
             "id": entry["id"], "name": str(entry.get("name", ""))[:120], "folder": str(entry.get("folder", ""))[:200],
             "built_at": float(entry.get("built_at") or 0), "preview_bytes": size, "has_png": bool(entry.get("has_png")),
+            "printable": entry.get("printable") is True,
+            "file_sha256": sha if isinstance(sha := entry.get("file_sha256"), str) and _SHA256.fullmatch(sha) else None,
         }
     old = {m["id"]: m for m in catalog._pc_index().get("models", []) if isinstance(m, dict)}
     catalog.pc_dir.mkdir(parents=True, exist_ok=True)

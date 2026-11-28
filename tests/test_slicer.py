@@ -644,3 +644,76 @@ async def test_list_models_failure_is_none_not_empty():
     assert await agent.client().list_models() is None
     agent = Agent(httpx.ConnectError("down"))
     assert await agent.client().list_models() is None
+
+
+# -- builds and printable models (design 2026-11-28, 14.4 and 14.5) ---------------------------
+
+
+def _printable_app(tmp_path, *, manifest=True, run=None):
+    from dataclasses import replace
+
+    models = tmp_path / "cad"
+    out = models / "parts" / "lamp" / "out"
+    out.mkdir(parents=True)
+    (out / "lamp.preview.bin").write_bytes(b"CWPVlamp")
+    (out / "lamp.3mf").write_bytes(b"PK3MF" * 100)
+    if manifest:
+        (out / "lamp.print.json").write_text(json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64}))
+
+    def built(argv, cwd, timeout_s):
+        (out / "lamp.print.json").write_text(json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64}))
+        return 0, "ok"
+
+    cfg = replace(make_cfg(tmp_path), models_dir=models)
+    return create_app(cfg, slicer=FakeStudio(), pc_agent=no_pc_agent(), build_run=run or built)
+
+
+async def test_slice_client_fetches_a_printable_model(tmp_path):
+    app = _printable_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        (entry,) = await client.list_models()
+        assert entry["printable"] is True and entry["file_sha256"] == "d" * 64
+        manifest = await client.fetch_model_manifest(entry["id"])
+        assert json.loads(manifest)["file"] == "lamp.3mf"
+        dest = tmp_path / "got.3mf"
+        await client.fetch_model_3mf(entry["id"], dest)
+        assert dest.read_bytes() == b"PK3MF" * 100
+        with pytest.raises(FetchError):
+            await client.fetch_model_3mf(entry["id"], dest, max_bytes=10)
+        with pytest.raises(FetchError):
+            await client.fetch_model_manifest("0" * 16)
+        with pytest.raises(ValueError):
+            await client.fetch_model_3mf("../x", dest)
+
+
+async def test_slice_client_starts_and_follows_a_build(tmp_path):
+    app = _printable_app(tmp_path, manifest=False)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+            client = SliceClient(AGENT, TOKEN, http)
+            (entry,) = await client.list_models()
+            build_id = await client.start_build(entry["id"])
+            for _ in range(500):
+                status = await client.build_status(build_id)
+                if status["state"] != "running":
+                    break
+                await asyncio.sleep(0.01)
+            assert status["state"] == "done"
+            assert await client.build_status("0" * 16) is None
+            with pytest.raises(FetchError) as printable:
+                await client.start_build(entry["id"])
+            assert printable.value.text == "модель уже готова к печати"
+            with pytest.raises(FetchError) as unknown:
+                await client.start_build("0" * 16)
+            assert unknown.value.text == "модель пропала с ПК"
+
+
+async def test_slice_client_build_busy(tmp_path):
+    def busy(request):
+        return httpx.Response(409, json={"error": "busy"})
+
+    client = SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(busy)))
+    with pytest.raises(FetchError) as caught:
+        await client.start_build("a" * 16)
+    assert caught.value.text == "на ПК уже идёт сборка"

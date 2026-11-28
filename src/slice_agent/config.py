@@ -40,6 +40,7 @@ class AgentConfig:
     pc_agent_token: str = field(default="", repr=False)
     printer: str = "p2s"  # a bambu_profiles name
     models_dir: Path | None = None  # the cad-workshop folder whose previews GET /models lists
+    uv_path: str = "uv"  # the uv that runs cad.py for a build (the scheduled task's PATH may lack it)
 
     @property
     def profile(self) -> PrinterProfile:
@@ -106,4 +107,5 @@ def load_config(
         pc_agent_token=env.get("PC_AGENT_TOKEN", ""),
         printer=printer,
         models_dir=Path(raw["models_dir"]) if raw.get("models_dir") else None,
+        uv_path=str(raw.get("uv_path") or "uv"),
     )

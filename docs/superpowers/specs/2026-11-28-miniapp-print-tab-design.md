@@ -1,6 +1,6 @@
 # Print tab in the multiclaude Mini App: design
 
-Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
+Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
 
 ## 1. Intent
 
@@ -16,7 +16,7 @@ Goals:
 - 3D view of every cad-workshop model, built on the server or on the PC, and of every job's model.
 
 Non-goals (now):
-- Slicing, variant choice or job creation from the tab (the assistant keeps doing them).
+- ~~Slicing, variant choice or job creation from the tab~~: phase 4 brings them (section 14).
 - Toolpaths from the sliced file, timelapse, live camera.
 - Other people than the owner, and the friend's A1 setup. The tab works for the friend only once the `chat` add-in and add-in module loading are upstream.
 
@@ -181,6 +181,7 @@ Text in English from the code. The tab's own chrome is Russian. [call]
 | bambu-mcp | 2 | snapshot and plate PNG endpoints, streaming to the relay |
 | cad-workshop | 3 | preview at build, `cad.py mesh-preview` |
 | bambu-mcp | 3 | catalog, slice-agent model endpoints, sync, `viewer.js` |
+| bambu-mcp | 4 | sliced file kept on the server, `prepare_print` without the PC, build and job endpoints in slice-agent and `/v1/`, the tab's model-to-print flow |
 
 ## 10. Non-functional
 
@@ -235,3 +236,116 @@ Phase 3:
 - The exact JSON shapes of `/v1/` answers and the tab's layout details.
 - How the chat add-in's page-open signal is read (reuse local-gpu's pattern).
 - slice-agent's config for the cad-workshop folder on the PC.
+
+## 14. Phase 4: from a model to a print
+
+Owner's words (2026-11-28): "Фаза 4 вместе со стартом без ПК." Models without a print manifest: "Сборка по кнопке на ПК".
+
+### 14.1 Intent
+
+From the phone, without the assistant: open a cad-workshop model, make it printable if it isn't, create a job, choose the slot and goal, slice, compare variants with time, grams and cost, and start with the in-tab confirmation (6.3). And once a plate is sliced, start it while the PC sleeps: slicing needs the PC, printing must not.
+
+Goals: the whole path in the tab, every step answering at once with its progress in the state. Starting a sliced plate never wakes the PC.
+Non-goals: building server models from the tab (a server build takes up to 1.2 GB on a 3 GB box), editing a model's parameters, slicing without the PC, toolpaths.
+Anti-goals: a tab press or a token that starts a print (6.3 is unchanged), a build that runs anything but `cad.py build` or `cad.py kit` on a folder from the catalog, the PC woken by the tab's reads.
+
+### 14.2 What exists and what is missing
+
+- `create_job` takes a manifest `out/<name>.print.json`, which only `cad.py build --print-ready` and `cad.py kit` write. On 2026-11-28: 3 of 38 PC models and 1 of 4 server models had one.
+- Jobs are created only from a path on the server (`create_job_from_path`) or an upload. PC models have no way in.
+- `start_slice` and `start_evaluate` run in the background already. An evaluation keeps no progress anyone can read until it ends, and it drops the job's sliced result (ruling R5): after an evaluation the chosen variant is sliced again.
+- The start press already reads the sliced file from the server's print cache (`data_dir/print-cache`, on /srv). Only `prepare_print` and `upload_to_printer` wake the PC, to fetch it again (`_fetch_and_check`). The cache keeps 3 files.
+
+### 14.3 Start without the PC
+
+- At the end of every successful slice (not each variant of an evaluation run, whose file the next variant overwrites), the service fetches the sliced file from slice-agent into the print cache while the PC is still awake, as it already fetches the plate PNG there, and checks its sha256 against the slice result. A failed fetch is logged and does not fail the slice: the old path (wake and fetch) covers it.
+- `_fetch_and_check` uses the cached copy when its sha256 matches the job's `file_sha256`, and wakes the PC and fetches only when it is missing or differs. The pre-flight, the gate hash and the start press stay as they are.
+- The cache keeps the 20 newest sliced files instead of 3 (files are 0.5 to 5 MB, /srv has room), and never removes the file of a pending start confirmation. [call]
+- The snapshot's job entries say whether the sliced file is on the server (`on_server: true`), so the tab can show "печать без ПК" or "разбудит ПК".
+
+### 14.4 Build on the PC
+
+- slice-agent gains `POST /models/{id}/build` and `GET /builds/{build_id}` (its own bearer token, as `/slice`).
+  - The id is looked up in the same scan as `/models`, never taken as a path. The folder is the model's own folder (`parts/<name>`, `remix/<name>`, the kit's folder).
+  - It runs `uv run cad.py kit <folder>` when the folder has `kit.py`, else `uv run cad.py build <folder> --print-ready`, in `models_dir`, with no other argument from the request. One build at a time (409 while one runs), a 10-minute timeout, the PC kept awake by the same lease as a slice.
+  - The answer is a build id at once. The status gives `running | done | failed`, elapsed seconds and, on failure, the last 20 lines of output redacted like the slice log.
+  - `done` means exit code 0 and a manifest written by this build (`out/<name>.print.json` newer than the build's start). Exit 0 without one (a model whose `FORMATS` has no 3MF) is `failed` with "no print manifest". A model whose checks fail stays unprintable and the tab shows the output tail. [call]
+  - The button is offered only for models without a manifest. A printable model is never rebuilt from the tab: `cad.py` removes the old manifest before building, and a failed rebuild would leave it unprintable. [call]
+- bambu-service `POST /v1/models/{id}/build` (control scope): PC models only. It wakes the PC (the owner pressed for it), calls slice-agent and polls it in the background. The snapshot shows the build. When it is done the service syncs the catalog at once, so the model shows as printable.
+- Server models without a manifest show "Собрать для печати можно через ассистента" and no button. [call]
+- The catalog entry gains `printable: true` when `out/<name>.print.json` lies beside the preview (both sources), and the manifest's `file_sha256`. slice-agent's `/models` reports both, so the server knows them for PC models without waking the PC.
+
+### 14.5 Job from a model
+
+- `POST /v1/models/{id}/job` (control scope) creates a job from a printable model and answers `{job_id}`, or `{pending: true}` for a PC model.
+  - Server model: `create_job_from_path` on the manifest beside the preview.
+  - PC model: slice-agent gains `GET /models/{id}/manifest` and `GET /models/{id}/file` (the 3MF the manifest names, same caps as the job intake: 20 MB). The service wakes the PC, streams both into the intake's staging folder (never the whole file in memory) and creates the job as an upload does. The preview comes along from the catalog's cache.
+- When an unfinished job (not printed, not failed) with the same name and the same 3MF sha256 as the catalog entry exists, the service returns it instead of a new one, without waking the PC. No migration: jobs already store both. [call]
+
+### 14.6 Slice, evaluate, choose
+
+New `/v1/` endpoints, control scope, each answering at once:
+
+| Endpoint | Does |
+| --- | --- |
+| `POST /v1/jobs/{id}/slice {slot?, goal?}` | `start_slice` with the owner's slot and goal |
+| `POST /v1/jobs/{id}/evaluate {slot?, goal?}` | stores the slot with the job first (as `propose` does), then `start_evaluate`, parts only. The variants and the later slice of the chosen one use that slot |
+| `POST /v1/jobs/{id}/variant {n}` | `choose_variant`, then `start_slice` of that variant |
+
+- The evaluation keeps its progress in memory (variants done of the total, the current one) and the snapshot shows it with each finished variant's time, grams and cost. Lost on a restart, as the run itself is. [call]
+- Errors (`JobBusy`, a bad slot or goal, a kit sent to evaluate) answer 409 or 422 with the reason, and the tab shows it in Russian.
+- Telegram keeps getting the same proposal and result messages as today, so both stay in step. [call]
+
+### 14.7 The tab
+
+```
+Модели ▸ bracket-v3 (ПК)
+  [3D]  ⚠ нет файла для печати  [Собрать на ПК]    → «Сборка… 0:42»
+  [Создать задание]                                → job j18
+Задание j18 · bracket-v3
+  Слот: [■ PLA белый ▾]  Цель: [обычная ▾]
+  [Нарезать]  [Подобрать варианты]
+  Варианты 3/6: 1 ч 10 мин · 18 г · 9 ₴ ✓ | 52 мин · 15 г · 7 ₴ | …   [Выбрать]
+  Нарезано · печать без ПК   [Печать]  → confirmation sheet (6.3)
+```
+
+- The slot list comes from the snapshot's slots (the profile's layout, an A1 shows its external spool). Goals from the service's goal list.
+- Router actions: `build {id}`, `job {id}`, `slice {job_id, slot?, goal?}`, `evaluate {job_id, goal?}`, `variant {job_id, n}`. While a build, a slice or an evaluation runs, the router reads the snapshot every 5 s (as while printing).
+- `print.js` stays under PN4's 60 KB.
+
+### 14.8 Acceptance criteria
+
+- **AC4.1** [auto] After a successful slice the sliced file is in the print cache with the result's sha256, and `prepare_print` with the PC unreachable sends the confirmation without a wake attempt. A missing or changed cache copy still wakes the PC.
+- **AC4.2** A plate sliced earlier starts from the tab while the PC sleeps (owner check).
+- **AC4.3** [auto] slice-agent's build refuses an unknown id, runs only `cad.py build <folder> --print-ready` or `cad.py kit <folder>` with the folder from the scan, refuses a second build while one runs, and kills one past its timeout.
+- **AC4.4** A PC model without a manifest becomes printable from the tab with one press, and a job is created from it (owner check).
+- **AC4.5** [auto] A job from a PC model streams its 3MF to disk, the same model twice gives the same job while it is unfinished.
+- **AC4.6** [auto] Slice, evaluate and variant answer within 5 s, the snapshot shows an evaluation's progress per variant, errors come back with their reason.
+- **AC4.7** From the phone: model, job, evaluate, choose, slice, Печать, start confirmed in the tab (owner check).
+- **AC4.8** [auto] No new endpoint or tab action can start a print: a start still needs the press on the service's button (AC1.5, AC1.6 unchanged).
+
+### 14.9 Calls (the owner may override)
+
+- Build only on the PC, server models without a manifest point to the assistant.
+- The sliced file is fetched at slice end into the print cache, now 20 files, not into the job's folder: the start press already reads the cache.
+- An existing unfinished job of the same model and 3MF is reused.
+- Evaluation progress lives in memory only.
+- The tab's slot choice is stored with the job before an evaluation, so variants are costed for the spool that will print.
+- A build is `done` only when it wrote a manifest. Printable models are not rebuilt from the tab.
+- Job reuse matches name and the manifest's 3MF sha256 from the catalog, no database change.
+- Telegram keeps its messages for actions taken in the tab.
+
+### 14.10 Risks and left to the builder
+
+- Smart App Control on the PC can block an unsigned venv `python.exe` (seen with uv venvs). The build reports such a failure from its output, and the owner's workaround applies. Check on the PC before calling AC4.4 done.
+- slice-agent runs as a scheduled task: `uv` must be on its PATH. The builder checks that and documents the setting.
+- A long build (caulk-gun class, a minute or more) holds the PC awake only through the lease.
+- Left to the builder: the exact JSON shapes, how the router polls, the build's output parsing, the order of the tab's sections.
+
+### 14.11 Built (2026-11-28)
+
+- The sliced file is fetched at the end of `_slice` (after `_finish`), so evaluation variants, which use `_slice_once` only, are never fetched. `sliced_on_server` in `service.py` feeds the snapshot's `on_server`.
+- slice-agent: `slice_agent/build.py` (`BuildRunner`, `run_process` in a worker thread, the process tree killed past its timeout, `taskkill /T` on Windows). It also refuses a model that has a manifest (409 `printable`). `uv_path` in its TOML.
+- The service: `start_build`, `start_model_job`, `model_tasks`, `eval_progress`, `start_evaluate(..., slot=)` (the tab's slot is stored in the run's own claim, so a refused run changes nothing), `sync_models_soon()` (an event the models loop waits on). A build is `done` only after the catalog was synced, and three failed status reads in a row end it. A kit folder is built only while none of its kits has a manifest (`cad.py kit` rebuilds them all). The tab sends a slot or goal only when the owner changed it, so slicing after an evaluation keeps its winner. An old start confirmation never starts a newer kept slice: the gate hash holds the file's sha256 (pinned by a test). An unfinished job is matched on its 3MF sha256 alone (status `new`, `slicing` or `sliced` and no print row with its `job_id`, `Store.job_printed`). The PC's 3MF is streamed to `jobs/.incoming`, then the intake reads it once as every intake does.
+- `/v1/` errors for the tab are Russian (`_job_refusal` in `app_api.py`), the service's own messages stay English for MCP clients.
+- The tab: the build and job buttons are under the opened model, the slot and goal selects, slice, evaluate, progress and variants on the job card. A finished build asks for the catalog again once.

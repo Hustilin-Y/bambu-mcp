@@ -41,7 +41,8 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from bambu_mcp.manifest import NAME_RE
-from slice_agent.models import scan_models
+from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
+from slice_agent.models import ModelFile, read_manifest, scan_models
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
@@ -51,6 +52,7 @@ from slice_agent.runner import OUT_SUFFIX, Overrides, build_command, check_out_n
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_JOB_BYTES = 64 * 1024
 MAX_PLATES = 50
+MODEL_FILE_MAX = 20 * 1024 * 1024  # bambu-service's job intake cap (jobs.MAX_FILE_BYTES)
 MAX_JOB_ID = 10**12
 MAX_NAME = 60  # keeps sliced_dir\.work-<out>\<out>.gcode.3mf well under MAX_PATH
 INCOMING = ".incoming"
@@ -293,6 +295,7 @@ class Redactor:
             (cfg.studio_resources, "<studio-resources>"),
             (cfg.studio_exe.parent, "<studio>"),
             (cfg.sliced_dir, "<sliced>"),
+            *([(cfg.models_dir, "<models>")] if cfg.models_dir else []),
             (home, "~"),
         ]
         self._rules = []
@@ -345,6 +348,7 @@ class SliceAgent:
         lease_renew_s: float,
         max_file_bytes: int,
         max_job_bytes: int,
+        build_run: ProcessRun = run_process,
     ) -> None:
         self.cfg = cfg
         self.slicer = slicer
@@ -354,6 +358,10 @@ class SliceAgent:
         self.max_job_bytes = max_job_bytes
         self.busy = threading.Lock()
         self.redact = Redactor(cfg)
+        self.builds = BuildRunner(
+            cfg.models_dir or Path("."), cfg.uv_path, run=build_run, redact=self.redact,
+            lease=lambda: Lease(self.pc_agent, self.cfg.pc_agent_token, renew_s=self.lease_renew_s),
+        )
 
     def authorized(self, request: Request) -> bool:
         expected = self.cfg.slice_token
@@ -502,9 +510,68 @@ class SliceAgent:
         found = await anyio.to_thread.run_sync(scan_models, self.cfg.models_dir)
         return JSONResponse({"models": [
             {"id": m.id, "name": m.name, "folder": m.folder, "built_at": m.built_at,
-             "preview_bytes": m.preview_bytes, "has_png": m.png is not None}
+             "preview_bytes": m.preview_bytes, "has_png": m.png is not None,
+             "printable": m.manifest is not None, "file_sha256": m.file_sha256}
             for m in found
         ]})
+
+    async def _model(self, request: Request) -> ModelFile | None:
+        found = await anyio.to_thread.run_sync(scan_models, self.cfg.models_dir)
+        return next((m for m in found if m.id == request.path_params["id"]), None)
+
+    async def build(self, request: Request) -> Response:
+        """Build a model that has no print manifest yet (design 14.4). 202 with its build id."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        model = await self._model(request)
+        if model is None or self.cfg.models_dir is None:
+            return _error(404, "not_found")
+        found = await anyio.to_thread.run_sync(scan_models, self.cfg.models_dir)
+        kit = (self.cfg.models_dir / model.folder / "kit.py").is_file()
+        # cad.py kit rebuilds every kit of the folder and drops their manifests first: a printable
+        # sibling would be put at risk, so a kit folder builds only while none of its kits prints.
+        if model.manifest is not None or kit and any(m.folder == model.folder and m.manifest for m in found):
+            return _error(409, "printable", detail="the model (or a kit beside it) has a print manifest already")
+        try:
+            build_id = self.builds.start(model)
+        except BuildBusy:
+            return _error(409, "busy", detail="another build is running")
+        return JSONResponse({"build_id": build_id}, status_code=202)
+
+    async def build_status(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        status = self.builds.status(request.path_params["build_id"])
+        if status is None:
+            return _error(404, "not_found")
+        return JSONResponse(status)
+
+    async def model_manifest(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        model = await self._model(request)
+        if model is None or model.manifest is None:
+            return _error(404, "not_found")
+        return FileResponse(model.manifest, media_type="application/json")
+
+    async def model_3mf(self, request: Request) -> Response:
+        """The 3MF a printable model's manifest names, only from the model's own ``out/``."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        model = await self._model(request)
+        data = None if model is None or model.manifest is None else read_manifest(model.manifest)
+        if data is None:
+            return _error(404, "not_found")
+        out = model.preview.parent
+        try:
+            path = (out / data["file"]).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return _error(404, "not_found")
+        if path.parent != out or not path.is_file():
+            return _error(404, "not_found")
+        if path.stat().st_size > MODEL_FILE_MAX:
+            return _error(413, "too_large")
+        return FileResponse(path, media_type="application/octet-stream")
 
     async def model_file(self, request: Request) -> Response:
         if not self.authorized(request):
@@ -541,11 +608,12 @@ def create_app(
     lease_renew_s: float = RENEW_S,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_job_bytes: int = MAX_JOB_BYTES,
+    build_run: ProcessRun = run_process,
 ) -> Starlette:
     http = pc_agent or httpx.AsyncClient(base_url=PC_AGENT_URL, timeout=5.0, trust_env=False)
     agent = SliceAgent(
         cfg, slicer=slicer, pc_agent=http, lease_renew_s=lease_renew_s,
-        max_file_bytes=max_file_bytes, max_job_bytes=max_job_bytes,
+        max_file_bytes=max_file_bytes, max_job_bytes=max_job_bytes, build_run=build_run,
     )
 
     @contextlib.asynccontextmanager
@@ -562,6 +630,10 @@ def create_app(
             Route("/sliced/{name}", agent.sliced, methods=["GET"]),
             Route("/sliced/{name}/plate/{n:int}.png", agent.plate_png, methods=["GET"]),
             Route("/models", agent.models, methods=["GET"]),
+            Route("/models/{id}/build", agent.build, methods=["POST"]),
+            Route("/models/{id}/manifest", agent.model_manifest, methods=["GET"]),
+            Route("/models/{id}/file", agent.model_3mf, methods=["GET"]),
+            Route("/builds/{build_id}", agent.build_status, methods=["GET"]),
             Route("/models/{id}/{kind}", agent.model_file, methods=["GET"]),
         ],
         lifespan=lifespan,

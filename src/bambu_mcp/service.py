@@ -190,7 +190,15 @@ _WAKE_TEXTS = {
 ATTACHMENTS_DIR = "outbox-files"  # data_dir/<this>/<sha256 of the dedupe key>/<file>
 # Printing (phase 3).
 PRINT_CACHE_DIR = "print-cache"  # data_dir/<this>/<sliced file>, fetched from the PC
-PRINT_CACHE_KEEP = 3  # sliced files kept, newest first
+BUILD_POLL_S = 3.0  # a PC build's status is read this often
+BUILD_WAIT_S = 660.0
+BUILD_MISSES = 3  # status reads in a row that may fail before the service gives up on a build  # slice-agent kills a build at 600 s: past this the service gives up on it
+MODEL_TASK_KEEP_S = 600.0  # a finished build or job creation stays in the snapshot this long
+BUILD_ERRORS = {
+    "timeout": "сборка не уложилась в 10 минут",
+    "no print manifest": "сборка не записала файл для печати (в модели нет 3MF?)",
+}
+PRINT_CACHE_KEEP = 20  # sliced files kept, newest first (0.5 to 5 MB each, on /srv)
 START_WATCH_S = 30.0  # after project_file: our task_id must show up PREPARE or RUNNING
 REPORT_WAIT_S = 5.0  # a fresh pushall before the checks
 START_REPORTED = frozenset({"PREPARE", "RUNNING"})
@@ -524,6 +532,7 @@ class Service:
         self._waker = waker
         self._slice_tasks: set[asyncio.Task] = set()
         self._evaluating: set[int] = set()  # job ids with an evaluation run in flight
+        self._eval_progress: dict[int, dict[str, Any]] = {}  # job id -> variants done of the run (14.6)
         # Printing (phase 3).
         self._uploader = uploader
         self._watch_s = watch_s
@@ -538,6 +547,8 @@ class Service:
         self.app_notes: collections.deque[dict[str, Any]] = collections.deque(maxlen=APP_NOTES_KEPT)
         self._app_preparing: asyncio.Task | None = None  # the Mini App's prepare, one at a time
         self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
+        self._models_wake = asyncio.Event()  # set: the models loop syncs now, not in 10 minutes
+        self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
         self._own_tasks: set[str] = set()  # task ids this process sent: their start gets the stop button
@@ -779,8 +790,170 @@ class Service:
 
     async def _models_loop(self) -> None:
         while True:
+            self._models_wake.clear()
             await self.sync_models()
-            await asyncio.sleep(models_module.SYNC_EVERY_S)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._models_wake.wait(), models_module.SYNC_EVERY_S)
+
+    def sync_models_soon(self) -> None:
+        self._models_wake.set()
+
+    # -- models to jobs (design 2026-11-28, 14.4 and 14.5) ------------------------
+
+    def model_tasks(self) -> dict[str, dict[str, Any]]:
+        """Builds and job creations by model id, running or finished in the last 10 minutes.
+        Kept in memory only: a restart forgets them (their job, if made, stays)."""
+        now = self._clock().timestamp()
+        for key in [k for k, t in self._model_tasks.items()
+                    if t["state"] != "running" and now - t["ended_at"] > MODEL_TASK_KEEP_S]:
+            del self._model_tasks[key]
+        shown = {}
+        for key, task in self._model_tasks.items():
+            end = task["ended_at"] if task["state"] != "running" else now
+            shown[key] = {k: v for k, v in task.items() if k != "ended_at"} | {
+                "elapsed_s": round(max(0.0, end - task["started_at"]), 1)}
+        return shown
+
+    def _model_entry(self, model_id: str) -> dict[str, Any]:
+        entry = self.catalog.resolve(model_id)
+        if entry is None:
+            raise KeyError(f"no model {model_id}")
+        return entry
+
+    def _begin_task(self, model_id: str, kind: str, work: Coroutine[Any, Any, None]) -> None:
+        self._model_tasks[model_id] = {"kind": kind, "state": "running", "started_at": self._clock().timestamp(),
+                                       "ended_at": None}
+        task = asyncio.create_task(work, name=f"bambu-{kind}-{model_id}")
+        self._slice_tasks.add(task)
+        task.add_done_callback(self._slice_tasks.discard)
+
+    def _end_task(self, model_id: str, state: str, **fields: Any) -> None:
+        task = self._model_tasks.get(model_id)
+        if task is not None:
+            task.update(state=state, ended_at=self._clock().timestamp(), **fields)
+
+    def start_build(self, model_id: str) -> None:
+        """Build a PC model that has no print manifest, on the PC (14.4). Runs in the background, its
+        progress in ``model_tasks``. ``KeyError`` (unknown model), ``ValueError`` (a server model, a
+        printable one, no slicer), ``JobBusy`` (a build runs)."""
+        entry = self._model_entry(model_id)
+        if entry["source"] != "pc":
+            raise ValueError("собрать во вкладке можно только модель с ПК, серверную собирает ассистент")
+        if entry["printable"]:
+            raise ValueError("модель уже готова к печати")
+        if any(t["kind"] == "build" and t["state"] == "running" for t in self._model_tasks.values()):
+            raise JobBusy("на ПК уже идёт сборка")
+        slicer = self._slicer
+        if slicer is None:
+            raise ValueError("слайсер на ПК не настроен")
+        self._begin_task(model_id, "build", self._build(model_id, model_id[2:], slicer))
+
+    async def _build(self, model_id: str, key: str, slicer: Any) -> None:
+        try:
+            await self._wake_pc(slicer)
+            build_id = await slicer.start_build(key)
+            status, misses = None, 0
+            for _ in range(int(BUILD_WAIT_S / BUILD_POLL_S)):
+                await self._sleep(BUILD_POLL_S)
+                try:
+                    status = await slicer.build_status(build_id)
+                except FetchError:
+                    misses += 1  # a blip: the build goes on on the PC
+                    if misses >= BUILD_MISSES:
+                        raise
+                    continue
+                misses = 0
+                if status is None:
+                    self._end_task(model_id, "failed", error="сборка пропала на ПК (slice-agent перезапускался?)")
+                    return
+                if status["state"] != "running":
+                    break
+            if status is None or status["state"] == "running":
+                self._end_task(model_id, "failed", error="сборка не закончилась за 11 минут")
+            elif status["state"] == "done":
+                await self.sync_models()  # printable in the catalog before the tab hears "done"
+                self._end_task(model_id, "done")
+                log.info("PC model %s built for print", key)
+            else:
+                detail = str(status.get("detail") or "")
+                error = BUILD_ERRORS.get(detail, "сборка не прошла проверки модели")
+                self._end_task(model_id, "failed", error=error, log_tail=str(status.get("log_tail") or "")[-4000:])
+        except PrintRefused as exc:
+            self._end_task(model_id, "failed", error=". ".join(line.rstrip(".") for line in exc.lines))
+        except FetchError as exc:
+            self._end_task(model_id, "failed", error=exc.text)
+        except asyncio.CancelledError:
+            self._end_task(model_id, "failed", error="прервано остановкой сервиса")
+            raise
+        except Exception:
+            log.exception("building PC model %s failed", key)
+            self._end_task(model_id, "failed", error="внутренняя ошибка сервиса")
+
+    def start_model_job(self, model_id: str) -> int | None:
+        """A job from a printable model (14.5): an unfinished job with the same 3MF at once, a server
+        model's new job at once, a PC model's in the background (None: see ``model_tasks``).
+        ``KeyError`` (unknown model), ``ValueError`` (not printable), ``JobError`` (intake refused)."""
+        entry = self._model_entry(model_id)
+        if not entry["printable"]:
+            raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
+        existing = self._unfinished_job(entry.get("file_sha256"))
+        if existing is not None:
+            return existing
+        if entry["source"] == "server":
+            root = self._settings.models_root or self._settings.jobs_root_allowed
+            if root is None or entry["manifest"] is None:
+                raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
+            job = jobs_module.create_job_from_path(self._store, self._settings, entry["manifest"], root)
+            return job.id
+        task = self._model_tasks.get(model_id)
+        if task is not None and task["kind"] == "job" and task["state"] == "running":
+            return None
+        slicer = self._slicer
+        if slicer is None:
+            raise ValueError("слайсер на ПК не настроен")
+        self._begin_task(model_id, "job", self._pc_job(model_id, model_id[2:], slicer))
+        return None
+
+    def _unfinished_job(self, file_sha256: str | None) -> int | None:
+        if not file_sha256:
+            return None
+        for job in self._store.jobs(200):
+            if (job.file_sha256 == file_sha256 and job.status in ("new", "slicing", "sliced")
+                    and not self._store.job_printed(job.id)):
+                return job.id
+        return None
+
+    async def _pc_job(self, model_id: str, key: str, slicer: Any) -> None:
+        incoming = jobs_module.incoming_dir(self._settings)
+        path = incoming / f".pc-{_secrets.token_hex(8)}.3mf"
+        try:
+            await self._wake_pc(slicer)
+            manifest = await slicer.fetch_model_manifest(key)
+            await slicer.fetch_model_3mf(key, path)  # streamed to disk
+            job = await asyncio.to_thread(
+                jobs_module.create_job_from_files, self._store, self._settings, manifest, path
+            )
+            preview = self.catalog.file(model_id, "preview.bin")
+            if preview is not None:
+                with contextlib.suppress(OSError):
+                    shutil.copyfile(preview, jobs_module.job_dir(self._settings, job.id) / models_module.JOB_PREVIEW)
+            self._end_task(model_id, "done", job_id=job.id)
+            log.info("job %d created from PC model %s", job.id, key)
+        except PrintRefused as exc:
+            self._end_task(model_id, "failed", error=". ".join(line.rstrip(".") for line in exc.lines))
+        except FetchError as exc:
+            self._end_task(model_id, "failed", error=exc.text)
+        except jobs_module.JobError as exc:
+            self._end_task(model_id, "failed", error=f"задание не создано: {exc}")
+        except asyncio.CancelledError:
+            self._end_task(model_id, "failed", error="прервано остановкой сервиса")
+            raise
+        except Exception:
+            log.exception("creating a job from PC model %s failed", key)
+            self._end_task(model_id, "failed", error="внутренняя ошибка сервиса")
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
 
     async def _tariff_loop(self) -> None:
         while True:
@@ -1393,6 +1566,28 @@ class Service:
         data = await self._ready_to_slice(job, plan)
         outcome = await self._slice_once(job, plan, slicer, data)
         await self._finish(job, plan, outcome)
+        await self._keep_sliced(slicer, job.id, outcome)
+
+    async def _keep_sliced(self, slicer: Slicer, job_id: int, outcome: SliceOutcome) -> None:
+        """Fetch the freshly sliced file into the print cache while the PC is awake, so a start
+        never wakes it (spec 14.3). Never raises: without the copy the start fetches as before."""
+        if not outcome.file or not outcome.sha256:
+            return
+        cache = Path(self._settings.data_dir) / PRINT_CACHE_DIR
+        path = cache / outcome.file
+        try:
+            path.unlink(missing_ok=True)  # an older slice under this name is no copy of this one
+            cache.mkdir(parents=True, exist_ok=True)
+            got = await slicer.fetch_file(outcome.file, path)
+            if got != outcome.sha256:
+                log.warning("job %d: the kept sliced file differs from the slice result, dropped", job_id)
+                path.unlink(missing_ok=True)
+                return
+        except Exception as exc:  # noqa: BLE001 - the slice is done, the copy is a bonus
+            log.warning("job %d: the sliced file was not kept on the server: %s", job_id, type(exc).__name__)
+            return
+        self._prune_print_cache(path)
+        log.info("job %d: sliced file kept on the server", job_id)
 
     async def _ready_to_slice(self, job: Job, plan: SlicePlan) -> bytes:
         """The job's checked 3MF, once the PC is awake. ``_SliceFailed`` otherwise."""
@@ -1688,7 +1883,9 @@ class Service:
         assert text is not None
         return text
 
-    def start_evaluate(self, job_id: int, goal: object = None, explicit: Mapping | None = None) -> asyncio.Task:
+    def start_evaluate(
+        self, job_id: int, goal: object = None, explicit: Mapping | None = None, slot: int | None = None
+    ) -> asyncio.Task:
         """Claim the job and run its evaluation in the background. The task gives
         (proposal text, None) or (None, the English reason of a failed run).
 
@@ -1702,7 +1899,7 @@ class Service:
         ``ValueError`` (a kit, an unknown goal, settings that do not resolve) or ``JobBusy``
         (slicing or evaluating already) before anything changes.
         """
-        run = self._claim_eval(job_id, goal, None, explicit)
+        run = self._claim_eval(job_id, goal, None, explicit, slot)
         return self._spawn_eval(run)
 
     def _spawn_eval(self, run: _EvalRun) -> asyncio.Task:
@@ -1712,7 +1909,8 @@ class Service:
         return task
 
     def _claim_eval(
-        self, job_id: int, goal: object, message_id: str | None, explicit: Mapping | None = None
+        self, job_id: int, goal: object, message_id: str | None, explicit: Mapping | None = None,
+        slot: int | None = None,
     ) -> _EvalRun:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
@@ -1722,9 +1920,9 @@ class Service:
             raise JobBusy(f"job {job.id} is being sliced or evaluated already")
         fixed = {**_explicit(job), **(explicit or {})}
         before_text, before_buttons = self._proposal(job, self._plan(job, None, DEFAULT_NAMED_SET))
-        plan = self._plan(job, fixed, DEFAULT_NAMED_SET, None, owner_goal, use_variant=False)
+        plan = self._plan(job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False)
         balanced = self._plan(
-            job, fixed, DEFAULT_NAMED_SET, None, owner_goal, use_variant=False, base_goal=DEFAULT_GOAL
+            job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False, base_goal=DEFAULT_GOAL
         )
         primary, nozzle = plan.goal[0], plan.nozzle
         settings = candidates(primary, fixed, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
@@ -1744,7 +1942,7 @@ class Service:
             "previous": None if owner_goal is not None else job.variants_json,
         }
         fields: dict[str, Any] = {
-            **_chosen_fields(None, owner_goal),
+            **_chosen_fields(slot, owner_goal),  # the tab's slot: stored only when the run is claimed
             "status": "slicing",  # the busy guard of slicing: presses and tools wait for the run
             "variants_json": json.dumps(marker, ensure_ascii=False),
             "error": None,
@@ -1792,6 +1990,7 @@ class Service:
             return await self._eval_announce(run, data), None
         finally:
             self._evaluating.discard(job.id)
+            self._eval_progress.pop(job.id, None)
 
     async def _slice_variants(self, run: _EvalRun) -> list[dict[str, Any]]:
         """Slice the run's settings in order. A failed baseline raises ``_SliceFailed``."""
@@ -1799,7 +1998,12 @@ class Service:
         slicer = self._require_slicer()
         data = await self._ready_to_slice(job, plan)
         entries: list[dict[str, Any]] = []
+        progress = {"done": 0, "total": len(run.settings), "variants": []}
+        self._eval_progress[job.id] = progress
         for n, settings in enumerate(run.settings, 1):
+            progress["done"] = n - 1
+            if entries:
+                progress["variants"] = [_progress_entry(e) for e in entries]
             variant_plan = replace(plan, settings=settings)
             try:
                 outcome = await self._slice_once(job, variant_plan, slicer, data)
@@ -2093,6 +2297,12 @@ class Service:
         self._enqueue("job_proposal", text, _job_key(job.id, "proposal"), buttons=buttons)
         return text
 
+    def eval_progress(self, job_id: int) -> dict[str, Any] | None:
+        """A running evaluation's progress: variants done of the total, the finished ones' time,
+        grams and cost. None when none runs. In memory only, as the run itself."""
+        progress = self._eval_progress.get(job_id)
+        return None if progress is None else {**progress, "variants": list(progress["variants"])}
+
     def _choose(self, job: Job, n: int) -> tuple[str, list[list[Button]]]:
         data = _variants(job)
         if data is None:
@@ -2230,17 +2440,13 @@ class Service:
                 [f"слайсер не настроен, нужны {md_literal('slice_agent_url')} и {md_literal('SLICE_AGENT_TOKEN')}"],
                 "slice-agent is not configured, the sliced file cannot be fetched",
             )
-        await self._wake_pc(slicer)
         cache = Path(self._settings.data_dir) / PRINT_CACHE_DIR
         path = cache / target.file
-        try:
-            cache.mkdir(parents=True, exist_ok=True)
-            file_sha = await slicer.fetch_file(target.file, path)
-        except FetchError as exc:
-            raise PrintRefused([f"Не удалось забрать нарезанный файл с ПК: {exc.text}"], str(exc)) from None
-        except OSError as exc:
-            log.warning("print cache not writable: %s", type(exc).__name__)
-            raise PrintRefused(["Не удалось сохранить нарезанный файл на сервере"], "the print cache is not writable") from None
+        file_sha = await asyncio.to_thread(_sha256_if_file, path)
+        if file_sha is not None and file_sha == target.expected_sha256:
+            log.info("job %d: the sliced file is on the server, the PC is not woken", target.job.id)
+        else:
+            file_sha = await self._fetch_sliced(slicer, target.file, cache, path)
         self._prune_print_cache(path)
         info = await self._file_info(path, plate)
         await self._refresh_state()
@@ -2262,6 +2468,19 @@ class Service:
         if check.blocking:
             raise PrintRefused(check.blocking)
         return _CheckedFile(target, info, path, file_sha, tuple(check.warnings))
+
+    async def _fetch_sliced(self, slicer: Slicer, name: str, cache: Path, path: Path) -> str:
+        """Wake the PC and fetch the sliced file into the print cache. Its sha256, or ``PrintRefused``."""
+        await self._wake_pc(slicer)
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            file_sha = await slicer.fetch_file(name, path)
+        except FetchError as exc:
+            raise PrintRefused([f"Не удалось забрать нарезанный файл с ПК: {exc.text}"], str(exc)) from None
+        except OSError as exc:
+            log.warning("print cache not writable: %s", type(exc).__name__)
+            raise PrintRefused(["Не удалось сохранить нарезанный файл на сервере"], "the print cache is not writable") from None
+        return file_sha
 
     async def _upload(self, local: Path, remote: str) -> None:
         """FTPS to the printer's storage within ``_upload_timeout_s``: ``TimeoutError``, ``UploadError``, ``ValueError``."""
@@ -2360,15 +2579,18 @@ class Service:
             ) from None
 
     def _prune_print_cache(self, keep: Path) -> None:
-        """Keep ``keep`` and the newest others, ``PRINT_CACHE_KEEP`` sliced files in all.
+        """Keep ``keep`` and the newest others, ``PRINT_CACHE_KEEP`` sliced files in all, and every
+        file a pending start confirmation names (its press reads it from here).
 
         Only ``*.gcode.3mf`` count: a fetch's ``.part`` and a press's upload copy start with a dot.
         """
+        pending = self._pending_files()
         try:
             files = [
                 p
                 for p in keep.parent.iterdir()
                 if p.name.endswith(GCODE_3MF_SUFFIX) and not p.name.startswith(".") and p != keep and p.is_file()
+                and p.name not in pending
             ]
             files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         except OSError:
@@ -2378,6 +2600,24 @@ class Service:
             log.info("removing %s from the print cache", old.name)
             with contextlib.suppress(OSError):
                 old.unlink()
+
+    def _pending_files(self) -> set[str]:
+        names = set()
+        try:
+            confirmations = self._store.pending_confirmations(self._clock().timestamp())
+        except Exception:
+            log.exception("reading pending confirmations for the print cache failed")
+            return names
+        for confirmation in confirmations:
+            if confirmation.kind != "start":
+                continue
+            try:
+                payload = json.loads(confirmation.payload_json)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("file"), str):
+                names.add(payload["file"])
+        return names
 
     async def _refresh_state(self) -> None:
         """Ask the printer for a full report and wait for it (up to ``report_wait_s``)."""
@@ -3096,6 +3336,24 @@ def _pin_file(path: Path) -> Path | None:
     return pinned
 
 
+def sliced_on_server(settings: Settings, job: Job) -> bool:
+    """The job's sliced file is in the print cache (its sha256 is checked when it is printed)."""
+    if job.status != "sliced" or not job.sliced_file:
+        return False
+    path = Path(settings.data_dir) / PRINT_CACHE_DIR / job.sliced_file
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _sha256_if_file(path: Path) -> str | None:
+    try:
+        return _sha256_file(path) if path.is_file() else None
+    except OSError:
+        return None
+
+
 def _start_press(button_id: str) -> tuple[str, str] | None:
     """(confirmation id, ``go`` or ``cancel``) of a ``start:<id>:<action>`` button, else None."""
     parts = button_id.split(":")
@@ -3175,6 +3433,12 @@ def _variant_press(button_id: str) -> tuple[int, int] | None:
     if not (parts[3].isascii() and parts[3].isdigit() and len(parts[3]) <= 2):
         return None
     return int(parts[1]), int(parts[3])
+
+
+def _progress_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    ok = entry.get("status") == "ok"
+    return {"n": entry["n"], "ok": ok, "minutes": entry.get("minutes") if ok else None,
+            "grams": entry.get("grams") if ok else None, "cost": entry.get("cost") if ok else None}
 
 
 def _chosen_fields(slot: int | None, goal: tuple[str, str | None] | None) -> dict[str, Any]:

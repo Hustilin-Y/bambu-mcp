@@ -675,6 +675,11 @@ class Store:
         row = self._conn().execute("SELECT * FROM prints WHERE id = ?", (id,)).fetchone()
         return _print(row) if row else None
 
+    def job_printed(self, job_id: int) -> bool:
+        """A print in the journal came from this job (jobs have no printed status of their own)."""
+        row = self._conn().execute("SELECT 1 FROM prints WHERE job_id = ? LIMIT 1", (job_id,)).fetchone()
+        return row is not None
+
     def history(self, part: str | None, limit: int) -> list[PrintRow]:
         """Newest first. `part` is a case-insensitive substring of the job name."""
         sql = "SELECT * FROM prints"

@@ -9,11 +9,16 @@ that resolves outside the root is listed, so an id never leads out of it.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 PREVIEW_SUFFIX = ".preview.bin"
 PATTERNS = ("*/out/*" + PREVIEW_SUFFIX, "*/*/out/*" + PREVIEW_SUFFIX)
+MANIFEST_SUFFIX = ".print.json"
+MANIFEST_MAX = 64 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,8 @@ class ModelFile:
     png: Path | None
     built_at: float   # the preview's mtime
     preview_bytes: int
+    manifest: Path | None = None  # out/<name>.print.json when it reads as a manifest: the model is printable
+    file_sha256: str | None = None  # the 3MF's sha256 the manifest names
 
 
 def model_id(relative: str) -> str:
@@ -61,5 +68,27 @@ def scan_models(root: Path | None) -> list[ModelFile]:
                 png=png if png.is_file() else None,
                 built_at=stat.st_mtime,
                 preview_bytes=stat.st_size,
+                **_manifest(real.with_name(name + MANIFEST_SUFFIX)),
             )
     return sorted(found.values(), key=lambda m: m.built_at, reverse=True)
+
+
+def read_manifest(path: Path) -> dict | None:
+    """The manifest as a dict with a string ``file``, None when it is missing, too big or unreadable."""
+    try:
+        if not path.is_file() or path.stat().st_size > MANIFEST_MAX:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("file"), str):
+        return None
+    return data
+
+
+def _manifest(path: Path) -> dict:
+    data = read_manifest(path)
+    if data is None:
+        return {}
+    sha = data.get("file_sha256")
+    return {"manifest": path, "file_sha256": sha if isinstance(sha, str) and _SHA256.fullmatch(sha) else None}
