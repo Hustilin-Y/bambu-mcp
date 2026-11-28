@@ -62,6 +62,7 @@ class PrinterState:
     plate: int | None = None  # plate of the print's file: plate_idx, plate_id or gcode_file
     sdcard: bool | None = None  # USB storage present; None until a report says, or not a boolean
     bed_temp: float | None = None  # °C, bed_temper: when a finished print can come off the plate
+    drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -137,6 +138,21 @@ def _parse_trays(ams_block: Any) -> tuple[Tray, ...] | None:
                 continue
             trays.append(_tray(ams_id, slot, raw))
     return tuple(trays)
+
+
+def _parse_drying(ams_block: Any) -> tuple[int, ...] | None:
+    """The AMS units with drying time left (``dry_time`` minutes > 0), None without a unit list."""
+    units = ams_block.get("ams") if isinstance(ams_block, dict) else None
+    if not isinstance(units, list):
+        return None
+    drying = []
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        ams_id, left = _int(unit.get("id")), _int(unit.get("dry_time"))
+        if ams_id is not None and left is not None and left > 0:
+            drying.append(ams_id)
+    return tuple(drying)
 
 
 def _parse_hms(raw: Any) -> tuple[Hms, ...] | None:
@@ -224,6 +240,9 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
     if bed_temp is not None and math.isfinite(bed_temp):
         changes["bed_temp"] = bed_temp
     ams_trays = _parse_trays(p.get("ams"))
+    drying = _parse_drying(p.get("ams"))
+    if drying is not None:
+        changes["drying"] = drying
     external = _parse_external(p)
     if ams_trays is not None or external is not None:
         # Each block replaces only its own trays: a report with one keeps the other's.

@@ -218,3 +218,20 @@ def test_bed_temperature_follows_reports():
     assert apply(hot, {"print": {"mc_percent": 100}}).bed_temp == 64.9  # a report without it keeps it
     for bad in ("nan", True, None, "warm"):
         assert apply(hot, {"print": {"bed_temper": bad}}).bed_temp == 64.9
+
+
+# -- AMS drying -----------------------------------------------------------------------
+
+
+@pytest.mark.synthetic
+def test_drying_units_parsed():
+    units = [{"id": "0", "dry_time": 719, "tray": []}, {"id": "1", "dry_time": 0, "tray": []}]
+    state = apply(PrinterState.empty(), {"print": {"ams": {"ams": units}}})
+    assert state.drying == (0,)
+
+
+@pytest.mark.synthetic
+def test_drying_cleared_when_it_stops_and_kept_without_an_ams_block():
+    state = apply(PrinterState.empty(), {"print": {"ams": {"ams": [{"id": "0", "dry_time": 30}]}}})
+    assert apply(state, {"print": {"mc_percent": 5}}).drying == (0,)
+    assert apply(state, {"print": {"ams": {"ams": [{"id": "0", "dry_time": 0}]}}}).drying == ()

@@ -23,7 +23,7 @@ def test_p2s_matches_current_constants():
     assert (p.ams_units, p.ams_slots) == (4, 4)
     assert p.has_ams is True
     assert p.max_slot_number == 16
-    assert p.external_spool is False  # on for the P2S after its own live check (spec 5.8)
+    assert p.external_spool is True  # a print from it checked live (spec 5.8)
     assert p.machine_presets == {"0.4": "Bambu Lab P2S 0.4 nozzle"}
     assert p.process_sets == {"standard": "0.20mm Standard @BBL P2S"}
     assert p.filaments == ("Generic PETG @BBL P2S",)
