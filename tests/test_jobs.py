@@ -424,3 +424,16 @@ def test_service_3mf_cap_is_20_mb_and_the_agent_keeps_50():
     assert jobs.MAX_FILE_BYTES == 20 * 1024 * 1024
     assert upload.MAX_FILE_BYTES == jobs.MAX_FILE_BYTES
     assert agent_app.MAX_FILE_BYTES == 50 * 1024 * 1024
+
+
+
+def test_path_intake_keeps_the_model_preview(store, settings, tmp_path):
+    """The 3D catalog shows a job's model (design 2026-11-28, 8.2): the preview next to the 3MF is kept."""
+    root = tmp_path / "cad"
+    path = _write_job(root / "lamp" / "out")
+    (root / "lamp" / "out" / "lamp-arm.preview.bin").write_bytes(b"CWPVlamp")
+    job = create_job_from_path(store, settings, path, root)
+    assert (job_dir(settings, job.id) / "preview.bin").read_bytes() == b"CWPVlamp"
+    other = _write_job(root / "nopreview" / "out")
+    job2 = create_job_from_path(store, settings, other, root)
+    assert not (job_dir(settings, job2.id) / "preview.bin").exists()

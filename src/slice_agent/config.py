@@ -39,6 +39,7 @@ class AgentConfig:
     slice_token: str = field(default="", repr=False)
     pc_agent_token: str = field(default="", repr=False)
     printer: str = "p2s"  # a bambu_profiles name
+    models_dir: Path | None = None  # the cad-workshop folder whose previews GET /models lists
 
     @property
     def profile(self) -> PrinterProfile:
@@ -104,4 +105,5 @@ def load_config(
         slice_token=env.get("SLICE_AGENT_TOKEN", ""),
         pc_agent_token=env.get("PC_AGENT_TOKEN", ""),
         printer=printer,
+        models_dir=Path(raw["models_dir"]) if raw.get("models_dir") else None,
     )

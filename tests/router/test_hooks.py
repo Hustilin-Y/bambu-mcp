@@ -36,7 +36,11 @@ class FakeClient:
         self.posts = []
         self.answers = {}
         self.gets, self.dests = [], []
-        self.files = {"/v1/camera.jpg": (b"\xff\xd8cam", "image/jpeg"), "/v1/jobs/7/plates/1.png": (b"\x89PNG", "image/png")}
+        self.model_list = [{"id": f"s-{i:016x}", "name": f"m{i}", "folder": f"parts/m{i}", "source": "server",
+                            "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
+        self.files = {"/v1/camera.jpg": (b"\xff\xd8cam", "image/jpeg"), "/v1/jobs/7/plates/1.png": (b"\x89PNG", "image/png"),
+                      "/v1/models/s-0000000000000001/preview.bin": (b"CWPV", "application/octet-stream"),
+                      "/v1/models/s-0000000000000001/png": (b"\x89PNGm", "image/png")}
 
     def snapshot(self):
         if self.sleep:
@@ -44,6 +48,11 @@ class FakeClient:
         if self.down:
             raise bambu_client.ServiceDown("ConnectionRefusedError")
         return self.snap
+
+    def models(self):
+        if self.down:
+            raise bambu_client.ServiceDown("x")
+        return {"models": self.model_list}
 
     def capabilities(self):
         return {"tools": [{"name": "printer_status", "class": "read", "summary": "x"}]}
@@ -332,3 +341,49 @@ def test_files_kept_newest_first_and_bounded(mc):
     mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": "12", "plate": "1"})  # again: one entry per picture
     names = [f["name"] for f in states(mc)[-1]["files"]]
     assert len(names) == 10 and names[0] == "plate:12:1" and names.count("plate:12:1") == 1
+
+
+
+# -- 3D models (phase 3) ------------------------------------------------------------------
+
+
+def test_models_lists_into_the_state(mc):
+    mc.chat.open = {"alice"}
+    assert mc.bambu.chat_tab_action(OWNER, "models", {})["text"]
+    models = states(mc)[-1]["models"]
+    assert len(models) == 80 and models[0]["id"] == "s-0000000000000000"
+
+
+def test_model_puts_its_preview(mc):
+    mc.chat.open = {"alice"}
+    assert mc.bambu.chat_tab_action(OWNER, "model", {"id": "s-0000000000000001"}) == {"text": "Модель готова."}
+    assert mc.put["calls"][-1] == ("alice", "bambu", b"CWPV", "application/octet-stream")
+    assert states(mc)[-1]["files"][0]["name"] == "model:s-0000000000000001"
+    assert mc.bambu.chat_tab_action(OWNER, "modelpng", {"id": "s-0000000000000001"}) == {"text": "Картинка модели готова."}
+    assert states(mc)[-1]["files"][0]["name"] == "modelpng:s-0000000000000001"
+
+
+def test_model_refusals(mc):
+    mc.chat.open = {"alice"}
+    for bad in ("", "x-1", "s-../../x", "p-ZZZZ", "j-0"):
+        assert "error" in mc.bambu.chat_tab_action(OWNER, "model", {"id": bad})
+    assert mc.bambu.chat_tab_action(OWNER, "model", {"id": "p-00000000000000aa"}) == {
+        "error": "нет картинки стола, нарежь заново"}  # the fake's refusal for an unknown file
+    assert mc.client.gets == ["/v1/models/p-00000000000000aa/preview.bin"]
+    assert mc.bambu.chat_tab_action(OWNER, "model", {"id": "j-12"})["error"]
+
+
+
+def test_state_with_many_long_models_stays_under_the_limit(mc):
+    """Review fix: models and files count in the 64 KB budget, models are cut first."""
+    import json as _json
+    mc.chat.open = {"alice"}
+    mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
+    mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
+                             "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
+    tick_and_wait(mc)
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    state = states(mc)[-1]
+    assert state["snapshot"] is not None
+    assert len(_json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
+    assert len(state["models"]) >= 20 and state["models"][0]["id"] == "s-0000000000000000"

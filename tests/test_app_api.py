@@ -11,6 +11,7 @@ from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.mcp_server import build_mcp
 from bambu_mcp.printer.link import LinkStatus
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray
+from bambu_mcp.models import Catalog
 from bambu_mcp.store.db import Store
 
 NOW = 1_800_000_000.0
@@ -214,7 +215,7 @@ def app_client(tmp_path):
 
     app = build_app(service, env.store, SECRETS, env.settings, camera=camera)
     with TestClient(app, base_url=BASE_URL) as client:
-        client.service, client.shots, client.settings = service, shots, env.settings
+        client.service, client.shots, client.settings, client.store = service, shots, env.settings, env.store
         yield client
     env.store.close()
 
@@ -328,3 +329,35 @@ def test_snapshot_says_which_plates_have_a_picture(tmp_path):
     (job,) = build_snapshot(*env, now=NOW)["jobs"]
     assert [(p["index"], p["picture"]) for p in job["plates"]] == [(1, True), (2, False)]
     env.store.close()
+
+
+
+# -- the 3D catalog (phase 3, section 8.2) --------------------------------------------------
+
+
+def test_models_endpoints(app_client):
+    root = app_client.settings.data_dir / "cad"
+    out = root / "parts" / "lamp" / "out"
+    out.mkdir(parents=True)
+    (out / "lamp.preview.bin").write_bytes(b"CWPVlamp")
+    app_client.service.catalog = Catalog(replace(app_client.settings, models_root=root), app_client.store)
+    listed = app_client.get("/v1/models", headers=APP)
+    assert listed.status_code == 200
+    (entry,) = listed.json()["models"]
+    assert entry["name"] == "lamp" and entry["source"] == "server" and str(root) not in listed.text
+    preview = app_client.get(f"/v1/models/{entry['id']}/preview.bin", headers=APP)
+    assert preview.status_code == 200 and preview.content == b"CWPVlamp"
+    assert preview.headers["content-type"] == "application/octet-stream"
+    assert app_client.get(f"/v1/models/{entry['id']}/png", headers=APP).status_code == 404
+    assert app_client.get("/v1/models/p-..%2F..%2Fx/preview.bin", headers=APP).status_code == 404
+
+
+def test_snapshot_names_a_job_model(app_client):
+    store, settings = app_client.store, app_client.settings
+    job_id = store.add_job("lamp", "part", "{}", "a" * 64, T0)
+    folder = job_dir(settings, job_id)
+    folder.mkdir(parents=True)
+    (folder / "preview.bin").write_bytes(b"CWPV")
+    app_client.service.catalog = Catalog(settings, store)
+    (job,) = app_client.get("/v1/snapshot", headers=APP).json()["jobs"]
+    assert job["model_id"] == f"j-{job_id}"

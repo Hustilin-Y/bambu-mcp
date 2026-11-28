@@ -213,7 +213,27 @@ def create_job_from_path(
         file_path = _inside(manifest_file.parent / m.file, root, m.file)
         return _read_capped(file_path, MAX_FILE_BYTES, m.file)
 
-    return _create(store, settings, manifest_bytes, read_file)
+    job = _create(store, settings, manifest_bytes, read_file)
+    _keep_preview(settings, job, manifest_file.parent, root)
+    return job
+
+
+PREVIEW_MAX = 8 * 1024 * 1024
+
+
+def _keep_preview(settings: Settings, job: Job, folder: Path, root: Path) -> None:
+    """Copy ``<name>.preview.bin`` from beside the job's 3MF (cad.py build writes it) into the job's
+    folder, for the Mini App's 3D view. A missing or unreadable one is fine: the job works without."""
+    try:
+        name = load_job_manifest(settings, job).file
+        if not name.lower().endswith(".3mf"):
+            return
+        source = _inside(folder / (name[: -len(".3mf")] + ".preview.bin"), root, "preview")
+        if source.stat().st_size > PREVIEW_MAX:
+            return
+        shutil.copyfile(source, job_dir(settings, job.id) / "preview.bin")
+    except (JobError, OSError, ManifestError):
+        return
 
 
 # -- HTTP upload ---------------------------------------------------------------------

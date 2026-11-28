@@ -21,6 +21,7 @@ from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_but
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
 from bambu_mcp.jobs import job_dir
+from bambu_mcp.models import Catalog
 from bambu_mcp.printgate import ControlRefused
 from bambu_mcp.proposal import slot_number
 from bambu_mcp.store.db import Store
@@ -137,12 +138,14 @@ def _job(job: Job, settings: Settings) -> dict[str, Any]:
             )
     costs = {c.get("index"): c.get("total_uah") for c in result.get("costs") or () if isinstance(c, dict)}
     folder = job_dir(settings, job.id)
+    model_path = folder / "preview.bin"
     for plate in plates:
         total = costs.get(plate["index"])
         plate["cost"] = round(total, 2) if isinstance(total, int | float) else None
         index = plate["index"]
         plate["picture"] = isinstance(index, int) and (folder / f"plate-{index}.png").is_file()
-    return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates}
+    return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates,
+            "model_id": f"j-{job.id}" if model_path.is_file() else None}
 
 
 def _history(row: PrintRow) -> dict[str, Any]:
@@ -264,6 +267,21 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "снимок уже в очереди"}, status_code=409)
         return JSONResponse({"queued": True}, status_code=202)
 
+    def catalog():
+        found = getattr(service, "catalog", None)
+        return found if found is not None else Catalog(settings, store)
+
+    async def models_list(_request: Request) -> Response:
+        return JSONResponse({"models": catalog().entries()})
+
+    async def model_file(request: Request) -> Response:
+        kind = request.path_params["kind"]
+        path = catalog().file(request.path_params["model"], kind)
+        if path is None:
+            return JSONResponse({"error": "нет такой модели или её файла"}, status_code=404)
+        media = "image/png" if kind == "png" else "application/octet-stream"
+        return Response(path.read_bytes(), media_type=media, headers={"Cache-Control": "no-store"})
+
     async def camera_jpeg(_request: Request) -> Response:
         try:
             frame = await camera() if camera is not None else None
@@ -281,6 +299,8 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
 
     return [
+        Route("/v1/models", models_list, methods=["GET"]),
+        Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
         Route("/v1/snapshot", snapshot, methods=["GET"]),
