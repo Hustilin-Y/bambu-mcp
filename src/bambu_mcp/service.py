@@ -2177,15 +2177,21 @@ class Service:
 
         For a printer kept in cloud mode (Bambu's authorization lock refuses ``project_file`` over
         LAN): the owner starts the file from Bambu Handy or the printer screen. Raises what
-        ``prepare_print`` raises.
+        ``prepare_print`` raises, and refuses while a start press is running.
         """
-        checked = await self._fetch_and_check(job_id, plate)
+        if self._start_lock.locked():
+            raise PrintRefused([STARTING_TEXT], "a print start is running, nothing was uploaded")
+        # Held like a start press: a press meanwhile would write the same remote file and start it half-written.
+        await self._start_lock.acquire()  # free, so it never waits
         try:
+            checked = await self._fetch_and_check(job_id, plate)
             await self._upload(checked.path, checked.target.file)
         except TimeoutError:
             raise PrintRefused([UPLOAD_TIMEOUT_TEXT], "the upload did not finish in time") from None
         except UploadError as exc:
             raise PrintRefused([f"Файл не загрузился на принтер: {exc.text}"], str(exc)) from None
+        finally:
+            self._start_lock.release()
         log.info("job %d plate %d: %s uploaded, not started", job_id, plate, checked.target.file)
         return {
             "file": checked.target.file,
