@@ -2764,6 +2764,24 @@ async def test_prepare_sends_confirmation_and_starts_nothing(harness):
     assert link.projects == [] and harness.uploader.calls == []
 
 
+async def test_upload_to_printer_checks_uploads_and_starts_nothing(harness):
+    service, job, printer = await print_harness(harness)
+    link = harness.links[-1]
+
+    result = await service.upload_to_printer(job.id)
+
+    assert result["file"] == job.sliced_file and result["warnings"] == []
+    assert result["minutes"] > 0 and result["grams"] > 0
+    (upload,) = harness.uploader.calls
+    assert (upload["remote"], upload["sha"]) == (job.sliced_file, sha(harness.data))
+    assert link.projects == [] and confirmations(harness.store) == 0
+
+    await running(harness, printer)
+    with pytest.raises(PrintRefused):
+        await service.upload_to_printer(job.id)
+    assert len(harness.uploader.calls) == 1
+
+
 async def test_print_confirmation_shows_breakdown(harness):
     service, job, _printer = await print_harness(harness)
     result = await service.prepare_print(job.id)

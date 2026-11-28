@@ -189,6 +189,8 @@ class StatusSource(Protocol):
 
     async def request_stop(self) -> Any: ...
 
+    async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]: ...
+
 
 # -- auth ------------------------------------------------------------------------
 
@@ -1277,6 +1279,22 @@ def build_mcp(
             "warnings": list(result.warnings),
             "note": PREPARE_NOTE,
         }
+
+    @mcp.tool(annotations=WRITE)
+    async def upload_to_printer(job_id: int, plate: int = 1) -> dict[str, Any]:
+        """Copy a sliced job to the printer's storage (microSD or USB stick) after the same checks as
+        prepare_print, and start nothing. For a printer kept in cloud mode, where Bambu's lock refuses a
+        LAN start: the owner starts the file from Bambu Handy or the printer screen. `plate` is the kit's
+        plate, always 1 for a part. Returns the file name, minutes, grams and warnings (show them to the
+        owner). Refusals list every blocking reason."""
+        try:
+            return await service.upload_to_printer(job_id, plate)
+        except PrintRefused as exc:
+            raise ToolError(str(exc)) from None
+        except KeyError:
+            raise ToolError(f"job {job_id} not found") from None
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def pause_print() -> dict[str, Any]:
