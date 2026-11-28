@@ -43,6 +43,7 @@ KYIV = ZoneInfo("Europe/Kyiv")
 JPEG = b"\xff\xd8fake-jpeg"
 
 TOOL_NAMES = {
+    "upload_to_printer",
     "printer_status",
     "ams_status",
     "camera_snapshot",
@@ -119,6 +120,12 @@ class FakeService:
         if self.control_error is not None:
             raise self.control_error
         return {"task_id": "123", "job_name": "bracket"}
+
+    async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict:
+        self.calls.append(("upload_to_printer", job_id, plate))
+        if self.control_error is not None:
+            raise self.control_error
+        return {"file": "bracket-5-p1.gcode.3mf", "minutes": 39.0, "grams": 19.0, "warnings": []}
 
     async def request_stop(self) -> StopRequest:
         self.calls.append(("request_stop",))
@@ -255,6 +262,15 @@ def test_prepare_print_returns_the_confirmation_and_starts_nothing(h):
     assert result["warnings"] == ["Цвет слота другой"]
     assert "Telegram" in result["note"] and "press" in result["note"]
     assert h.service.calls == [("prepare_print", 5, 2)]
+
+
+def test_upload_to_printer_tool_starts_nothing(h):
+    result = h.call("upload_to_printer", job_id=5)
+    assert result["file"] == "bracket-5-p1.gcode.3mf"
+    assert h.service.calls == [("upload_to_printer", 5, 1)]
+    h.service.control_error = PrintRefused(["Принтер занят"], "the printer is busy")
+    refused = h.call_raw("upload_to_printer", job_id=5)
+    assert refused.get("isError") is True and "busy" in refused["content"][0]["text"]
 
 
 def test_pause_and_request_stop_tools(h):
