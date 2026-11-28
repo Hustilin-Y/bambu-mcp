@@ -63,6 +63,17 @@ class ImplicitFTPS(ftplib.FTP_TLS):
             value = self.context.wrap_socket(value, server_hostname=self._server_hostname)
         self._sock = value
 
+    def storbinary(self, cmd: str, fp: Any, blocksize: int = 8192, callback: Any = None, rest: Any = None) -> str:
+        """ftplib's, without the TLS unwrap at the end: the A1 closes the data socket without close_notify,
+        so unwrap waits out the timeout after the whole file is there. The size check after it verifies the file."""
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd, rest) as conn:
+            while buf := fp.read(blocksize):
+                conn.sendall(buf)
+                if callback:
+                    callback(buf)
+        return self.voidresp()
+
     def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, int | None]:
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
         if self._prot_p:

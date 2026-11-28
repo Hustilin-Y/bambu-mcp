@@ -7,6 +7,7 @@ a local socketpair, never a real network.
 from __future__ import annotations
 
 import ftplib
+import io
 import logging
 import socket
 import ssl
@@ -400,3 +401,30 @@ def test_failed_connect_raises_upload_error_not_attribute_error(local, tmp_path,
     monkeypatch.setattr(socket, "create_connection", refuse)
     with pytest.raises(UploadError):
         upload(HOST, SERIAL, ACCESS_CODE, CA, local, "a.gcode.3mf", timeout_s=1)
+
+
+class _DataConn:
+    def __init__(self) -> None:
+        self.sent, self.unwrapped = b"", False
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+    def unwrap(self) -> None:
+        self.unwrapped = True
+
+    def __enter__(self) -> _DataConn:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+
+def test_storbinary_never_waits_for_the_tls_unwrap():
+    conn = _DataConn()
+    ftp = ImplicitFTPS(context=ssl.create_default_context(), server_hostname=SERIAL)
+    ftp.voidcmd = lambda cmd: "200 Type set"
+    ftp.transfercmd = lambda cmd, rest=None: conn
+    ftp.voidresp = lambda: "226 Transfer complete"
+    assert ftp.storbinary("STOR /part.gcode.3mf", io.BytesIO(b"abc" * 5000)) == "226 Transfer complete"
+    assert conn.sent == b"abc" * 5000 and conn.unwrapped is False
