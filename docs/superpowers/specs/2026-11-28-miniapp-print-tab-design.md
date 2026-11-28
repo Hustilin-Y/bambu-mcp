@@ -144,6 +144,7 @@ Text in English from the code. The tab's own chrome is Russian. [call]
 - Router `bambu` streams files to the relay in 1 MB chunks, never holding a whole file. An `addon_state` carries only the key and the size.
 - The tab gains: the snapshot picture (the router fetches it from a new `GET /v1/snapshot.jpg`, control scope), and plate PNGs of jobs (`GET /v1/jobs/<id>/plates/<n>.png`, read scope).
 - Fallback if R2 is refused: Durable Object storage in chunks of at most 1 MB, capped at 8 MB per file (SPEC 6.8).
+- Built (2026-11-28): the routes are `PUT /chat/files/<addon>/<key>?reader=<id>` and `GET /app/chat/files/<addon>/<key>`, in the chat add-in's part of the relay (multiclaude topic `own/chat-files`). The reader is checked against the object's metadata, so the relay needs no roles. The bucket is made by the chat add-in's `relay-predeploy` hook, which `assistant relay deploy` runs before the upload. The camera frame is `GET /v1/camera.jpg`. The plate PNG is kept in the job's folder when it is sliced (jobs sliced before have none). Tabs read files with `api.file(key)`, which gives a blob URL.
 
 ## 8. Phase 3: 3D
 

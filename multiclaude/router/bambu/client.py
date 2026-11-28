@@ -17,10 +17,23 @@ STATE_MAX = 60 * 1024  # the chat takes an add-in's state up to 64 KB
 POLL_ACTIVE, POLL_IDLE = 5, 30  # seconds between reads while a print may change, and otherwise
 DOWN_TEXT = "Сервис принтера не отвечает"
 RESPONSE_MAX = 256 * 1024
+FILE_TIMEOUT = 30  # a camera frame takes a few seconds
+
+
+FILE_MAX = 8 * 1024 * 1024  # bytes of a file the relay takes
+CHUNK = 64 * 1024
 
 
 class ServiceDown(Exception):
     """bambu-service didn't answer usefully. The message names no address and no token."""
+
+
+class FileRefused(Exception):
+    """bambu-service answered a file request with a refusal it explains (status, its Russian error)."""
+
+    def __init__(self, status, error):
+        super().__init__(error)
+        self.status = status
 
 
 def load_config(path=CONFIG):
@@ -51,6 +64,34 @@ class AppClient:
         """(HTTP status, JSON body) of a POST. ServiceDown on no answer or a 5xx."""
         data = json.dumps(body if body is not None else {}).encode()
         return self._call("POST", path, data)
+
+    def get_file(self, path, dest):
+        """Stream a GET's body into the file dest (at most FILE_MAX bytes): its content type.
+        FileRefused for a 4xx with its error, ServiceDown when there is no answer, a 5xx or too much."""
+        request = urllib.request.Request(self._url + path, method="GET")
+        request.add_header("Authorization", f"Bearer {self._token}")
+        try:
+            response = urllib.request.urlopen(request, timeout=FILE_TIMEOUT)  # noqa: S310 - our own URL
+        except urllib.error.HTTPError as e:
+            try:
+                error = json.loads(e.read(RESPONSE_MAX) or b"{}").get("error")
+            except (ValueError, AttributeError, OSError):
+                error = None
+            if error and (e.code < 500 or e.code == 503):  # it said why (busy camera, no picture, a camera that didn't answer)
+                raise FileRefused(e.code, str(error)) from None
+            if e.code >= 500:
+                raise ServiceDown(f"{path} answered {e.code}") from None
+            raise FileRefused(e.code, f"Сервис ответил {e.code}.") from None
+        except (OSError, ValueError) as e:
+            raise ServiceDown(type(e).__name__) from None
+        with response, open(dest, "wb") as out:
+            total = 0
+            while chunk := response.read(CHUNK):
+                total += len(chunk)
+                if total > FILE_MAX:
+                    raise ServiceDown(f"{path} answered too much")
+                out.write(chunk)
+            return (response.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
 
     def _get(self, path):
         status, body = self._call("GET", path, None)

@@ -122,3 +122,46 @@ def test_poll_every_follows_profile():
     a1_like = {"status": {"gcode_state": "PREPARE"}, "printer": {"stoppable_states": ["RUNNING"]}}
     assert poll_every(a1_like) == 30
     assert poll_every(None) == 30
+
+
+
+def test_get_file_streams_and_refuses(server, tmp_path):
+    dest = tmp_path / "f.bin"
+    client = AppClient(server.url, TOKEN)
+    assert client.get_file("/v1/snapshot", dest) == "application/json"
+    assert dest.read_bytes().startswith(b"{")
+    from bambu.client import FileRefused
+    with pytest.raises(FileRefused) as info:
+        client.get_file("/v1/nope", dest)
+    assert info.value.status == 404
+    with pytest.raises(ServiceDown):
+        client.get_file("/v1/boom", dest)
+
+
+
+def test_get_file_refusal_with_its_reason_on_503(tmp_path):
+    """A 503 that says why (the camera didn't answer) is that reason, not "the service is down"."""
+    import http.server
+    import threading as _t
+    from bambu.client import FileRefused
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"error": "камера не ответила"}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    _t.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(FileRefused) as info:
+            AppClient(f"http://127.0.0.1:{httpd.server_address[1]}", TOKEN).get_file("/v1/camera.jpg", tmp_path / "x")
+        assert str(info.value) == "камера не ответила"
+    finally:
+        httpd.shutdown()
