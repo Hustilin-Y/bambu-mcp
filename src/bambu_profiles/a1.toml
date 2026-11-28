@@ -30,6 +30,7 @@ standard = "0.20mm Standard @BBL A1"
 
 [layer_heights]
 "0.4" = [0.12, 0.16, 0.20, 0.24, 0.28]
+"0.6" = [0.18, 0.24, 0.30, 0.36, 0.42]  # Bambu Studio 02.08.02.61's A1 0.6 nozzle process presets
 
 [power_w]  # the P2S values until measured on an A1
 PLA = 200.0
