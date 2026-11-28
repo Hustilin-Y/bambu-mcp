@@ -19,6 +19,8 @@ from starlette.routing import Route
 from bambu_mcp.config import Settings
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
+from bambu_mcp.camera import CameraBusy
+from bambu_mcp.jobs import job_dir
 from bambu_mcp.printgate import ControlRefused
 from bambu_mcp.proposal import slot_number
 from bambu_mcp.store.db import Store
@@ -29,6 +31,7 @@ JOBS_SHOWN = 20
 HISTORY_SHOWN = 12
 HISTORY_CUT = 5
 NOTES_SHOWN = 5
+PLATES_MAX = 50
 
 
 def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -> dict[str, Any]:
@@ -41,7 +44,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "status": _status(state, service.link_status),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings),
-        "jobs": [_job(j) for j in store.jobs(JOBS_SHOWN)],
+        "jobs": [_job(j, settings) for j in store.jobs(JOBS_SHOWN)],
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
         "pending": _pending(state, store, settings, now),
         "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
@@ -119,7 +122,7 @@ def _slot(number: int | str, tray: Any, spool: Spool | None) -> dict[str, Any]:
     }
 
 
-def _job(job: Job) -> dict[str, Any]:
+def _job(job: Job, settings: Settings) -> dict[str, Any]:
     result = _loads(job.result_json)
     plates = []
     for plate in result.get("plates") or ():
@@ -133,9 +136,12 @@ def _job(job: Job) -> dict[str, Any]:
                 }
             )
     costs = {c.get("index"): c.get("total_uah") for c in result.get("costs") or () if isinstance(c, dict)}
+    folder = job_dir(settings, job.id)
     for plate in plates:
         total = costs.get(plate["index"])
         plate["cost"] = round(total, 2) if isinstance(total, int | float) else None
+        index = plate["index"]
+        plate["picture"] = isinstance(index, int) and (folder / f"plate-{index}.png").is_file()
     return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates}
 
 
@@ -216,8 +222,9 @@ def _loads(text: str | None) -> dict[str, Any]:
 # -- endpoints -------------------------------------------------------------------------
 
 
-def app_routes(service: Any, store: Store, settings: Settings, mcp: Any) -> list[Route]:
-    """The ``/v1/`` routes. The bearer middleware lets only app tokens reach them."""
+def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera: Any = None) -> list[Route]:
+    """The ``/v1/`` routes. The bearer middleware lets only app tokens reach them. ``camera`` is the
+    MCP server's one-frame source (busy: ``CameraBusy``, failed: None)."""
 
     async def snapshot(_request: Request) -> Response:
         return JSONResponse(build_snapshot(service, store, settings, time.time()))
@@ -257,7 +264,25 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any) -> list
             return JSONResponse({"error": "снимок уже в очереди"}, status_code=409)
         return JSONResponse({"queued": True}, status_code=202)
 
+    async def camera_jpeg(_request: Request) -> Response:
+        try:
+            frame = await camera() if camera is not None else None
+        except CameraBusy:
+            return JSONResponse({"error": "камера занята"}, status_code=409)
+        if not frame:
+            return JSONResponse({"error": "камера не ответила"}, status_code=503)
+        return Response(frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def plate_png(request: Request) -> Response:
+        job_id, plate = request.path_params["job_id"], request.path_params["plate"]
+        path = job_dir(settings, job_id) / f"plate-{plate}.png" if job_id > 0 and 0 < plate <= PLATES_MAX else None
+        if path is None or not path.is_file():
+            return JSONResponse({"error": "нет картинки стола, нарежь заново"}, status_code=404)
+        return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
     return [
+        Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
+        Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
         Route("/v1/snapshot", snapshot, methods=["GET"]),
         Route("/v1/capabilities", capabilities, methods=["GET"]),
         Route("/v1/pause", pause, methods=["POST"]),

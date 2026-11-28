@@ -133,3 +133,66 @@ test("mount draws every state without throwing, and buttons send strings", async
   assert.deepEqual(api.requests, [["confirm", { message_id: "901", index: "0" }], ["confirm", { message_id: "9", index: "0" }]]);
   for (const [, values] of api.requests) for (const v of Object.values(values)) assert.equal(typeof v, "string");
 });
+
+// -- phase 2: pictures -------------------------------------------------------------------
+
+test("view lists the pictures the state names", () => {
+  const s = state("IDLE");
+  s.files = [{ name: "camera", key: "k1", at: 100 }, { name: "plate:7:1", key: "k2", at: 90 }];
+  const v = view(s);
+  assert.deepEqual(v.camera, { key: "k1", at: 100 });
+  assert.deepEqual(v.plates["7:1"], { key: "k2", at: 90 });
+  assert.equal(view(state("IDLE")).camera, null);
+});
+
+test("the camera button asks for a picture in the tab, a plate row asks for its plate", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
+  const buttons = find(root, (n) => n.tag === "button");
+  await buttons.find((b) => b.children.includes("📷 Снимок")).props.onclick();
+  await buttons.find((b) => b.children.includes("🖼 Стол")).props.onclick();
+  assert.deepEqual(api.requests, [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
+});
+
+test("a picture shows from api.file, an expired one says so", async () => {
+  const { api, root } = fakeApi();
+  api.file = async (key) => { if (key === "old") throw new Error("expired"); return `blob:${key}`; };
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const s = state("IDLE");
+  s.files = [{ name: "camera", key: "k1", at: 100 }];
+  api.listeners[0](s);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(find(root, (n) => n.tag === "img" && n.props.src === "blob:k1").length === 1);
+  s.files = [{ name: "camera", key: "old", at: 200 }];
+  api.listeners[0]({ ...s });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(find(root, (n) => n.children?.includes?.("Картинка устарела, обнови.")).length === 1);
+});
+
+
+test("the plate button shows only where the service kept a picture", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [
+    { index: 1, minutes: 5, grams: 1, cost: 2, picture: true }, { index: 2, minutes: 5, grams: 1, cost: 2, picture: false }] }] }));
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🖼 Стол")).length, 1);
+});
+
+test("a picture the state no longer names is released", async () => {
+  const { api, root } = fakeApi();
+  const released = [];
+  api.file = Object.assign(async (key) => `blob:${key}`, { release: (key) => released.push(key) });
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const s = state("IDLE");
+  s.files = [{ name: "camera", key: "k1", at: 100 }];
+  api.listeners[0](s);
+  await new Promise((r) => setTimeout(r, 0));
+  api.listeners[0]({ ...s, files: [{ name: "camera", key: "k2", at: 200 }] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(released, ["k1"]);
+});

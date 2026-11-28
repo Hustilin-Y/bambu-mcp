@@ -1483,6 +1483,9 @@ class Service:
             if folder is not None and png is not None:
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / f"plate-{first}.png").write_bytes(png)
+                kept = jobs_module.job_dir(self._settings, job.id)  # the Mini App shows it later (/v1/jobs/<id>/plates/<n>.png)
+                kept.mkdir(parents=True, exist_ok=True)
+                (kept / f"plate-{first}.png").write_bytes(png)
             with self._store.transaction():
                 done = self._store.transition_job(
                     job.id,

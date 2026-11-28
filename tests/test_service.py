@@ -3851,3 +3851,15 @@ async def test_tab_start_refusal_becomes_a_note(harness):
     assert harness.store.confirmation(cid).outcome.startswith("refused")
     await until(lambda: service.app_notes)
     assert service.app_notes[-1]["text"].startswith("Печать не началась")
+
+
+async def test_slice_keeps_the_plate_picture_with_the_job(tmp_path):
+    """The Mini App shows a job's plate (design 2026-11-28, section 7): the picture stays after it was sent."""
+    from bambu_mcp.jobs import job_dir
+    service, store, notifier = job_service(tmp_path, FakeSlicer())
+    add_spool(store)
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert (job_dir(service._settings, job.id) / "plate-1.png").read_bytes() == PNG
+    store.close()

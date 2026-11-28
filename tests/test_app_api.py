@@ -205,9 +205,16 @@ class EndpointService(StubService):
 def app_client(tmp_path):
     env = _env(tmp_path)
     service = EndpointService(env.service.state)
-    app = build_app(service, env.store, SECRETS, env.settings, camera=None)
+    shots = {"result": b"\xff\xd8camera"}
+
+    async def camera():
+        if isinstance(shots["result"], Exception):
+            raise shots["result"]
+        return shots["result"]
+
+    app = build_app(service, env.store, SECRETS, env.settings, camera=camera)
     with TestClient(app, base_url=BASE_URL) as client:
-        client.service = service
+        client.service, client.shots, client.settings = service, shots, env.settings
         yield client
     env.store.close()
 
@@ -264,3 +271,60 @@ def test_v1_has_no_start_resume_stop_route(app_client):
     assert {"/v1/snapshot", "/v1/pause", "/v1/prepare"} <= paths
     assert not any(word in p for p in paths if p.startswith("/v1/") for word in ("start", "resume", "confirm"))
     assert "/v1/stop" not in paths
+
+
+# -- files (phase 2, section 7) ---------------------------------------------------------
+
+from bambu_mcp.camera import CameraBusy  # noqa: E402
+from bambu_mcp.jobs import job_dir  # noqa: E402
+
+
+def test_camera_jpeg(app_client):
+    r = app_client.get("/v1/camera.jpg", headers=APP)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == b"\xff\xd8camera"
+
+
+def test_camera_busy_or_failed(app_client):
+    app_client.shots["result"] = CameraBusy()
+    r = app_client.get("/v1/camera.jpg", headers=APP)
+    assert r.status_code == 409 and r.json()["error"] == "камера занята"
+    app_client.shots["result"] = None
+    assert app_client.get("/v1/camera.jpg", headers=APP).status_code == 503
+
+
+def test_plate_png(app_client):
+    folder = job_dir(app_client.settings, 7)
+    folder.mkdir(parents=True)
+    (folder / "plate-1.png").write_bytes(b"\x89PNGplate")
+    r = app_client.get("/v1/jobs/7/plates/1.png", headers=APP)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png" and r.content == b"\x89PNGplate"
+    missing = app_client.get("/v1/jobs/7/plates/2.png", headers=APP)
+    assert missing.status_code == 404 and "нарежь заново" in missing.json()["error"]
+    assert str(app_client.settings.data_dir) not in missing.text
+
+
+@pytest.mark.parametrize("path", ["/v1/jobs/x/plates/1.png", "/v1/jobs/7/plates/0.png", "/v1/jobs/-1/plates/1.png",
+                                  "/v1/jobs/7/plates/..%2F..%2Fbambu.png"])
+def test_plate_png_bad_values(app_client, path):
+    assert app_client.get(path, headers=APP).status_code == 404
+
+
+def test_files_need_the_app_token(app_client):
+    assert app_client.get("/v1/camera.jpg", headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}).status_code == 403
+
+
+
+def test_snapshot_says_which_plates_have_a_picture(tmp_path):
+    env = _env(tmp_path)
+    job_id = env.store.add_job("bracket", "kit", "{}", "a" * 64, T0)
+    env.store._conn().execute(
+        "UPDATE jobs SET result_json = ? WHERE id = ?",
+        (json.dumps({"plates": [{"index": 1, "minutes": 5, "grams": {"PLA": 1}}, {"index": 2, "minutes": 5, "grams": {"PLA": 1}}]}), job_id),
+    )
+    env.store._conn().commit()
+    folder = job_dir(env.settings, job_id)
+    folder.mkdir(parents=True)
+    (folder / "plate-1.png").write_bytes(b"png")
+    (job,) = build_snapshot(*env, now=NOW)["jobs"]
+    assert [(p["index"], p["picture"]) for p in job["plates"]] == [(1, True), (2, False)]
+    env.store.close()

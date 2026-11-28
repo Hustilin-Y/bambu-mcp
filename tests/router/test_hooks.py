@@ -35,6 +35,8 @@ class FakeClient:
         self.sleep = 0.0
         self.posts = []
         self.answers = {}
+        self.gets, self.dests = [], []
+        self.files = {"/v1/camera.jpg": (b"\xff\xd8cam", "image/jpeg"), "/v1/jobs/7/plates/1.png": (b"\x89PNG", "image/png")}
 
     def snapshot(self):
         if self.sleep:
@@ -49,6 +51,19 @@ class FakeClient:
     def post(self, path, body=None):
         self.posts.append((path, body))
         return self.answers.get(path, (202, {"pending": True}))
+
+    def get_file(self, path, dest):
+        self.gets.append(path)
+        answer = self.files.get(path)
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise bambu_client.FileRefused(404, "нет картинки стола, нарежь заново")
+        data, content_type = answer
+        with open(dest, "wb") as f:
+            f.write(data)
+        self.dests.append(dest)
+        return content_type
 
 
 SNAPSHOT = {
@@ -80,6 +95,13 @@ def mc(monkeypatch):
     addons.enabled = lambda name: name == "chat"
     chat_module = types.ModuleType("multiclaude.addons.chat")
     chat_module.is_open, chat_module.feed_add = chat.is_open, chat.feed_add
+    put = {"key": "K" * 32, "calls": []}
+
+    def put_file(user, addon, path, content_type):
+        with open(path, "rb") as f:
+            put["calls"].append((user.name, addon, f.read(), content_type))
+        return put["key"]
+    chat_module.put_file = put_file
     sn = types.ModuleType("multiclaude.addons.service_notify")
     taps = types.ModuleType("multiclaude.addons.service_notify.taps")
     taps.press_from_app = press_from_app
@@ -95,7 +117,7 @@ def mc(monkeypatch):
     bambu = importlib.reload(bambu)
     fake = FakeClient()
     monkeypatch.setattr(bambu, "make_client", lambda: fake)
-    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason)
+    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put)
 
 
 def desk(*users):
@@ -261,3 +283,52 @@ def test_reads_are_fast_for_a_minute_after_an_action(mc):
     mc.bambu.chat_tab_action(OWNER, "prepare", {"job_id": "7", "plate": "1"})
     tick_and_wait(mc, now=time.time())
     assert person.due - time.time() <= 5.5  # just asked: 5 s
+
+
+
+# -- files (phase 2) ------------------------------------------------------------------------
+
+
+def test_camera_puts_the_picture_and_the_state_gets_its_key(mc):
+    import os
+    mc.chat.open = {"alice"}
+    assert mc.bambu.chat_tab_action(OWNER, "camera", {}) == {"text": "Снимок готов."}
+    assert mc.put["calls"] == [("alice", "bambu", b"\xff\xd8cam", "image/jpeg")]
+    assert not any(os.path.exists(d) for d in mc.client.dests)  # the temp file is gone
+    files = states(mc)[-1]["files"]
+    assert files[0]["name"] == "camera" and files[0]["key"] == "K" * 32 and files[0]["at"] > 0
+
+
+def test_plate_puts_its_picture(mc):
+    mc.chat.open = {"alice"}
+    assert mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": "7", "plate": "1"}) == {"text": "Картинка стола готова."}
+    assert mc.client.gets == ["/v1/jobs/7/plates/1.png"]
+    assert states(mc)[-1]["files"][0]["name"] == "plate:7:1"
+
+
+def test_file_refusals(mc):
+    mc.chat.open = {"alice"}
+    assert mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": "7", "plate": "2"}) == {
+        "error": "нет картинки стола, нарежь заново"}
+    mc.client.files["/v1/camera.jpg"] = bambu_client.FileRefused(409, "камера занята")
+    assert mc.bambu.chat_tab_action(OWNER, "camera", {}) == {"error": "камера занята"}
+    mc.client.files["/v1/camera.jpg"] = bambu_client.ServiceDown("x")
+    assert mc.bambu.chat_tab_action(OWNER, "camera", {}) == {"error": "Сервис принтера не отвечает."}
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": "x", "plate": "1"})
+    assert mc.put["calls"] == []
+
+
+def test_no_relay_means_no_files(mc):
+    mc.chat.open = {"alice"}
+    mc.put["key"] = None
+    assert mc.bambu.chat_tab_action(OWNER, "camera", {}) == {"error": "Файлы недоступны: relay не принял картинку."}
+
+
+def test_files_kept_newest_first_and_bounded(mc):
+    mc.chat.open = {"alice"}
+    for job in range(1, 13):
+        mc.client.files[f"/v1/jobs/{job}/plates/1.png"] = (b"png", "image/png")
+        mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": str(job), "plate": "1"})
+    mc.bambu.chat_tab_action(OWNER, "plate", {"job_id": "12", "plate": "1"})  # again: one entry per picture
+    names = [f["name"] for f in states(mc)[-1]["files"]]
+    assert len(names) == 10 and names[0] == "plate:12:1" and names.count("plate:12:1") == 1

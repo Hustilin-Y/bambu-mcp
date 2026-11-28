@@ -1333,7 +1333,7 @@ def build_app(
     if app_routes is None:
         from bambu_mcp.app_api import app_routes as v1_routes
 
-        app_routes = v1_routes(service, store, settings, mcp)
+        app_routes = v1_routes(service, store, settings, mcp, camera)
     app.router.routes.extend(app_routes)
     app.add_middleware(BearerTokenMiddleware, tokens=secrets.client_tokens, app_tokens=secrets.app_tokens)
     return app

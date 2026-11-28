@@ -15,7 +15,8 @@ const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: 
 /* What the tab shows for a state, without the DOM: the tests check this. */
 export function view(state) {
   const snap = state?.snapshot;
-  if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null };
+  const pictures = picturesOf(state?.files);
+  if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null, ...pictures };
   const status = snap.status || {};
   const printer = snap.printer || {};
   const gcode = status.gcode_state || "UNKNOWN";
@@ -60,7 +61,18 @@ export function view(state) {
     notes: (snap.notes || []).map((n) => n.text),
     symbol: snap.currency?.symbol || "",
     truncated: Boolean(snap.truncated),
+    ...pictures,
   };
+}
+
+/* The pictures the router put for this page: the newest camera frame, and plates by "<job>:<plate>". */
+function picturesOf(files) {
+  const camera = (files || []).find((f) => f.name === "camera");
+  const plates = {};
+  for (const f of files || []) {
+    if (f.name.startsWith("plate:")) plates[f.name.slice(6)] = { key: f.key, at: f.at };
+  }
+  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates };
 }
 
 function colorOf(slot) {
@@ -77,6 +89,8 @@ export function mount(root, api) {
   const { el } = api;
   let state = null;
   let busy = false;
+  const loaded = new Map();  // key -> blob URL, or "expired"
+  const loading = new Set();
   const body = el("div", {});
   const sheet = el("div", { className: "pt-sheet", hidden: true });
   root.append(style(el), body, sheet);
@@ -100,6 +114,7 @@ export function mount(root, api) {
 
   function draw() {
     const v = view(state);
+    forgetGone(v);
     const parts = [];
     if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
     if (v.loading) {
@@ -123,17 +138,47 @@ export function mount(root, api) {
       s.layer != null && s.layers ? `слой ${s.layer}/${s.layers}` : "", s.remaining ? `ещё ${minutes(s.remaining)}` : ""]
       .filter(Boolean).join(" · ");
     const actions = {
-      snapshot: ["📷 Снимок", () => ask("snapshot")],
+      snapshot: ["📷 Снимок", () => ask("camera")],
       pause: ["⏸ Пауза", () => ask("pause")],
       resume: ["▶️ Продолжить", () => ask("confirm", { message_id: v.resume.message_id, index: String(v.resume.index) })],
       stop: ["⏹ Стоп", () => ask("stop")],
     };
     return el("div", { className: "pt-card" },
       el("div", { className: "pt-title" }, line),
+      v.camera ? picture(v.camera, "Снимок") : null,
       s.job ? el("div", { className: "sub" }, s.job) : null,
       ...s.hms.map((h) => el("div", { className: "pt-warn" }, `⚠ HMS ${h}`)),
       el("div", { className: "pt-row" }, ...v.buttons.map((b) =>
         el("button", { className: "pt-button", disabled: busy, onclick: actions[b][1] }, actions[b][0]))));
+  }
+
+  /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
+  function picture(file, label) {
+    const time = new Date(file.at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    const url = loaded.get(file.key);
+    if (url === "expired") return el("p", { className: "sub" }, "Картинка устарела, обнови.");
+    if (url === "failed") return el("p", { className: "sub" }, "Картинка не загрузилась.");
+    if (!url) {
+      if (!loading.has(file.key) && api.file) {
+        loading.add(file.key);
+        api.file(file.key).then((got) => loaded.set(file.key, got),
+          (error) => loaded.set(file.key, error?.message === "expired" ? "expired" : "failed"))
+          .finally(() => { loading.delete(file.key); draw(); });
+      }
+      return el("p", { className: "sub" }, "Загружаю картинку…");
+    }
+    return el("figure", { className: "pt-picture" }, el("img", { src: url, alt: label }),
+      el("figcaption", { className: "sub" }, `${label}, ${time}`));
+  }
+
+  /* Let go of pictures the state no longer names (api.file keeps them until then). */
+  function forgetGone(v) {
+    const shown = new Set([v.camera?.key, ...Object.values(v.plates || {}).map((p) => p.key)].filter(Boolean));
+    for (const key of [...loaded.keys()]) {
+      if (shown.has(key)) continue;
+      loaded.delete(key);
+      api.file?.release?.(key);
+    }
   }
 
   function slotNode(s) {
@@ -149,7 +194,10 @@ export function mount(root, api) {
       ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down
         ? el("button", { className: "pt-button", disabled: busy || v.status.state !== "IDLE" && v.status.state !== "FINISH",
           onclick: () => ask("prepare", { job_id: String(j.id), plate: String(p.index) }) }, "🖨 Печать")
-        : null));
+        : null,
+      p.picture ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
+        onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Стол") : null,
+      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], `Стол ${p.index}`) : null));
     return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, `${j.name} (j${j.id})`),
       el("div", { className: "sub" }, j.status), ...plates);
   }
@@ -219,5 +267,7 @@ function style(el) {
 .pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
+.pt-picture { margin: 8px 0 0; }
+.pt-picture img { width: 100%; border-radius: 10px; display: block; }
 `);
 }

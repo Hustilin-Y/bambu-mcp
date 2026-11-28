@@ -10,6 +10,8 @@ the buttons the service itself sent to Telegram, made through service-notify's p
 """
 import importlib
 import json
+import os
+import tempfile
 import threading
 import time
 
@@ -20,6 +22,12 @@ ADDON = "bambu"
 SERVICE = "bambu"  # the service's name in service-notify
 DOWN_ERROR = "Сервис принтера не отвечает."
 OWNER_ONLY = "Только для владельца."
+FILES_KEPT = 10  # pictures the state names, newest first
+FILES = {  # action -> (what the tab shows when the picture is there)
+    "camera": "Снимок готов.",
+    "plate": "Картинка стола готова.",
+}
+NO_FILES = "Файлы недоступны: relay не принял картинку."
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
 POSTS = {  # action -> (path, what the tab shows when the service took it)
@@ -43,6 +51,7 @@ class _Person:
         self.reading = False
         self.dirty = False     # an action came during a read: read again as soon as it ends
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
+        self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
 
 
 def make_client():
@@ -100,6 +109,8 @@ def chat_tab_action(user, action, values):
             answer = {"text": json.dumps(service.capabilities(), ensure_ascii=False)}
         elif action in POSTS:
             answer = _post(action, values)
+        elif action in FILES:
+            answer = _file(user, action, values)
         else:
             return {"error": f"Вкладка попросила {action!r}, такого действия нет."}
     except client.ServiceDown:
@@ -121,6 +132,58 @@ def _post(action, values):
     if status in (200, 202):
         return {"text": done}
     return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+
+
+def _file(user, action, values):
+    """A picture from the service, streamed through a temp file to the relay for this person's page.
+    Its key goes into the tab's state, the page fetches it with api.file."""
+    if action == "camera":
+        name, path = "camera", "/v1/camera.jpg"
+    else:
+        job_id, plate = _number(values.get("job_id")), _number(values.get("plate"))
+        if job_id is None or plate is None:
+            return {"error": "Не понял, какое задание и какой стол."}
+        name, path = f"plate:{job_id}:{plate}", f"/v1/jobs/{job_id}/plates/{plate}.png"
+    fd, temp = tempfile.mkstemp(prefix="bambu-tab-")
+    os.close(fd)
+    try:
+        try:
+            content_type = _service().get_file(path, temp)
+        except client.FileRefused as e:
+            return {"error": str(e)}
+        key = _chat_module().put_file(user, ADDON, temp, content_type)
+    finally:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+    if key is None:
+        return {"error": NO_FILES}
+    person = _people.setdefault(user.name, _Person())
+    person.files = [{"name": name, "key": key, "at": time.time()},
+                    *[f for f in person.files if f["name"] != name]][:FILES_KEPT]
+    _put_state(user, person)
+    return {"text": FILES[action]}
+
+
+def _put_state(user, person):
+    """Put the person's state on the page now (after a picture), as a read would."""
+    chat = _chat()
+    if chat is None:
+        return
+    state = _state(person)
+    if chat.feed_add(user, _event(state)):
+        person.state = state
+
+
+def _state(person):
+    state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
+    state["files"] = list(person.files)
+    return state
+
+
+def _chat_module():
+    return importlib.import_module("multiclaude.addons.chat")
 
 
 def _confirm(user, values):
@@ -151,7 +214,7 @@ def _read(chat, user, person):
         person.down = type(e).__name__
         _log(f"bambu: reading the printer's snapshot failed: {e!r}")
     try:
-        state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
+        state = _state(person)
         same = person.state is not None and {**person.state, "updated": 0} == {**state, "updated": 0}
         now = time.time()
         every = client.POLL_ACTIVE if now < person.fast_until else client.poll_every(person.snapshot)
