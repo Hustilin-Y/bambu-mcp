@@ -1,6 +1,6 @@
 # Print tab in the multiclaude Mini App: design
 
-Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
+Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Section 15 (UX rework) approved 2026-11-29 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
 
 ## 1. Intent
 
@@ -349,3 +349,98 @@ New `/v1/` endpoints, control scope, each answering at once:
 - The service: `start_build`, `start_model_job`, `model_tasks`, `eval_progress`, `start_evaluate(..., slot=)` (the tab's slot is stored in the run's own claim, so a refused run changes nothing), `sync_models_soon()` (an event the models loop waits on). A build is `done` only after the catalog was synced, and three failed status reads in a row end it. A kit folder is built only while none of its kits has a manifest (`cad.py kit` rebuilds them all). The tab sends a slot or goal only when the owner changed it, so slicing after an evaluation keeps its winner. An old start confirmation never starts a newer kept slice: the gate hash holds the file's sha256 (pinned by a test). An unfinished job is matched on its 3MF sha256 alone (status `new`, `slicing` or `sliced` and no print row with its `job_id`, `Store.job_printed`). The PC's 3MF is streamed to `jobs/.incoming`, then the intake reads it once as every intake does.
 - `/v1/` errors for the tab are Russian (`_job_refusal` in `app_api.py`), the service's own messages stay English for MCP clients.
 - The tab: the build and job buttons are under the opened model, the slot and goal selects, slice, evaluate, progress and variants on the job card. A finished build asks for the catalog again once.
+
+## 15. The tab's look and flow (UX rework)
+
+Owner's words (2026-11-29), after opening the tab on the phone: it looks bad, and the part seemed not to rotate. Input: the UX review `.superpowers/miniapp/ux-review-2026-11-29.md` (findings F1 to F17, mockups A and B). The owner chose all five steps of its order: "Все 5 шагов".
+
+### 15.1 Intent
+
+The owner glances at the tab for seconds, on a phone. It should show first what matters in the printer's present state, make 3D obvious, keep the print path to a few large buttons, and look finished in both Telegram themes. Nothing about what the tab can do changes, except the camera frames of 15.6.
+
+Goals: each printer state has its own first screen. A job or a model opens a detail view with the 3D viewer on top. Numbers, statuses and errors in plain Russian. 44 px touch targets. No "null", no float noise.
+Non-goals: new printer actions, toolpaths, a live video stream, other people than the owner.
+Anti-goals: a start or resume path other than the service's own buttons (6.3 unchanged). A page that only works in one theme. Gestures on the 3D view that trap the page's scroll.
+
+### 15.2 Checked against the code (2026-11-29)
+
+- The viewer rotates (`viewer.js` pointer handlers). The owner saw the slicer's plate PNG from «🖼 Стол», drawn full width in the job card, and j7 has no `model_id`, so no 3D button. The viewer opens below the whole page with no scroll (`print.js` appends `viewerBox` after `body`).
+- `drawViewer` passes `null` children to `replaceChildren`, which a real DOM turns into the text "null". The tests' fake `el` hid it.
+- `minutes()` does not round, plate minutes are floats: "1 ч 25.129999999999995 мин". Money uses a dot.
+- The tab's page is painted `--chat-bg` (`bg_color`), cards `--card` (`section_bg_color`), equal in many dark themes: no card edges.
+- The shell's `backButtonClicked` only closes its own sheet, and the tab API (`onState`, `fill`, `request`, `toast`, `el`, `markdown`, `file`) has no back button.
+
+### 15.3 Step 1: quick wins (one PR, ships first)
+
+- F2: no `null` child ever reaches `replaceChildren` (a helper filters), with a test that fails on a text node "null".
+- F10: `minutes()` rounds, money through `Intl.NumberFormat("ru-RU", {maximumFractionDigits: 2})` ("30,99 грн"), grams rounded, a no-break space between number and unit.
+- F3: opening a model scrolls the viewer into view and shows "Загружаю модель…" in place at once.
+- F4: the tab's root gets `background: var(--bg)` from the tab's own style (no shell change), cards keep `--card`, the canvas gets a 1 px `--separator` border and its own tone.
+- F7 part: the viewer opens on plate 1 when there are plates (spec 8.1), and fits the camera by both the vertical and the horizontal field of view.
+- F11 part: status chips in Russian (Новое, Нарезается…, Готово к печати, Не нарезалось), no "j7" in titles (kept in the detail view), the "3D" section named "Модели".
+- F13 part: buttons and list rows at least 44 px, slot swatches 20 px with a ring and the spool's colour name.
+- F1 stopgap: the plate PNG shows as a 72 px thumbnail with the caption "Превью слайсера", and every job whose model has a preview gets **🧊 3D** next to it. A job created before phase 3 has no preview: its row says so instead of showing nothing.
+
+- Built (2026-11-29): every `replaceChildren` goes through `put()`, which drops null. `minutes`, `money` and `grams` are exported from `print.js`. The page background comes from `.addon-tab:has(> .pt-root)` and `.pt-root` in the tab's own CSS. `viewer.js` exports `fitDistance(radius, aspect, fov)` and `mount` takes `plate`: the home distance is fitted to the canvas at each draw until the owner zooms. The test fake now behaves like a browser for `null` children.
+
+### 15.4 Step 2: the printer screen (mockup A, F5, F6, F14)
+
+- A hero status card per printer state:
+  - printing: state word with a coloured dot, a progress bar with %, "ещё 52 мин, до 14:35", layer, job and plate;
+  - paused: why (HMS line or "на паузе"), Продолжить first;
+  - finished: "Готово · сними деталь со стола";
+  - error: plain text, the code small;
+  - idle: "Свободен" and the first ready job as the primary button.
+- Stop is a red text button set apart from Pause. The printer's model name moves to the capabilities screen.
+- Job rows are slim: thumbnail, name, status chip, time · grams · cost, one primary button («Печать» on a sliced job, else «Открыть»). A disabled «Печать» says why ("Принтер занят до 14:35"). The slot, goal, slice, evaluate and variant controls leave the main screen for the detail view (15.5).
+- Groups: "Готово к печати" (sliced), "В работе" (new, slicing, failed), "История" (the last 3, "Вся история ▸").
+- Slots as a compact strip of chips (swatch, material, grams), the slot in use highlighted while printing.
+- bambu-service gains what the hero needs in the snapshot's `status`: the slot in use (from the report's `tray_now`, as a slot number), the plate of our own print, and per HMS line the table's text when the service has one (the HMS table is English: the hero says «Ошибка принтера» in Russian and shows that text and the code under it). [call]
+- Job row thumbnails: the plate 1 PNG only for a sliced job whose plate has a picture, fetched lazily for rows on screen like the model thumbnails of 15.7. Other rows show a neutral placeholder. [call]
+
+### 15.5 Step 3: detail view with 3D on top (mockup B, F1, F7, F8)
+
+- Inside the tab, two views under a segmented control, **Принтер** and **Модели**, and a detail view for a job or a model that replaces them. The Telegram BackButton closes the detail view.
+- The detail view: the 3D viewer first (square canvas, at most 50vh), plate chips, size from the bbox ("120 × 80 × 15 мм"), then for a job the flow of phase 4 (slot, goal, Нарезать заново, Подобрать варианты, variants, Печатать стол N) and for a model its way to a print (build, create job).
+- Viewer: a key light from the upper left plus ambient (faces of one colour read apart), a faint bed grid under the part, a slow turntable spin of 2 to 3 s on open (none under `prefers-reduced-motion`), a hint "Крути пальцем · щипок: зум · двойной тап: сброс" that fades after the first touch, and a visible ⟲ reset button. Inline, `touch-action: pan-y` with one-finger horizontal drag turning the model and two fingers for pitch, zoom and pan. A ⤢ full-screen mode has all gestures with `touch-action: none`.
+- Shell API (multiclaude, the owner's fork `Hustilin-Y/multi-claude-eco`, local clone `E:\Projects\multiclaude`, topic `own/chat-addin` merged into `live`, not upstream for now): `api.back(handler)` shows the Telegram BackButton and routes its press to `handler`, `api.back(null)` hides it. The shell's own sheet keeps priority: while it is open the button closes the sheet. Switching to another tab (the shell's `showTab`) hides the button and drops the handler, and coming back lets the tab set it again. The shell change is deployed before step 3. `print.js` checks for `api.back` and, with an older shell, shows its own «‹ Назад» button at the top of the detail view. [call]
+
+### 15.6 Step 4: start confirmation and feedback (F9, F12)
+
+- bambu-service lists in each pending start confirmation of the snapshot what the sheet shows: job id and name, plate, slot number, material and colour name, grams needed and the spool's grams, minutes, cost, and whether the file is on the server. These come from the stored confirmation and its job, so a confirmation sent from Telegram or by the assistant shows the same checklist. [call]
+- The confirmation sheet is a checklist: plate thumbnail, "Слот 2 · PETG синий · нужно 28 г из 994 г", time, cost, "без ПК" or "разбудит ПК", and a **fresh camera frame of the bed** (owner, 2026-11-29: in the tab only, the Telegram message stays text). The router takes the frame when a start confirmation without a frame is in the snapshot while the tab is open, once per confirmation (a confirmation from Telegram gets its frame when the tab opens), and the sheet shows the frame's age. Stop confirmations get no frame. [call] Buttons: "Стол чистый, печатать" primary, "Отмена" secondary. The service's own text stays below, so nothing it says is lost.
+- Camera while printing (owner, 2026-11-29): the router refreshes the frame once a minute while the tab is open and the printer is printing or paused, and on a tap on the frame. That is about 60 relay files an hour of open tab, kept a day by the bucket rule. Idle and finished: the last frame, refreshed only by a tap.
+- Per-button pending state instead of one global `busy`: the pressed button shows a spinner and its own label ("Готовлю…"), other buttons stay usable where that is safe. "Start-like" means `prepare` and a `confirm` press: while one of them runs the tab refuses another. Build, job, slice, evaluate and variant only disable their own button, the service refuses a busy job itself. [call] A long action (prepare up to 120 s, a build) shows its status inline in its card, not only a toast.
+
+### 15.7 Step 5: models grid, states, icons (F15, F16, F17)
+
+- Models: always-visible search, a source filter (все, сервер, ПК), a two-column grid with the model's PNG thumbnail, name and a small source icon. Thumbnails are fetched only for the cells on screen, at most 12 per request, through the file channel. A new tab action `thumbs {ids}` asks for them. The router keeps their keys in a `thumbs` map apart from the catalog list (at most 60, about 5 KB): when the state is over 64 KB the catalog list is cut first, the snapshot's lists next, the thumbnails last. A key older than a day is fetched again. [call]
+- States: skeleton cards while loading. Empty jobs: "Нет заданий. Открой модель и нажми «Создать задание»" with a button to Модели. Viewer errors with a retry button.
+- Icons: a small set of inline SVG icons with `aria-hidden`, emoji only where they carry meaning.
+
+### 15.8 Acceptance criteria
+
+- **AC5.1** [auto] No text node "null" in any state's DOM. Minutes are whole, money uses a comma.
+- **AC5.2** [auto] Every button and list row is at least 44 px high (CSS checked in the tests).
+- **AC5.3** On the owner's phone in the dark theme, cards and the viewer frame are visible. A model opens in view with its loading note (owner check).
+- **AC5.4** [auto] Each printer state renders its own hero: printing shows the progress bar and Pause, idle shows the first ready job's Печать, error shows the plain error.
+- **AC5.5** [auto] A disabled Печать carries its reason.
+- **AC5.6** The detail view opens with 3D on top, the BackButton closes it, the page still scrolls with the canvas inline (owner check).
+- **AC5.7** [auto] `api.back`: shown with a handler, hidden with null, the sheet wins while open, leaving the tab hides it (multiclaude tests).
+- **AC5.8** [auto] A start confirmation gets one camera frame. Frames refresh once a minute only while the tab is open and the printer prints or pauses.
+- **AC5.9** [auto] The pressed button shows its pending state, and another start-like action is refused while one runs.
+- **AC5.10** [auto] Thumbnails are asked only for visible cells, at most 12 at a time, and the state stays under 64 KB with 60 kept.
+- **AC5.11** [auto] `print.js` and `viewer.js` stay within PN4 (60 KB and 20 KB gzip).
+
+### 15.9 Calls (the owner may override)
+
+- Step 1 ships as its own PR. Steps 2 to 5 follow one PR each, each deployed with the owner's OK.
+- The page background is changed from the tab's own CSS, not the shell's.
+- `api.back` lives in the owner's fork topic `own/chat-addin`, like the file channel.
+- The fresh frame on a start confirmation is taken by the router, not the service, so the Telegram message and the service stay as they are.
+- Thumbnails reuse the file channel, no new relay route.
+- Icons are inline SVG, no icon font or library.
+
+### 15.10 Left to the builder
+
+The exact colours per state (from the Telegram theme variables), the SVG drawings, the spin's easing, the skeleton's shape, and how the router batches thumbnail requests.
