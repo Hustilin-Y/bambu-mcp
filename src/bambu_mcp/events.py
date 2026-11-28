@@ -7,7 +7,6 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
-from bambu_mcp.config import PLATE_COOL_C
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.state import Hms, PrinterState
 
@@ -64,7 +63,7 @@ class SeenStore(Protocol):
 class EventDetector:
     """Detects events between two states. Keeps the last known state across UNKNOWN blips."""
 
-    def __init__(self, seen: SeenStore, plate_cool_c: float = PLATE_COOL_C) -> None:
+    def __init__(self, seen: SeenStore, plate_cool_c: float = 35.0) -> None:
         self._seen = seen
         self._plate_cool_c = plate_cool_c
         self._last_known: PrinterState | None = None  # last state that was not UNKNOWN
