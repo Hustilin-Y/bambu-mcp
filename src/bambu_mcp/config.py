@@ -9,6 +9,9 @@ from typing import Any, Literal, get_args
 
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
 
+# A finished print is reported ready to take off once the bed is down to this, °C: Bambu's plates
+# release PLA and PETG easily at room temperature, ≤ 35 °C.
+PLATE_COOL_C = 35.0
 TlsMode = Literal["ca", "ca-no-hostname", "pin"]
 CameraBackend = Literal["pyav", "jpeg_6000"]
 # The camera backend a profile's camera kind uses unless config.toml names one.
@@ -120,6 +123,7 @@ class Settings:
     camera_backend: CameraBackend = "pyav"
     power_w: dict[str, float] = field(default_factory=lambda: {"PLA": 200.0})
     heatup_kwh: float = 0.05
+    plate_cool_c: float = PLATE_COOL_C
     timezone: str = "Europe/Kyiv"
     jobs_root_allowed: Path | None = None  # None: create_job from a path is off
     models_root: Path | None = None  # the 3D catalog's cad-workshop folder, None: jobs_root_allowed
@@ -195,6 +199,7 @@ class Settings:
             camera_backend=backend,
             power_w=power_w,
             heatup_kwh=float(raw.get("heatup_kwh", profile.heatup_kwh)),
+            plate_cool_c=float(raw.get("plate_cool_c", defaults.plate_cool_c)),
             timezone=raw.get("timezone", defaults.timezone),
             timezone_explicit="timezone" in raw,
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,

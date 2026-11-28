@@ -350,6 +350,7 @@ def _status(state: PrinterState, link: LinkStatus) -> dict[str, Any]:
         "print_error": state.print_error,
         "hms": [{"code": hms_code(h), "severity": severity(h)} for h in state.hms],
         "nozzle_diameter": state.nozzle_diameter,
+        "bed_temp": state.bed_temp,
     }
 
 

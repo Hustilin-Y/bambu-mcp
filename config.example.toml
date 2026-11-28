@@ -49,6 +49,8 @@ tls_mode = "ca"
 # Default from the profile: "pyav" (RTSPS, port 322) or "jpeg_6000" (A1 and P1 series).
 # camera_backend = "pyav"
 # heatup_kwh = 0.05  # default from the profile
+# Bed temperature (°C) at which a finished print is reported ready to take off the plate.
+# plate_cool_c = 35.0
 # Omit timezone to take it from the country (MCP set_country, default UA: Europe/Kyiv).
 # A timezone set here always wins over the country's.
 timezone = "Europe/Kyiv"

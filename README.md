@@ -4,7 +4,7 @@ A Python service that monitors and drives a Bambu Lab 3D printer over its local 
 
 ## Phases
 
-1. Monitor: read-only status, print tracking, energy and cost estimates, notifications.
+1. Monitor: read-only status, print tracking, energy and cost estimates, notifications, including one when a finished print's bed has cooled to `plate_cool_c` (35 °C by default) and the print can come off. That one needs the printer to still report the finished job: if it goes to IDLE first (someone touches the screen), it doesn't come.
 2. Jobs: print jobs from CAD Workshop, sliced on the owner's PC, spool inventory, `load_spool`.
 3. Printing: start a sliced job, pause, resume and stop. A print starts, resumes or stops only on the owner's press on the service's button, in Telegram or the Mini App.
 4. The Print tab in the multiclaude chat Mini App (owner only): status, slots, jobs, history, what the system can do, Pause, Resume, Stop and Print. Since phase 2 the tab also shows the camera picture and a job's plate picture. Design: [docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md](docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md).

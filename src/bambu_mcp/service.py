@@ -498,7 +498,7 @@ class Service:
         self._sleep = sleep
         self._tz = ZoneInfo(settings.timezone)
         self._journal = Journal(store, settings)
-        self._detector = EventDetector(store)
+        self._detector = EventDetector(store, settings.plate_cool_c)
         # scripts/extract_hms.py output for the profile's device prefix, kept in data_dir.
         hms_name = settings.profile.hms_file
         hms_path = Path(settings.data_dir) / hms_name if hms_name else None
