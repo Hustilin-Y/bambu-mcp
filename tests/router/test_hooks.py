@@ -387,3 +387,63 @@ def test_state_with_many_long_models_stays_under_the_limit(mc):
     assert state["snapshot"] is not None
     assert len(_json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
     assert len(state["models"]) >= 20 and state["models"][0]["id"] == "s-0000000000000000"
+
+
+# -- from a model to a print (design 14.7) ------------------------------------------------------
+
+MODEL = "p-" + "a" * 16
+
+
+def _with_goals(mc):
+    mc.client.snap = {**SNAPSHOT, "goals": [{"key": "speed", "label": "Быстро"}, {"key": "strength", "label": "Прочно"}]}
+    mc.chat.open = {"alice"}
+    tick_and_wait(mc, now=0)
+
+
+def test_build_and_job_actions(mc):
+    assert mc.bambu.chat_tab_action(OWNER, "build", {"model": MODEL}) == {"text": "Собираю на ПК…"}
+    assert mc.client.posts[-1] == (f"/v1/models/{MODEL}/build", None)
+    mc.client.answers[f"/v1/models/{MODEL}/job"] = (200, {"job_id": 18})
+    assert mc.bambu.chat_tab_action(OWNER, "job", {"model": MODEL}) == {"text": "Задание j18 создано."}
+    mc.client.answers[f"/v1/models/{MODEL}/job"] = (202, {"pending": True})
+    assert mc.bambu.chat_tab_action(OWNER, "job", {"model": MODEL}) == {"text": "Создаю задание, ПК просыпается…"}
+
+
+@pytest.mark.parametrize("model", ["j-5", "../x", "p-" + "a" * 15, "", None, "s-" + "G" * 16])
+def test_build_and_job_refuse_odd_models(mc, model):
+    for action in ("build", "job"):
+        assert "error" in mc.bambu.chat_tab_action(OWNER, action, {"model": model})
+    assert mc.client.posts == []
+
+
+def test_slice_evaluate_and_variant_actions(mc):
+    _with_goals(mc)
+    assert mc.bambu.chat_tab_action(OWNER, "slice", {"job_id": "3", "slot": "0", "goal": "speed"}) == {"text": "Нарезаю…"}
+    assert mc.client.posts[-1] == ("/v1/jobs/3/slice", {"slot": 0, "goal": "speed"})
+    assert mc.bambu.chat_tab_action(OWNER, "slice", {"job_id": "3", "slot": "", "goal": ""})["text"]
+    assert mc.client.posts[-1] == ("/v1/jobs/3/slice", {})
+    assert mc.bambu.chat_tab_action(OWNER, "evaluate", {"job_id": "3", "slot": "2"}) == {"text": "Подбираю варианты…"}
+    assert mc.client.posts[-1] == ("/v1/jobs/3/evaluate", {"slot": 2})
+    assert mc.bambu.chat_tab_action(OWNER, "variant", {"job_id": "3", "n": "2"}) == {"text": "Вариант 2 выбран, нарезаю…"}
+    assert mc.client.posts[-1] == ("/v1/jobs/3/variant", {"n": 2})
+
+
+@pytest.mark.parametrize("action, values", [
+    ("slice", {"job_id": "x"}), ("slice", {"job_id": "3", "slot": "-1"}), ("slice", {"job_id": "3", "goal": "rocket"}),
+    ("evaluate", {"job_id": "3", "slot": "1.5"}), ("variant", {"job_id": "3", "n": "0"}), ("variant", {"job_id": "3"}),
+])
+def test_flow_actions_refuse_bad_values(mc, action, values):
+    _with_goals(mc)
+    assert "error" in mc.bambu.chat_tab_action(OWNER, action, values)
+    assert mc.client.posts == []
+
+
+def test_flow_action_shows_the_service_refusal(mc):
+    mc.client.answers["/v1/jobs/3/evaluate"] = (422, {"error": "варианты подбираются только для детали, не для набора"})
+    assert mc.bambu.chat_tab_action(OWNER, "evaluate", {"job_id": "3"}) == {
+        "error": "варианты подбираются только для детали, не для набора"}
+
+
+def test_flow_actions_are_owner_only(mc):
+    assert mc.bambu.chat_tab_action(MEMBER, "build", {"model": MODEL}) == {"error": "Только для владельца."}
+    assert mc.client.posts == []

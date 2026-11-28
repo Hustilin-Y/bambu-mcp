@@ -161,3 +161,56 @@ async def test_a_failed_list_keeps_the_cache(env):
     agent.list_models = failed
     assert await sync_pc(catalog, agent) is False
     assert [e["name"] for e in catalog.entries() if e["source"] == "pc"] == ["lamp"]
+
+
+# -- printable models (design 2026-11-28, 14.4) -----------------------------------------------
+
+SHA = "e" * 64
+
+
+def test_server_entries_say_whether_a_model_is_printable(env):
+    root, settings, store = env
+    _model(root, "parts/bracket", "bracket")
+    (root / "parts/bracket/out/bracket.print.json").write_text(json.dumps({"file": "bracket.3mf", "file_sha256": SHA}))
+    _model(root, "parts/hook", "hook")
+    catalog = Catalog(settings, store)
+    entries = {e["name"]: e for e in catalog.entries()}
+    assert (entries["bracket"]["printable"], entries["bracket"]["file_sha256"]) == (True, SHA)
+    assert (entries["hook"]["printable"], entries["hook"]["file_sha256"]) == (False, None)
+    found = catalog.resolve(entries["bracket"]["id"])
+    assert found["manifest"] == (root / "parts/bracket/out/bracket.print.json").resolve()
+    assert found["source"] == "server" and found["name"] == "bracket"
+    assert catalog.resolve(entries["hook"]["id"])["manifest"] is None
+    assert catalog.resolve("s-" + "0" * 16) is None and catalog.resolve("../x") is None
+
+
+async def test_pc_entries_keep_printable_and_a_valid_sha(env):
+    root, settings, store = env
+    agent = FakeAgent({
+        "a" * 16: ({**_pc_entry("a" * 16, "lamp"), "printable": True, "file_sha256": SHA}, b"CWPVlamp", b"\x89PNG"),
+        "b" * 16: ({**_pc_entry("b" * 16, "hook"), "printable": True, "file_sha256": "nope"}, b"CWPVhook", b"\x89PNG"),
+        "c" * 16: (_pc_entry("c" * 16, "old-agent"), b"CWPVold", b"\x89PNG"),
+    })
+    catalog = Catalog(settings, store)
+    await sync_pc(catalog, agent)
+    pc = {e["name"]: e for e in catalog.entries() if e["source"] == "pc"}
+    assert (pc["lamp"]["printable"], pc["lamp"]["file_sha256"]) == (True, SHA)
+    assert (pc["hook"]["printable"], pc["hook"]["file_sha256"]) == (True, None)
+    assert (pc["old-agent"]["printable"], pc["old-agent"]["file_sha256"]) == (False, None)
+    found = catalog.resolve("p-" + "a" * 16)
+    assert found["source"] == "pc" and found["file_sha256"] == SHA and found["manifest"] is None
+    # A build on the PC makes a model printable without changing its preview: the next sync says so.
+    agent.models["c" * 16] = ({**_pc_entry("c" * 16, "old-agent"), "printable": True, "file_sha256": SHA},
+                              b"CWPVold", b"\x89PNG")
+    await sync_pc(catalog, agent)
+    assert catalog.resolve("p-" + "c" * 16)["printable"] is True
+
+
+def test_job_entries_are_not_printable(env):
+    root, settings, store = env
+    job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    folder = job_dir(settings, job_id)
+    folder.mkdir(parents=True)
+    (folder / "preview.bin").write_bytes(b"CWPV")
+    (entry,) = Catalog(settings, store).entries()
+    assert entry["printable"] is False and entry["file_sha256"] is None

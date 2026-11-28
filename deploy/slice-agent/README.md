@@ -63,6 +63,7 @@ Start from `slice-agent.example.toml`. Without the file every key takes its defa
 | `profiles_dir` | `%LOCALAPPDATA%\bambu-mcp\profiles` | flatten output, slicer input |
 | `sliced_dir` | `%USERPROFILE%\bambu-mcp\sliced` | output, plus `.incoming` and `.work-*` scratch folders |
 | `models_dir` | none | the cad-workshop folder whose 3D previews (`out/*.preview.bin`) `GET /models` lists for the Mini App's Print tab, e.g. `E:\\Projects\\cad-workshop`. Without it the list is empty |
+| `uv_path` | `uv` | the `uv` that runs `cad.py` when the Print tab asks for a build (`POST /models/<id>/build`). The scheduled task's PATH may lack it: then give the full path to `uv.exe` |
 | `listen` | `["0.0.0.0", 11436]` | `[host, port]` |
 | `filaments` | `["Generic PETG @BBL P2S"]` | filament presets to flatten |
 | `[machine]` | `"0.4" = "Bambu Lab P2S 0.4 nozzle"` | nozzle -> machine preset |

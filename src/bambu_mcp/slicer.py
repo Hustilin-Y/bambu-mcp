@@ -37,6 +37,8 @@ MAX_JSON_BYTES = 256 * 1024
 MAX_PNG_BYTES = 5 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MODEL_ID_RE = re.compile(r"[0-9a-f]{16}")
+MODEL_MANIFEST_MAX = 64 * 1024
+MODEL_3MF_MAX = 20 * 1024 * 1024  # the job intake cap (jobs.MAX_FILE_BYTES)
 UNEXPECTED = "slice-agent answered with an unexpected result"
 OVERSIZED = "slice-agent answered with an oversized body"
 # A Studio slice may take 300 s, plus the upload and the pc-agent lease.
@@ -393,6 +395,73 @@ class SliceClient:
         agent refuses or the file is over max_bytes, ``ValueError`` for an id that isn't one."""
         if not _MODEL_ID_RE.fullmatch(model) or kind not in ("preview.bin", "png"):
             raise ValueError("not a model id or kind")
+        await self._stream_model(model, kind, dest, max_bytes)
+
+    async def fetch_model_manifest(self, model: str) -> bytes:
+        """A printable PC model's print manifest (``GET /models/<id>/manifest``), at most 64 KB."""
+        if not _MODEL_ID_RE.fullmatch(model):
+            raise ValueError("not a model id")
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/models/{model}/manifest", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                if resp.status_code != 200:
+                    raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a manifest",
+                                     "ПК не отдал файл для печати")
+                return await _read_capped(resp, MODEL_MANIFEST_MAX)
+        except _TooLarge:
+            raise FetchError("a model manifest is too large", _TOO_LARGE_TEXT) from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"a manifest could not be fetched ({type(exc).__name__})",
+                             "ПК не отдал файл для печати: нет связи") from None
+
+    async def fetch_model_3mf(self, model: str, dest: Path, max_bytes: int = MODEL_3MF_MAX) -> None:
+        """Stream a printable PC model's 3MF (``GET /models/<id>/file``) into dest, never whole in memory."""
+        if not _MODEL_ID_RE.fullmatch(model):
+            raise ValueError("not a model id")
+        await self._stream_model(model, "file", dest, max_bytes)
+
+    async def start_build(self, model: str) -> str:
+        """Ask slice-agent to build a PC model for print (``POST /models/<id>/build``). Its build id.
+        ``FetchError`` with the Russian reason when it refuses or does not answer."""
+        if not _MODEL_ID_RE.fullmatch(model):
+            raise ValueError("not a model id")
+        try:
+            resp = await self._http.post(f"{self._url}/models/{model}/build", headers=_bearer(self._token),
+                                         timeout=FILE_TIMEOUT)
+        except httpx.HTTPError as exc:
+            raise FetchError(f"the build could not be asked for ({type(exc).__name__})",
+                             "ПК не ответил на сборку") from None
+        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
+        error = body.get("error") if isinstance(body, dict) else None
+        if resp.status_code == 202 and isinstance(body, dict) and isinstance(body.get("build_id"), str):
+            return body["build_id"]
+        if resp.status_code == 404:
+            raise FetchError("slice-agent does not know the model", "модель пропала с ПК")
+        if resp.status_code == 409 and error == "printable":
+            raise FetchError("the model is printable already", "модель уже готова к печати")
+        if resp.status_code == 409:
+            raise FetchError("another build runs on the PC", "на ПК уже идёт сборка")
+        raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build", "ПК не принял сборку")
+
+    async def build_status(self, build_id: str) -> dict | None:
+        """``GET /builds/<id>``: the build's status, None when the agent does not know it.
+        ``FetchError`` when it does not answer."""
+        if not _MODEL_ID_RE.fullmatch(build_id):
+            return None
+        try:
+            resp = await self._http.get(f"{self._url}/builds/{build_id}", headers=_bearer(self._token),
+                                        timeout=FILE_TIMEOUT)
+        except httpx.HTTPError as exc:
+            raise FetchError(f"the build status did not come ({type(exc).__name__})", "ПК не ответил") from None
+        if resp.status_code == 404:
+            return None
+        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.status_code == 200 else None
+        if not isinstance(body, dict) or body.get("state") not in ("running", "done", "failed"):
+            raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build status", "ПК не ответил")
+        return body
+
+    async def _stream_model(self, model: str, kind: str, dest: Path, max_bytes: int) -> None:
         try:
             async with self._http.stream(
                 "GET", f"{self._url}/models/{model}/{kind}", headers=_bearer(self._token), timeout=FILE_TIMEOUT

@@ -9,6 +9,7 @@ access code, a token or a server path.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -24,6 +25,10 @@ from bambu_mcp.jobs import job_dir
 from bambu_mcp.models import Catalog
 from bambu_mcp.printgate import ControlRefused
 from bambu_mcp.proposal import slot_number
+from bambu_mcp.evaluation import GOALS
+from bambu_mcp.jobs import JobBusy, JobError
+from bambu_mcp.proposal import SlotUnusable
+from bambu_mcp.service import sliced_on_server
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Confirmation, Job, PrintRow, Spool
 
@@ -45,7 +50,9 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "status": _status(state, service.link_status),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings),
-        "jobs": [_job(j, settings) for j in store.jobs(JOBS_SHOWN)],
+        "jobs": [_job(j, settings, service) for j in store.jobs(JOBS_SHOWN)],
+        "tasks": _tasks(service),
+        "goals": [{"key": g.key, "label": g.label} for g in GOALS.values()],
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
         "pending": _pending(state, store, settings, now),
         "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
@@ -123,7 +130,31 @@ def _slot(number: int | str, tray: Any, spool: Spool | None) -> dict[str, Any]:
     }
 
 
-def _job(job: Job, settings: Settings) -> dict[str, Any]:
+def _tasks(service: Any) -> dict[str, Any]:
+    tasks = getattr(service, "model_tasks", None)
+    return tasks() if callable(tasks) else {}
+
+
+def _variants_shown(job: Job) -> list[dict[str, Any]] | None:
+    data = _loads(job.variants_json)
+    if data.get("state") != "done" or not isinstance(data.get("variants"), list):
+        return None
+    shown = []
+    for v in data["variants"]:
+        if not isinstance(v, dict) or type(v.get("n")) is not int:
+            continue
+        ok = v.get("status") == "ok"
+        shown.append({"n": v["n"], "minutes": _num(v.get("minutes"), 1) if ok else None,
+                      "grams": _num(v.get("grams"), 1) if ok else None, "cost": _num(v.get("cost"), 2) if ok else None,
+                      "ok": ok, "chosen": v["n"] == data.get("chosen")})
+    return shown
+
+
+def _num(value: object, digits: int) -> float | None:
+    return round(float(value), digits) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
     result = _loads(job.result_json)
     plates = []
     for plate in result.get("plates") or ():
@@ -145,7 +176,11 @@ def _job(job: Job, settings: Settings) -> dict[str, Any]:
         index = plate["index"]
         plate["picture"] = isinstance(index, int) and (folder / f"plate-{index}.png").is_file()
     return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates,
-            "model_id": f"j-{job.id}" if model_path.is_file() else None}
+            "model_id": f"j-{job.id}" if model_path.is_file() else None,
+            "on_server": sliced_on_server(settings, job), "slot": job.slot,
+            "goal": _loads(job.goal_json).get("primary"),
+            "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
+            "variants": _variants_shown(job)}
 
 
 def _history(row: PrintRow) -> dict[str, Any]:
@@ -207,6 +242,12 @@ def _cut(snapshot: dict[str, Any]) -> dict[str, Any]:
         return snapshot
     snapshot["truncated"] = True
     snapshot["history"] = snapshot["history"][:HISTORY_CUT]
+    for job in reversed(snapshot["jobs"]):  # an evaluation's table goes before whole jobs
+        if size() <= SNAPSHOT_MAX:
+            break
+        if job.get("variants"):
+            job["variants"] = None
+            snapshot["truncated"] = True
     while size() > SNAPSHOT_MAX and snapshot["jobs"]:
         snapshot["jobs"].pop()
     while size() > SNAPSHOT_MAX and snapshot["history"]:
@@ -262,6 +303,74 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "уже готовлю печать"}, status_code=409)
         return JSONResponse({"pending": True}, status_code=202)
 
+    async def build(request: Request) -> Response:
+        model = request.path_params["model"]
+        if not _MODEL_ID.fullmatch(model):
+            return _refused(404, "нет такой модели")
+        try:
+            service.start_build(model)
+        except KeyError:
+            return _refused(404, "нет такой модели, обнови список")
+        except JobBusy:
+            return _refused(409, "на ПК уже идёт сборка")
+        except ValueError as exc:
+            return _refused(422, str(exc))
+        return JSONResponse({"pending": True}, status_code=202)
+
+    async def model_job(request: Request) -> Response:
+        model = request.path_params["model"]
+        if not _MODEL_ID.fullmatch(model):
+            return _refused(404, "нет такой модели")
+        try:
+            job_id = service.start_model_job(model)
+        except KeyError:
+            return _refused(404, "нет такой модели, обнови список")
+        except JobError as exc:
+            return _refused(422, f"задание не создано: {exc}")
+        except ValueError as exc:
+            return _refused(422, str(exc))
+        if job_id is None:
+            return JSONResponse({"pending": True}, status_code=202)
+        return JSONResponse({"job_id": job_id})
+
+    async def slice_job(request: Request) -> Response:
+        job_id = request.path_params["job_id"]
+        body = await _choice_body(request)
+        if body is None:
+            return _refused(422, "не понял слот или цель")
+        try:
+            service.start_slice(job_id, slot=body.get("slot"), goal=body.get("goal"))
+        except Exception as exc:  # noqa: BLE001 - mapped to an answer
+            return _job_refusal(exc)
+        return JSONResponse({"pending": True}, status_code=202)
+
+    async def evaluate_job(request: Request) -> Response:
+        job_id = request.path_params["job_id"]
+        body = await _choice_body(request)
+        if body is None:
+            return _refused(422, "не понял слот или цель")
+        try:
+            service.start_evaluate(job_id, body.get("goal"), slot=body.get("slot"))
+        except Exception as exc:  # noqa: BLE001 - mapped to an answer
+            return _job_refusal(exc)
+        return JSONResponse({"pending": True}, status_code=202)
+
+    async def choose(request: Request) -> Response:
+        job_id = request.path_params["job_id"]
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        n = body.get("n") if isinstance(body, dict) else None
+        if not _positive_int(n):
+            return _refused(422, "не понял, какой вариант")
+        try:
+            await service.choose_variant(job_id, n)
+            service.start_slice(job_id)
+        except Exception as exc:  # noqa: BLE001 - mapped to an answer
+            return _job_refusal(exc)
+        return JSONResponse({"pending": True}, status_code=202)
+
     async def snapshot_to_telegram(_request: Request) -> Response:
         if not service.send_snapshot():
             return JSONResponse({"error": "снимок уже в очереди"}, status_code=409)
@@ -309,7 +418,59 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         Route("/v1/request-stop", request_stop, methods=["POST"]),
         Route("/v1/prepare", prepare, methods=["POST"]),
         Route("/v1/snapshot-to-telegram", snapshot_to_telegram, methods=["POST"]),
+        Route("/v1/models/{model}/build", build, methods=["POST"]),
+        Route("/v1/models/{model}/job", model_job, methods=["POST"]),
+        Route("/v1/jobs/{job_id:int}/slice", slice_job, methods=["POST"]),
+        Route("/v1/jobs/{job_id:int}/evaluate", evaluate_job, methods=["POST"]),
+        Route("/v1/jobs/{job_id:int}/variant", choose, methods=["POST"]),
     ]
+
+
+_MODEL_ID = re.compile(r"[sp]-[0-9a-f]{16}")
+GOAL_MAX = 40
+
+
+def _refused(status: int, error: str) -> JSONResponse:
+    return JSONResponse({"error": error}, status_code=status)
+
+
+async def _choice_body(request: Request) -> dict[str, Any] | None:
+    """``{slot?, goal?}``: slot an int >= 0 (0 is the external spool), goal a short string. None when odd."""
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    slot, goal = body.get("slot"), body.get("goal")
+    if slot is not None and (type(slot) is not int or slot < 0):
+        return None
+    if goal is not None and (not isinstance(goal, str) or not 0 < len(goal) <= GOAL_MAX):
+        return None
+    return {"slot": slot, "goal": goal}
+
+
+def _job_refusal(exc: Exception) -> JSONResponse:
+    """A slice, evaluation or variant refused by the service, in Russian for the tab."""
+    if isinstance(exc, KeyError):
+        return _refused(404, "нет такого задания")
+    if isinstance(exc, JobBusy):
+        return _refused(409, "задание уже нарезается или подбирает варианты")
+    if isinstance(exc, SlotUnusable):
+        return _refused(422, f"из слота {exc.number} печатать нельзя: он пуст или без активной катушки")
+    if isinstance(exc, ValueError):
+        text = str(exc)
+        if text.startswith("slot must be"):
+            return _refused(422, "такого слота у принтера нет")
+        if "is a kit" in text:
+            return _refused(422, "варианты подбираются только для детали, не для набора")
+        if "goal" in text:
+            return _refused(422, "такой цели нет")
+        if "variant" in text:
+            return _refused(422, "этот вариант выбрать нельзя")
+        return _refused(422, f"не получилось: {text}")
+    raise exc
 
 
 def _positive_int(value: object) -> bool:

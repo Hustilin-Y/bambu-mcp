@@ -151,9 +151,15 @@ def tab_state(snapshot, last_ok, now, down):
 
 
 def poll_every(snapshot):
-    """Seconds until the next read: short while the printer is in a state its profile can stop."""
+    """Seconds until the next read: short while the printer is in a state its profile can stop, and
+    while a build, a job creation or a slice runs (design 14.7)."""
     try:
         active = snapshot["status"]["gcode_state"] in snapshot["printer"]["stoppable_states"]
     except (KeyError, TypeError):
         return POLL_IDLE
+    if not active and isinstance(snapshot, dict):
+        tasks = snapshot.get("tasks") if isinstance(snapshot.get("tasks"), dict) else {}
+        jobs = snapshot.get("jobs") if isinstance(snapshot.get("jobs"), list) else []
+        active = (any(isinstance(t, dict) and t.get("state") == "running" for t in tasks.values())
+                  or any(isinstance(j, dict) and j.get("status") == "slicing" for j in jobs))
     return POLL_ACTIVE if active else POLL_IDLE

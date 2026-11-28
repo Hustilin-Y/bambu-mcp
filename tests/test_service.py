@@ -31,6 +31,7 @@ from bambu_mcp.service import (
     AUTH_FAILED_TEXT,
     CHANGE_TEXT,
     TARIFF_META_KEY,
+    sliced_on_server,
     ControlRefused,
     JobBusy,
     PrepareResult,
@@ -3139,19 +3140,87 @@ async def test_started_print_matched_by_journal(harness):
     assert harness.store.spools()[0].remaining_g == pytest.approx(986.0)
 
 
-async def test_print_cache_keeps_the_last_three_files(harness):
+async def test_print_cache_keeps_twenty_files_and_a_pending_ones(harness):
     service, job, _printer = await print_harness(harness)
     cache = harness.settings.data_dir / "print-cache"
     cache.mkdir()
-    for age, name in enumerate(("a-1-p1.gcode.3mf", "b-2-p1.gcode.3mf", "c-3-p1.gcode.3mf", "d-4-p1.gcode.3mf")):
+    names = [f"m{i:02d}-{i}-p1.gcode.3mf" for i in range(25)]
+    for age, name in enumerate(names):
         (cache / name).write_bytes(b"old")
         stamp = T0.timestamp() - 1000 * (age + 1)
         os.utime(cache / name, (stamp, stamp))
     (cache / ".a-1-p1.gcode.3mf.0011223344556677.part").write_bytes(b"partial")
+    harness.store.add_confirmation(
+        None, "start", job_id=job.id, plate=1, gate_hash="0" * 64,
+        payload_json=json.dumps({"file": names[-1], "plate": 1}), now=T0.timestamp(),
+    )
     await service.prepare_print(job.id)
     assert sorted(p.name for p in cache.iterdir()) == sorted(
-        [job.sliced_file, "a-1-p1.gcode.3mf", "b-2-p1.gcode.3mf", ".a-1-p1.gcode.3mf.0011223344556677.part"]
+        [job.sliced_file, *names[:19], names[-1], ".a-1-p1.gcode.3mf.0011223344556677.part"]
     )
+
+
+async def test_slice_keeps_the_sliced_file_on_the_server(tmp_path):
+    data = sliced_bytes(PART_PLATES)
+    slicer = PrintSlicer(data)
+    slicer.outcomes = [replace(ok(), sha256=sha(data))]
+    service, store, _ = job_service(tmp_path, slicer)
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert job.status == "sliced"
+    kept = service._settings.data_dir / "print-cache" / job.sliced_file
+    assert kept.read_bytes() == data
+    assert sliced_on_server(service._settings, job)
+    store.close()
+
+
+async def test_keeping_the_sliced_file_fails_quietly(tmp_path):
+    data = sliced_bytes(PART_PLATES)
+    slicer = PrintSlicer(data)
+    slicer.outcomes = [replace(ok(), sha256=sha(data))]
+    slicer.error = FetchError("gone", "ПК не отдал нарезанный файл")
+    service, store, notifier = job_service(tmp_path, slicer)
+    add_spool(store)
+    stale = service._settings.data_dir / "print-cache" / ok().file
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"the previous slice")
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert not stale.exists()
+    assert job.status == "sliced"
+    assert not sliced_on_server(service._settings, job)
+    store.close()
+
+
+async def test_keeping_refuses_a_file_with_another_sha(tmp_path):
+    data = sliced_bytes(PART_PLATES)
+    slicer = PrintSlicer(data)
+    slicer.outcomes = [replace(ok(), sha256="ab" * 32)]
+    service, store, _ = job_service(tmp_path, slicer)
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert not (service._settings.data_dir / "print-cache" / job.sliced_file).exists()
+    store.close()
+
+
+async def test_prepare_uses_the_kept_file_without_waking_the_pc(harness):
+    service, job, _printer = await print_harness(harness)
+    cache = harness.settings.data_dir / "print-cache"
+    cache.mkdir()
+    (cache / job.sliced_file).write_bytes(harness.data)
+    harness.slicer.error = AssertionError("the PC must not be asked")
+    result = await service.prepare_print(job.id)
+    assert result.confirm_id
+    assert harness.waker.budgets == [] and harness.slicer.fetched == []
+
+
+async def test_prepare_wakes_the_pc_when_the_kept_file_differs(harness):
+    service, job, _printer = await print_harness(harness)
+    cache = harness.settings.data_dir / "print-cache"
+    cache.mkdir()
+    (cache / job.sliced_file).write_bytes(b"another file")
+    await service.prepare_print(job.id)
+    assert harness.waker.budgets and harness.slicer.fetched
+    assert (cache / job.sliced_file).read_bytes() == harness.data
 
 
 async def test_sliced_summary_has_a_print_button(tmp_path):
@@ -3919,3 +3988,34 @@ async def test_slice_keeps_the_plate_picture_with_the_job(tmp_path):
     await drain(service)
     assert (job_dir(service._settings, job.id) / "plate-1.png").read_bytes() == PNG
     store.close()
+
+
+async def test_evaluation_variants_are_not_kept_on_the_server(tmp_path):
+    """Each variant overwrites the job's one PC file: none is fetched (spec 14.3)."""
+    slicer = EvalSlicer()
+    fetched = []
+
+    async def fetch_file(name, dest, max_bytes=0):
+        fetched.append(name)
+        raise AssertionError("an evaluation must not fetch")
+
+    slicer.fetch_file = fetch_file
+    service, store, _ = job_service(tmp_path, slicer)
+    add_spool(store)
+    job = add_job(store, service._settings, hints=STRENGTH_HINTS)
+    await service.evaluate(job.id)
+    assert fetched == []
+    store.close()
+
+
+async def test_an_old_confirmation_never_starts_a_newer_kept_slice(harness):
+    service, job, _printer = await print_harness(harness)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    newer = sliced_bytes(KIT_PLATES)  # another slice under the same file name
+    result = json.loads(harness.store.job(job.id).result_json)
+    result["file_sha256"] = sha(newer)
+    harness.store.update_job(job.id, result_json=json.dumps(result))
+    (harness.settings.data_dir / "print-cache" / job.sliced_file).write_bytes(newer)  # kept by the re-slice
+    await press(harness, f"start:{cid}:go")
+    assert (await pressed_to_the_end(harness, cid)).startswith("refused:")
+    assert harness.links[-1].projects == []

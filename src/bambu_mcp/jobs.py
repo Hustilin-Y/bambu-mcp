@@ -170,6 +170,11 @@ def create_job_from_bytes(
     return _create(store, settings, manifest_bytes, lambda _m: file_bytes)
 
 
+def create_job_from_files(store: Store, settings: Settings, manifest_bytes: bytes, file_path: Path) -> Job:
+    """A job from a manifest and a 3MF already on disk (a PC model streamed by the service)."""
+    return _create(store, settings, manifest_bytes, lambda m: _read_capped(Path(file_path), MAX_FILE_BYTES, m.file))
+
+
 def _read_capped(path: Path, cap: int, what: str) -> bytes:
     try:
         if not path.is_file():
