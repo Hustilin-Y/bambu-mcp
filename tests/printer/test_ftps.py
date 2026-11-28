@@ -404,14 +404,19 @@ def test_failed_connect_raises_upload_error_not_attribute_error(local, tmp_path,
 
 
 class _DataConn:
-    def __init__(self) -> None:
-        self.sent, self.unwrapped = b"", False
+    def __init__(self, unwrap_error: Exception | None = None) -> None:
+        self.sent, self.timeout, self.unwrapped, self.unwrap_error = b"", None, False, unwrap_error
 
     def sendall(self, data: bytes) -> None:
         self.sent += data
 
+    def settimeout(self, value: float) -> None:
+        self.timeout = value
+
     def unwrap(self) -> None:
         self.unwrapped = True
+        if self.unwrap_error is not None:
+            raise self.unwrap_error
 
     def __enter__(self) -> _DataConn:
         return self
@@ -420,11 +425,21 @@ class _DataConn:
         pass
 
 
-def test_storbinary_never_waits_for_the_tls_unwrap():
-    conn = _DataConn()
+def _store(conn: _DataConn) -> str:
     ftp = ImplicitFTPS(context=ssl.create_default_context(), server_hostname=SERIAL)
     ftp.voidcmd = lambda cmd: "200 Type set"
     ftp.transfercmd = lambda cmd, rest=None: conn
     ftp.voidresp = lambda: "226 Transfer complete"
-    assert ftp.storbinary("STOR /part.gcode.3mf", io.BytesIO(b"abc" * 5000)) == "226 Transfer complete"
-    assert conn.sent == b"abc" * 5000 and conn.unwrapped is False
+    return ftp.storbinary("STOR /part.gcode.3mf", io.BytesIO(b"abc" * 5000))
+
+
+def test_storbinary_sends_close_notify_but_waits_briefly_for_the_printers():
+    conn = _DataConn()
+    assert _store(conn) == "226 Transfer complete"
+    assert conn.sent == b"abc" * 5000
+    assert conn.unwrapped and conn.timeout == ftps_module.UNWRAP_WAIT_S
+
+
+@pytest.mark.parametrize("error", [TimeoutError("The read operation timed out"), ssl.SSLError("bad record")])
+def test_storbinary_outlives_a_printer_that_never_answers_close_notify(error):
+    assert _store(_DataConn(unwrap_error=error)) == "226 Transfer complete"
