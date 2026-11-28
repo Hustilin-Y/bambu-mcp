@@ -23,7 +23,7 @@ def test_p2s_matches_current_constants():
     assert (p.ams_units, p.ams_slots) == (4, 4)
     assert p.has_ams is True
     assert p.max_slot_number == 16
-    assert p.external_spool is True  # on, but unverified until a print from it succeeds (spec 5.8)
+    assert p.external_spool is True  # a print from it checked live (spec 5.8)
     assert p.machine_presets == {"0.4": "Bambu Lab P2S 0.4 nozzle"}
     assert p.process_sets == {"standard": "0.20mm Standard @BBL P2S"}
     assert p.filaments == ("Generic PETG @BBL P2S",)
@@ -44,7 +44,7 @@ def test_p2s_matches_current_constants():
     }
     assert p.idle_states == frozenset({"IDLE", "FINISH", "FAILED"})
     assert p.stoppable_states == frozenset({"PREPARE", "RUNNING", "PAUSE"})
-    assert p.unverified == frozenset({"external_spool"})
+    assert p.unverified == frozenset()
 
 
 def test_a1_profile():
@@ -57,8 +57,9 @@ def test_a1_profile():
     assert p.storage == "sd"
     assert p.nozzle_temp_range == (150, 300)
     assert p.print_flags["layer_inspect"] is False
-    assert p.machine_presets == {"0.4": "Bambu Lab A1 0.4 nozzle"}
-    assert "camera" in p.unverified
+    assert p.machine_presets == {"0.4": "Bambu Lab A1 0.4 nozzle", "0.6": "Bambu Lab A1 0.6 nozzle"}
+    assert p.process_sets["standard@0.6"] == "0.30mm Standard @BBL A1 0.6 nozzle"
+    assert {"camera", "storage", "ams_units", "ams_slots", "external_spool"}.isdisjoint(p.unverified)  # checked live
     assert "hms_prefix" in p.unverified
     assert {"name", "model_name", "bed_mm"}.isdisjoint(p.unverified)
 
@@ -83,7 +84,7 @@ def _p2s_text():
     [
         (lambda t: 'bogus = 1\n' + t, "unknown"),
         (lambda t: t.replace('PLA = 200.0', 'PETG = 220.0'), "PLA"),
-        (lambda t: t.replace('unverified = ["external_spool"]', 'unverified = ["nope"]'), "nope"),
+        (lambda t: t.replace('unverified = []', 'unverified = ["nope"]'), "nope"),
         (lambda t: t.replace('layer_inspect = true', 'layer_inspect = true\nextra_flag = 1'), "print_flags"),
         (lambda t: t.replace('camera = "rtsps_322"', 'camera = "hdmi"'), "camera"),
         (lambda t: t.replace('ams_units = 4', 'ams_units = "4"'), "ams_units"),

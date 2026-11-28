@@ -501,11 +501,32 @@ def test_migrate_v6_to_v7_adds_the_job_slot(tmp_path: Path):
     assert s.job(job_id).slot == 2
     assert s.transition_job(job_id, ("sliced",), status="slicing", slot=16) is True
     assert s.job(job_id).slot == 16
-    s.update_job(job_id, slot=0)  # the external spool, allowed since migration 14
-    assert s.job(job_id).slot == 0
     for bad in (-1, 17):
         with pytest.raises(sqlite3.IntegrityError):
             s.update_job(job_id, slot=bad)
+    s.close()
+
+
+def test_migrate_v13_to_v14_lets_jobs_take_the_external_spool(tmp_path: Path):
+    path = tmp_path / "v13.db"
+    conn = sqlite3.connect(path)
+    v1 = (Path(__file__).parents[2] / "src/bambu_mcp/store/schema.sql").read_text(encoding="utf-8")
+    conn.executescript(v1 + "".join(f"\n{_MIGRATIONS[v]}" for v in range(2, 14)) + "\nPRAGMA user_version = 13;")
+    job_id = conn.execute(
+        "INSERT INTO jobs (name, kind, manifest_json, file_sha256, created_at, status, slot)"
+        " VALUES ('gauge', 'part', '{}', ?, '2026-11-28T00:00:00+00:00', 'new', 5)",
+        ("a" * 64,),
+    ).lastrowid
+    conn.commit()
+    conn.close()
+
+    s = Store(path)
+    s.migrate()
+    assert s.job(job_id).slot == 5
+    assert s.transition_job(job_id, ("new",), status="slicing", slot=0) is True
+    assert s.job(job_id).slot == 0
+    with pytest.raises(sqlite3.IntegrityError):
+        s.update_job(job_id, slot=17)
     s.close()
 
 
@@ -735,4 +756,3 @@ def test_migrate_v12_keeps_outbox_rows(tmp_path: Path):
     assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 14
     assert s.outbox_head().ref is None
     s.close()
-

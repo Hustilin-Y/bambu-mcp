@@ -119,12 +119,11 @@ _MIGRATIONS = {
     "    text TEXT NOT NULL,\n"
     "    sent_at REAL NOT NULL\n"
     ");",
-    # The owner's slot may be 0, the external spool: SQLite cannot change a CHECK, so the
-    # column is rebuilt (rows are read by column name, the new position does not matter).
-    14: "ALTER TABLE jobs RENAME COLUMN slot TO slot_1_16;\n"
-    "ALTER TABLE jobs ADD COLUMN slot INTEGER CHECK (slot BETWEEN 0 AND 16);\n"
-    "UPDATE jobs SET slot = slot_1_16;\n"
-    "ALTER TABLE jobs DROP COLUMN slot_1_16;",
+    # Slot 0 is the external spool (the A1's holder): SQLite can't change a CHECK, so swap the column.
+    14: "ALTER TABLE jobs ADD COLUMN slot_any INTEGER CHECK (slot_any BETWEEN 0 AND 16);\n"
+    "UPDATE jobs SET slot_any = slot;\n"
+    "ALTER TABLE jobs DROP COLUMN slot;\n"
+    "ALTER TABLE jobs RENAME COLUMN slot_any TO slot;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)

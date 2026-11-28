@@ -30,4 +30,6 @@ RUN uv sync --frozen --no-dev
 # studio_resources = "/opt/studio/squashfs-root/resources/profiles/BBL") is mounted at
 # /home/slicer/.config/bambu-mcp/slice-agent.toml; SLICE_AGENT_TOKEN comes from the environment.
 EXPOSE 11436
+# Run it with an init process (docker run --init, compose init: true, Podman RunInit=true):
+# xvfb-run as PID 1 waits forever for Xvfb's ready signal.
 CMD ["xvfb-run", "-a", ".venv/bin/slice-agent", "serve"]

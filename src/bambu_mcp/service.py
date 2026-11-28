@@ -397,6 +397,17 @@ class _PrintTarget:
     plate_type: str
 
 
+@dataclass(frozen=True)
+class _CheckedFile:
+    """A sliced plate fetched into the print cache and checked against the printer, as a start needs."""
+
+    target: _PrintTarget
+    info: PrintFileInfo
+    path: Path
+    sha256: str
+    warnings: tuple[str, ...]
+
+
 class _StartSent(Exception):
     """``project_file`` may have left: the outcome is ``unconfirmed``, never a refusal."""
 
@@ -487,7 +498,7 @@ class Service:
         self._sleep = sleep
         self._tz = ZoneInfo(settings.timezone)
         self._journal = Journal(store, settings)
-        self._detector = EventDetector(store)
+        self._detector = EventDetector(store, settings.plate_cool_c)
         # scripts/extract_hms.py output for the profile's device prefix, kept in data_dir.
         hms_name = settings.profile.hms_file
         hms_path = Path(settings.data_dir) / hms_name if hms_name else None
@@ -2140,6 +2151,75 @@ class Service:
         on that message does. Raises ``KeyError`` (unknown job), ``ValueError`` (no such
         plate) or ``PrintRefused`` (anything that blocks), and then nothing is stored or sent.
         """
+        checked = await self._fetch_and_check(job_id, plate)
+        target, info, file_sha = checked.target, checked.info, checked.sha256
+        try:
+            cost = self._predict(info.grams, info.minutes, target.spool, self._print_material(target, info))
+        except Exception:
+            log.exception("job %d: the confirmation's cost failed, sent without it", target.job.id)
+            cost = None
+        text = render_start_confirmation(
+            target.job.name,
+            plate=plate if target.job.kind == "kit" else None,
+            slot_choice=self._label_choice(target),
+            minutes=info.minutes,
+            grams=info.grams,
+            plate_type=target.plate_type,
+            warnings=checked.warnings,
+            cost=cost,
+            symbol=self._store.currency()[1],
+        )
+        with self._store.transaction():
+            confirmation = self._store.add_confirmation(
+                None,
+                "start",
+                job_id=target.job.id,
+                plate=plate,
+                gate_hash=self._gate(target, file_sha),
+                payload_json=json.dumps({"file": target.file, "plate": plate}),
+                now=self._clock().timestamp(),
+            )
+            self._enqueue(
+                "print_confirm",
+                text,
+                f"start|{_id_tag(confirmation.id)}",
+                buttons=start_buttons(confirmation.id),
+                expires_at=confirmation.expires_at,
+                ref=f"confirm:{confirmation.id}",
+            )
+        log.info("job %d plate %d: start confirmation sent", target.job.id, plate)
+        return PrepareResult(confirmation.id, text, list(checked.warnings))
+
+    async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]:
+        """Copy a sliced plate to the printer's storage after a start's own checks. Starts nothing.
+
+        For a printer kept in cloud mode (Bambu's authorization lock refuses ``project_file`` over
+        LAN): the owner starts the file from Bambu Handy or the printer screen. Raises what
+        ``prepare_print`` raises, and refuses while a start press is running.
+        """
+        if self._start_lock.locked():
+            raise PrintRefused([STARTING_TEXT], "a print start is running, nothing was uploaded")
+        # Held like a start press: a press meanwhile would write the same remote file and start it half-written.
+        await self._start_lock.acquire()  # free, so it never waits
+        try:
+            checked = await self._fetch_and_check(job_id, plate)
+            await self._upload(checked.path, checked.target.file)
+        except TimeoutError:
+            raise PrintRefused([UPLOAD_TIMEOUT_TEXT], "the upload did not finish in time") from None
+        except UploadError as exc:
+            raise PrintRefused([f"Файл не загрузился на принтер: {exc.text}"], str(exc)) from None
+        finally:
+            self._start_lock.release()
+        log.info("job %d plate %d: %s uploaded, not started", job_id, plate, checked.target.file)
+        return {
+            "file": checked.target.file,
+            "minutes": checked.info.minutes,
+            "grams": checked.info.grams,
+            "warnings": list(checked.warnings),
+        }
+
+    async def _fetch_and_check(self, job_id: int, plate: int) -> _CheckedFile:
+        """Wake the PC, fetch the sliced plate into the print cache, run the pre-flight on a fresh report."""
         target = self._print_target(self._job(job_id), plate)
         problem = self._ftps_problem()
         if problem is not None:
@@ -2181,42 +2261,17 @@ class Service:
         )
         if check.blocking:
             raise PrintRefused(check.blocking)
-        try:
-            cost = self._predict(info.grams, info.minutes, target.spool, self._print_material(target, info))
-        except Exception:
-            log.exception("job %d: the confirmation's cost failed, sent without it", target.job.id)
-            cost = None
-        text = render_start_confirmation(
-            target.job.name,
-            plate=plate if target.job.kind == "kit" else None,
-            slot_choice=self._label_choice(target),
-            minutes=info.minutes,
-            grams=info.grams,
-            plate_type=target.plate_type,
-            warnings=check.warnings,
-            cost=cost,
-            symbol=self._store.currency()[1],
+        return _CheckedFile(target, info, path, file_sha, tuple(check.warnings))
+
+    async def _upload(self, local: Path, remote: str) -> None:
+        """FTPS to the printer's storage within ``_upload_timeout_s``: ``TimeoutError``, ``UploadError``, ``ValueError``."""
+        secrets, settings = self._secrets, self._settings
+        assert settings.ca_file is not None  # _ftps_problem
+        upload = asyncio.to_thread(
+            self._uploader, secrets.host, secrets.serial, secrets.access_code, settings.ca_file, local, remote
         )
-        with self._store.transaction():
-            confirmation = self._store.add_confirmation(
-                None,
-                "start",
-                job_id=target.job.id,
-                plate=plate,
-                gate_hash=self._gate(target, file_sha),
-                payload_json=json.dumps({"file": target.file, "plate": plate}),
-                now=self._clock().timestamp(),
-            )
-            self._enqueue(
-                "print_confirm",
-                text,
-                f"start|{_id_tag(confirmation.id)}",
-                buttons=start_buttons(confirmation.id),
-                expires_at=confirmation.expires_at,
-                ref=f"confirm:{confirmation.id}",
-            )
-        log.info("job %d plate %d: start confirmation sent", target.job.id, plate)
-        return PrepareResult(confirmation.id, text, list(check.warnings))
+        # A worker thread cannot be killed: past the deadline it is left to finish or fail on its own.
+        await asyncio.wait_for(upload, self._upload_timeout_s)
 
     def _print_target(self, job: Job, plate: int) -> _PrintTarget:
         if job.status != "sliced" or not job.sliced_file:
@@ -2548,15 +2603,8 @@ class Service:
         if self._gate(target, file_sha) != confirmation.gate_hash:
             raise _StartRefused("gate", [JOB_CHANGED_TEXT])
 
-        secrets, settings = self._secrets, self._settings
-        assert settings.ca_file is not None  # _ftps_problem
-        upload = asyncio.to_thread(
-            self._uploader, secrets.host, secrets.serial, secrets.access_code, settings.ca_file, pinned, target.file
-        )
         try:
-            # A worker thread cannot be killed: past the deadline it is left to finish or fail
-            # on its own, and nothing is sent to the printer for this press.
-            await asyncio.wait_for(upload, self._upload_timeout_s)
+            await self._upload(pinned, target.file)  # past its deadline nothing is sent for this press
         except TimeoutError:
             log.warning("the upload did not finish in %.0f s, the print is not started", self._upload_timeout_s)
             raise _StartRefused("upload_timeout", [UPLOAD_TIMEOUT_TEXT]) from None

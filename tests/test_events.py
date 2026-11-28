@@ -229,3 +229,22 @@ def test_reprint_with_unchanged_identity_starts_one_report_later():
     assert kinds(events) == [EventKind.STARTED]
     events = run(EventDetector(FakeSeen()), [finished, again])
     assert kinds(events) == [EventKind.STARTED]
+
+
+def test_plate_cooled_once_after_a_finish():
+    finished = replace(fx("finish"), bed_temp=60.0)
+    cooling = [replace(finished, bed_temp=t) for t in (50.0, 35.5, 35.0, 30.0, 36.0, 34.0)]
+    events = run(EventDetector(FakeSeen()), cooling, start=finished)
+    assert kinds(events) == [EventKind.PLATE_COOLED]
+    assert events[0].state.bed_temp == 35.0
+
+
+def test_plate_cooled_needs_a_finished_job_crossing_the_limit():
+    detector = EventDetector(FakeSeen(), plate_cool_c=40.0)
+    running = replace(fx("running_layer2"), bed_temp=45.0)
+    assert EventKind.PLATE_COOLED not in kinds(run(detector, [replace(running, bed_temp=39.0)], start=running))
+    finished = replace(fx("finish"), bed_temp=30.0)
+    assert run(detector, [replace(finished, bed_temp=28.0)], start=finished) == []  # cool before the service saw it
+    assert run(detector, [replace(finished, bed_temp=None)], start=replace(finished, bed_temp=60.0)) == []
+    nameless = replace(finished, subtask_name=None, task_id=None, bed_temp=39.0)
+    assert run(detector, [nameless], start=replace(nameless, bed_temp=60.0)) == []

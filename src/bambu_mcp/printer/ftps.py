@@ -15,6 +15,7 @@ per process. Blocking: the service runs ``upload`` in a worker thread.
 
 from __future__ import annotations
 
+import contextlib
 import ftplib
 import logging
 import ssl
@@ -32,6 +33,7 @@ FTPS_PORT: Final = 990
 FTPS_USER: Final = "bblp"
 _MAX_NAME = 255
 _UPLOAD_LOCK = threading.Lock()
+UNWRAP_WAIT_S: Final = 3.0  # how long a data socket waits for the printer's TLS close_notify
 
 
 class UploadError(Exception):
@@ -62,6 +64,25 @@ class ImplicitFTPS(ftplib.FTP_TLS):
         if value is not None and not isinstance(value, ssl.SSLSocket):
             value = self.context.wrap_socket(value, server_hostname=self._server_hostname)
         self._sock = value
+
+    def storbinary(self, cmd: str, fp: Any, blocksize: int = 8192, callback: Any = None, rest: Any = None) -> str:
+        """ftplib's, but the TLS shutdown waits at most ``UNWRAP_WAIT_S`` for the printer's close_notify.
+
+        Ours still goes out, for a printer that wants it (the P2S). The A1 never answers with its own, and
+        a full unwrap waited out the whole timeout after the file was there. The size check verifies the file.
+        """
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd, rest) as conn:
+            while buf := fp.read(blocksize):
+                conn.sendall(buf)
+                if callback:
+                    callback(buf)
+            unwrap = getattr(conn, "unwrap", None)
+            if unwrap is not None:
+                conn.settimeout(UNWRAP_WAIT_S)
+                with contextlib.suppress(OSError):  # TimeoutError and ssl.SSLError among them
+                    unwrap()
+        return self.voidresp()
 
     def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, int | None]:
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)

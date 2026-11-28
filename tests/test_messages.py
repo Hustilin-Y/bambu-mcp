@@ -159,6 +159,11 @@ def test_render_hms_known_text():
     assert "Nozzle clogged" in text and r"0C00\_0300\_0003\_0001" in text
 
 
+def test_render_plate_cooled_shows_the_bed_temperature():
+    text = render_event(event(EventKind.PLATE_COOLED, state(bed_temp=34.5)), HmsTexts(), None)
+    assert text.split("\n") == ["🧊 Стол остыл, можно снимать", "Benchy, 14:30", "Стол: 34.5 °C"]
+
+
 def test_render_other_kinds_have_title():
     for kind in EventKind:
         if kind in (EventKind.HMS_ERROR, EventKind.HMS_WARNING):

@@ -895,6 +895,16 @@ async def test_running_to_idle_is_reported_as_failed(harness):
     assert not any(b.startswith("fit:") for i in range(len(harness.notifier.sent)) for b in harness.notifier.button_ids(i))
 
 
+async def test_cooled_plate_is_announced_once_after_a_finish(harness):
+    await harness.start()
+    await harness.feed("running_layer0", "running_layer2", "finish")
+    count = len(harness.notifier.sent)
+    for bed in (62.0, 48.0, 34.0, 31.0):
+        await harness.feed_report({"print": {"bed_temper": bed}})
+    (cooled,) = harness.notifier.sent[count:]
+    assert cooled["text"].startswith("🧊 Стол остыл, можно снимать") and "34 °C" in cooled["text"]
+
+
 async def test_normal_finish_then_restart_sends_nothing_more(harness):
     await harness.start()
     await harness.feed("running_layer0", "running_layer2", "finish")
@@ -2762,6 +2772,52 @@ async def test_prepare_sends_confirmation_and_starts_nothing(harness):
     assert harness.waker.budgets == [120]
     assert link.full_reports == reports + 1  # the checks ran on a fresh report
     assert link.projects == [] and harness.uploader.calls == []
+
+
+async def test_upload_to_printer_checks_uploads_and_starts_nothing(harness):
+    service, job, printer = await print_harness(harness)
+    link = harness.links[-1]
+
+    result = await service.upload_to_printer(job.id)
+
+    assert result["file"] == job.sliced_file and result["warnings"] == []
+    assert result["minutes"] > 0 and result["grams"] > 0
+    (upload,) = harness.uploader.calls
+    assert (upload["remote"], upload["sha"]) == (job.sliced_file, sha(harness.data))
+    assert link.projects == [] and confirmations(harness.store) == 0
+
+    await running(harness, printer)
+    with pytest.raises(PrintRefused):
+        await service.upload_to_printer(job.id)
+    assert len(harness.uploader.calls) == 1
+
+
+async def test_upload_to_printer_refuses_while_a_start_runs(harness):
+    service, job, _printer = await print_harness(harness)
+    await service._start_lock.acquire()  # a start press is uploading
+    try:
+        with pytest.raises(PrintRefused) as info:
+            await service.upload_to_printer(job.id)
+    finally:
+        service._start_lock.release()
+    assert "start" in str(info.value) and harness.uploader.calls == []
+
+
+async def test_a_start_press_waits_out_upload_to_printer(harness):
+    service, job, _printer = await print_harness(harness)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    harness.uploader.gate = threading.Event()
+    upload = asyncio.create_task(service.upload_to_printer(job.id))
+    await until(lambda: harness.uploader.entered.is_set())
+
+    await press(harness, f"start:{cid}:go")  # while upload_to_printer writes the same file
+    await until(lambda: len(harness.notifier.edits) == 1)
+    assert harness.notifier.edits[0] == ("m1", "⏳ Уже запускаю печать")
+    harness.uploader.gate.set()
+    await upload
+    assert len(harness.uploader.calls) == 1 and harness.links[-1].projects == []
+    assert harness.store.confirmation(cid).state == "pending"  # the owner can press it again
+    assert not service._start_lock.locked()
 
 
 async def test_print_confirmation_shows_breakdown(harness):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from typing import Any
@@ -60,6 +61,7 @@ class PrinterState:
     raw_unknown_state: str | None
     plate: int | None = None  # plate of the print's file: plate_idx, plate_id or gcode_file
     sdcard: bool | None = None  # USB storage present; None until a report says, or not a boolean
+    bed_temp: float | None = None  # °C, bed_temper: when a finished print can come off the plate
     drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
 
     @classmethod
@@ -234,6 +236,9 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
     nozzle = _parse_nozzle(p)
     if nozzle is not None:
         changes["nozzle_diameter"] = nozzle
+    bed_temp = _float(p.get("bed_temper"))
+    if bed_temp is not None and math.isfinite(bed_temp):
+        changes["bed_temp"] = bed_temp
     ams_trays = _parse_trays(p.get("ams"))
     drying = _parse_drying(p.get("ams"))
     if drying is not None:

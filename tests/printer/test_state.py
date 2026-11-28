@@ -210,6 +210,16 @@ def test_odd_external_blocks_keep_state(raw):
     assert _ext(later) == _ext(state)
 
 
+def test_bed_temperature_follows_reports():
+    empty = PrinterState.empty()
+    assert empty.bed_temp is None
+    hot = apply(empty, {"print": {"bed_temper": 64.9}})
+    assert hot.bed_temp == 64.9
+    assert apply(hot, {"print": {"mc_percent": 100}}).bed_temp == 64.9  # a report without it keeps it
+    for bad in ("nan", True, None, "warm"):
+        assert apply(hot, {"print": {"bed_temper": bad}}).bed_temp == 64.9
+
+
 # -- AMS drying -----------------------------------------------------------------------
 
 
