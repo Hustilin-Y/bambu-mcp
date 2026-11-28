@@ -98,7 +98,7 @@ scp deploy/bambu-service.service workshop:/tmp/
 ssh workshop 'sudo install -m 644 /tmp/bambu-service.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now bambu-service'
 ```
 
-The unit orders itself after `network-online.target` because the MCP listener binds `192.0.2.10` and does not retry a failed bind. `MemoryMax=150M`, `Restart=on-failure`, `RestartSec=10`.
+The unit orders itself after `network-online.target` because the MCP listener binds `192.0.2.10` and does not retry a failed bind. `MemoryMax=200M` (150M until 2026-11-28: a 3-hour print peaked at 150.1M with swap), `Restart=on-failure`, `RestartSec=10`.
 
 ## 5. Notifications (optional)
 
@@ -275,7 +275,7 @@ cat /sys/fs/cgroup/system.slice/bambu-service.service/memory.current
 ```
 
 - Status is `active (running)`, the journal shows the MCP server listening on both addresses and no tracebacks.
-- `memory.current` is under 120 MB (125829120 bytes). The hard limit is 150M.
+- `memory.current` is under 120 MB (125829120 bytes). The hard limit is 200M.
 - MCP call with the token. Keep it out of argv and history: the owner creates a mode-600 header file once, typing the token (`install -m 600 /dev/null /srv/bambu/.curl-auth`, then `nano` it to one line `Authorization: Bearer <CLIENT_TOKEN_ASSISTANT>`), and deletes it afterwards:
 
 ```

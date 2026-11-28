@@ -289,3 +289,62 @@ def test_teardown_removes_miniapp_json(e):
     assert e.teardown().returncode == 0
     assert not (e.home / ".config" / "bambu" / "miniapp.json").exists()
     assert "APP_TOKEN_MINIAPP=" in e.env_file.read_text()
+
+
+SYSTEMCTL_SYSTEM_UNIT = STUB + """case "$*" in
+  "show bambu-service -p FragmentPath --value") echo /etc/systemd/system/bambu-service.service ;;
+  "show bambu-service -p Environment --value") echo "BAMBU_ENV=$SYSTEM_ENV" ;;
+esac
+"""
+
+
+def _system_unit(e: Env, values: str = "BAMBU_HOST=192.0.2.30\nBAMBU_SERIAL=SERIAL01\nBAMBU_ACCESS_CODE=ACCESS99\n") -> Path:
+    env_file = e.home / "srv-bambu.env"
+    env_file.write_text(values)
+    env_file.chmod(0o600)
+    e._exe(e.stubs / "systemctl", SYSTEMCTL_SYSTEM_UNIT.replace("$SYSTEM_ENV", str(env_file)))
+    return env_file
+
+
+def test_setup_beside_a_system_unit_leaves_the_service_alone(e):
+    env_file = _system_unit(e)
+    result = e.setup(stdin="")
+    assert result.returncode == 0, result.stderr
+    env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert env["NOTIFY_TOKEN"].startswith("notify-token-") and len(env["APP_TOKEN_MINIAPP"]) >= 32
+    assert not e.env_file.exists() and not (e.home / ".config" / "bambu" / "config.toml").exists()
+    assert not (e.home / ".config" / "systemd").exists()
+    assert not any("--user" in c for c in e.calls("systemctl")) and not e.calls("uv") and not e.calls("curl")
+    data = json.loads((e.home / ".config" / "bambu" / "miniapp.json").read_text())
+    assert data["token"] == env["APP_TOKEN_MINIAPP"]
+    assert "sudo systemctl restart bambu-service" in result.stdout
+    for secret in ("ACCESS99", env["NOTIFY_TOKEN"], env["APP_TOKEN_MINIAPP"]):
+        assert secret not in e.log.read_text() and secret not in result.stdout + result.stderr
+    again = e.setup(stdin="")
+    assert again.returncode == 0 and "sudo systemctl restart" not in again.stdout
+
+
+def test_setup_beside_a_system_unit_needs_the_printer_in_its_env(e):
+    _system_unit(e, values="BAMBU_HOST=192.0.2.30\n")
+    result = e.setup(stdin="")
+    assert result.returncode != 0 and "BAMBU_SERIAL" in result.stderr
+
+
+def test_teardown_beside_a_system_unit_keeps_the_service_and_its_key(e):
+    env_file = _system_unit(e)
+    assert e.setup(stdin="").returncode == 0
+    assert e.teardown().returncode == 0
+    assert "NOTIFY_TOKEN=" in env_file.read_text()
+    assert not any("service revoke" in c for c in e.calls("assistant")) and not any(
+        "--user" in c for c in e.calls("systemctl"))
+    assert not (e.home / ".config" / "bambu" / "miniapp.json").exists()
+
+
+def test_install_on_a_core_that_finds_add_ins_by_folder_adds_no_line(tmp_path):
+    env = Env(tmp_path)
+    discovering = ADDONS_INIT + "\n\ndef installed_beside():\n    return []\n"
+    init = _with_core(env, discovering)
+    init.write_text(discovering + "\n" + ALL_LINE + "\n")  # left by an older install
+    assert env.install().returncode == 0
+    assert init.read_text() == discovering
+    assert (env.root / "lib" / "multiclaude" / "addons" / "bambu" / "__init__.py").is_file()
