@@ -1,7 +1,7 @@
 # Bambu Lab A1 without an AMS. Filled from public sources (Bambu's specs, ha-bambulab,
-# Bambu Studio's presets), not from a printer we have. Everything in `unverified` is
-# a best guess: scripts/printer_check.py confirms what it can, and a PR moves the
-# confirmed names out of the list.
+# Bambu Studio's presets), then checked on a live A1 (0.6 nozzle, no AMS) with
+# scripts/printer_check.py and a print from the external spool. Everything still in
+# `unverified` is a best guess: a PR moves the confirmed names out of the list.
 model_name = "Bambu Lab A1"
 bed_mm = [256, 256, 256]
 hms_prefix = "N2S"
@@ -17,7 +17,7 @@ plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Te
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]
 unverified = [
-  "hms_prefix", "camera", "storage", "ams_units", "ams_slots", "external_spool",
+  "hms_prefix",
   "machine_presets", "process_sets", "filaments", "plate_types", "layer_heights",
   "nozzle_temp_range", "power_w", "heatup_kwh", "print_flags", "idle_states", "stoppable_states",
 ]

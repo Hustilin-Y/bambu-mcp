@@ -1,10 +1,12 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from bambu_mcp import printer_check as pc
 from bambu_mcp.config import Secrets, Settings
+from bambu_profiles import load_profile
 
 FIXTURES = Path(__file__).parent / "fixtures" / "p2s"
 SERIAL = "TESTSERIAL0001"
@@ -79,7 +81,10 @@ def test_report_lines_from_fake_printer(tmp_path):
     assert json.loads(dump)["print"]["gcode_state"]
 
 
-def test_confirms_unverified_fields_for_a1(tmp_path):
+def test_confirms_unverified_fields_for_a1(tmp_path, monkeypatch):
+    # The a1 profile as it was before its first live check: these fields were still guesses.
+    unchecked = replace(load_profile("a1"), unverified=frozenset({"camera", "storage", "ams_units", "ams_slots"}))
+    monkeypatch.setattr(Settings, "profile", property(lambda self: unchecked))
     pushall = {"print": {"command": "push_status", "gcode_state": "IDLE", "sdcard": True,
                          "vt_tray": {"id": "254", "tray_type": "PLA"}}}
     code = _run(tmp_path, FakeProbe(pushall=pushall), settings=Settings(printer="a1", camera_backend="jpeg_6000"))

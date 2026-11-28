@@ -58,7 +58,7 @@ def test_a1_profile():
     assert p.nozzle_temp_range == (150, 300)
     assert p.print_flags["layer_inspect"] is False
     assert p.machine_presets == {"0.4": "Bambu Lab A1 0.4 nozzle"}
-    assert "camera" in p.unverified
+    assert {"camera", "storage", "ams_units", "ams_slots", "external_spool"}.isdisjoint(p.unverified)  # checked live
     assert "hms_prefix" in p.unverified
     assert {"name", "model_name", "bed_mm"}.isdisjoint(p.unverified)
 
