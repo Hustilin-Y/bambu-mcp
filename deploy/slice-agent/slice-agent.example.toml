@@ -37,6 +37,7 @@ filaments = ["Generic PETG @BBL P2S"]
 "0.4" = "Bambu Lab P2S 0.4 nozzle"
 
 # Process set name -> process preset (system preset name). The service always asks for
-# "standard": named sets travel as overrides, so this one entry is enough.
+# "standard": named sets travel as overrides, so this one entry is enough per nozzle.
+# A key like "standard@0.6" names the set's preset for one nozzle; without it every nozzle uses "standard".
 [process_sets]
 standard = "0.20mm Standard @BBL P2S"

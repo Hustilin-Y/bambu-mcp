@@ -72,6 +72,10 @@ publish an image. Build it with `--build-arg STUDIO_APPIMAGE_URL=<pinned release
 `127.0.0.1` only, and run `docker compose run --rm slice-agent xvfb-run -a .venv/bin/slice-agent
 flatten` once. The service side is as above.
 
+Run the container with an init process (`init: true` in compose, `--init` with `docker run` or
+`podman run`, `RunInit=true` in a Podman quadlet): `xvfb-run` as PID 1 never gets Xvfb's ready
+signal, so the agent never starts and `/health` never answers.
+
 Good when the server already runs containers, or to keep Studio's libraries off the host.
 
 ## (c) The slice-agent on a Windows PC

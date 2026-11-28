@@ -68,8 +68,8 @@ def test_a1_agent_defaults(tmp_path):
     toml.write_text('printer = "a1"\n')
     cfg = load_config(toml, _win_env(tmp_path), platform="win32")
     assert cfg.profile.model_name == "Bambu Lab A1"
-    assert cfg.machine == {"0.4": "Bambu Lab A1 0.4 nozzle"}
-    assert cfg.process_sets == {"standard": "0.20mm Standard @BBL A1"}
+    assert cfg.machine == {"0.4": "Bambu Lab A1 0.4 nozzle", "0.6": "Bambu Lab A1 0.6 nozzle"}
+    assert cfg.process_sets == {"standard": "0.20mm Standard @BBL A1", "standard@0.6": "0.30mm Standard @BBL A1 0.6 nozzle"}
     assert cfg.filaments == ["Generic PLA @BBL A1", "Generic PETG @BBL A1"]
 
 

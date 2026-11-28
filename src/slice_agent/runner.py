@@ -126,6 +126,12 @@ def check_out_name(name: str) -> None:
         raise ValueError(f"invalid out_name (reserved Windows name): {name!r}")
 
 
+def nozzle_process_set(cfg: AgentConfig, process_set: str, nozzle: str) -> str:
+    """The set's own preset for this nozzle when the config has one (\"standard@0.6\"), else the set's."""
+    own = f"{process_set}@{nozzle}"
+    return own if own in cfg.process_sets else process_set
+
+
 def build_command(
     cfg: AgentConfig,
     *,
@@ -150,6 +156,7 @@ def build_command(
     plate_type = str(overrides.values.get("curr_bed_type", plate_type))
     if plate_type not in cfg.profile.plate_types:
         raise ValueError(f"unknown plate_type: {plate_type!r}")
+    process = nozzle_process_set(cfg, process_set, nozzle)
     prof = cfg.profiles_dir
     return [
         str(cfg.studio_exe),
@@ -157,7 +164,7 @@ def build_command(
         "--arrange", "0" if kit else "1",
         "--orient", "0",
         "--curr-bed-type", plate_type,
-        "--load-settings", f"{prof / f'machine-{nozzle}.json'};{prof / f'process-{process_set}.json'}",
+        "--load-settings", f"{prof / f'machine-{nozzle}.json'};{prof / f'process-{process}.json'}",
         "--load-filaments", str(prof / f"filament-{_slug(filament)}.json"),
         *overrides.args(),
         "--export-3mf", f"{out_name}{OUT_SUFFIX}",  # the CLI adds no extension

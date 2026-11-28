@@ -3,6 +3,8 @@ services:
   slice-agent:
     image: bambu-slice-agent
     restart: unless-stopped
+    # xvfb-run as PID 1 never gets Xvfb's ready signal: without an init the agent never starts.
+    init: true
     # Loopback only: bambu-service runs on the same host.
     ports:
       - "127.0.0.1:11436:11436"
