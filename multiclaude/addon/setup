@@ -3,6 +3,11 @@
 # its clone as a systemd user unit, asks for the printer once, issues the service-notify key and
 # registers the `bambu` MCP server for the owner's assistant. Safe to run again: it keeps what is
 # there. Steps that need root are printed, not run. install.sh filled in the paths and the person.
+#
+# Where a system unit bambu-service already runs the service (deploy/README.md), setup leaves the
+# service alone: no user unit, no uv sync, no config.toml or CA bundle. It uses that unit's .env
+# (BAMBU_ENV, which must be writable by this user), adds what the add-in needs (the service-notify
+# key, the assistant's and the Mini App's tokens) and says when the unit needs a restart.
 set -euo pipefail
 
 BAMBU_HOME="{{BAMBU_HOME}}"
@@ -23,22 +28,39 @@ export PATH="$HOME/.local/bin:$PATH"
 die() { echo "error: $*" >&2; exit 1; }
 
 # -- 1. what it needs -----------------------------------------------------------------
-for cmd in uv jq curl python3 systemctl; do
+for cmd in jq python3 systemctl; do
   command -v "$cmd" >/dev/null || die "bambu needs $cmd"
 done
-[ -f "$BAMBU_HOME/pyproject.toml" ] || die "no bambu-mcp at $BAMBU_HOME; run its multiclaude/install.sh again"
 jq -e '.addons // [] | any(. == "service-notify")' "$ROOT/config.json" >/dev/null 2>&1 ||
   die "bambu needs the service-notify add-in (the print and stop buttons in Telegram). \
 Upstream multiclaude does not have it yet: see https://github.com/korsicheg/multiclaude/pulls"
 
+# A system unit that already runs the service: its .env is the one to use.
+SYSTEM_UNIT=$(systemctl show bambu-service -p FragmentPath --value 2>/dev/null || true)
+if [ -n "$SYSTEM_UNIT" ]; then
+  ENV_FILE=$(systemctl show bambu-service -p Environment --value 2>/dev/null | tr ' ' '\n' | sed -n 's/^BAMBU_ENV=//p' | head -1)
+  [ -n "$ENV_FILE" ] || die "the system unit bambu-service ($SYSTEM_UNIT) sets no BAMBU_ENV"
+  [ -f "$ENV_FILE" ] && [ -w "$ENV_FILE" ] ||
+    die "the system unit's $ENV_FILE is missing or not writable by $(id -un); run setup as the unit's user"
+  echo "bambu-service runs as a system unit ($SYSTEM_UNIT): setup leaves the service as it is and uses $ENV_FILE."
+else
+  for cmd in uv curl; do
+    command -v "$cmd" >/dev/null || die "bambu needs $cmd"
+  done
+  [ -f "$BAMBU_HOME/pyproject.toml" ] || die "no bambu-mcp at $BAMBU_HOME; run its multiclaude/install.sh again"
+fi
+
 # -- 2. the app -----------------------------------------------------------------------
-(cd "$BAMBU_HOME" && uv sync --frozen --no-dev)
+[ -n "$SYSTEM_UNIT" ] || (cd "$BAMBU_HOME" && uv sync --frozen --no-dev)
 
 # -- 3. the printer: .env (mode 600) --------------------------------------------------
 umask 077
-mkdir -p "$CONF_DIR" "$DATA_DIR" "$UNIT_DIR"
-[ -f "$ENV_FILE" ] || : > "$ENV_FILE"
-chmod 600 "$ENV_FILE"
+mkdir -p "$CONF_DIR"
+if [ -z "$SYSTEM_UNIT" ]; then
+  mkdir -p "$DATA_DIR" "$UNIT_DIR"
+  [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+fi
 
 has() { grep -qE "^$1=." "$ENV_FILE"; }
 # A prompt reads the terminal when there is one, else stdin. Values go to the file through
@@ -53,11 +75,17 @@ ask() {  # ask NAME "prompt" hidden(0|1): stores NAME=<answer> unless .env has i
   [ -n "$value" ] || die "$name is required"
   printf '%s=%s\n' "$name" "$value" >> "$ENV_FILE"
 }
-ask BAMBU_HOST "Printer IP address (printer screen: Settings, WLAN)" 0
-ask BAMBU_SERIAL "Printer serial number (Settings, Device)" 0
-ask BAMBU_ACCESS_CODE "Printer access code (Settings, WLAN; LAN-only mode on), not shown" 1
+if [ -n "$SYSTEM_UNIT" ]; then
+  for name in BAMBU_HOST BAMBU_SERIAL BAMBU_ACCESS_CODE; do
+    has "$name" || die "$ENV_FILE has no $name: set up the service first (deploy/README.md)"
+  done
+else
+  ask BAMBU_HOST "Printer IP address (printer screen: Settings, WLAN)" 0
+  ask BAMBU_SERIAL "Printer serial number (Settings, Device)" 0
+  ask BAMBU_ACCESS_CODE "Printer access code (Settings, WLAN; LAN-only mode on), not shown" 1
+fi
 
-if [ ! -f "$CONFIG" ]; then
+if [ -z "$SYSTEM_UNIT" ] && [ ! -f "$CONFIG" ]; then
   models=$(cd "$BAMBU_HOME/src/bambu_profiles" && ls ./*.toml | sed 's|^\./||; s|\.toml$||' | tr '\n' ' ')
   printf 'Printer model, one of: %s[a1]: ' "$models" >&2
   IFS= read -r model < "$INPUT" || true
@@ -66,7 +94,9 @@ if [ ! -f "$CONFIG" ]; then
 fi
 
 # -- 4. the service-notify key --------------------------------------------------------
+restart_needed=
 if ! has NOTIFY_TOKEN; then
+  restart_needed=1
   token=$("$ROOT/bin/assistant" service key bambu)
   [ -n "$token" ] || die "assistant service key bambu printed no token"
   printf 'NOTIFY_TOKEN=%s\n' "$token" >> "$ENV_FILE"
@@ -75,11 +105,13 @@ fi
 
 # -- 5. the assistant's client token --------------------------------------------------
 if ! has CLIENT_TOKEN_ASSISTANT; then
+  restart_needed=1
   printf 'CLIENT_TOKEN_ASSISTANT=%s\n' "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')" >> "$ENV_FILE"
 fi
 
 # -- 5b. the Mini App tab's token: reaches only /v1/, never /mcp ----------------------
 if ! has APP_TOKEN_MINIAPP; then
+  restart_needed=1
   printf 'APP_TOKEN_MINIAPP=%s\n' "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')" >> "$ENV_FILE"
 fi
 app_tok=$(mktemp "$CONF_DIR/.tok.XXXXXX")
@@ -91,7 +123,7 @@ rm -f "$app_tok"
 mv "$app_out" "$APP_CONFIG"
 
 # -- 6. config.toml (only when absent: yours after that) ------------------------------
-if [ ! -f "$CONFIG" ]; then
+if [ -z "$SYSTEM_UNIT" ] && [ ! -f "$CONFIG" ]; then
   port=$(jq -r '.service_notify.port // 8790' "$ROOT/config.json")
   {
     echo "# bambu-mcp settings, written once by the bambu add-in's setup; edit freely."
@@ -113,7 +145,7 @@ if [ ! -f "$CONFIG" ]; then
 fi
 
 # -- 7. the Bambu CA bundle (ha-bambulab, MIT) ----------------------------------------
-if [ ! -s "$DATA_DIR/bambu.cert" ]; then
+if [ -z "$SYSTEM_UNIT" ] && [ ! -s "$DATA_DIR/bambu.cert" ]; then
   curl -fsSL -o "$DATA_DIR/bambu.cert.tmp" "$CA_URL" || die "cannot download the Bambu CA bundle from $CA_URL"
   grep -q "BEGIN CERTIFICATE" "$DATA_DIR/bambu.cert.tmp" || die "the CA bundle download is not a certificate"
   mv "$DATA_DIR/bambu.cert.tmp" "$DATA_DIR/bambu.cert"
@@ -121,6 +153,12 @@ if [ ! -s "$DATA_DIR/bambu.cert" ]; then
 fi
 
 # -- 8. the user unit -----------------------------------------------------------------
+if [ -n "$SYSTEM_UNIT" ]; then
+  if [ -n "$restart_needed" ]; then
+    echo "New tokens are in $ENV_FILE: root restarts the service once, so it reads them:"
+    echo "  sudo systemctl restart bambu-service"
+  fi
+else
 install -m 644 "$(dirname "$(readlink -f "$0")")/bambu-service.service" "$UNIT_DIR/bambu-service.service"
 if systemctl --user daemon-reload 2>/dev/null; then
   systemctl --user enable bambu-service >/dev/null 2>&1 || true
@@ -132,6 +170,7 @@ fi
 if command -v loginctl >/dev/null && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q '=yes'; then
   echo "To keep bambu-service running without a login session, root runs once:"
   echo "  sudo loginctl enable-linger $(id -un)"
+fi
 fi
 
 # -- 9. the MCP server for the owner's assistant --------------------------------------
@@ -150,5 +189,9 @@ chmod 600 "$out_file"
 cp -p "$claude_json" "$claude_json.bak-bambu"
 mv "$out_file" "$claude_json"
 
-echo "bambu is set up: the $(grep -E '^printer' "$CONFIG" | cut -d'"' -f2) profile, settings in $CONF_DIR, data in $DATA_DIR."
+if [ -n "$SYSTEM_UNIT" ]; then
+  echo "bambu is set up beside the system unit bambu-service: the Mini App tab reads $APP_CONFIG."
+else
+  echo "bambu is set up: the $(grep -E '^printer' "$CONFIG" | cut -d'"' -f2) profile, settings in $CONF_DIR, data in $DATA_DIR."
+fi
 echo "Restart the owner's assistant session so it picks up the bambu MCP server."

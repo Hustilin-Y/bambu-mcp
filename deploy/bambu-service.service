@@ -11,7 +11,7 @@ User=bambu
 WorkingDirectory=/srv/bambu/app
 Environment=BAMBU_ENV=/srv/bambu/.env
 ExecStart=/srv/bambu/app/.venv/bin/bambu-service
-MemoryMax=150M
+MemoryMax=200M
 Restart=on-failure
 RestartSec=10
 

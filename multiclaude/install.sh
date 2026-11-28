@@ -5,9 +5,10 @@
 #   multiclaude/install.sh [--root DIR] --uninstall      turn it off and remove it
 #
 # DIR is the multiclaude checkout: $ASSISTANT_ROOT, or ~/assistant. NAME is the multiclaude user
-# whose assistant drives the printer (default: the owner in users.json). install adds one line to
-# multiclaude's tracked lib/multiclaude/addons/__init__.py (the Mini App tab): before a `git pull` in
-# that checkout, run --uninstall, pull, then install again (as local-gpu's install.sh asks too). The service itself runs
+# whose assistant drives the printer (default: the owner in users.json). On a multiclaude whose core
+# finds add-ins by their folder (addons.installed_beside), install touches no tracked file. On an
+# older one it adds one line to the tracked lib/multiclaude/addons/__init__.py (the Mini App tab):
+# there, before a `git pull` in that checkout, run --uninstall, pull, then install again. The service itself runs
 # from this clone of bambu-mcp. The add-in needs the service-notify add-in (the print and stop
 # buttons in Telegram); `setup` stops with a pointer when it is missing.
 set -euo pipefail
@@ -90,7 +91,9 @@ rm -rf "$FOLDER/relay-public" && cp -R "$HERE/addon/relay-public" "$FOLDER/relay
 if [ -f "$ADDONS_INIT" ]; then
   rm -rf "$MODULE" && mkdir -p "$MODULE"
   install -m 644 "$HERE"/router/bambu/*.py "$MODULE/"
-  if ! grep -qxF "$ALL_LINE" "$ADDONS_INIT"; then
+  if grep -q '^def installed_beside' "$ADDONS_INIT"; then
+    drop_all_line  # this core knows the add-in by its folder: a line left by an older install goes
+  elif ! grep -qxF "$ALL_LINE" "$ADDONS_INIT"; then
     printf '\n%s\n' "$ALL_LINE" >> "$ADDONS_INIT"
   fi
 else
