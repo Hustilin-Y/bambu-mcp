@@ -15,7 +15,7 @@ def _unit() -> configparser.ConfigParser:
 
 def test_unit_limits_memory_and_restarts():
     service = _unit()["Service"]
-    assert service["MemoryMax"] == "150M"
+    assert service["MemoryMax"] == "200M"
     assert service["Restart"] == "on-failure"
     assert service["RestartSec"] == "10"
     assert service["User"] == "bambu"
