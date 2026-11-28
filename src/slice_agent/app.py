@@ -41,6 +41,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from bambu_mcp.manifest import NAME_RE
+from slice_agent.models import scan_models
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
@@ -494,6 +495,28 @@ class SliceAgent:
             return _error(404, "not_found")
         return FileResponse(path, media_type="application/octet-stream")
 
+    async def models(self, request: Request) -> Response:
+        """The cad-workshop models with a preview under models_dir, for bambu-service's catalog."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        found = await anyio.to_thread.run_sync(scan_models, self.cfg.models_dir)
+        return JSONResponse({"models": [
+            {"id": m.id, "name": m.name, "folder": m.folder, "built_at": m.built_at,
+             "preview_bytes": m.preview_bytes, "has_png": m.png is not None}
+            for m in found
+        ]})
+
+    async def model_file(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        wanted, kind = request.path_params["id"], request.path_params["kind"]
+        found = await anyio.to_thread.run_sync(scan_models, self.cfg.models_dir)
+        model = next((m for m in found if m.id == wanted), None)
+        path = None if model is None else model.preview if kind == "preview.bin" else model.png if kind == "png" else None
+        if path is None:
+            return _error(404, "not_found")
+        return FileResponse(path, media_type="image/png" if kind == "png" else "application/octet-stream")
+
     async def plate_png(self, request: Request) -> Response:
         if not self.authorized(request):
             return self.unauthorized()
@@ -538,6 +561,8 @@ def create_app(
             Route("/slice", agent.slice, methods=["POST"]),
             Route("/sliced/{name}", agent.sliced, methods=["GET"]),
             Route("/sliced/{name}/plate/{n:int}.png", agent.plate_png, methods=["GET"]),
+            Route("/models", agent.models, methods=["GET"]),
+            Route("/models/{id}/{kind}", agent.model_file, methods=["GET"]),
         ],
         lifespan=lifespan,
     )

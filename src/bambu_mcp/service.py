@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
@@ -525,6 +526,7 @@ class Service:
         self._watch: _StartWatch | None = None
         self.app_notes: collections.deque[dict[str, Any]] = collections.deque(maxlen=APP_NOTES_KEPT)
         self._app_preparing: asyncio.Task | None = None  # the Mini App's prepare, one at a time
+        self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
         self._own_tasks: set[str] = set()  # task ids this process sent: their start gets the stop button
@@ -603,6 +605,7 @@ class Service:
             asyncio.create_task(self._send_outbox(), name="bambu-outbox"),
             asyncio.create_task(self._consume_presses(), name="bambu-presses"),
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
+            asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         link.start()
         self._link = link
@@ -752,6 +755,21 @@ class Service:
             else:
                 return  # a notifier without presses (log only)
             await self._sleep(PRESS_RESTART_S)
+
+    async def sync_models(self) -> bool:
+        """The PC's models into the 3D catalog while slice-agent answers; never wakes the PC."""
+        if self._slicer is None:
+            return False
+        try:
+            return await models_module.sync_pc(self.catalog, self._slicer)
+        except Exception:
+            log.exception("syncing the PC's models failed")
+            return False
+
+    async def _models_loop(self) -> None:
+        while True:
+            await self.sync_models()
+            await asyncio.sleep(models_module.SYNC_EVERY_S)
 
     async def _tariff_loop(self) -> None:
         while True:

@@ -196,3 +196,150 @@ test("a picture the state no longer names is released", async () => {
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(released, ["k1"]);
 });
+
+// -- phase 3: 3D models -------------------------------------------------------------------
+
+const MODELS = [
+  { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: 100, has_png: true, synced_at: null },
+  { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: 90, has_png: false, synced_at: 1764320400 },
+  { id: "j-7", name: "bracket", folder: null, source: "job", built_at: 80, has_png: false, synced_at: null },
+];
+
+test("view lists the models with where they come from", () => {
+  const s = state("IDLE");
+  s.models = MODELS;
+  const v = view(s);
+  assert.deepEqual(v.models.map((m) => m.badge.split(",")[0]), ["сервер", "с ПК", "задание"]);
+  assert.match(v.models[1].badge, /^с ПК, синхронизировано \d\d:\d\d$/);
+  assert.equal(view(state("IDLE")).models, null);
+});
+
+test("the models list asks for the catalog and a model, a job's 3D button asks for its model", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const s = state("IDLE", { jobs: [{ id: 7, name: "bracket", status: "sliced", model_id: "j-7", plates: [] }] });
+  api.listeners[0](s);
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  api.listeners[0]({ ...s, models: MODELS });
+  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D"))[0].props.onclick();
+  assert.deepEqual(api.requests, [["models", {}], ["model", { id: "p-00000000000000aa" }], ["model", { id: "j-7" }]]);
+});
+
+test("an opened model is drawn by the viewer, with a plate switch for a kit", async () => {
+  const { api, root } = fakeApi();
+  api.file = async (key) => `blob:${key}`;
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mounted = [];
+  mod.setViewerHooks({
+    bytes: async (url) => new TextEncoder().encode(url).buffer,
+    module: async () => ({
+      parse: () => ({ plates: [1, 2], bbox: [0, 0, 0, 1, 1, 1], groups: [] }),
+      mount: (canvas, model) => { mounted.push(model); return { setPlate: (n) => mounted.push(n), destroy() {} }; },
+    }),
+  });
+  mod.mount(root, api);
+  const s = state("IDLE");
+  s.models = MODELS;
+  api.listeners[0](s);
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(mounted.length, 1);
+  const plate2 = find(root, (n) => n.tag === "button" && n.children.includes("Стол 2"));
+  assert.equal(plate2.length, 1);
+  plate2[0].props.onclick();
+  assert.deepEqual(mounted.slice(1), [2]);
+});
+
+test("a preview that won't read says so", async () => {
+  const { api, root } = fakeApi();
+  api.file = async (key) => `blob:${key}`;
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
+  mod.mount(root, api);
+  const s = state("IDLE");
+  s.models = MODELS;
+  api.listeners[0](s);
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(find(root, (n) => n.children?.includes?.("Не удалось прочитать модель.")).length, 1);
+});
+
+// -- review fixes (phase 3) -------------------------------------------------------------
+
+async function openWith(api, root, mod, s, name) {
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes(name))[0].props.onclick();
+}
+const ticks = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
+
+test("a model that won't read offers its picture, and the picture shows", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
+  mod.mount(root, api);
+  const s = { ...state("IDLE"), models: MODELS };
+  api.listeners[0](s);
+  await openWith(api, root, mod, s, "lamp");
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Показать картинку"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "modelpng:s-0000000000000001", key: "kp", at: 2 }, { name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  assert.equal(find(root, (n) => n.tag === "img" && n.props.src === "blob:kp").length, 1);
+});
+
+test("a job model has no picture to offer", async () => {
+  const { api, root } = fakeApi();
+  api.file = async (key) => `blob:${key}`;
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
+  mod.mount(root, api);
+  const s = { ...state("IDLE"), models: MODELS };
+  api.listeners[0](s);
+  await openWith(api, root, mod, s, "bracket");
+  api.listeners[0]({ ...s, files: [{ name: "model:j-7", key: "k1", at: 1 }] });
+  await ticks();
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Показать картинку")).length, 0);
+});
+
+test("reopening a model waits for its new file and lets the old viewer go", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const events = [];
+  mod.setViewerHooks({ bytes: async (url) => new TextEncoder().encode(url).buffer,
+    module: async () => ({ parse: (b) => ({ plates: [], key: new TextDecoder().decode(b) }),
+      mount: (c, model) => { events.push(`mount ${model.key}`); return { setPlate() {}, destroy: () => events.push(`destroy ${model.key}`) }; } }) });
+  mod.mount(root, api);
+  const s = { ...state("IDLE"), models: MODELS };
+  api.listeners[0](s);
+  await openWith(api, root, mod, s, "lamp");
+  const first = { ...s, files: [{ name: "model:s-0000000000000001", key: "k1", at: 1 }] };
+  api.listeners[0](first);
+  await ticks();
+  await openWith(api, root, mod, first, "lamp");  // again, the old file still in the state
+  await ticks();
+  assert.deepEqual(events, ["mount blob:k1", "destroy blob:k1"]);
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k2", at: 2 }] });
+  await ticks();
+  assert.deepEqual(events, ["mount blob:k1", "destroy blob:k1", "mount blob:k2"]);
+});
+
+test("the search field stays the same field while typing and polling", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const s = { ...state("IDLE"), models: MODELS };
+  api.listeners[0](s);
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  const before = find(root, (n) => n.tag === "input")[0];
+  api.listeners[0]({ ...s, updated: 2 });
+  assert.equal(find(root, (n) => n.tag === "input")[0], before);
+});

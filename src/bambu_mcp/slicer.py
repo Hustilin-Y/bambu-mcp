@@ -36,6 +36,7 @@ DETAIL_MAX = 200
 MAX_JSON_BYTES = 256 * 1024
 MAX_PNG_BYTES = 5 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MODEL_ID_RE = re.compile(r"[0-9a-f]{16}")
 UNEXPECTED = "slice-agent answered with an unexpected result"
 OVERSIZED = "slice-agent answered with an oversized body"
 # A Studio slice may take 300 s, plus the upload and the pc-agent lease.
@@ -370,6 +371,43 @@ class SliceClient:
             log.warning("slice-agent plate picture failed: %s", type(exc).__name__)
             return None
         return data if data.startswith(PNG_MAGIC) else None
+
+    async def list_models(self) -> list[dict] | None:
+        """The cad-workshop models slice-agent lists (GET /models). None when it didn't answer with a
+        list (asleep, an error, bad JSON): that is not "no models", so the cache must stay."""
+        try:
+            resp = await self._http.get(f"{self._url}/models", headers=_bearer(self._token), timeout=FILE_TIMEOUT)
+        except httpx.HTTPError as exc:
+            log.warning("slice-agent model list failed: %s", type(exc).__name__)
+            return None
+        if resp.status_code != 200 or len(resp.content) > MAX_JSON_BYTES * 4:
+            return None
+        try:
+            models = resp.json().get("models")
+        except (ValueError, AttributeError):
+            return None
+        return models if isinstance(models, list) else None
+
+    async def fetch_model_file(self, model: str, kind: str, dest: Path, max_bytes: int = MAX_FILE_BYTES) -> None:
+        """Stream one model's preview (``preview.bin``) or PNG (``png``) into dest. ``FetchError`` when the
+        agent refuses or the file is over max_bytes, ``ValueError`` for an id that isn't one."""
+        if not _MODEL_ID_RE.fullmatch(model) or kind not in ("preview.bin", "png"):
+            raise ValueError("not a model id or kind")
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/models/{model}/{kind}", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                if resp.status_code != 200:
+                    raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a model", "ПК не отдал модель")
+                size = 0
+                with Path(dest).open("wb") as f:
+                    async for chunk in resp.aiter_bytes():
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise FetchError("a model file is too large", _TOO_LARGE_TEXT)
+                        f.write(chunk)
+        except httpx.HTTPError as exc:
+            raise FetchError(f"a model could not be fetched ({type(exc).__name__})", "ПК не отдал модель: нет связи") from None
 
     async def fetch_file(self, name: str, dest: Path, max_bytes: int = MAX_FILE_BYTES) -> str:
         """Stream the sliced file ``name`` to ``dest`` and return its sha256 (lower-case hex).

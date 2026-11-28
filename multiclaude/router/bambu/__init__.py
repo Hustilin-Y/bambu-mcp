@@ -11,6 +11,7 @@ the buttons the service itself sent to Telegram, made through service-notify's p
 import importlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -26,7 +27,12 @@ FILES_KEPT = 10  # pictures the state names, newest first
 FILES = {  # action -> (what the tab shows when the picture is there)
     "camera": "Снимок готов.",
     "plate": "Картинка стола готова.",
+    "model": "Модель готова.",
+    "modelpng": "Картинка модели готова.",
 }
+MODELS_KEPT = 80  # catalog entries the tab's state carries, newest first
+MODELS_MIN = 20  # kept before the snapshot's lists are cut
+MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 NO_FILES = "Файлы недоступны: relay не принял картинку."
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
@@ -52,6 +58,7 @@ class _Person:
         self.dirty = False     # an action came during a read: read again as soon as it ends
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
+        self.models = None     # the 3D catalog as the tab last asked for it
 
 
 def make_client():
@@ -111,6 +118,8 @@ def chat_tab_action(user, action, values):
             answer = _post(action, values)
         elif action in FILES:
             answer = _file(user, action, values)
+        elif action == "models":
+            answer = _models(user)
         else:
             return {"error": f"Вкладка попросила {action!r}, такого действия нет."}
     except client.ServiceDown:
@@ -139,6 +148,12 @@ def _file(user, action, values):
     Its key goes into the tab's state, the page fetches it with api.file."""
     if action == "camera":
         name, path = "camera", "/v1/camera.jpg"
+    elif action in ("model", "modelpng"):
+        model = str(values.get("id") or "")
+        if not MODEL_ID_RE.fullmatch(model):
+            return {"error": "Не понял, какая это модель."}
+        kind = "preview.bin" if action == "model" else "png"
+        name, path = f"{action}:{model}", f"/v1/models/{model}/{kind}"
     else:
         job_id, plate = _number(values.get("job_id")), _number(values.get("plate"))
         if job_id is None or plate is None:
@@ -166,6 +181,15 @@ def _file(user, action, values):
     return {"text": FILES[action]}
 
 
+def _models(user):
+    """The 3D catalog into the tab's state (newest first, cut to MODELS_KEPT)."""
+    listed = _service().models().get("models")
+    person = _people.setdefault(user.name, _Person())
+    person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
+    _put_state(user, person)
+    return {"text": f"Моделей: {len(person.models)}."}
+
+
 def _put_state(user, person):
     """Put the person's state on the page now (after a picture), as a read would."""
     chat = _chat()
@@ -179,7 +203,34 @@ def _put_state(user, person):
 def _state(person):
     state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
     state["files"] = list(person.files)
+    if person.models is not None:
+        # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
+        models = list(person.models)
+        state["models"] = models
+        while len(models) > MODELS_MIN and _size(state) > client.STATE_MAX:
+            models.pop()
+        if _size(state) > client.STATE_MAX and state.get("snapshot"):
+            state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
+                         files=state["files"], models=models)
+        while models and _size(state) > client.STATE_MAX:
+            models.pop()
     return state
+
+
+def _size(state):
+    return len(json.dumps(state, ensure_ascii=False).encode())
+
+
+def _trimmed(snapshot, state):
+    """The snapshot cut so that it fits beside the state's files and models."""
+    extra = _size({"files": state["files"], "models": state.get("models", [])})
+    cut = dict(snapshot)
+    for key in ("history", "jobs"):
+        items = list(cut.get(key) or [])
+        while items and len(json.dumps(cut, ensure_ascii=False).encode()) + extra > client.STATE_MAX - 512:
+            items.pop()
+            cut[key] = items
+    return cut
 
 
 def _chat_module():

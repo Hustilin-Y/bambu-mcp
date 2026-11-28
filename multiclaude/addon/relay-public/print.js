@@ -10,12 +10,23 @@ const STATES = {
   IDLE: "Свободен", RUNNING: "Печатает", PAUSE: "На паузе", PREPARE: "Готовится", FINISH: "Готово",
   FAILED: "Ошибка", UNKNOWN: "Нет данных",
 };
+const SOURCES = { server: "сервер", pc: "с ПК", job: "задание" };
+
+/* How the tab fetches a model's bytes and loads the viewer: replaced in the tests. */
+let viewerHooks = {
+  bytes: (url) => fetch(url).then((r) => r.arrayBuffer()),
+  module: () => import("./viewer.js"),
+};
+export function setViewerHooks(hooks) {
+  viewerHooks = { ...viewerHooks, ...hooks };
+}
+
 const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
 
 /* What the tab shows for a state, without the DOM: the tests check this. */
 export function view(state) {
   const snap = state?.snapshot;
-  const pictures = picturesOf(state?.files);
+  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models) };
   if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null, ...pictures };
   const status = snap.status || {};
   const printer = snap.printer || {};
@@ -54,12 +65,13 @@ export function view(state) {
       material: s.spool?.material || s.tray_type || "пусто",
       grams: s.spool ? `${s.spool.remaining_g} г` : "",
     })),
-    jobs: (snap.jobs || []).map((j) => ({ id: j.id, name: j.name, status: j.status, plates: j.plates || [] })),
+    jobs: (snap.jobs || []).map((j) => ({ id: j.id, name: j.name, status: j.status, plates: j.plates || [], model_id: j.model_id || null })),
     history: (snap.history || []).map((h) => ({
       name: h.name, outcome: OUTCOMES[h.outcome] || h.outcome || "идёт", grams: h.grams, cost: h.cost,
     })),
     notes: (snap.notes || []).map((n) => n.text),
     symbol: snap.currency?.symbol || "",
+    bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
     truncated: Boolean(snap.truncated),
     ...pictures,
   };
@@ -72,7 +84,25 @@ function picturesOf(files) {
   for (const f of files || []) {
     if (f.name.startsWith("plate:")) plates[f.name.slice(6)] = { key: f.key, at: f.at };
   }
-  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates };
+  const modelFiles = {};
+  for (const f of files || []) {
+    if (f.name.startsWith("model:")) modelFiles[f.name.slice(6)] = { key: f.key, at: f.at };
+    if (f.name.startsWith("modelpng:")) modelFiles[`png:${f.name.slice(9)}`] = { key: f.key, at: f.at };
+  }
+  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates, modelFiles };
+}
+
+/* The 3D catalog as the router last listed it, each with where it comes from. null: not asked yet. */
+function modelsOf(models) {
+  if (!Array.isArray(models)) return null;
+  return models.map((m) => ({
+    ...m,
+    badge: m.source === "pc" && m.synced_at ? `с ПК, синхронизировано ${clock(m.synced_at)}` : SOURCES[m.source] || m.source,
+  }));
+}
+
+function clock(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
 function colorOf(slot) {
@@ -92,8 +122,15 @@ export function mount(root, api) {
   const loaded = new Map();  // key -> blob URL, or "expired"
   const loading = new Set();
   const body = el("div", {});
+  const viewerBox = el("div", { className: "pt-viewer", hidden: true });  // kept across draws: the canvas lives here
   const sheet = el("div", { className: "pt-sheet", hidden: true });
-  root.append(style(el), body, sheet);
+  root.append(style(el), body, viewerBox, sheet);
+  let modelsOpen = false;
+  let search = "";
+  let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error}
+  // Kept across draws, so typing isn't cut off by a redraw (polling, a toast).
+  const searchInput = el("input", { type: "search", className: "pt-search", placeholder: "Поиск модели" });
+  searchInput.addEventListener?.("input", () => { search = searchInput.value; draw(); });
   api.onState((next) => {
     state = next;
     draw();
@@ -127,9 +164,100 @@ export function mount(root, api) {
     parts.push(section("Задания", v.jobs.length ? v.jobs.map((j) => jobNode(j, v)) : [el("p", { className: "sub" }, "Заданий нет.")]));
     parts.push(section("История", v.history.length ? v.history.map((h) => historyNode(h, v)) : [el("p", { className: "sub" }, "Печатей ещё не было.")]));
     if (v.truncated) parts.push(el("p", { className: "sub" }, "Старые задания не поместились."));
+    parts.push(modelsSection(v));
     parts.push(el("button", { className: "pt-button", onclick: capabilities }, "Что умеет система ▸"));
     body.replaceChildren(...parts);
     drawSheet(v.confirm);
+    syncViewer(v);
+    if (opened?.error) drawViewer();  // its picture may have come
+  }
+
+  function modelsSection(v) {
+    const open = el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
+      onclick: async () => { modelsOpen = true; await ask("models"); } }, "🧊 Модели");
+    if (!modelsOpen || !v.models) return section("3D", [open]);
+    const words = search.trim().toLowerCase();
+    const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
+    return section("3D", [open, searchInput, ...(shown.length ? shown.map((m) =>
+      el("button", { className: "pt-model", disabled: busy, onclick: () => openModel(m.id, m.name, m.has_png) }, m.name,
+        el("span", { className: "sub" }, ` ${m.badge}`)))
+      : [el("p", { className: "sub" }, "Моделей нет.")])]);
+  }
+
+  async function openModel(id, name, hasPng = false) {
+    opened?.handle?.destroy?.();
+    if (opened?.key) api.file?.release?.(opened.key);
+    // The file the state names now is the last opening's: wait for the one this opening asks for.
+    const stale = view(state).modelFiles?.[id]?.key || null;
+    opened = { id, name, hasPng, stale, key: null, handle: null, plates: [], plate: 0, error: null };
+    drawViewer();
+    const answer = await ask("model", { id });
+    if (answer?.error) {
+      opened.error = answer.error;
+      drawViewer();
+    }
+  }
+
+  /* Load the opened model once its file is there, and keep the canvas across draws. */
+  function syncViewer(v) {
+    if (!opened) return;
+    const file = v.modelFiles?.[opened.id];
+    if (!file || file.key === opened.key || file.key === opened.stale) return;
+    opened.key = file.key;
+    const canvas = el("canvas", { className: "pt-canvas" });
+    opened.canvas = canvas;
+    drawViewer("Загружаю модель…");
+    const mine = opened;
+    (async () => {
+      try {
+        const url = await api.file(file.key);
+        const [buffer, viewer] = await Promise.all([viewerHooks.bytes(url), viewerHooks.module()]);
+        const model = viewer.parse(buffer);
+        if (opened !== mine) return;
+        mine.handle?.destroy?.();
+        mine.plates = model.plates || [];
+        mine.error = null;
+        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], onLost: () => {
+          if (opened !== mine) return;
+          mine.error = "Телефон выгрузил 3D, открой модель снова.";
+          drawViewer();
+        } });
+        drawViewer();
+      } catch (error) {
+        if (opened !== mine) return;
+        mine.error = error?.message === "expired" ? "Модель устарела, открой её снова." : "Не удалось прочитать модель.";
+        drawViewer();
+      }
+    })();
+  }
+
+  function drawViewer(note) {
+    viewerBox.hidden = !opened;
+    if (!opened) return viewerBox.replaceChildren();
+    const plates = opened.plates.length > 1 ? el("div", { className: "pt-row" },
+      ...[0, ...opened.plates].map((n) => el("button", { className: `pt-button${opened.plate === n ? " primary" : ""}`,
+        onclick: () => { opened.plate = n; opened.handle?.setPlate(n); drawViewer(); } }, n ? `Стол ${n}` : "Все столы"))) : null;
+    viewerBox.replaceChildren(
+      el("div", { className: "pt-row" }, el("div", { className: "pt-title" }, opened.name),
+        el("button", { className: "pt-button", onclick: closeModel }, "Закрыть")),
+      opened.error ? el("p", { className: "sub" }, opened.error) : null,
+      opened.error && opened.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: opened.id }) }, "Показать картинку") : null,
+      !opened.error && note ? el("p", { className: "sub" }, note) : null,
+      opened.canvas && !opened.error ? opened.canvas : null,
+      plates,
+      opened.error && state?.files ? pngOf(view(state)) : null);
+  }
+
+  function pngOf(v) {
+    const file = v.modelFiles?.[`png:${opened.id}`];
+    return file ? picture(file, opened.name) : null;
+  }
+
+  function closeModel() {
+    opened?.handle?.destroy?.();
+    if (opened?.key) api.file?.release?.(opened.key);
+    opened = null;
+    drawViewer();
   }
 
   function statusCard(v) {
@@ -173,7 +301,8 @@ export function mount(root, api) {
 
   /* Let go of pictures the state no longer names (api.file keeps them until then). */
   function forgetGone(v) {
-    const shown = new Set([v.camera?.key, ...Object.values(v.plates || {}).map((p) => p.key)].filter(Boolean));
+    const shown = new Set([v.camera?.key, ...Object.values(v.plates || {}).map((p) => p.key),
+      ...Object.values(v.modelFiles || {}).map((f) => f.key)].filter(Boolean));
     for (const key of [...loaded.keys()]) {
       if (shown.has(key)) continue;
       loaded.delete(key);
@@ -199,7 +328,9 @@ export function mount(root, api) {
         onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Стол") : null,
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], `Стол ${p.index}`) : null));
     return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, `${j.name} (j${j.id})`),
-      el("div", { className: "sub" }, j.status), ...plates);
+      el("div", { className: "sub" }, j.status),
+      j.model_id ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
+        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates);
   }
 
   function historyNode(h, v) {
@@ -268,6 +399,12 @@ function style(el) {
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
 .pt-picture { margin: 8px 0 0; }
+.pt-viewer { margin: 12px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
+.pt-canvas { width: 100%; height: 60vh; display: block; border-radius: 10px; background: var(--chat-bg, var(--bg)); touch-action: none; }
+.pt-search { width: 100%; min-height: 40px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
+  border-radius: 10px; background: var(--card); color: var(--text); font: inherit; }
+.pt-model { display: block; width: 100%; text-align: left; min-height: 40px; margin: 4px 0; padding: 6px 10px;
+  border: 1px solid var(--separator); border-radius: 10px; background: transparent; color: var(--text); }
 .pt-picture img { width: 100%; border-radius: 10px; display: block; }
 `);
 }

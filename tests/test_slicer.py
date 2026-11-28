@@ -606,3 +606,41 @@ async def test_slice_client_gets_features_from_the_agent(tmp_path):
     assert plate["features"]["outer_wall"] == pytest.approx(10 * math.pi * 0.875**2, abs=0.01)
     assert sum(plate["features"].values()) == plate["features"]["outer_wall"]
     assert plate["layer_height"] == 0.2
+
+
+
+# -- the PC's models for the 3D catalog (design 2026-11-28, 8.2) ----------------------------
+
+
+async def test_slice_client_lists_and_fetches_pc_models(tmp_path):
+    cfg = make_cfg(tmp_path)
+    models = tmp_path / "cad"
+    out = models / "parts" / "lamp" / "out"
+    out.mkdir(parents=True)
+    (out / "lamp.preview.bin").write_bytes(b"CWPVlamp")
+    (out / "lamp.png").write_bytes(b"\x89PNGlamp")
+    from dataclasses import replace
+    app = create_app(replace(cfg, models_dir=models), slicer=FakeStudio(), pc_agent=no_pc_agent())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        (entry,) = await client.list_models()
+        assert entry["name"] == "lamp" and entry["has_png"] is True
+        dest = tmp_path / "got.bin"
+        await client.fetch_model_file(entry["id"], "preview.bin", dest)
+        assert dest.read_bytes() == b"CWPVlamp"
+        await client.fetch_model_file(entry["id"], "png", dest)
+        assert dest.read_bytes() == b"\x89PNGlamp"
+        with pytest.raises(FetchError):
+            await client.fetch_model_file("0" * 16, "png", dest)
+        with pytest.raises(FetchError):
+            await client.fetch_model_file(entry["id"], "preview.bin", dest, max_bytes=3)
+        with pytest.raises(ValueError):
+            await client.fetch_model_file("../x", "png", dest)
+
+
+
+async def test_list_models_failure_is_none_not_empty():
+    agent = Agent(httpx.Response(503))
+    assert await agent.client().list_models() is None
+    agent = Agent(httpx.ConnectError("down"))
+    assert await agent.client().list_models() is None

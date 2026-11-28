@@ -169,6 +169,7 @@ Text in English from the code. The tab's own chrome is Russian. [call]
 - One finger turns around the model, pinch zooms, two fingers pan, double tap resets. The bed outline from the profile's `bed_mm`, Z up, the model as it lies on the bed.
 - The tab's list "Модели": search by name, newest first, with source badges. Opening one asks `tab_action` `model {id}`. The router streams the preview to the relay (7) and puts its key in the state.
 - Over 8 MB or no preview: the PNG.
+- Built (2026-11-28): the writer is `cadlib/webpreview.py` in cad-workshop (`build` and `kit` call it, `mesh-preview` for models already built). The catalog is `bambu_mcp/models.py` with `models_root` (default `jobs_root_allowed`) and slice-agent's `models_dir`. The viewer flattens triangles to their own vertices, so it needs no 32-bit index extension. The tab's 3D section asks `models`, then `model {id}`, and offers the PNG (`modelpng`) when a preview won't come.
 
 ## 9. Changes by repository
 

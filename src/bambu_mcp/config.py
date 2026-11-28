@@ -122,6 +122,7 @@ class Settings:
     heatup_kwh: float = 0.05
     timezone: str = "Europe/Kyiv"
     jobs_root_allowed: Path | None = None  # None: create_job from a path is off
+    models_root: Path | None = None  # the 3D catalog's cad-workshop folder, None: jobs_root_allowed
     gateway_url: str | None = None
     slice_agent_url: str | None = None
     service_url: str | None = None  # default --url of `bambu-mcp upload`
@@ -178,6 +179,10 @@ class Settings:
         if jobs_root is not None and not Path(jobs_root).is_absolute():
             raise ValueError("jobs_root_allowed must be an absolute path")
 
+        models_root = raw.get("models_root")
+        if models_root is not None and (not isinstance(models_root, str) or not Path(models_root).is_absolute()):
+            raise ValueError("models_root must be an absolute path")
+
         ca_file = raw.get("ca_file")
         return cls(
             printer=printer,
@@ -193,6 +198,7 @@ class Settings:
             timezone=raw.get("timezone", defaults.timezone),
             timezone_explicit="timezone" in raw,
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,
+            models_root=Path(models_root) if models_root else None,
             **urls,
         )
 

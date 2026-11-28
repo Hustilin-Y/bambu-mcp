@@ -1,0 +1,300 @@
+/*
+ * The Print tab's 3D viewer: reads the light preview cad-workshop writes at build time
+ * (out/<name>.preview.bin, format v1, see cadlib/webpreview.py there) and draws it with WebGL 1.
+ * One finger turns, a pinch zooms, two fingers pan, a double tap resets. Served publicly: no data
+ * in here, the file comes through api.file. Design: bambu-mcp docs/superpowers/specs/
+ * 2026-11-28-miniapp-print-tab-design.md, section 8.3.
+ */
+
+const MAGIC = "CWPV";
+const VERSION = 1;
+const QUANT = 65535;
+
+/* {bbox, groups: [{rgba, plate, positions (mm), indices}], plates, triangles}; throws on a bad file. */
+export function parse(buffer) {
+  const view = new DataView(buffer);
+  if (buffer.byteLength < 36) throw new Error("preview too short");
+  const magic = String.fromCharCode(...new Uint8Array(buffer, 0, 4));
+  if (magic !== MAGIC) throw new Error("not a preview file");
+  const version = view.getUint16(4, true);
+  if (version !== VERSION) throw new Error(`preview version ${version}, expected ${VERSION}`);
+  const bbox = [0, 1, 2, 3, 4, 5].map((i) => view.getFloat32(8 + 4 * i, true));
+  const count = view.getUint32(32, true);
+  const lo = bbox.slice(0, 3);
+  const span = [0, 1, 2].map((i) => (bbox[i + 3] - bbox[i] > 0 ? bbox[i + 3] - bbox[i] : 1));
+  const groups = [];
+  let offset = 36;
+  let triangles = 0;
+  for (let g = 0; g < count; g++) {
+    if (offset + 16 > buffer.byteLength) throw new Error("preview cut short");
+    const rgba = [0, 1, 2, 3].map((i) => view.getUint8(offset + i));
+    const plate = view.getUint16(offset + 4, true);
+    const vertices = view.getUint32(offset + 8, true);
+    const count3 = view.getUint32(offset + 12, true);
+    offset += 16;
+    const wide = vertices > 0xffff;
+    const posEnd = offset + vertices * 6;
+    const idxStart = posEnd + ((4 - (posEnd % 4)) % 4);
+    const idxEnd = idxStart + count3 * (wide ? 4 : 2);
+    if (idxEnd > buffer.byteLength || count3 % 3) throw new Error("preview cut short");
+    const positions = new Float32Array(vertices * 3);
+    for (let i = 0; i < vertices * 3; i++) {
+      positions[i] = lo[i % 3] + (view.getUint16(offset + 2 * i, true) / QUANT) * span[i % 3];
+    }
+    const indices = wide ? new Uint32Array(count3) : new Uint16Array(count3);
+    for (let i = 0; i < count3; i++) {
+      const v = wide ? view.getUint32(idxStart + 4 * i, true) : view.getUint16(idxStart + 2 * i, true);
+      if (v >= vertices) throw new Error("preview index out of range");
+      indices[i] = v;
+    }
+    groups.push({ rgba, plate, positions, indices });
+    triangles += count3 / 3;
+    offset = idxEnd + ((4 - (idxEnd % 4)) % 4);
+  }
+  const plates = [...new Set(groups.map((g) => g.plate).filter((p) => p > 0))].sort((a, b) => a - b);
+  return { bbox, groups, plates, triangles };
+}
+
+/* [min xyz, max xyz] of the groups on plate (0: all), so the camera fits what is shown. */
+export function boundsOf(groups, plate) {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const g of groups) {
+    if (plate && g.plate !== plate) continue;
+    for (let i = 0; i < g.positions.length; i++) {
+      const v = g.positions[i];
+      if (v < lo[i % 3]) lo[i % 3] = v;
+      if (v > hi[i % 3]) hi[i % 3] = v;
+    }
+  }
+  return lo[0] === Infinity ? [0, 0, 0, 1, 1, 1] : [...lo, ...hi];
+}
+
+/* Flat-shaded triangles of the groups on plate (0: all): positions, normals, colours, one vertex each. */
+function flat(groups, plate) {
+  const shown = groups.filter((g) => !plate || g.plate === plate);
+  const n = shown.reduce((sum, g) => sum + g.indices.length, 0);
+  const pos = new Float32Array(n * 3);
+  const nor = new Float32Array(n * 3);
+  const col = new Float32Array(n * 3);
+  let o = 0;
+  for (const g of shown) {
+    const p = g.positions;
+    const c = [g.rgba[0] / 255, g.rgba[1] / 255, g.rgba[2] / 255];
+    for (let t = 0; t < g.indices.length; t += 3) {
+      const [a, b, d] = [g.indices[t] * 3, g.indices[t + 1] * 3, g.indices[t + 2] * 3];
+      const u = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+      const v = [p[d] - p[a], p[d + 1] - p[a + 1], p[d + 2] - p[a + 2]];
+      const nx = u[1] * v[2] - u[2] * v[1];
+      const ny = u[2] * v[0] - u[0] * v[2];
+      const nz = u[0] * v[1] - u[1] * v[0];
+      const len = Math.hypot(nx, ny, nz) || 1;
+      for (const k of [a, b, d]) {
+        pos.set([p[k], p[k + 1], p[k + 2]], o);
+        nor.set([nx / len, ny / len, nz / len], o);
+        col.set(c, o);
+        o += 3;
+      }
+    }
+  }
+  return { pos, nor, col, count: n };
+}
+
+/* --- matrices (column-major, as WebGL takes them) --- */
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2);
+  const r = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * r, -1, 0, 0, 2 * far * near * r, 0];
+}
+function multiply(a, b) {
+  const out = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+  return out;
+}
+function lookAt(eye, at, up) {
+  const z = norm(sub(eye, at));
+  const x = norm(cross(up, z));
+  const y = cross(z, x);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1];
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; varying vec3 vn; varying vec3 vc;
+void main() { vn = n; vc = c; gl_Position = m * vec4(p, 1.0); }`;
+const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uniform vec3 light; uniform float lit;
+void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.35 + 0.65 * d, lit), 1.0); }`;
+
+/* Draw model on canvas: {setPlate(n), destroy()}. bed: [x, y] mm, drawn as an outline under the model. */
+export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
+  const gl = canvas.getContext("webgl", { antialias: true });
+  if (!gl) throw new Error("WebGL is off");
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  const loc = { p: gl.getAttribLocation(program, "p"), n: gl.getAttribLocation(program, "n"), c: gl.getAttribLocation(program, "c"),
+    m: gl.getUniformLocation(program, "m"), light: gl.getUniformLocation(program, "light"), lit: gl.getUniformLocation(program, "lit") };
+  const buffers = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer() };
+  let centre = [0, 0, 0];
+  let radius = 1;
+  let floor = 0;
+  let home = { yaw: -0.7, pitch: 0.6, distance: 3, pan: [0, 0, 0] };
+  let view = { ...home, pan: [...home.pan] };
+  let lost = false;
+
+  /* The camera and the bed outline around what is shown (one plate of a kit, or all). */
+  function fit(plate) {
+    const [x0, y0, z0, x1, y1, z1] = boundsOf(model.groups, plate);
+    centre = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
+    radius = Math.max(Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2, 1);
+    floor = z0;
+    home = { yaw: -0.7, pitch: 0.6, distance: radius * 2.6, pan: [0, 0, 0] };
+    view = { ...home, pan: [...home.pan] };
+  }
+  let mesh = null;
+  let outline = null;
+  let frame = 0;
+
+  function upload(plate) {
+    fit(plate);
+    mesh = flat(model.groups, plate);
+    for (const [key, data] of [["p", mesh.pos], ["n", mesh.nor], ["c", mesh.col]]) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers[key]);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    }
+    const [hx, hy] = [bed[0] / 2, bed[1] / 2];
+    const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy], [-hx, -hy]].map(([x, y]) => [centre[0] + x, centre[1] + y, floor]);
+    if (outline) { gl.deleteBuffer(outline.p); gl.deleteBuffer(outline.c); }
+    outline = { p: gl.createBuffer(), c: gl.createBuffer(), count: corners.length };
+    gl.bindBuffer(gl.ARRAY_BUFFER, outline.p);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flat()), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, outline.c);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flatMap(() => [0.55, 0.55, 0.6])), gl.STATIC_DRAW);
+    redraw();
+  }
+
+  function attribute(index, buffer) {
+    if (index < 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, 3, gl.FLOAT, false, 0, 0);
+  }
+
+  function draw() {
+    frame = 0;
+    if (lost) return;
+    const width = Math.round(canvas.clientWidth * (window.devicePixelRatio || 1));
+    const height = Math.round(canvas.clientHeight * (window.devicePixelRatio || 1));
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    const target = [centre[0] + view.pan[0], centre[1] + view.pan[1], centre[2] + view.pan[2]];
+    const eye = [target[0] + view.distance * Math.cos(view.pitch) * Math.cos(view.yaw),
+      target[1] + view.distance * Math.cos(view.pitch) * Math.sin(view.yaw), target[2] + view.distance * Math.sin(view.pitch)];
+    const matrix = multiply(perspective(0.8, canvas.width / Math.max(canvas.height, 1), radius / 50, radius * 50),
+      lookAt(eye, target, [0, 0, 1]));
+    gl.uniformMatrix4fv(loc.m, false, new Float32Array(matrix));
+    gl.uniform3fv(loc.light, new Float32Array(norm(sub(eye, target))));
+    gl.uniform1f(loc.lit, 1);
+    attribute(loc.p, buffers.p);
+    attribute(loc.n, buffers.n);
+    attribute(loc.c, buffers.c);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+    if (outline) {
+      gl.uniform1f(loc.lit, 0);
+      attribute(loc.p, outline.p);
+      attribute(loc.c, outline.c);
+      if (loc.n >= 0) {
+        gl.disableVertexAttribArray(loc.n);
+        gl.vertexAttrib3f(loc.n, 0, 0, 1);  // a disabled normal of (0,0,0) normalizes to NaN on some GPUs
+      }
+      gl.drawArrays(gl.LINE_STRIP, 0, outline.count);
+    }
+  }
+
+  function redraw() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+
+  /* --- gestures: pointer events, so touch and mouse go the same way --- */
+  const pointers = new Map();
+  let last = null;
+  let lastTap = 0;
+  const spread = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  const middle = () => { const [a, b] = [...pointers.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+  function down(event) {
+    canvas.setPointerCapture?.(event.pointerId);
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    last = pointers.size === 2 ? { spread: spread(), middle: middle() } : { x: event.clientX, y: event.clientY };
+    if (pointers.size === 1) {
+      if (event.timeStamp - lastTap < 300) reset();
+      lastTap = event.timeStamp;
+    }
+  }
+  function move(event) {
+    if (!pointers.has(event.pointerId)) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size === 1 && last?.x !== undefined) {
+      view.yaw -= (event.clientX - last.x) * 0.01;
+      view.pitch = Math.max(-1.5, Math.min(1.5, view.pitch + (event.clientY - last.y) * 0.01));
+      last = { x: event.clientX, y: event.clientY };
+    } else if (pointers.size === 2 && last?.spread) {
+      const now = { spread: spread(), middle: middle() };
+      view.distance = Math.max(radius * 0.3, Math.min(radius * 20, view.distance * (last.spread / Math.max(now.spread, 1))));
+      const scale = view.distance / Math.max(canvas.clientHeight, 1);
+      const right = [-Math.sin(view.yaw), Math.cos(view.yaw), 0];
+      const dx = (now.middle.x - last.middle.x) * scale;
+      const dy = (now.middle.y - last.middle.y) * scale;
+      view.pan = [view.pan[0] - right[0] * dx, view.pan[1] - right[1] * dx, view.pan[2] + dy];
+      last = now;
+    }
+    redraw();
+  }
+  function up(event) {
+    pointers.delete(event.pointerId);
+    const [rest] = [...pointers.values()];
+    last = rest ? { x: rest.x, y: rest.y } : null;
+  }
+  function wheel(event) {
+    event.preventDefault();
+    view.distance = Math.max(radius * 0.3, Math.min(radius * 20, view.distance * (event.deltaY > 0 ? 1.1 : 0.9)));
+    redraw();
+  }
+  function reset() {
+    view = { ...home, pan: [...home.pan] };
+    redraw();
+  }
+  /* Android often drops a backgrounded WebView's context: say so, the tab offers to reopen. */
+  function contextLost(event) {
+    event.preventDefault();
+    lost = true;
+    onLost?.();
+  }
+  canvas.addEventListener("webglcontextlost", contextLost);
+  canvas.style.touchAction = "none";
+  const listeners = [["pointerdown", down], ["pointermove", move], ["pointerup", up], ["pointercancel", up], ["wheel", wheel]];
+  for (const [name, fn] of listeners) canvas.addEventListener(name, fn, { passive: name !== "wheel" });
+  window.addEventListener("resize", redraw);
+  upload(0);
+
+  return {
+    setPlate(plate) { upload(plate); },
+    destroy() {
+      for (const [name, fn] of listeners) canvas.removeEventListener(name, fn);
+      canvas.removeEventListener("webglcontextlost", contextLost);
+      window.removeEventListener("resize", redraw);
+      if (frame) cancelAnimationFrame(frame);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    },
+  };
+}

@@ -165,3 +165,10 @@ def test_get_file_refusal_with_its_reason_on_503(tmp_path):
         assert str(info.value) == "камера не ответила"
     finally:
         httpd.shutdown()
+
+
+
+def test_models_reads_the_list(server):
+    # the stub answers 404 for /v1/models: a refusal reads as service trouble
+    with pytest.raises(ServiceDown):
+        AppClient(server.url, TOKEN).models()
