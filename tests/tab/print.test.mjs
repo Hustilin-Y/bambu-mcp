@@ -152,7 +152,7 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
   const buttons = find(root, (n) => n.tag === "button");
   await buttons.find((b) => b.children.includes("📷 Снимок")).props.onclick();
-  await buttons.find((b) => b.children.includes("🖼 Стол")).props.onclick();
+  await buttons.find((b) => b.children.includes("🖼 Превью слайсера")).props.onclick();
   assert.deepEqual(api.requests, [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
 });
 
@@ -179,7 +179,7 @@ test("the plate button shows only where the service kept a picture", async () =>
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [
     { index: 1, minutes: 5, grams: 1, cost: 2, picture: true }, { index: 2, minutes: 5, grams: 1, cost: 2, picture: false }] }] }));
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🖼 Стол")).length, 1);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера")).length, 1);
 });
 
 test("a picture the state no longer names is released", async () => {
@@ -491,4 +491,171 @@ test("slicing after an evaluation keeps its winner: the stored goal is not sent 
     ["slice", { job_id: "3", slot: "", goal: "" }],
     ["slice", { job_id: "3", slot: "", goal: "balanced" }],
   ]);
+});
+
+// -- UX step 1 (design 15.3) -------------------------------------------------------------------
+
+/* Like fakeApi, but replaceChildren and append behave as a browser's: null becomes the text "null".
+ * The shell's el() drops nulls among its own children, as before. */
+function browserApi() {
+  const node = (tag, props = {}, ...children) => {
+    const n = { tag, props, children: [], hidden: props.hidden,
+      append(...c) { this.children.push(...c.flat().map((x) => (x === null || x === undefined ? String(x) : x))); },
+      replaceChildren(...c) { this.children = c.flat().map((x) => (x === null || x === undefined ? String(x) : x)); },
+      scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; } };
+    n.children = children.flat().filter((x) => x !== null && x !== undefined && x !== false);
+    return n;
+  };
+  const api = { el: node, listeners: [], requests: [], toasts: [],
+    onState(fn) { this.listeners.push(fn); },
+    async request(action, values) { this.requests.push([action, values]); return { text: "ok" }; },
+    toast(t) { this.toasts.push(t); },
+    file: Object.assign(async () => "blob:x", { release() {} }) };
+  return { api, root: node("div") };
+}
+
+const textNodes = (n, out = []) => {
+  if (typeof n === "string") out.push(n);
+  else if (n && typeof n === "object") for (const c of n.children || []) textNodes(c, out);
+  return out;
+};
+
+test("no state ever puts the text null on the page", async () => {
+  const { api, root } = browserApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks({ bytes: async () => new ArrayBuffer(0), module: async () => ({ parse() { throw new Error("bad"); }, mount() {} }) });
+  mount(root, api);
+  const jobs = [{ id: 7, name: "b", kind: "part", status: "sliced", plates: [{ index: 1, minutes: 85.13, grams: 14.2, cost: 30.987, picture: true }],
+    model_id: null, slot: null, goal: null, progress: null, variants: null, on_server: true }];
+  const states = [null, state("IDLE"), state("RUNNING", { jobs }), state("PAUSE", { pending: [control(["▶️ Продолжить"])] }),
+    { ...state("FINISH", { jobs }), down: "x" }];
+  for (const s of states) {
+    api.listeners[0](s);
+    assert.ok(!textNodes(root).includes("null"), `null in ${s?.snapshot?.status?.gcode_state || "loading"}`);
+  }
+  api.listeners[0](flowState());
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await ticks();
+  assert.ok(!textNodes(root).includes("null"), "null in an opened model");
+  assert.ok(!textNodes(root).includes("undefined"));
+});
+
+test("numbers read as a person writes them", async () => {
+  const { minutes, money, grams } = await import("../../multiclaude/addon/relay-public/print.js");
+  const nb = " ";
+  assert.equal(minutes(85.13), `1${nb}ч 25${nb}мин`);
+  assert.equal(minutes(45.6), `46${nb}мин`);
+  assert.equal(minutes(null), "");
+  assert.equal(money(30.987, "грн"), `30,99${nb}грн`);
+  assert.equal(money(30.5, "грн"), `30,50${nb}грн`);
+  assert.equal(money(9, "грн"), `9${nb}грн`);
+  assert.equal(money(null, "грн"), "");
+  assert.equal(grams(18.04), `18${nb}г`);
+});
+
+test("a plate row shows rounded time, grams and money", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 85.13, grams: 14.2, cost: 30.987 }] }] }));
+  const text = textNodes(root).join(" ");
+  assert.ok(!/\d\.\d{3,}/.test(text), text);
+  assert.ok(text.includes("30,99"));
+});
+
+
+test("the style keeps cards apart from the page and targets at 44 px", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const css = find(root, (n) => n.tag === "style")[0].children.join("");
+  assert.match(css, /\.pt-root\s*\{[^}]*background:\s*var\(--bg\)/);
+  assert.match(css, /\.pt-canvas\s*\{[^}]*border:\s*1px solid var\(--separator\)/);
+  for (const cls of ["pt-button", "pt-model", "pt-select"]) {
+    assert.match(css, new RegExp(String.raw`\.${cls}[^{]*\{[^}]*min-height:\s*44px`), cls);
+  }
+  assert.match(css, /\.pt-swatch\s*\{[^}]*width:\s*20px/);
+  assert.equal(find(root, (n) => n.props?.className === "pt-root").length, 1);
+});
+
+test("a slot names its spool's colour", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { slots: [{ slot: 2, tray_type: "PETG", color_rgba: "0000FFFF",
+    spool: { material: "PETG", color_name: "синий", color_hex: "#0000FF", remaining_g: 994.4 } }] }));
+  const text = textNodes(root).join(" ");
+  assert.ok(text.includes("Слот 2: PETG синий"), text);
+  assert.ok(text.includes("Слот 2: PETG синий · 994 г"), text);
+});
+
+
+test("a kit opens on its first plate, and opening a model scrolls it into view", async () => {
+  const { api, root } = browserApi();
+  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const options = [];
+  mod.setViewerHooks({
+    bytes: async (url) => new TextEncoder().encode(url).buffer,
+    module: async () => ({
+      parse: () => ({ plates: [1, 2], bbox: [0, 0, 0, 1, 1, 1], groups: [] }),
+      mount: (canvas, model, opts) => { options.push(opts); return { setPlate() {}, destroy() {} }; },
+    }),
+  });
+  mod.mount(root, api);
+  const s = state("IDLE");
+  s.models = MODELS;
+  api.listeners[0](s);
+  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  const box = find(root, (n) => n.props?.className === "pt-viewer")[0];
+  assert.equal(box.scrolled, 1);
+  assert.ok(textNodes(box).includes("Загружаю модель…"));
+  // a frame the canvas's size stands in while it loads, so the scroll lands on the viewer
+  assert.equal(find(box, (n) => /pt-canvas/.test(n.props?.className || "")).length, 1);
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  assert.equal(options[0].plate, 1);
+  const chip = find(root, (n) => n.tag === "button" && n.children.includes("Стол 1"))[0];
+  assert.match(chip.props.className, /primary/);
+});
+
+
+test("job statuses read in Russian and titles carry no job id", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const jobs = ["new", "slicing", "sliced", "slice_failed", "odd"].map((status, i) => ({ id: i + 1, name: `p${i}`, status, plates: [] }));
+  assert.deepEqual(view(state("IDLE", { jobs })).jobs.map((j) => j.statusLabel),
+    ["Новое", "Нарезается…", "Готово к печати", "Не нарезалось", "odd"]);
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { jobs }));
+  const titles = find(root, (n) => n.props?.className === "pt-title").flatMap((n) => n.children.filter((c) => typeof c === "string"));
+  assert.ok(titles.length && titles.every((t) => !/\(j\d+\)/.test(t)), titles.join("|"));
+  assert.ok(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("Модели")).length);
+  assert.equal(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("3D")).length, 0);
+});
+
+test("the slicer's plate picture is a small thumbnail, and a job without 3D says so", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = [
+    { id: 7, name: "drawer", status: "sliced", model_id: null, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] },
+    { id: 8, name: "hook", status: "sliced", model_id: "j-8", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] },
+  ];
+  const s = state("IDLE", { jobs });
+  api.listeners[0]({ ...s, files: [{ name: "plate:7:1", key: "kp", at: 1 }] });
+  await ticks();
+  api.listeners[0]({ ...s, files: [{ name: "plate:7:1", key: "kp", at: 1 }] });
+  const thumb = find(root, (n) => n.tag === "figure");
+  assert.equal(thumb.length, 1);
+  assert.equal(thumb[0].props.className, "pt-thumb");
+  assert.ok(textNodes(thumb[0]).some((t) => t.startsWith("Превью слайсера")));
+  assert.ok(textNodes(root).includes("3D-превью для этого задания нет"));
+  assert.ok(textNodes(root).some((t) => t.includes("№7")));  // the number stays findable, small
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D")).length, 1);
+  const css = find(root, (n) => n.tag === "style")[0].children.join("");
+  assert.match(css, /\.pt-thumb img\s*\{[^}]*width:\s*72px/);
 });

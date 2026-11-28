@@ -83,3 +83,16 @@ test("the camera fits the plate shown, not the whole kit", async () => {
   assert.ok(all[3] - all[0] > 100);
   assert.ok(Math.abs((second[0] + second[3]) / 2 - 100) < 0.01 && second[3] - second[0] < 6);
 });
+
+
+test("the camera distance fits a sphere in both the height and the width of the canvas", async () => {
+  const { fitDistance } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const fov = 0.8;
+  for (const aspect of [0.6, 1, 1.6]) {
+    const d = fitDistance(10, aspect, fov);
+    const vertical = Math.asin(10 / d);  // the sphere's half angle seen from d
+    const halfH = Math.atan(Math.tan(fov / 2) * aspect);
+    assert.ok(vertical < fov / 2 && vertical < halfH, `aspect ${aspect}`);
+  }
+  assert.ok(fitDistance(10, 0.6, fov) > fitDistance(10, 1.6, fov));  // a portrait canvas stands further back
+});
