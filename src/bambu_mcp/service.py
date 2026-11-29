@@ -66,6 +66,10 @@ from bambu_mcp.manifest import GOAL_KEYS, Manifest, ManifestError, parse_manifes
 from bambu_mcp.messages import (
     EVALUATING_TEXT,
     MAX_BUTTONS,
+    UNLOAD_ASK_TEXT,
+    UNLOAD_DONE_TEXT,
+    UNLOAD_STALE_TEXT,
+    unload_buttons,
     eval_buttons,
     fit_question,
     goal_buttons,
@@ -115,6 +119,7 @@ from bambu_mcp.printgate import (
     PrintFileInfo,
     PrintRefused,
     gate_hash,
+    manual_unload_needed,
     preflight,
     print_file_info,
 )
@@ -167,6 +172,10 @@ OUTBOX_GIVE_UP_S = 24 * 3600.0
 PRESS_RESTART_S = 5.0
 # tray_now: 0..15 = the owner's slot number - 1, 254 = external spool, 255 = nothing loaded.
 _MAX_AMS_TRAY = 15
+# meta key: the source that fed the last print, {"ams": int, "slot": int, "at": int}, or "" once
+# the owner said the external strand is out of the head. See printgate.manual_unload_needed.
+FEED_META_KEY = "feed_source"
+EXTERNAL_SLOT: Slot = (EXTERNAL_AMS, EXTERNAL_TRAY)
 # Jobs (phase 2).
 DEFAULT_NAMED_SET = "standard"
 # The agent always slices on its standard process set: a named set travels as overrides.
@@ -519,6 +528,7 @@ class Service:
         self._link: Link | None = None  # while run() is running
         self._state_fresh = False  # a report with gcode_state arrived since the last CONNECTED
         self._slot: Slot | None = None  # AMS slot of the current or last print
+        self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
         self._first_report = True  # the first state after start is checked against the journal
         self._auth_alerted = False
@@ -563,6 +573,71 @@ class Service:
     @property
     def link_status(self) -> LinkStatus:
         return self._link_status
+
+    @property
+    def last_feed(self) -> Slot | None:
+        """The source that fed the last print, None when unknown or cleared by the owner."""
+        feed = self._feed_record()
+        return None if feed is None else feed[0]
+
+    def _feed_record(self) -> tuple[Slot, int] | None:
+        raw = self._store.get_meta(FEED_META_KEY)
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        ams, slot, at = value.get("ams"), value.get("slot"), value.get("at")
+        if not all(type(v) is int for v in (ams, slot, at)):
+            return None
+        return (ams, slot), at
+
+    def _set_feed(self, slot: Slot) -> None:
+        """Remember ``slot`` as the last feeding source; a new ``at`` only when the source changes."""
+        if self.last_feed == slot:
+            return
+        at = int(self._clock().timestamp())
+        self._store.set_meta(FEED_META_KEY, json.dumps({"ams": slot[0], "slot": slot[1], "at": at}))
+        log.info("feed source is now AMS %d slot %d", *slot)
+
+    def _ask_unload(self) -> None:
+        """Queue the «Вытащил» message for the current external-feed record, once per record."""
+        feed = self._feed_record()
+        if feed is None or feed[0] != EXTERNAL_SLOT:
+            return
+        at = feed[1]
+        self._enqueue("feed_unload", UNLOAD_ASK_TEXT, f"feed-unload|{at}", buttons=unload_buttons(at))
+
+    async def _on_unload_press(self, press: Press) -> None:
+        """``feed:unloaded:<at>``: the owner pulled the external strand out of the head."""
+        at = _unload_press(press.button_id)
+        assert at is not None
+        if self._feed_record() != (EXTERNAL_SLOT, at):
+            await self._notifier.edit(press.message_id, UNLOAD_STALE_TEXT)
+            return
+        self._store.set_meta(FEED_META_KEY, "")
+        log.info("feed source cleared: the owner pulled the external filament out (via %s)", press.via)
+        await self._notifier.edit(press.message_id, UNLOAD_DONE_TEXT)
+
+    def _log_tray(self, report: dict, gcode_state: str) -> None:
+        """One log line when ``tray_now`` or ``tray_tar`` changes (reports are deltas)."""
+        p = report.get("print")
+        ams = p.get("ams") if isinstance(p, dict) else None
+        if not isinstance(ams, dict):
+            return
+        seen = {k: ams[k] for k in ("tray_now", "tray_tar") if k in ams}
+        if not seen or all(self._tray_raw.get(k) == v for k, v in seen.items()):
+            return
+        self._tray_raw.update(seen)
+        log.info(
+            "tray_now %s tray_tar %s (%s)",
+            self._tray_raw.get("tray_now"),
+            self._tray_raw.get("tray_tar"),
+            gcode_state,
+        )
 
     @property
     def state_fresh(self) -> bool:
@@ -1121,6 +1196,9 @@ class Service:
             if press.button_id.startswith("stop:"):
                 await self._on_stop_press(press)
                 return
+            if _unload_press(press.button_id) is not None:
+                await self._on_unload_press(press)
+                return
             if _control_press(press.button_id) is not None:
                 await self._on_control_press(press)
                 return
@@ -1154,6 +1232,7 @@ class Service:
     def _handle_report(self, report: dict) -> None:
         prev = self._state
         new = apply(prev, report)
+        self._log_tray(report, new.gcode_state)  # before the no-change return: an ams delta may change nothing else
         if new is prev:  # gcode_line, version and other non-state messages
             return
         at = self._clock()
@@ -1175,6 +1254,14 @@ class Service:
                 slot = _tray_slot(report)
                 if slot is not None:
                     self._slot = slot
+                    if slot == EXTERNAL_SLOT:  # from now on an external strand is in the head
+                        self._set_feed(slot)
+            # An AMS source replaces the external one only on a finished print: a print stopped
+            # at once (the external strand fed it, 2026-11-29) proves nothing was swapped.
+            if self._slot is not None and self._slot != EXTERNAL_SLOT and any(
+                e.kind is EventKind.FINISHED and not e.lost for e in events
+            ):
+                self._set_feed(self._slot)
             ended = {e.identity for e in events if e.kind in TERMINAL_KINDS}
             for event in [*self._unseen_ends(new, at, ended), *events]:
                 try:
@@ -2464,8 +2551,11 @@ class Service:
             target.nozzle,
             fresh=self.state_fresh,
             profile=self._settings.profile,
+            last_feed=self.last_feed,
         )
         if check.blocking:
+            if manual_unload_needed(self.last_feed, target.choice):
+                self._ask_unload()
             raise PrintRefused(check.blocking)
         return _CheckedFile(target, info, path, file_sha, tuple(check.warnings))
 
@@ -2906,8 +2996,11 @@ class Service:
             target.nozzle,
             fresh=self.state_fresh,
             profile=self._settings.profile,
+            last_feed=self.last_feed,
         )
         if check.blocking:
+            if manual_unload_needed(self.last_feed, target.choice):
+                self._ask_unload()
             raise _StartRefused("preflight", check.blocking)
 
     def _new_task_id(self) -> str:
@@ -3411,6 +3504,16 @@ def _eval_press(button_id: str) -> int | None:
     if not (parts[1].isascii() and parts[1].isdigit() and len(parts[1]) <= 18):
         return None
     return int(parts[1])
+
+
+def _unload_press(button_id: str) -> int | None:
+    """The record time of a ``feed:unloaded:<at>`` button, None for any other button."""
+    parts = button_id.split(":")
+    if len(parts) != 3 or parts[:2] != ["feed", "unloaded"]:
+        return None
+    if not (parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18):
+        return None
+    return int(parts[2])
 
 
 def _reset_press(button_id: str) -> int | None:

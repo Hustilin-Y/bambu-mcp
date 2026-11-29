@@ -4019,3 +4019,120 @@ async def test_an_old_confirmation_never_starts_a_newer_kept_slice(harness):
     await press(harness, f"start:{cid}:go")
     assert (await pressed_to_the_end(harness, cid)).startswith("refused:")
     assert harness.links[-1].projects == []
+
+
+# -- the external strand left in the head (2026-11-29, job 7 plate 5) ----------------------
+
+
+def tray_report(name: str, tray_now: str, *, state: str | None = None, task: str | None = None) -> dict:
+    payload = report(name)
+    payload["print"].setdefault("ams", {})["tray_now"] = tray_now
+    if state is not None:
+        payload["print"]["gcode_state"] = state
+    if task is not None:
+        payload["print"].update(task_id=task, subtask_name=f"part-{task}")
+    return payload
+
+
+def external_feed(store: Store, at: int = 1000) -> None:
+    from bambu_mcp.service import FEED_META_KEY
+
+    store.set_meta(FEED_META_KEY, json.dumps({"ams": 255, "slot": 254, "at": at}))
+
+
+async def test_feed_source_stays_external_until_an_ams_print_finishes(harness):
+    service = await harness.start()
+    await harness.feed("pushall_idle")
+    assert service.last_feed is None
+
+    await harness.feed_report(tray_report("running_layer0", "254"))
+    assert service.last_feed == (255, 254)
+    # The end-of-print unload cuts the external strand and reports nothing loaded: it stays in the head.
+    await harness.feed_report(tray_report("finish", "255"))
+    assert service.last_feed == (255, 254)
+
+    # An AMS print stopped at once (the external strand fed it) proves nothing was swapped.
+    await harness.feed_report(tray_report("running_layer0", "2", task="2001"))
+    await harness.feed_report(tray_report("running_layer0", "255", state="FAILED", task="2001"))
+    assert service.last_feed == (255, 254)
+
+    await harness.stop()  # kept across a restart
+    service = await harness.start()
+    assert service.last_feed == (255, 254)
+
+    await harness.feed_report(tray_report("running_layer0", "2", task="2002"))
+    await harness.feed_report(tray_report("running_layer0", "255", state="FINISH", task="2002"))
+    assert service.last_feed == (0, 2)
+
+
+async def test_prepare_after_an_external_print_asks_to_pull_the_strand_out(harness):
+    from bambu_mcp.messages import UNLOAD_ASK_TEXT, UNLOAD_BUTTON_TEXT, UNLOAD_DONE_TEXT, UNLOAD_STALE_TEXT
+
+    service, job, _printer = await print_harness(harness)
+    external_feed(harness.store)
+
+    for _ in range(2):
+        with pytest.raises(PrintRefused) as info:
+            await service.prepare_print(job.id)
+        assert any("внешней катушки" in line and "руками" in line for line in info.value.lines)
+    await until(lambda: harness.store.outbox_count() == 0)
+    asks = [m for m in harness.notifier.sent if m["text"] == UNLOAD_ASK_TEXT]
+    assert asks and {m["dedupe"] for m in asks} == {"feed-unload|1000"}  # service-notify drops the repeat
+    assert plain(asks[0]["buttons"]) == [[("feed:unloaded:1000", UNLOAD_BUTTON_TEXT)]]
+    assert confirmations(harness.store) == 0 and harness.links[-1].projects == []
+
+    await press(harness, "feed:unloaded:999", "m-old")  # another record's button
+    await until(lambda: ("m-old", UNLOAD_STALE_TEXT) in harness.notifier.edits)
+    assert service.last_feed == (255, 254)
+
+    await press(harness, "feed:unloaded:1000", "m-ask")
+    await until(lambda: ("m-ask", UNLOAD_DONE_TEXT) in harness.notifier.edits)
+    assert service.last_feed is None
+    await service.prepare_print(job.id)
+    assert confirmations(harness.store) == 1
+
+
+async def test_start_press_after_an_external_print_sends_nothing(harness):
+    from bambu_mcp.messages import UNLOAD_ASK_TEXT
+
+    service, job, _printer = await print_harness(harness)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await until(lambda: harness.store.outbox_count() == 0)
+    external_feed(harness.store)  # an external print ran between the confirmation and the press
+
+    await press(harness, f"start:{cid}:go")
+    outcome = await pressed_to_the_end(harness, cid)
+
+    assert outcome == "refused:preflight"
+    assert harness.uploader.calls == [] and harness.links[-1].projects == []
+    assert any(m["text"] == UNLOAD_ASK_TEXT for m in harness.notifier.sent)
+
+
+async def test_external_job_after_an_external_print_is_not_blocked(harness):
+    service, job, printer = await print_harness(harness)
+    printer["print"]["vir_slot"][0]["tray_type"] = "PETG"  # the next pushall: PETG on the holder
+    harness.store.map_slot(255, 254, harness.spool)
+    result = json.loads(job.result_json)
+    result["slot"].update(ams=255, slot=254)
+    harness.store.update_job(job.id, result_json=json.dumps(result))
+    external_feed(harness.store)
+    await service.prepare_print(job.id)
+    assert confirmations(harness.store) == 1
+
+
+async def test_tray_changes_are_logged_once(harness, caplog):
+    await harness.start()
+    caplog.set_level(logging.INFO, logger="bambu_mcp.service")
+    await harness.feed("pushall_idle", "pushall_idle")
+    await harness.feed_report({"print": {"ams": {"tray_tar": "2"}}})
+    await harness.feed_report({"print": {"ams": {"tray_tar": "2"}}})
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("tray_now")]
+    assert lines == ["tray_now 255 tray_tar 255 (FINISH)", "tray_now 255 tray_tar 2 (FINISH)"]
+
+
+def test_unload_press_parsing():
+    from bambu_mcp.service import _unload_press
+
+    assert _unload_press("feed:unloaded:1795956448") == 1795956448
+    for bad in ("feed:unloaded:", "feed:unloaded:-1", "feed:unloaded:1:2", "feed:loaded:1", "feed:unloaded:" + "9" * 19):
+        assert _unload_press(bad) is None

@@ -10,11 +10,13 @@ import pytest
 
 from bambu_mcp.printer.state import Hms, PrinterState, Tray
 from bambu_mcp.printgate import (
+    AMS_TO_EXTERNAL_TEXT,
     CONFIRMATION_TTL_S,
     Preflight,
     PrintFileError,
     PrintFileInfo,
     gate_hash,
+    manual_unload_needed,
     new_confirmation_id,
     preflight,
     print_file_info,
@@ -560,3 +562,34 @@ def test_drying_ams_blocks_the_start():
 
 def test_drying_is_not_reported_when_the_link_is_stale():
     _only_blocking(_check(state=_state(drying=(0,)), fresh=False), "на связи")
+
+
+# -- the external strand left in the head (2026-11-29, job 7 plate 5) ----------------------
+
+EXTERNAL = (255, 254)
+EXTERNAL_CHOICE = SlotChoice(255, 254, 1, None, tray_type="PETG", color_name="чёрный", remaining_g=500.0)
+
+
+def test_external_feed_then_ams_slot_blocks():
+    result = _check(last_feed=EXTERNAL)
+    _only_blocking(result, "внешней катушки", "руками", "Вытащил")
+    assert manual_unload_needed(EXTERNAL, SlotChoice(0, 2, 1, None))
+
+
+@pytest.mark.parametrize("last_feed", [None, (0, 2), (0, 0)])
+def test_ams_or_unknown_feed_then_ams_slot_passes(last_feed):
+    assert _check(last_feed=last_feed) == Preflight(blocking=[], warnings=[])
+
+
+def test_external_feed_then_external_spool_passes():
+    assert not manual_unload_needed(EXTERNAL, EXTERNAL_CHOICE)
+    assert not manual_unload_needed(EXTERNAL, SlotChoice(None, None, None, None))
+    result = _check(last_feed=EXTERNAL, slot_choice=EXTERNAL_CHOICE)
+    assert not any("внешней катушки" in line for line in result.blocking + result.warnings)
+
+
+def test_ams_feed_then_external_spool_only_warns():
+    result = _check(last_feed=(0, 2), slot_choice=EXTERNAL_CHOICE)
+    assert not any("AMS" in line for line in result.blocking)
+    assert result.warnings[0] == AMS_TO_EXTERNAL_TEXT
+    assert not any("AMS" in line for line in _check(last_feed=None, slot_choice=EXTERNAL_CHOICE).warnings)
