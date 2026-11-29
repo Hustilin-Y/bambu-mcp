@@ -19,6 +19,7 @@ from starlette.routing import Route
 
 from bambu_mcp.app_drying import ams_entries, drying_routes
 from bambu_mcp.config import Settings
+from bambu_mcp.foreign import note_text
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
@@ -56,7 +57,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "tasks": _tasks(service),
         "goals": [{"key": g.key, "label": g.label} for g in GOALS.values()],
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
-        "pending": _pending(state, store, settings, now),
+        "pending": _pending(state, store, settings, now, service.print_key(state)),
         "preparing": preparing() if callable(preparing := getattr(service, "app_preparing", None)) else None,
         "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
         "currency": {"code": code, "symbol": symbol},
@@ -224,12 +225,13 @@ def _history(row: PrintRow) -> dict[str, Any]:
         "ended_at": row.ended_at.timestamp() if row.ended_at else None,
         "outcome": row.outcome,
         "grams": row.grams,
+        "grams_note": note_text(row.plan_note) if row.grams is None else None,
         "cost": round(sum(costs), 2) if costs else None,
         "currency": row.currency,
     }
 
 
-def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[dict[str, Any]]:
+def _pending(state: Any, store: Store, settings: Settings, now: float, key: str | None) -> list[dict[str, Any]]:
     """Messages with buttons the owner may press from the tab: start and stop confirmations
     that went out and are still valid, and the current print's control message."""
     pending = []
@@ -246,11 +248,11 @@ def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[d
             if confirmation.kind == "start":
                 entry["facts"] = _start_facts(confirmation, store, settings)
             pending.append(entry)
-    task_id = state.task_id or ""
-    if task_id and state.gcode_state in settings.profile.stoppable_states:
-        sent = store.sent_message(f"control:{task_id}")
+    # ``key``: the current print's control key (its task id, or a local key for a print without one).
+    if key and state.gcode_state in settings.profile.stoppable_states:
+        sent = store.sent_message(f"control:{key}")
         if sent is not None:
-            buttons = control_buttons(task_id, state.gcode_state == "PAUSE")
+            buttons = control_buttons(key, state.gcode_state == "PAUSE")
             pending.append(
                 {
                     "message_id": sent.message_id,

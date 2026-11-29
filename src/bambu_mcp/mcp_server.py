@@ -47,6 +47,7 @@ from bambu_mcp import camera as camera_module
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_mcp.cost import tariff_reminder_enabled
+from bambu_mcp.foreign import note_text
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
@@ -331,6 +332,7 @@ def _print(row: PrintRow, tz: ZoneInfo) -> dict[str, Any]:
         "duration_min": None if row.actual_min is None else round(row.actual_min),
         "spool_id": row.spool_id,
         "grams": row.grams,
+        "grams_note": note_text(row.plan_note) if row.grams is None else None,  # why they are unknown
         "kwh": None if row.kwh is None else round(row.kwh, 3),
         "cost_filament": _money(row.cost_filament_uah),
         "cost_power": _money(row.cost_power_uah),

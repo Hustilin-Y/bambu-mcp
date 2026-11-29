@@ -130,6 +130,8 @@ class Settings:
     gateway_url: str | None = None
     slice_agent_url: str | None = None
     service_url: str | None = None  # default --url of `bambu-mcp upload`
+    halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
+    halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
 
@@ -187,6 +189,13 @@ class Settings:
         if models_root is not None and (not isinstance(models_root, str) or not Path(models_root).is_absolute()):
             raise ValueError("models_root must be an absolute path")
 
+        halfway_message = raw.get("halfway_message", defaults.halfway_message)
+        if not isinstance(halfway_message, bool):
+            raise ValueError("halfway_message must be true or false")
+        halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
+        if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
+            raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
+
         ca_file = raw.get("ca_file")
         return cls(
             printer=printer,
@@ -204,6 +213,8 @@ class Settings:
             timezone_explicit="timezone" in raw,
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,
             models_root=Path(models_root) if models_root else None,
+            halfway_message=halfway_message,
+            halfway_min_left=halfway_min_left,
             **urls,
         )
 

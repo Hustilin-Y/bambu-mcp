@@ -326,3 +326,20 @@ def test_control_buttons_order():
     assert [(b.id, b.text) for b in running[0]] == [("pause:12", PAUSE_BUTTON_TEXT), ("stop:ask:12", STOP_ASK_TEXT)]
     assert [(b.id, b.text) for b in paused[0]] == [("resume:12", RESUME_BUTTON_TEXT), ("stop:ask:12", STOP_ASK_TEXT)]
     assert len(running) == len(paused) == 1
+
+
+def test_render_halfway_ru():
+    st = replace(state(percent=50, remaining_min=65, layer=40, total_layers=80), gcode_state="RUNNING")
+    text = render_event(event(EventKind.HALFWAY, st), HmsTexts(), None)
+    assert text.splitlines() == ["🕐 Половина печати", "Benchy, 14:30", "Готово 50%, осталось 1 ч 05 мин", "Слой 40 из 80"]
+    assert ";" not in text and "—" not in text
+    bare = render_event(event(EventKind.HALFWAY, state(percent=51)), HmsTexts(), None)
+    assert bare.splitlines()[2] == "Готово 51%"
+
+
+def test_cost_line_says_why_plastic_is_unknown():
+    from bambu_mcp.cost import CostBreakdown, Money
+    from bambu_mcp.messages import render_cost
+
+    cost = CostBreakdown(None, Money(1.0, "UAH"), None, Money(1.0, "UAH"), "UAH", plastic_note="в принтере нет флешки")
+    assert render_cost(cost, "грн")[0] == "🧵 пластик: граммы неизвестны, в принтере нет флешки"

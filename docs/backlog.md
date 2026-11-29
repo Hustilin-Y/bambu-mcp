@@ -4,6 +4,12 @@ Open checks and deferred work, newest first. Each item names where its details l
 
 ## Owner checks, not done yet
 
+### Prints started elsewhere (feat/foreign-prints, not deployed)
+
+Details: `docs/foreign-prints-check.md`.
+
+- [ ] Prints started elsewhere: live check in `docs/foreign-prints-check.md`. Unverified: that Bambu Studio names the file on the stick after the print, and what the printer screen reports as task id.
+
 ### Spool inventory and AMS slots (PR #21, deployed 2026-11-29)
 
 Details: `docs/miniapp-spool-inventory-check.md`, table "Checks", steps 1 to 12.

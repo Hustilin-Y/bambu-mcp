@@ -529,3 +529,85 @@ def test_journal_refuses_a_cost_in_mixed_currencies(store, caplog):
     assert "tariff from 2024-06-01 is in UAH" in caplog.text
     refused = journal.cost_line(row)  # the finished message says why there is no cost
     assert (refused.kind, refused.currency, refused.expected) == ("tariff", "UAH", "EUR")
+
+
+# -- prints started elsewhere: grams from the file on the printer (2026-11-29) -------
+
+from bambu_mcp.foreign import Plan  # noqa: E402
+
+
+def _external(store, *, percent=None, kind=EventKind.FINISHED, slot=(0, 1), plan=None, plan_first=True):
+    spool = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 600.0, 1000.0)
+    store.map_slot(*slot, spool)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(ev(EventKind.STARTED, T0))
+    if plan_first and plan is not None:
+        journal.set_plan(print_id, plan)
+    end = ev(kind, T0 + timedelta(minutes=30))
+    end = replace(end, state=replace(end.state, percent=percent))
+    journal.on_event(end, slot=slot)
+    if not plan_first and plan is not None:
+        journal.set_plan(print_id, plan)
+    return journal, print_id, spool
+
+
+@pytest.mark.parametrize("plan_first", [True, False])
+def test_external_finished_print_books_the_file_grams(store, plan_first):
+    journal, print_id, spool = _external(store, plan=Plan(20.0), plan_first=plan_first, percent=100)
+    row = store.print_by_id(print_id)
+    assert row.source == "external" and row.plan_g == 20.0 and row.plan_note is None
+    assert row.spool_id == spool and row.grams == pytest.approx(20.0)
+    assert store.spools()[0].remaining_g == pytest.approx(980.0)
+    assert row.cost_filament_uah == pytest.approx(20 * 0.6)
+    cost = journal.cost_line(row)
+    assert cost.plastic.amount == pytest.approx(12.0) and cost.grams == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize("kind", [EventKind.FAILED, EventKind.CANCELLED])
+def test_external_unfinished_print_books_the_printed_share(store, kind):
+    _journal, print_id, _spool = _external(store, plan=Plan(20.0), kind=kind, percent=40)
+    row = store.print_by_id(print_id)
+    assert row.end_percent == 40 and row.grams == pytest.approx(8.0)
+    assert store.spools()[0].remaining_g == pytest.approx(992.0)
+
+
+def test_external_unfinished_without_percent_books_nothing(store):
+    _journal, print_id, _spool = _external(store, plan=Plan(20.0), kind=EventKind.FAILED, percent=None)
+    row = store.print_by_id(print_id)
+    assert row.grams is None and store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+
+def test_external_without_grams_keeps_the_note_and_deducts_nothing(store):
+    _journal, print_id, spool = _external(store, plan=Plan(None, "no_file"), percent=100)
+    row = store.print_by_id(print_id)
+    assert row.plan_note == "no_file" and row.grams is None and row.spool_id == spool
+    assert store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+
+def test_external_plan_books_once(store):
+    journal, print_id, _spool = _external(store, plan=Plan(20.0), percent=100)
+    journal.set_plan(print_id, Plan(20.0))
+    journal.book_plan(print_id)
+    assert store.spools()[0].remaining_g == pytest.approx(980.0)
+
+
+def test_external_owner_answer_keeps_its_spool_and_grams(store):
+    # the owner said "не списывать" before the plan came: the grams are still recorded
+    spool = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 600.0, 1000.0)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(ev(EventKind.STARTED, T0))
+    end = ev(EventKind.FINISHED, T0 + timedelta(minutes=30))
+    journal.on_event(replace(end, state=replace(end.state, percent=100)), slot=None)
+    journal.set_plan(print_id, Plan(15.0))
+    row = store.print_by_id(print_id)
+    assert row.spool_id is None and row.grams == pytest.approx(15.0)  # the spool question deducts them
+    assert store.spools()[0].remaining_g == pytest.approx(1000.0)
+    assert spool
+
+
+def test_job_prints_never_take_a_plan(store):
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(ev(EventKind.STARTED, T0))
+    store.set_print_fields(print_id, source="job")
+    journal.set_plan(print_id, Plan(99.0))
+    assert store.print_by_id(print_id).plan_g is None

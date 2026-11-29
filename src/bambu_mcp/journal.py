@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from bambu_mcp.config import Settings
 from bambu_mcp.cost import CostBreakdown, CurrencyMismatch, Money, full_cost, plastic_cost, print_kwh
 from bambu_mcp.events import Event, EventKind
+from bambu_mcp.foreign import Plan, note_text
 from bambu_mcp.messages import post_print_buttons
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Press
@@ -158,6 +159,9 @@ class Journal:
         started = _utc(row.started_at)
         minutes = None if event.end_unknown else max((ended - started).total_seconds() / 60, 0.0)
         self._store.close_print(row.id, str(event.kind), ended, minutes)
+        percent = event.state.percent
+        if percent is not None and 0 <= percent <= 100 and not event.lost:
+            self._store.set_print_fields(row.id, end_percent=float(percent))
 
         refunded = False
         if row.job_id is not None:
@@ -171,6 +175,12 @@ class Journal:
         if spool is not None and row.spool_id is None and not refunded:
             # Grams given earlier without a spool are deducted from this one now.
             rebook_grams(self._store, row.id, spool, row.grams)
+        if row.job_id is None:
+            try:
+                with self._store.transaction():
+                    self.book_plan(row.id)  # a print started elsewhere whose file was read already
+            except Exception:
+                log.exception("booking the file grams of a %s print failed", event.kind)
         if minutes is None:
             return row.id  # no duration, so no energy or cost either
         try:
@@ -222,6 +232,35 @@ class Journal:
             cost_amort=cost.amort.amount if cost.amort is not None else None,
         )
 
+    # -- prints started elsewhere ------------------------------------------------
+
+    def set_plan(self, print_id: int, plan: Plan) -> None:
+        """Keep what the print's file on the printer says (design 2026-11-29 section 2), and book
+        it when the print has ended. Only for a print started elsewhere."""
+        row = self._store.print_by_id(print_id)
+        if row is None or row.source != "external" or row.job_id is not None:
+            return
+        with self._store.transaction():
+            self._store.set_print_fields(print_id, plan_g=plan.grams, plan_note=plan.note)
+            self.book_plan(print_id)
+
+    def book_plan(self, print_id: int) -> None:
+        """Book a print started elsewhere once both its plan and its end are known: finished takes
+        the plate's grams, failed or cancelled the share printed, no percent nothing. Once only:
+        a row that has grams already (booked, or given by the owner) is left alone."""
+        row = self._store.print_by_id(print_id)
+        if row is None or row.job_id is not None or row.ended_at is None:
+            return
+        if row.plan_g is None or row.grams is not None:
+            return
+        if row.outcome == str(EventKind.FINISHED):
+            grams = row.plan_g
+        elif row.end_percent is not None:
+            grams = round(row.plan_g * row.end_percent / 100, 1)
+        else:
+            return
+        rebook_grams(self._store, print_id, self._spool_by_id(row.spool_id), grams)
+
     def cost_line(self, row: PrintRow) -> CostBreakdown | CurrencyMismatch | None:
         """The cost of a closed row as recorded, for the finished message. None: no power cost.
 
@@ -258,6 +297,7 @@ class Journal:
             two_zone=two_zone,
             minutes=minutes,
             amort_rate=row.cost_amort / hours if row.cost_amort is not None and hours > 0 else None,
+            plastic_note=note_text(row.plan_note) if plastic is None and row.grams is None else None,
         )
 
     def _refusal(self, row: PrintRow) -> CurrencyMismatch | None:

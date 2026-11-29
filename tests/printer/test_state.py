@@ -277,3 +277,10 @@ def test_external_presence_follows_its_type():
     assert apply(PrinterState.empty(), report).trays[0].present is True
     report = {"print": {"vt_tray": {"id": "254", "tray_type": ""}}}
     assert apply(PrinterState.empty(), report).trays[0].present is False
+
+
+def test_gcode_file_is_kept():
+    from bambu_mcp.printer.state import PrinterState, apply
+
+    state = apply(PrinterState.empty(), {"print": {"gcode_state": "RUNNING", "gcode_file": "/mnt/sdcard/cube.gcode.3mf"}})
+    assert state.gcode_file == "/mnt/sdcard/cube.gcode.3mf"
