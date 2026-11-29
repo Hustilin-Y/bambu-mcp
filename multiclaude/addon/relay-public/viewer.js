@@ -157,7 +157,9 @@ const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / 
 const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; varying vec3 vn; varying vec3 vc;
 void main() { vn = n; vc = c; gl_Position = m * vec4(p, 1.0); }`;
 const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uniform vec3 light; uniform float lit;
-void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.3 + 0.7 * d, lit), 1.0); }`;
+uniform float alpha;
+void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.3 + 0.7 * d, lit), alpha); }`;
+const GHOST_ALPHA = 0.14;  // the toolpath layers above the current one: see-through
 
 /* Draw model on canvas: {setPlate(n), setLines(lines), destroy()}. bed: [x, y] mm, drawn as an outline under
  * the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn unlit after the model. */
@@ -175,7 +177,8 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   gl.linkProgram(program);
   gl.useProgram(program);
   const loc = { p: gl.getAttribLocation(program, "p"), n: gl.getAttribLocation(program, "n"), c: gl.getAttribLocation(program, "c"),
-    m: gl.getUniformLocation(program, "m"), light: gl.getUniformLocation(program, "light"), lit: gl.getUniformLocation(program, "lit") };
+    m: gl.getUniformLocation(program, "m"), light: gl.getUniformLocation(program, "light"), lit: gl.getUniformLocation(program, "lit"),
+    alpha: gl.getUniformLocation(program, "alpha") };
   const buffers = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer() };
   let centre = [0, 0, 0];
   let radius = 1;
@@ -213,11 +216,15 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     const [hx, hy] = [bed[0] / 2, bed[1] / 2];
     const at = ([x, y]) => [centre[0] + x, centre[1] + y, floor];
     const lines = [];  // segment pairs: the outline, then a faint grid every GRID_MM for scale
+    // All plates of a kit at once lie side by side, not on one bed: no bed is drawn under them.
+    const bedShown = !(plate === 0 && (model.plates || []).length > 1);
     const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
-    for (let i = 0; i < 4; i++) lines.push(at(corners[i]), at(corners[(i + 1) % 4]));
+    if (bedShown) for (let i = 0; i < 4; i++) lines.push(at(corners[i]), at(corners[(i + 1) % 4]));
     const edge = lines.length;
-    for (let x = -hx + GRID_MM; x < hx; x += GRID_MM) lines.push(at([x, -hy]), at([x, hy]));
-    for (let y = -hy + GRID_MM; y < hy; y += GRID_MM) lines.push(at([-hx, y]), at([hx, y]));
+    if (bedShown) {
+      for (let x = -hx + GRID_MM; x < hx; x += GRID_MM) lines.push(at([x, -hy]), at([x, hy]));
+      for (let y = -hy + GRID_MM; y < hy; y += GRID_MM) lines.push(at([-hx, y]), at([hx, y]));
+    }
     if (outline) { gl.deleteBuffer(outline.p); gl.deleteBuffer(outline.c); }
     outline = { p: gl.createBuffer(), c: gl.createBuffer(), count: lines.length };
     gl.bindBuffer(gl.ARRAY_BUFFER, outline.p);
@@ -260,6 +267,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     const key = norm([toEye[0] - right[0] * 0.6, toEye[1] - right[1] * 0.6, toEye[2] + 0.8]);
     gl.uniform3fv(loc.light, new Float32Array(key));
     gl.uniform1f(loc.lit, 1);
+    gl.uniform1f(loc.alpha, 1);
     attribute(loc.p, buffers.p);
     attribute(loc.n, buffers.n);
     attribute(loc.c, buffers.c);
@@ -274,6 +282,18 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       attribute(loc.p, layer.p);
       attribute(loc.c, layer.c);
       gl.drawArrays(gl.LINES, 0, layer.count);
+    }
+    if (extra?.ghost) {  // last, blended over everything and writing no depth, so it hides nothing
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniform1f(loc.alpha, GHOST_ALPHA);
+      attribute(loc.p, extra.ghost.p);
+      attribute(loc.c, extra.ghost.c);
+      gl.drawArrays(gl.LINES, 0, extra.ghost.count);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.uniform1f(loc.alpha, 1);
     }
   }
 
@@ -389,14 +409,18 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     /* A new layer keeps the camera, new bounds (another plate) fit it again. */
     setLines(next) {
       const before = extra?.bounds.join();
-      if (extra) { gl.deleteBuffer(extra.p); gl.deleteBuffer(extra.c); }
+      for (const set of [extra, extra?.ghost]) if (set) { gl.deleteBuffer(set.p); gl.deleteBuffer(set.c); }
       extra = null;
-      if (next) {
-        extra = { p: gl.createBuffer(), c: gl.createBuffer(), count: next.count, bounds: next.bounds };
-        for (const [key, data] of [["p", next.pos], ["c", next.col]]) {
-          gl.bindBuffer(gl.ARRAY_BUFFER, extra[key]);
+      const buffered = (src) => {
+        const set = { p: gl.createBuffer(), c: gl.createBuffer(), count: src.count };
+        for (const [key, data] of [["p", src.pos], ["c", src.col]]) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, set[key]);
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
         }
+        return set;
+      };
+      if (next) {
+        extra = { ...buffered(next), bounds: next.bounds, ghost: next.ghost?.count ? buffered(next.ghost) : null };
       }
       if (!model.groups.length && extra && extra.bounds.join() !== before) { spinning = null; upload(shownPlate); }
       else redraw();

@@ -195,3 +195,27 @@ test("a new layer keeps the camera, a new plate fits it again", async () => {
   assert.notEqual(matrix(), first);
   handle.destroy();
 });
+
+test("ghost: the layers above the current one come as a set of their own, at full colour", () => {
+  const [plate] = parse(THREE).plates;
+  const out = lines(plate, { upTo: 0, ghost: true });
+  assert.ok(out.ghost && out.ghost.count > 0);
+  assert.equal(out.count + out.ghost.count, lines(plate, {}).count);
+  assert.equal(lines(plate, { upTo: 0 }).ghost, null);                 // off unless asked
+  assert.equal(lines(plate, { ghost: true }).ghost, null);             // the last layer: nothing above
+});
+
+test("the viewer draws the ghost layers last, blended and without writing depth", async () => {
+  const { handle, calls, flush } = await mounted();
+  const [plate] = parse(THREE).plates;
+  calls.length = 0;
+  handle.setLines(lines(plate, { upTo: 0, ghost: true }));
+  flush();
+  const names = calls.map((c) => c[0]);
+  const lastDraw = names.lastIndexOf("drawArrays");
+  assert.ok(names.indexOf("enable", names.indexOf("blendFunc") - 1) >= 0);
+  assert.ok(names.lastIndexOf("depthMask") > lastDraw);                       // depth writes back on after it
+  assert.ok(calls.some((c) => c[0] === "depthMask" && c[1] === false));
+  assert.ok(calls.some((c) => c[0] === "uniform1f" && c[2] < 1));             // a see-through alpha
+  handle.destroy();
+});
