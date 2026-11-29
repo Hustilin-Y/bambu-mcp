@@ -4,6 +4,9 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Added
+- Toolpaths in 3D in the Print tab: a sliced job's view gets "Модель · Траектории", with a layer slider, all layers or up to the current one, and chips for supports and infill. slice-agent builds a compact toolpath file (CWTP, at most 4 MB, thinned beyond) when bambu-service fetches it after a slice, and the service serves it as `/v1/jobs/<id>/toolpath.bin` (#28).
+
 ## 2026-11-29
 
 ### Added
