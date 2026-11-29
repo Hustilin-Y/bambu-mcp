@@ -1751,3 +1751,30 @@ test("a model opened from Модели shows its job the same way as the job its
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-plate-row")).length, 2);
   assert.equal(find(root, (n) => n.tag === "button" && textNodes(n).includes("Печатать стол 1")).length, 1);
 });
+
+test("the print bar follows the plate picked in the viewer", async () => {
+  const log = [];
+  const kit = { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] };
+  const { root, s, api } = await openPathsDetail(log, kit);
+  api.listeners[0]({ ...s, files: [{ name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  const bar = () => find(root, (n) => n.tag === "button" && /pt-bar-main/.test(n.props?.className || ""))[0];
+  assert.ok(textNodes(bar()).includes("Печатать стол 1"));
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"))[0].props.onclick();
+  assert.ok(textNodes(bar()).includes("Печатать стол 2"));
+  await bar().props.onclick();
+  assert.deepEqual(api.requests.filter(([a]) => a === "prepare").at(-1), ["prepare", { job_id: "8", plate: "2" }]);
+});
+
+test("a blocked print disables the plate row's print button too", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 9, name: "flakes", kind: "kit", status: "sliced", slot: null, goal: null,
+    plates: [{ index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }] };
+  api.listeners[0](flowState({ jobs: [job], pending: [{ message_id: "1", kind: "start", text: "t", labels: ["a"] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const rowPrint = find(root, (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2")[0];
+  assert.equal(rowPrint.props.disabled, true);
+});

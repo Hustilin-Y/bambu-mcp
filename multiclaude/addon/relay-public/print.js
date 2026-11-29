@@ -823,6 +823,7 @@ export function mount(root, api) {
       o.plate = n;
       if (paths) { o.upTo = null; drawLines(o); } else { o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; }
       drawViewer();
+      if (detail) draw();  // the job's print bar below prints the plate shown: redraw it with the new one
     };
     const job = detailJob(view(state));
     const plateMeta = (n) => minutes(job?.plates?.find((p) => p.index === n)?.minutes);
@@ -1000,7 +1001,7 @@ export function mount(root, api) {
       p.picture ? act("", "plate", { job_id: String(j.id), plate: String(p.index) },
         { className: "pt-icon-btn", off: Boolean(v.down), icon: "image", aria: `Превью слайсера, стол ${p.index}` }) : null,
       canPrint ? act("", "prepare", { job_id: String(j.id), plate: String(p.index) },
-        { className: "pt-icon-btn primary", off: busy, icon: "print", aria: `Печатать стол ${p.index}` }) : null),
+        { className: "pt-icon-btn primary", off: busy || Boolean(j.printBlocked), icon: "print", aria: `Печатать стол ${p.index}` }) : null),
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null]);
     return [
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
