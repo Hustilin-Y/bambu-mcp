@@ -4,11 +4,14 @@ Subcommands: `flatten` (write the flattened presets) and `serve` (HTTP API on cf
 
 API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - POST /slice: multipart with a `file` part (3MF, max 50 MB) and a `job` part (JSON, max 64 KB).
-  200: {file, plates, slicer_version, sha256}, sha256 of the sliced file (lower-case hex). Each plate:
+  200: {file, plates, slicer_version, sha256, toolpath}, sha256 of the sliced file (lower-case hex),
+  toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null. Each plate:
   {index, minutes, grams, features?, layer_height?}, features = extruded mm³ per role (output.FEATURES),
   left out when the gcode could not be measured, layer_height in mm, left out when unknown.
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
+- GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
+  (and again when the sliced file is newer). 404 when there is nothing to draw, 409 while a slice runs.
 - GET /health: {"ok": true}.
 Nothing from a request reaches a path or the CLI except validated names and whitelisted overrides.
 """
@@ -48,6 +51,7 @@ from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
 from slice_agent.profiles import filament_tray_info, flatten_all
 from slice_agent.runner import OUT_SUFFIX, Overrides, build_command, check_out_name, slice_isolated
+from slice_agent.toolpath import build_toolpaths
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_JOB_BYTES = 64 * 1024
@@ -61,7 +65,11 @@ _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
 _KNOWN = {*_REQUIRED, "overrides"}
-SLICED_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)" + re.escape(OUT_SUFFIX))
+_OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
+SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
+TOOLPATH_SUFFIX = ".toolpath.bin"
+TOOLPATH_RE = re.compile(_OUT_RE + re.escape(TOOLPATH_SUFFIX))
+TOOLPATH_DEADLINE_S = 150  # bambu-service waits 200 s for the answer (slicer.TOOLPATH_TIMEOUT)
 
 log = logging.getLogger(__name__)
 
@@ -446,7 +454,25 @@ class SliceAgent:
     def _failed(self, detail: str, log_tail: str) -> dict:
         return {"error": "slice_failed", "detail": _detail(self.redact(detail)), "log_tail": self.redact(log_tail)}
 
+    def _toolpath_bytes(self, sliced: Path, dest: Path) -> bytes | None:
+        """The toolpaths of a sliced file, built when missing or older than it. Never raises."""
+        try:
+            if not dest.is_file() or dest.stat().st_mtime < sliced.stat().st_mtime:
+                info = build_toolpaths(sliced, dest, deadline_s=TOOLPATH_DEADLINE_S)
+                log.info("toolpath %s: %s", dest.name, info)
+                if info is None:
+                    return None
+            return dest.read_bytes()  # at most 4 MB: no open handle left to block the next slice's unlink
+        except Exception as e:  # noqa: BLE001 - a preview, never a reason to fail anything
+            log.warning("toolpath %s failed: %s", dest.name, type(e).__name__)
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+            return None
+
     def _slice_sync(self, job: Job, upload: Path) -> tuple[int, dict]:
+        stale = self.cfg.sliced_dir / f"{job.out_name}{TOOLPATH_SUFFIX}"
+        with contextlib.suppress(OSError):  # held open on Windows: the newer sliced file rebuilds it anyway
+            stale.unlink(missing_ok=True)  # a toolpath of an earlier slice must never pass for this one
         run, final = self.slicer(
             self.cfg,
             out_name=job.out_name,
@@ -484,6 +510,7 @@ class SliceAgent:
         except OSError as e:
             final.unlink(missing_ok=True)
             return 500, self._failed(f"cannot hash the sliced file: {type(e).__name__}", run.log_tail)
+        body["toolpath"] = stale.name  # built when bambu-service asks: a slice or a variant never waits for it
         return 200, body
 
     def _sliced_path(self, name: str) -> Path | None:
@@ -502,6 +529,25 @@ class SliceAgent:
         if path is None:
             return _error(404, "not_found")
         return FileResponse(path, media_type="application/octet-stream")
+
+    async def toolpaths(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        name = request.path_params["name"]
+        if not TOOLPATH_RE.fullmatch(name):
+            return _error(404, "not_found")
+        sliced = self._sliced_path(name[: -len(TOOLPATH_SUFFIX)] + OUT_SUFFIX)
+        if sliced is None:
+            return _error(404, "not_found")
+        if not self.busy.acquire(blocking=False):  # a slice may be replacing the file
+            return _error(409, "busy")
+        try:
+            data = await anyio.to_thread.run_sync(self._toolpath_bytes, sliced, sliced.with_name(name))
+        finally:
+            self.busy.release()
+        if data is None:
+            return _error(404, "not_found")
+        return Response(data, media_type="application/octet-stream")
 
     async def models(self, request: Request) -> Response:
         """The cad-workshop models with a preview under models_dir, for bambu-service's catalog."""
@@ -629,6 +675,7 @@ def create_app(
             Route("/slice", agent.slice, methods=["POST"]),
             Route("/sliced/{name}", agent.sliced, methods=["GET"]),
             Route("/sliced/{name}/plate/{n:int}.png", agent.plate_png, methods=["GET"]),
+            Route("/toolpaths/{name}", agent.toolpaths, methods=["GET"]),
             Route("/models", agent.models, methods=["GET"]),
             Route("/models/{id}/build", agent.build, methods=["POST"]),
             Route("/models/{id}/manifest", agent.model_manifest, methods=["GET"]),

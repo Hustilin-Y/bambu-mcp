@@ -1519,3 +1519,193 @@ test("source filter chips are 44 px targets and a failed thumbs request can be a
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(api2.requests.filter(([a]) => a === "thumbs").length, 2);
 });
+
+
+// -- phase 5 part A: toolpaths (spec 18.4) ------------------------------------------------------
+
+const TP_PLATE = (index, layers) => ({ index, layers: Array.from({ length: layers }, (_, i) => ({ z: 0.2 * (i + 1), counts: [] })) });
+
+function pathsStub(log = [], file = { simplified: false, plates: [TP_PLATE(1, 31), TP_PLATE(2, 5)] }) {
+  const viewer = viewerStub(log);
+  return {
+    ...viewer,
+    module: async () => {
+      const m = await viewer.module();
+      const mount = m.mount;
+      return { ...m, mount: (canvas, model, opts) => {
+        const h = mount(canvas, model, opts);
+        log.push(["model", model.groups.length]);
+        return { ...h, setLines: (lines) => log.push(["lines", lines]) };
+      } };
+    },
+    toolpath: async () => ({
+      parse: () => file,
+      lines: (plate, opts) => ({ plate: plate.index, upTo: opts.upTo, above: Boolean(opts.above), hidden: [...(opts.hidden || [])].sort() }),
+    }),
+  };
+}
+
+const toolpathJob = (extra = {}) => sliced(8, { model_id: "j-8", toolpath: true, ...extra });
+
+async function openPathsDetail(log, jobExtra = {}, file) {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(pathsStub(log, file));
+  mount(root, api);
+  const s = flowState({ jobs: [toolpathJob(jobExtra)] });
+  api.listeners[0](s);
+  find(root, (n) => n.tag === "button" && n.props?.className === "pt-row-title")[0].props.onclick();
+  return { api, root, s };
+}
+
+const segButton = (root, label) => find(root, (n) => n.tag === "button" && textNodes(n).includes(label) && /pt-seg/.test(n.props?.className || ""));
+const lastLines = (log) => log.filter(([w]) => w === "lines").at(-1)[1];
+
+test("view carries a job's toolpath flag", () => {
+  const v = view(flowState({ jobs: [toolpathJob({ toolpath: 1700000000250 }), sliced(9)] }));
+  assert.deepEqual(v.jobs.map((j) => j.toolpath), [1700000000250, null]);
+});
+
+test("the switch shows only for a sliced job with toolpaths, an older one says when they come", async () => {
+  const { api, root } = await openPathsDetail([]);
+  assert.equal(segButton(root, "Траектории").length, 1);
+  assert.equal(segButton(root, "Модель").length, 1);
+  api.listeners[0](flowState({ jobs: [toolpathJob({ toolpath: false })] }));
+  assert.equal(segButton(root, "Траектории").length, 0);
+  assert.ok(textNodes(root).includes("Траектории появятся после новой нарезки"));
+});
+
+test("Траектории asks the router once and draws the plate's layers in an empty model", async () => {
+  const log = [];
+  const { api, root, s } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  await segButton(root, "Траектории")[0].props.onclick();  // a second press asks nothing more
+  assert.equal(api.requests.filter(([a]) => a === "toolpath").length, 1);
+  assert.deepEqual(api.requests.find(([a]) => a === "toolpath")[1], { job_id: "8" });
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  assert.ok(log.some(([w, n]) => w === "model" && n === 0));
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, above: false, hidden: [] });
+  assert.ok(plainText(textNodes(root)).includes("слой 31 из 31 · 6,2 мм"));
+  assert.ok(!textNodes(root).includes("упрощено"));
+});
+
+test("the slider, the toggle and the chips change the drawn lines", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  const slider = find(root, (n) => n.tag === "input" && n.props.type === "range")[0];
+  assert.equal(slider.props.max, "30");
+  slider.props.oninput({ target: { value: "12" } });
+  await ticks();
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 12, above: false, hidden: [] });
+  assert.ok(plainText(textNodes(root)).includes("слой 13 из 31 · 2,6 мм"));
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Все слои"))[0].props.onclick();
+  assert.equal(lastLines(log).above, true);
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Поддержки"))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Заполнение"))[0].props.onclick();
+  assert.deepEqual(lastLines(log).hidden, ["internal_solid_infill", "sparse_infill", "support"]);
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Поддержки"))[0].props.onclick();
+  assert.deepEqual(lastLines(log).hidden, ["internal_solid_infill", "sparse_infill"]);
+  assert.equal(lastLines(log).upTo, 12);
+});
+
+test("a kit opens the toolpaths of the plate chosen in the detail, and switches plates", async () => {
+  const log = [];
+  const kit = { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] };
+  const { root, s, api } = await openPathsDetail(log, kit);
+  api.listeners[0]({ ...s, files: [{ name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  find(root, (n) => n.tag === "button" && n.children.includes("Стол 2"))[0].props.onclick();
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 2 }, { name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  assert.equal(lastLines(log).plate, 2);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Все столы")).length, 0);
+  find(root, (n) => n.tag === "button" && n.children.includes("Стол 1"))[0].props.onclick();
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, above: false, hidden: [] });
+});
+
+test("a thinned file says упрощено, and Модель goes back to the model", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log, {}, { simplified: true, plates: [TP_PLATE(1, 3)] });
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  assert.ok(textNodes(root).includes("упрощено"));
+  await segButton(root, "Модель")[0].props.onclick();
+  assert.ok(log.some(([w]) => w === "destroy"));
+  assert.ok(api.requests.filter(([a, v]) => a === "model" && v.id === "j-8").length >= 2);
+  assert.equal(find(root, (n) => n.tag === "input" && n.props.type === "range").length, 0);
+});
+
+test("Back from the toolpaths destroys the viewer", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  log.length = 0;
+  api.backs.at(-1)();
+  assert.deepEqual(log, [["destroy"]]);
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
+test("a refused toolpath answer is shown", async () => {
+  const { api, root } = backApi();
+  api.request = async (action) => (action === "toolpath" ? { error: "траекторий нет, нарежь заново" } : { text: "ok" });
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(pathsStub([]));
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [toolpathJob()] }));
+  find(root, (n) => n.tag === "button" && n.props?.className === "pt-row-title")[0].props.onclick();
+  await segButton(root, "Траектории")[0].props.onclick();
+  assert.ok(textNodes(root).includes("траекторий нет, нарежь заново"));
+});
+
+
+test("a re-slice while the toolpaths are open goes back to the model, never keeps the old paths", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  const models = api.requests.filter(([a]) => a === "model").length;
+  api.listeners[0](flowState({ jobs: [toolpathJob({ status: "slicing", toolpath: false })] }));
+  await ticks();
+  assert.equal(api.requests.filter(([a]) => a === "model").length, models + 1);
+  assert.equal(find(root, (n) => n.tag === "input" && n.props.type === "range").length, 0);
+  assert.ok(log.some(([w]) => w === "destroy"));
+});
+
+
+test("the slider draws once per frame, with the last value", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  const before = log.filter(([w]) => w === "lines").length;
+  const slider = find(root, (n) => n.tag === "input" && n.props.type === "range")[0];
+  for (const value of ["3", "4", "5"]) slider.props.oninput({ target: { value } });
+  assert.ok(plainText(textNodes(root)).some((t) => t.startsWith("слой 6 из 31")));  // the label follows at once
+  await ticks();
+  const after = log.filter(([w]) => w === "lines");
+  assert.equal(after.length, before + 1);
+  assert.equal(after.at(-1)[1].upTo, 5);
+});
+
+test("new toolpaths of the same job (a re-slice done while away) send the view back to the model", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log, { toolpath: 5 });
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  const models = api.requests.filter(([a]) => a === "model").length;
+  api.listeners[0]({ ...flowState({ jobs: [toolpathJob({ toolpath: 6 })] }), files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  assert.equal(api.requests.filter(([a]) => a === "model").length, models + 1);
+  assert.equal(find(root, (n) => n.tag === "input" && n.props.type === "range").length, 0);
+});

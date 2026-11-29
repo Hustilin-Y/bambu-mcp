@@ -29,6 +29,7 @@ FILES = {  # action -> (what the tab shows when the picture is there)
     "plate": "Картинка стола готова.",
     "model": "Модель готова.",
     "modelpng": "Картинка модели готова.",
+    "toolpath": "Траектории готовы.",  # a sliced job's toolpaths (spec 18.4)
 }
 MODELS_KEPT = 80  # catalog entries the tab's state carries, newest first
 MODELS_MIN = 20  # kept before the snapshot's lists are cut
@@ -180,6 +181,11 @@ def _file(user, action, values):
             return {"error": "Не понял, какая это модель."}
         kind = "preview.bin" if action == "model" else "png"
         name, path = f"{action}:{model}", f"/v1/models/{model}/{kind}"
+    elif action == "toolpath":
+        job_id = _number(values.get("job_id"))
+        if job_id is None:
+            return {"error": "Не понял, какое задание."}
+        name, path = f"toolpath:{job_id}", f"/v1/jobs/{job_id}/toolpath.bin"
     else:
         job_id, plate = _number(values.get("job_id")), _number(values.get("plate"))
         if job_id is None or plate is None:

@@ -23,7 +23,7 @@ from bambu_mcp.foreign import note_text
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
-from bambu_mcp.jobs import job_dir
+from bambu_mcp.jobs import TOOLPATH_FILE, job_dir
 from bambu_mcp.models import Catalog
 from bambu_mcp.printgate import ControlRefused
 from bambu_mcp.proposal import slot_number
@@ -189,6 +189,14 @@ def _num(value: object, digits: int) -> float | None:
     return round(float(value), digits) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
+def _toolpath_version(folder: Path) -> int | None:
+    """The kept toolpaths' mtime in ms, None without them: the tab drops paths it loaded under another number."""
+    try:
+        return round((folder / TOOLPATH_FILE).stat().st_mtime * 1000)
+    except OSError:
+        return None
+
+
 def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
     result = _loads(job.result_json)
     plates = []
@@ -213,6 +221,7 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
     return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates,
             "model_id": f"j-{job.id}" if model_path.is_file() else None,
             "on_server": sliced_on_server(settings, job), "slot": job.slot,
+            "toolpath": _toolpath_version(folder) if job.sliced_file else None,
             "goal": _loads(job.goal_json).get("primary"),
             "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
             "variants": _variants_shown(job)}
@@ -454,6 +463,13 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "нет картинки стола, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    async def toolpath(request: Request) -> Response:
+        job_id = request.path_params["job_id"]
+        path = job_dir(settings, job_id) / TOOLPATH_FILE if job_id > 0 else None
+        if path is None or not path.is_file():
+            return JSONResponse({"error": "траекторий нет, нарежь заново"}, status_code=404)
+        return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+
     from bambu_mcp.app_spools import spool_routes
 
     return [
@@ -463,6 +479,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
+        Route("/v1/jobs/{job_id:int}/toolpath.bin", toolpath, methods=["GET"]),
         Route("/v1/snapshot", snapshot, methods=["GET"]),
         Route("/v1/capabilities", capabilities, methods=["GET"]),
         Route("/v1/pause", pause, methods=["POST"]),
