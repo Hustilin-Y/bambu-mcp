@@ -36,6 +36,7 @@ MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
 FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
 THUMB_RE = re.compile(r"plate:([1-9][0-9]{0,9}):([1-9][0-9]{0,2})")  # a job's plate picture (design 15.4)
+MODEL_THUMB_RE = re.compile(r"model:([sp]-[0-9a-f]{16})")  # a catalog model's picture (design 15.7)
 THUMBS_ASKED = 12  # names in one request
 THUMBS_KEPT = 60
 THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
@@ -271,7 +272,7 @@ def _thumbs(user, values):
     """Small pictures for rows on the page: fetched and put in the background, their keys in the
     state's thumbs. Answers at once (a dozen pictures would outlast a tab action)."""
     names = [n for n in str(values.get("names") or "").split(",") if n]
-    if not names or len(names) > THUMBS_ASKED or not all(THUMB_RE.fullmatch(n) for n in names):
+    if not names or len(names) > THUMBS_ASKED or not all(THUMB_RE.fullmatch(n) or MODEL_THUMB_RE.fullmatch(n) for n in names):
         return {"error": "Не понял, какие картинки нужны."}
     person = _people.setdefault(user.name, _Person())
     now = time.time()
@@ -294,11 +295,10 @@ def _fetch_thumbs(user, person, names):
     try:
         with _thumb_lock:
             for name in names:
-                job, plate = THUMB_RE.fullmatch(name).groups()
                 fd, temp = tempfile.mkstemp(prefix="bambu-thumb-")
                 os.close(fd)
                 try:
-                    content_type = _service().get_file(f"/v1/jobs/{job}/plates/{plate}.png", temp)
+                    content_type = _service().get_file(_thumb_path(name), temp)
                     key = _chat_module().put_file(user, ADDON, temp, content_type)
                 except Exception as e:  # noqa: BLE001 - one picture failing leaves the others
                     if not isinstance(e, client.FileRefused):
@@ -312,6 +312,8 @@ def _fetch_thumbs(user, person, names):
                 thumbs = dict(person.thumbs)  # a new dict swapped in whole: _state reads the old one meanwhile
                 thumbs.pop(name, None)
                 thumbs[name] = {"key": key, "at": time.time()} if key else {"failed": time.time()}
+                if name.startswith("model:"):  # the build it shows, compared as a value: the PC's clock is not ours
+                    thumbs[name]["built"] = _built_at(person, name[6:])
                 while len(thumbs) > THUMBS_KEPT:
                     thumbs.pop(next(iter(thumbs)))
                 person.thumbs = thumbs
@@ -324,11 +326,35 @@ def _fetch_thumbs(user, person, names):
 _thumb_lock = threading.Lock()
 
 
+def _thumb_path(name):
+    model = MODEL_THUMB_RE.fullmatch(name)
+    if model:
+        return f"/v1/models/{model.group(1)}/png"
+    job, plate = THUMB_RE.fullmatch(name).groups()
+    return f"/v1/jobs/{job}/plates/{plate}.png"
+
+
+def _built_at(person, model_id):
+    return next((m.get("built_at") for m in person.models or () if isinstance(m, dict) and m.get("id") == model_id), None)
+
+
+def _drop_rebuilt_thumbs(person, models):
+    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes."""
+    built = {m.get("id"): m.get("built_at") for m in models if isinstance(m, dict)}
+    stale = [name for name, kept in person.thumbs.items() if name.startswith("model:") and name[6:] in built
+             and kept.get("built") != built[name[6:]]]
+    if stale:
+        person.thumbs = {name: kept for name, kept in person.thumbs.items() if name not in stale}
+
+
 def _drop_unsliced_thumbs(person, snapshot):
     """A job re-sliced (or failed) shows a new plate: its old pictures go, the page asks again."""
     gone = {str(j.get("id")) for j in (snapshot or {}).get("jobs") or [] if isinstance(j, dict) and j.get("status") != "sliced"}
-    if gone and any(name.split(":")[1] in gone for name in person.thumbs):
-        person.thumbs = {name: kept for name, kept in person.thumbs.items() if name.split(":")[1] not in gone}
+
+    def dropped(name):
+        return name.startswith("plate:") and name.split(":")[1] in gone
+    if gone and any(dropped(name) for name in person.thumbs):
+        person.thumbs = {name: kept for name, kept in person.thumbs.items() if not dropped(name)}
 
 
 def _flow(user, action, values):
@@ -387,6 +413,7 @@ def _models(user):
     listed = _service().models().get("models")
     person = _people.setdefault(user.name, _Person())
     person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
+    _drop_rebuilt_thumbs(person, person.models)
     _put_state(user, person)
     return {"text": f"Моделей: {len(person.models)}."}
 

@@ -658,3 +658,67 @@ def test_a_failing_camera_is_logged_once(mc):
     mc.client.files["/v1/camera.jpg"] = RuntimeError("boom")
     _read_now(mc)
     assert len(mc.logs) == 1 and mc.put["calls"] == []
+
+
+# -- model pictures in the grid (design 15.7, step 5) ---------------------------------------------
+
+M1, M2 = "s-0000000000000001", "p-00000000000000aa"
+
+
+def test_a_model_picture_is_fetched_from_its_png(mc):
+    mc.chat.open = {"alice"}
+    mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGpc", "image/png")
+    _png(mc, "plate:7:1")
+    assert "text" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1},plate:7:1,model:{M2}"})
+    _thumbs_done(mc)
+    assert set(mc.client.gets) == {f"/v1/models/{M1}/png", "/v1/jobs/7/plates/1.png", f"/v1/models/{M2}/png"}
+    assert {f"model:{M1}", f"model:{M2}", "plate:7:1"} <= set(states(mc)[-1]["thumbs"])
+
+
+@pytest.mark.parametrize("name", ["model:j-7", "model:s-1", "model:../x", "model:"])
+def test_odd_model_names_are_refused(mc, name):
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": name})
+    assert mc.client.gets == []
+
+
+def test_a_rebuilt_model_loses_its_picture(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 900, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
+    _thumbs_done(mc)
+    assert f"model:{M1}" in states(mc)[-1]["thumbs"]
+    mc.bambu.chat_tab_action(OWNER, "models", {})  # same build: kept
+    assert f"model:{M1}" in states(mc)[-1]["thumbs"]
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 1500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
+
+
+def test_a_rebuild_is_seen_whatever_the_pc_clock_says(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    clock = [10_000.0]  # the server's clock, ahead of the PC's
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
+    _thumbs_done(mc)
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 600, "has_png": True}]  # still before "at"
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
+
+
+def test_a_missing_model_picture_is_asked_again_after_a_rebuild(mc):
+    mc.chat.open = {"alice"}
+    mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})  # no PNG yet: failed
+    _thumbs_done(mc)
+    mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 600, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGb", "image/png")
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})
+    _thumbs_done(mc)
+    assert f"model:{M2}" in states(mc)[-1]["thumbs"]

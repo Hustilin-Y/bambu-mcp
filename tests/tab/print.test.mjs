@@ -51,9 +51,9 @@ test("a1 state shows one external slot", () => {
 });
 
 test("start pending opens the sheet with its labels", () => {
-  const pending = [{ message_id: "901", kind: "start", text: "🖨 Печатать?", labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5 }];
+  const pending = [{ message_id: "901", kind: "start", text: "Печатать?", labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5 }];
   const v = view(state("IDLE", { pending }));
-  assert.deepEqual(v.confirm, { message_id: "901", kind: "start", text: "🖨 Печатать?", labels: ["Стол чистый, печатать", "Отмена"],
+  assert.deepEqual(v.confirm, { message_id: "901", kind: "start", text: "Печатать?", labels: ["Стол чистый, печатать", "Отмена"],
     checklist: null });
 });
 
@@ -152,7 +152,7 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
-  await find(root, (n) => n.tag === "button" && n.children.includes("📷 Снимок"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Снимок"))[0].props.onclick();
   expandAll(root);  // the job's detail holds its plate's preview button
   await find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера"))[0].props.onclick();
   assert.deepEqual(api.requests.filter(([a]) => a !== "thumbs"), [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
@@ -225,7 +225,7 @@ test("the models list asks for the catalog and a model, a job's 3D button asks f
   api.listeners[0](s);
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   api.listeners[0]({ ...s, models: MODELS });
-  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   goBack(root);
   find(root, (n) => n.tag === "button" && n.children.includes("Принтер") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();  // the job's detail: its 3D on top
@@ -249,7 +249,7 @@ test("an opened model is drawn by the viewer, with a plate switch for a kit", as
   s.models = MODELS;
   api.listeners[0](s);
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
   assert.equal(mounted.length, 1);
@@ -269,7 +269,7 @@ test("a preview that won't read says so", async () => {
   s.models = MODELS;
   api.listeners[0](s);
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
   assert.equal(find(root, (n) => n.children?.includes?.("Не удалось прочитать модель.")).length, 1);
@@ -286,7 +286,7 @@ function goBack(root) {
 async function openWith(api, root, mod, s, name) {
   goBack(root);
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes(name))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes(name))[0].props.onclick();
 }
 const ticks = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
 
@@ -410,13 +410,13 @@ test("an opened PC model offers a build, a printable one a job", async () => {
   mount(root, api);
   api.listeners[0](flowState());
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("🛠 Собрать на ПК"))[0].props.onclick();
   goBack(root);
-  await find(root, (n) => n.tag === "button" && n.children.includes("clip"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("clip"))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("➕ Создать задание"))[0].props.onclick();
   goBack(root);
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   assert.ok(find(root, (n) => n.children?.some?.((c) => typeof c === "string" && c.includes("через ассистента"))).length);
   assert.deepEqual(api.requests.filter(([a]) => a === "build" || a === "job"),
     [["build", { model: PC }], ["job", { model: "p-00000000000000bb" }]]);
@@ -428,7 +428,7 @@ test("a running build shows its time, a failed one its reason, and a done one re
   mount(root, api);
   api.listeners[0](flowState());
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "running", elapsed_s: 65 } } }));
   assert.ok(find(root, (n) => n.children?.includes?.("Сборка… 1:05")).length);
   api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "failed", elapsed_s: 70, error: "сборка не прошла проверки модели", log_tail: "FAIL: wall" } } }));
@@ -552,7 +552,7 @@ test("no state ever puts the text null on the page", async () => {
   }
   api.listeners[0](flowState());
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   await ticks();
   assert.ok(!textNodes(root).includes("null"), "null in an opened model");
   assert.ok(!textNodes(root).includes("undefined"));
@@ -625,7 +625,7 @@ test("a kit opens on its first plate, and opening a model scrolls it into view",
   s.models = MODELS;
   api.listeners[0](s);
   await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   const box = find(root, (n) => n.props?.className === "pt-viewer")[0];
   assert.equal(box.scrolled, 1);
   assert.ok(textNodes(box).includes("Загружаю модель…"));
@@ -777,8 +777,8 @@ test("jobs fall into ready and in-work groups, each row with one primary button"
   const heads = find(root, (n) => n.props?.className === "pt-head").map((n) => n.children[0]);
   assert.ok(heads.indexOf("Готово к печати") >= 0 && heads.indexOf("Готово к печати") < heads.indexOf("В работе"), heads.join("|"));
   const rows = find(root, (n) => n.props?.className === "pt-card pt-job");
-  const primaries = rows.map((r) => find(r, (n) => n.tag === "button" && /primary/.test(n.props.className || "")).map((b) => b.children[0]));
-  assert.deepEqual(primaries, [["🖨 Печать"], ["Открыть"], ["Открыть"]]);  // a kit's plates are inside
+  const primaries = rows.map((r) => find(r, (n) => n.tag === "button" && /primary/.test(n.props.className || "")).map((b) => textNodes(b).join("")));
+  assert.deepEqual(primaries, [["Печать"], ["Открыть"], ["Открыть"]]);  // a kit's plates are inside
   assert.ok(textNodes(rows[0]).some((t) => t.includes("1\u00a0ч 25\u00a0мин · 28\u00a0г · 30,99")));
   assert.equal(find(root, (n) => n.tag === "select").length, 0);  // the slicing form is not on the main screen
 });
@@ -895,7 +895,7 @@ test("with the service down a ready row keeps its Печать, greyed with the 
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("IDLE", { jobs: [sliced(7)] }), down: "x" });
-  const button = find(root, (n) => n.tag === "button" && n.children.includes("🖨 Печать"))[0];
+  const button = find(root, (n) => n.tag === "button" && n.children.includes("Печать"))[0];
   assert.equal(button.props.disabled, true);
   assert.ok(textNodes(root).includes("Сервис не отвечает"));
 });
@@ -1012,7 +1012,7 @@ test("the detail's viewer shows the size, fades its hint on a touch, resets and 
   const s = flowState({}, MODELS);
   api.listeners[0](s);
   find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
   assert.ok(textNodes(root).includes("120 × 80 × 15 мм"));
@@ -1043,7 +1043,7 @@ test("a model opened while another request runs still loads", async () => {
   setViewerHooks(viewerStub());
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [] }] }));
-  find(root, (n) => n.tag === "button" && n.children.includes("📷 Снимок"))[0].props.onclick();  // busy now
+  find(root, (n) => n.tag === "button" && n.children.includes("Снимок"))[0].props.onclick();  // busy now
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
   await ticks();
   assert.ok(requests.some(([a, v]) => a === "model" && v.id === "j-8"));
@@ -1073,7 +1073,7 @@ test("Back in full screen leaves full screen first", async () => {
   const s = flowState({}, MODELS);
   api.listeners[0](s);
   find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
   find(root, (n) => n.tag === "button" && n.children.includes("⤢"))[0].props.onclick();
@@ -1091,7 +1091,7 @@ test("the first touch hides the hint without rebuilding the frame", async () => 
   const s = flowState({}, MODELS);
   api.listeners[0](s);
   find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
   const frame = find(root, (n) => /pt-frame/.test(n.props?.className || ""))[0];
@@ -1122,7 +1122,7 @@ test("canvases let the page scroll, and a job without a preview gets a short not
 const FACTS = { job_id: 7, name: "bracket", plate: 2, slot: 2, material: "PETG", color: "синий", color_hex: "#0000FF",
   grams: 28, spool_grams: 994, minutes: 85, cost: 30.99, plate_type: "Textured PEI Plate", on_server: true };
 const plainText = (o) => JSON.parse(JSON.stringify(o).replace(/\u00a0/g, " "));
-const startPending = (facts = FACTS) => [{ message_id: "901", kind: "start", text: "🖨 Печатать «bracket»?\nслот 2",
+const startPending = (facts = FACTS) => [{ message_id: "901", kind: "start", text: "Печатать «bracket»?\nслот 2",
   labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5, facts }];
 
 test("a start's checklist reads from its facts", () => {
@@ -1198,11 +1198,11 @@ test("a pressed Печать shows its own wait, the row says it is preparing, o
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs());
-  const print = buttonsNamed(root, "🖨 Печать")[0];
+  const print = buttonsNamed(root, "Печать")[0];
   print.props.onclick();
   assert.equal(buttonsNamed(root, "⏳ Готовлю…").length, 2);  // the row and the hero press the same start
   assert.ok(textNodes(root).some((t) => t === "Готовлю печать… (будит ПК)"));
-  for (const b of buttonsNamed(root, "🖨 Печат")) assert.equal(b.props.disabled, true);  // the hero's too
+  for (const b of buttonsNamed(root, "Печат")) assert.equal(b.props.disabled, true);  // the hero's too
   for (const b of buttonsNamed(root, "⏳ Готовлю…")) await b.props.onclick?.();
   assert.equal(api.requests.filter(([a]) => a === "prepare").length, 1, "a second start-like press is never sent");
   held.shift()();
@@ -1215,13 +1215,13 @@ test("a confirm waits while a prepare runs, other buttons stay usable", async ()
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs({ pending: startPending() }));
-  buttonsNamed(root, "🖨 Печать")[0]?.props.onclick();
+  buttonsNamed(root, "Печать")[0]?.props.onclick();
   api.listeners[0](twoJobs({ pending: startPending() }));
   const go = buttonsNamed(root, "Стол чистый, печатать")[0];
   assert.equal(go.props.disabled, true);
   await go.props.onclick();
   assert.equal(api.requests.filter(([a]) => a === "confirm").length, 0);
-  const camera = buttonsNamed(root, "📷 Снимок")[0];
+  const camera = buttonsNamed(root, "Снимок")[0];
   assert.equal(camera.props.disabled, false);
 });
 
@@ -1280,7 +1280,232 @@ test("a request that throws clears its wait and says so", async () => {
   mount(root, api);
   api.request = async () => { throw new Error("offline"); };
   api.listeners[0](state("RUNNING"));
-  await buttonsNamed(root, "📷 Снимок")[0].props.onclick();
-  assert.equal(buttonsNamed(root, "📷 Снимок")[0].props.disabled, false);
+  await buttonsNamed(root, "Снимок")[0].props.onclick();
+  assert.equal(buttonsNamed(root, "Снимок")[0].props.disabled, false);
   assert.ok(api.toasts.length === 1);
+});
+
+// -- step 5: the models grid, states and icons (design 15.7) ---------------------------------------
+
+const gridModels = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ id: `s-${(i + 1).toString(16).padStart(16, "0")}`,
+  name: `m${i + 1}`, folder: `parts/m${i + 1}`, source: i % 2 ? "pc" : "server", built_at: 1000 - i, has_png: true, synced_at: null, ...extra }));
+
+/* A stand-in IntersectionObserver: the test says which observed cells came on screen. */
+function fakeObserver() {
+  const made = [];
+  class Observer {
+    constructor(callback) { this.callback = callback; this.nodes = []; made.push(this); }
+    observe(node) { this.nodes.push(node); }
+    unobserve(node) { this.nodes = this.nodes.filter((n) => n !== node); }
+    disconnect() { this.nodes = []; }
+  }
+  const show = (pred) => {
+    const live = made.filter((o) => o.nodes.length);
+    for (const o of live) o.callback(o.nodes.filter(pred).map((target) => ({ target, isIntersecting: true })), o);
+  };
+  return { Observer, made, show };
+}
+
+async function onModels(api, root, models) {
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE"));
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  api.listeners[0]({ ...state("IDLE"), models });
+}
+
+const cells = (root) => find(root, (n) => /(^| )pt-cell( |$)/.test(n.props?.className || ""));
+const thumbRequests = (api) => api.requests.filter(([a]) => a === "thumbs").map(([, v]) => v.names.split(","));
+
+test("the models page is a grid of cells in catalog order, filtered by source and search", async () => {
+  const { api, root } = browserApi();
+  await onModels(api, root, MODELS);
+  assert.deepEqual(cells(root).map((c) => textNodes(c).find((t) => ["lamp", "hook", "bracket"].includes(t))), ["lamp", "hook", "bracket"]);
+  assert.deepEqual(cells(root).map((c) => textNodes(c).at(-1)), ["сервер", "с ПК", "задание"]);  // short, the sync time lives in the model's view
+  const chip = (label) => find(root, (n) => n.tag === "button" && /pt-filter/.test(n.props?.className || "") && n.children.includes(label))[0];
+  chip("ПК").props.onclick();
+  assert.deepEqual(cells(root).map((c) => textNodes(c).includes("hook")), [true]);
+  chip("Сервер").props.onclick();
+  assert.equal(cells(root).length, 1);
+  chip("Все").props.onclick();
+  assert.equal(cells(root).length, 3);
+});
+
+test("a cell on screen asks its picture once, at most 12 a request, cells off screen ask nothing", async () => {
+  const { Observer, show } = fakeObserver();
+  globalThis.IntersectionObserver = Observer;
+  try {
+    const { api, root } = browserApi();
+    const models = gridModels(30);
+    await onModels(api, root, models);
+    assert.deepEqual(thumbRequests(api), []);  // nothing seen yet
+    show((n) => textNodes(n).some((t) => /^m([1-9]|1[0-9]|2[0-5])$/.test(t)));  // 25 cells on screen
+    await new Promise((r) => setTimeout(r, 0));
+    const asked = thumbRequests(api);
+    assert.deepEqual(asked.map((names) => names.length), [12, 12, 1]);
+    assert.equal(new Set(asked.flat()).size, 25);
+    assert.ok(!asked.flat().includes(`model:${models[29].id}`));
+    show(() => true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(new Set(thumbRequests(api).flat()).size, 30);  // the rest, each once
+    assert.equal(thumbRequests(api).flat().length, 30);
+  } finally {
+    delete globalThis.IntersectionObserver;
+  }
+});
+
+test("without IntersectionObserver the first 12 pictures are asked, and a picture shows in its cell", async () => {
+  const { api, root } = browserApi();
+  const models = gridModels(20);
+  await onModels(api, root, models);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(thumbRequests(api).map((n) => n.length), [12]);
+  api.listeners[0]({ ...state("IDLE"), models, thumbs: { [`model:${models[0].id}`]: { key: "M".repeat(32), at: 1 } } });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(find(cells(root)[0], (n) => n.tag === "img").length, 1);
+  assert.equal(find(cells(root)[1], (n) => n.tag === "img").length, 0);
+});
+
+test("a model without a picture or from a job asks none", async () => {
+  const { api, root } = browserApi();
+  await onModels(api, root, MODELS);  // lamp has one, hook and bracket do not
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(thumbRequests(api), [["model:s-0000000000000001"]]);
+});
+
+const skeletons = (root) => find(root, (n) => /pt-skeleton/.test(n.props?.className || ""));
+
+test("loading shows skeleton cards, the models page skeleton cells", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](null);
+  assert.equal(skeletons(root).length, 3);
+  api.listeners[0](state("IDLE"));
+  assert.equal(skeletons(root).length, 0);
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  assert.equal(skeletons(root).length, 6);
+  for (const s of skeletons(root)) assert.equal(s.props["aria-hidden"], "true");
+});
+
+test("no jobs says how to make one and leads to the models", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE"));
+  assert.ok(textNodes(root).some((t) => t === "Нет заданий. Открой модель и нажми «Создать задание»"));
+  await buttonsNamed(root, "К моделям")[0].props.onclick();
+  assert.ok(api.requests.some(([a]) => a === "models"));
+  assert.equal(skeletons(root).length, 6);
+});
+
+test("a catalog that won't load says why and retries", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.request = async function (action, values) { this.requests.push([action, values]); return { error: "Сервис принтера не отвечает." }; };
+  api.listeners[0](state("IDLE"));
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  assert.ok(textNodes(root).includes("Сервис принтера не отвечает."));
+  assert.equal(skeletons(root).length, 0);
+  api.request = async function (action, values) { this.requests.push([action, values]); return { text: "ok" }; };
+  await buttonsNamed(root, "Повторить")[0].props.onclick();
+  assert.equal(api.requests.filter(([a]) => a === "models").length, 2);
+  assert.equal(skeletons(root).length, 6);
+});
+
+test("icons are CSS masks, hidden from screen readers, and buttons keep their words", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...twoJobs(), models: MODELS });
+  const css = find(root, (n) => n.tag === "style")[0].children.join("");
+  for (const name of ["server", "pc", "job", "camera", "print", "cube"]) {
+    const rule = css.split("\n").find((line) => line.startsWith(`.pt-i-${name} {`)) || "";
+    assert.ok(rule.includes("mask:") && rule.includes('url("data:image/svg+xml,'), name);
+  }
+  const icons = find(root, (n) => /(^| )pt-icon( |$)/.test(n.props?.className || ""));
+  assert.ok(icons.length >= 3);
+  for (const i of icons) assert.equal(i.props["aria-hidden"], "true");
+  const camera = buttonsNamed(root, "Снимок")[0];
+  assert.ok(find(camera, (n) => /pt-i-camera/.test(n.props?.className || "")).length);
+  assert.ok(!textNodes(root).some((t) => /[🖨📷]/u.test(t)), "no decorative emoji left");
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  api.listeners[0]({ ...twoJobs(), models: MODELS });
+  assert.ok(find(cells(root)[1], (n) => /pt-i-pc/.test(n.props?.className || "")).length);
+});
+
+test("a PC model's view says when it was synced", async () => {
+  const { api, root } = browserApi();
+  await onModels(api, root, MODELS);
+  await cells(root)[1].props.onclick();
+  assert.ok(textNodes(root).some((t) => /^с ПК, синхронизировано \d\d:\d\d$/.test(t)));
+});
+
+test("a catalog request that throws, or a late older answer, never leaves the page stuck", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.request = async function (action, values) { this.requests.push([action, values]); throw new Error("offline"); };
+  api.listeners[0](state("IDLE"));
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  assert.ok(textNodes(root).some((t) => /^Не отправилось/.test(t)));
+  assert.equal(buttonsNamed(root, "Повторить").length, 1);
+  let releaseOld;
+  api.request = function (action, values) {
+    this.requests.push([action, values]);
+    return this.requests.length === 2 ? new Promise((r) => { releaseOld = () => r({ error: "старая ошибка" }); }) : Promise.resolve({ text: "ok" });
+  };
+  const older = buttonsNamed(root, "Повторить")[0].props.onclick();  // slow, will fail
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  api.listeners[0]({ ...state("IDLE"), models: MODELS });
+  releaseOld();
+  await older;
+  assert.ok(!textNodes(root).includes("старая ошибка"));
+  assert.equal(cells(root).length, 3);
+});
+
+test("typing in the search keeps focus through redraws", async () => {
+  const { api, root } = browserApi();
+  await onModels(api, root, MODELS);
+  const input = find(root, (n) => n.tag === "input")[0];
+  const parentOf = (target) => find(root, (n) => (n.children || []).includes(target))[0];
+  const body = parentOf(parentOf(input));  // the redrawn body: a put there detaches the field, as a browser blurs it
+  const put = body.replaceChildren.bind(body);
+  body.replaceChildren = (...c) => { globalThis.document.activeElement = null; put(...c); };
+  let focused = 0;
+  input.focus = () => { focused++; globalThis.document.activeElement = input; };
+  input.setSelectionRange = () => {};
+  input.value = "la";
+  globalThis.document = { activeElement: input };
+  try {
+    api.listeners[0]({ ...state("IDLE"), models: MODELS });  // a picture batch arrives mid-typing
+    assert.equal(focused, 1);
+    assert.equal(globalThis.document.activeElement, input);
+    globalThis.document.activeElement = null;  // not typing: focus is not taken
+    api.listeners[0]({ ...state("IDLE"), models: MODELS });
+    assert.equal(focused, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("source filter chips are 44 px targets and a failed thumbs request can be asked again", async () => {
+  const { api, root } = browserApi();
+  const css = (await (async () => { const { mount } = await import("../../multiclaude/addon/relay-public/print.js"); mount(root, api); api.listeners[0](state("IDLE")); return find(root, (n) => n.tag === "style")[0].children.join(""); })());
+  assert.match(css, /\.pt-filter \{[^}]*min-height: 44px/);
+  const { api: api2, root: root2 } = browserApi();
+  let fail = true;
+  api2.request = async function (action, values) {
+    this.requests.push([action, values]);
+    if (action === "thumbs" && fail) throw new Error("offline");
+    return { text: "ok" };
+  };
+  await onModels(api2, root2, MODELS);
+  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 0));
+  fail = false;
+  api2.listeners[0]({ ...state("IDLE"), models: MODELS });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(api2.requests.filter(([a]) => a === "thumbs").length, 2);
 });

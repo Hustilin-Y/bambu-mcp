@@ -424,6 +424,8 @@ Anti-goals: a start or resume path other than the service's own buttons (6.3 unc
 - States: skeleton cards while loading. Empty jobs: "Нет заданий. Открой модель и нажми «Создать задание»" with a button to Модели. Viewer errors with a retry button.
 - Icons: a small set of inline SVG icons with `aria-hidden`, emoji only where they carry meaning.
 
+- Built (2026-11-29): model pictures reuse the router's `thumbs` action with names `model:<id>` (catalog ids only), fetched from `/v1/models/<id>/png` into the same `thumbs` map. Each model picture (or its miss) keeps the catalog's `built_at` it was asked for. When a fresh catalog shows another value, the entry goes and the page asks again, so the PC's clock never matters. The grid observes its cells with an IntersectionObserver and asks each picture once, at most 12 names a request. Without an observer it asks the first 12. Skeletons are CSS only and stop under reduced motion. A failed or thrown `models` request shows its error and «Повторить», and only the newest request's answer counts. A redraw gives the search field its focus back while the owner types. A failed thumbs request lets its names be asked again. Icons are CSS masks of inline SVG data URIs (`.pt-i-server`, `pc`, `job`, `camera`, `print`, `cube`). They replace 🖨 and 📷, other emoji stay. A cell names its source in one word, and the PC sync time moved to the model's view.
+
 ### 15.8 Acceptance criteria
 
 - **AC5.1** [auto] No text node "null" in any state's DOM. Minutes are whole, money uses a comma.

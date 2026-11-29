@@ -240,6 +240,21 @@ export function grams(value) {
   return `${Math.round(Number(value))}${NB}г`;
 }
 
+/* A small icon set (design 15.7): inline SVG as CSS masks, so no markup is ever injected. */
+const ICONS = {
+  server: "<rect x='4' y='4' width='16' height='6' rx='1'/><rect x='4' y='14' width='16' height='6' rx='1'/><path d='M8 7h.01M8 17h.01'/>",
+  pc: "<rect x='3' y='4' width='18' height='12' rx='1'/><path d='M8 20h8M12 16v4'/>",
+  job: "<path d='M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01'/>",
+  camera: "<path d='M4 8h3l2-3h6l2 3h3v11H4z'/><circle cx='12' cy='13' r='3.5'/>",
+  print: "<path d='M7 9V3h10v6M7 17H4v-7h16v7h-3'/><rect x='7' y='14' width='10' height='7'/>",
+  cube: "<path d='M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10'/>",
+};
+const ICON_CSS = Object.entries(ICONS).map(([name, body]) => {
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>${body}</svg>`;
+  const url = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+  return `.pt-i-${name} { -webkit-mask: ${url} center / contain no-repeat; mask: ${url} center / contain no-repeat; }`;
+}).join("\n");
+
 /* An action's key: the action and its values, so two jobs' buttons wait apart. */
 function keyOf(action, values = {}) {
   return [action, ...Object.keys(values).sort().map((k) => values[k])].join("|");
@@ -271,6 +286,12 @@ export function mount(root, api) {
   const thumbsAsked = new Set();
   const thumbsSeen = new Set();  // asked names the state has named since
   let search = "";
+  let sourceFilter = "all";
+  let modelsError = null;
+  let modelsAsked = 0;  // the last catalog request's error, shown with a retry  // the models grid's filter: all, server, pc
+  let cellObserver = null;
+  const thumbQueue = new Set();
+  let thumbFlush = null;
   let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error, touched, full, size}
   // Kept across draws, so typing isn't cut off by a redraw (polling, a toast).
   const searchInput = el("input", { type: "search", className: "pt-search", placeholder: "Поиск модели" });
@@ -320,10 +341,14 @@ export function mount(root, api) {
   }
 
   /* A button for an action: disabled while it waits (or when off), its label a wait sign while it runs. */
-  function act(label, action, values = {}, { className = "pt-button", off = false } = {}) {
+  function act(label, action, values = {}, { className = "pt-button", off = false, icon: name = null } = {}) {
     const mine = running.has(keyOf(action, values)) || (action === "prepare" && inFlight(values.job_id, values.plate));
     return el("button", { className, disabled: off || waits(action, values), onclick: () => ask(action, values) },
-      mine ? (action === "prepare" ? "⏳ Готовлю…" : "⏳ …") : label);
+      mine ? (action === "prepare" ? "⏳ Готовлю…" : "⏳ …") : [name ? icon(name) : null, label]);
+  }
+
+  function icon(name) {
+    return el("span", { className: `pt-icon pt-i-${name}`, "aria-hidden": "true" });
   }
 
   function preparing(jobId) {
@@ -331,12 +356,23 @@ export function mount(root, api) {
   }
 
   function draw() {
+    const doc = globalThis.document;
+    const typing = Boolean(doc) && doc.activeElement === searchInput;
+    drawPage();
+    if (typing && doc.activeElement !== searchInput) {  // the redraw re-parented the field: give it its focus back
+      const at = searchInput.value.length;
+      searchInput.focus?.();
+      searchInput.setSelectionRange?.(at, at);
+    }
+  }
+
+  function drawPage() {
     const v = view(state);
     forgetGone(v);
     const parts = [];
     if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
     if (v.loading) {
-      put(body, ...parts, el("p", { className: "sub" }, "Загружаю…"));
+      put(body, ...parts, ...[0, 1, 2].map(() => el("div", { className: "pt-card pt-skeleton", "aria-hidden": "true" })));
       drawSheet(null);
       return;
     }
@@ -357,7 +393,10 @@ export function mount(root, api) {
     const working = v.jobs.filter((j) => j.status !== "sliced");
     if (readyJobs.length) parts.push(section("Готово к печати", readyJobs.map((j) => jobRow(j, v))));
     if (working.length) parts.push(section("В работе", working.map((j) => jobRow(j, v))));
-    if (!v.jobs.length) parts.push(section("Задания", [el("p", { className: "sub" }, "Заданий нет.")]));
+    if (!v.jobs.length) {
+      parts.push(section("Задания", [el("p", { className: "sub" }, "Нет заданий. Открой модель и нажми «Создать задание»"),
+        el("button", { className: "pt-button", onclick: () => goTo("models") }, "К моделям")]));
+    }
     const shownHistory = allHistory ? v.history : v.history.slice(0, 3);
     parts.push(section("История", v.history.length ? [...shownHistory.map((h) => historyNode(h, v)),
       v.history.length > 3 && !allHistory ? el("button", { className: "pt-link", onclick: () => { allHistory = true; draw(); } }, "Вся история ▸") : null]
@@ -384,12 +423,31 @@ export function mount(root, api) {
       return;
     }
     const seg = (id, label) => el("button", { className: `pt-seg${page === id ? " pt-seg-on" : ""}`, "aria-pressed": String(page === id),
-      onclick: async () => {
-        page = id;
-        draw();
-        if (id === "models") await api.request("models", {});  // a fresh catalog each visit, never dropped as busy
-      } }, label);
+      onclick: () => goTo(id) }, label);
     put(nav, el("div", { className: "pt-segs" }, seg("printer", "Принтер"), seg("models", "Модели")));
+  }
+
+  async function goTo(id) {
+    if (id !== "models") cellObserver?.disconnect();
+    page = id;
+    draw();
+    if (id === "models") await askModels();
+  }
+
+  /* A fresh catalog each visit, straight to the router (never dropped as busy). An error shows with a retry. */
+  async function askModels() {
+    const mine = ++modelsAsked;  // only the newest request's answer counts
+    modelsError = null;
+    draw();
+    let answer;
+    try {
+      answer = await api.request("models", {});
+    } catch (error) {
+      answer = { error: `Не отправилось: ${error?.message || error}` };
+    }
+    if (mine !== modelsAsked) return;
+    modelsError = answer?.error || null;
+    draw();
   }
 
   /* A job or a model in a view of its own: the viewer above (viewerBox), this below it. */
@@ -432,14 +490,81 @@ export function mount(root, api) {
       ...jobNode(j, v))];
   }
 
+  /* The models page (design 15.7): search, a source filter and a two-column grid with pictures. */
   function modelsList(v) {
-    if (!v.models) return el("p", { className: "sub" }, "Загружаю модели…");
+    if (modelsError) {
+      return el("div", { className: "pt-section" }, el("p", { className: "pt-warn" }, modelsError),
+        el("button", { className: "pt-button", onclick: askModels }, "Повторить"));
+    }
+    if (!v.models) {
+      return el("div", { className: "pt-grid" }, ...[0, 1, 2, 3, 4, 5].map(() =>
+        el("div", { className: "pt-cell pt-skeleton", "aria-hidden": "true" })));
+    }
     const words = search.trim().toLowerCase();
-    const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
-    return section("Модели", [searchInput, ...(shown.length ? shown.map((m) =>
-      el("button", { className: "pt-model", onclick: () => openDetail("model", m.id) }, m.name,
-        el("span", { className: "sub" }, ` ${m.badge}`)))
-      : [el("p", { className: "sub" }, "Моделей нет.")])]);
+    const shown = v.models.filter((m) => (sourceFilter === "all" || m.source === sourceFilter)
+      && (!words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words)));
+    const chip = (key, label) => el("button", { className: `pt-filter${sourceFilter === key ? " pt-filter-on" : ""}`,
+      "aria-pressed": String(sourceFilter === key), onclick: () => { sourceFilter = key; draw(); } }, label);
+    const grid = shown.map((m) => modelCell(m, v));
+    watchCells(grid, shown);
+    return el("div", { className: "pt-section" }, searchInput,
+      el("div", { className: "pt-strip pt-filters" }, chip("all", "Все"), chip("server", "Сервер"), chip("pc", "ПК")),
+      grid.length ? el("div", { className: "pt-grid" }, ...grid) : el("p", { className: "sub" }, "Моделей нет."));
+  }
+
+  function modelCell(m, v) {
+    const thumb = v.thumbs[`model:${m.id}`];
+    return el("button", { className: "pt-cell", onclick: () => openDetail("model", m.id) },
+      thumb ? picture(thumb, m.name, "pt-cell-pic") : el("div", { className: "pt-cell-pic pt-placeholder pt-cell-empty" }, icon("cube")),
+      el("span", { className: "pt-cell-name" }, m.name),
+      el("span", { className: "sub pt-cell-src" }, ICONS[m.source] ? icon(m.source) : null, SOURCES[m.source] || m.source));
+  }
+
+  /* Pictures only for cells on screen (an IntersectionObserver), each once, at most 12 names a request.
+   * Without an observer: the first 12 cells. */
+  function watchCells(nodes, models) {
+    cellObserver?.disconnect();
+    const wanted = new Map();
+    nodes.forEach((node, i) => {
+      const m = models[i];
+      if (m.has_png && /^[sp]-/.test(m.id)) wanted.set(node, `model:${m.id}`);
+    });
+    const Observer = globalThis.IntersectionObserver;
+    if (!Observer) {
+      queueThumbs([...wanted.values()].slice(0, 12));
+      return;
+    }
+    cellObserver = new Observer((entries) =>
+      queueThumbs(entries.filter((e) => e.isIntersecting && wanted.has(e.target)).map((e) => wanted.get(e.target))));
+    for (const node of wanted.keys()) cellObserver.observe(node);
+  }
+
+  /* A thumbs request that fails or is refused lets its names be asked again later. */
+  function requestThumbs(names) {
+    const forget = () => names.forEach((name) => thumbsAsked.delete(name));
+    let sent;
+    try {
+      sent = api.request("thumbs", { names: names.join(",") });
+    } catch {
+      return forget();
+    }
+    Promise.resolve(sent).then((answer) => { if (answer?.error) forget(); }, forget);
+  }
+
+  function queueThumbs(names) {
+    const fresh = state?.thumbs || {};
+    for (const name of names) if (!thumbsAsked.has(name) && !fresh[name]) thumbQueue.add(name);
+    if (!thumbQueue.size || thumbFlush) return;
+    thumbFlush = setTimeout(() => {  // after the draw: cells seen together go in as few requests as can be
+      thumbFlush = null;
+      const all = [...thumbQueue];
+      thumbQueue.clear();
+      for (let i = 0; i < all.length; i += 12) {
+        const chunk = all.slice(i, i + 12).filter((name) => !thumbsAsked.has(name));
+        chunk.forEach((name) => thumbsAsked.add(name));
+        if (chunk.length) requestThumbs(chunk);
+      }
+    }, 0);
   }
 
   /* Rows' plate pictures: asked once per page life, at most 12 names a request (design 15.4). */
@@ -453,7 +578,7 @@ export function mount(root, api) {
       .filter((name) => !thumbsAsked.has(name) && !v.thumbs[name]).slice(0, 12);
     if (!names.length) return;
     names.forEach((name) => thumbsAsked.add(name));
-    api.request("thumbs", { names: names.join(",") });
+    requestThumbs(names);
   }
 
   /* A finished build makes its model printable: ask for the catalog again, once per build. */
@@ -568,6 +693,7 @@ export function mount(root, api) {
           : el("button", { className: "pt-tool", "aria-label": "Во весь экран", onclick: () => fullScreen(true) }, "⤢")) : null);
     put(viewerBox,
       detail?.kind === "model" ? el("div", { className: "pt-title" }, o.name) : null,
+      detail?.kind === "model" ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
       frame,
       o.error ? el("p", { className: "sub" }, o.error) : null,
       o.error ? el("button", { className: "pt-button", onclick: () => openModel(o.id, o.name, o.hasPng) }, "Повторить") : null,
@@ -606,9 +732,9 @@ export function mount(root, api) {
     const waiting = Boolean(v.confirm);
     const primary = [
       ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary" })),
-      h.print ? act(`🖨 Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
-        { className: "pt-button primary", off: waiting }) : null,
-      v.down ? null : act("📷 Снимок", "camera"),
+      h.print ? act(`Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
+        { className: "pt-button primary", off: waiting, icon: "print" }) : null,
+      v.down ? null : act("Снимок", "camera", {}, { icon: "camera" }),
     ];
     return el("div", { className: `pt-card pt-hero pt-${h.tone}` },
       v.camera ? el("button", { className: "pt-frame-tap", "aria-label": "Новый снимок", disabled: Boolean(v.down) || waits("camera"),
@@ -688,8 +814,8 @@ export function mount(root, api) {
       grams(sum("grams")), money(plates.every((p) => p.cost == null) ? null : sum("cost"), v.symbol)].filter(Boolean).join(" · ") : "";
     const printable = j.status === "sliced" && j.kind !== "kit" && plates.length;
     const primary = printable
-      ? act("🖨 Печать", "prepare", { job_id: String(j.id), plate: String(plates[0].index) },
-        { className: "pt-button primary", off: Boolean(j.printBlocked) })
+      ? act("Печать", "prepare", { job_id: String(j.id), plate: String(plates[0].index) },
+        { className: "pt-button primary", off: Boolean(j.printBlocked), icon: "print" })
       : el("button", { className: "pt-button primary", onclick: toggle }, "Открыть");
     return el("div", { className: "pt-card pt-job" },
       el("div", { className: "pt-job-head" },
@@ -708,8 +834,8 @@ export function mount(root, api) {
       el("span", { className: "sub" }, [`стол ${p.index}`, minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)]
         .filter(Boolean).join(" · ")),
       ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down
-        ? act("🖨 Печать", "prepare", { job_id: String(j.id), plate: String(p.index) },
-          { off: v.status.state !== "IDLE" && v.status.state !== "FINISH" })
+        ? act("Печать", "prepare", { job_id: String(j.id), plate: String(p.index) },
+          { off: v.status.state !== "IDLE" && v.status.state !== "FINISH", icon: "print" })
         : null,
       p.picture ? act("🖼 Превью слайсера", "plate", { job_id: String(j.id), plate: String(p.index) }, { off: Boolean(v.down) }) : null,
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
@@ -884,6 +1010,29 @@ function style(el) {
 .pt-loading { display: flex; align-items: center; justify-content: center; color: var(--hint); }
 .pt-search { width: 100%; min-height: 44px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
   border-radius: 10px; background: var(--card); color: var(--text); font: inherit; }
+.pt-icon { display: inline-block; width: 1.1em; height: 1.1em; vertical-align: -0.2em; margin-right: 6px; background: currentColor; flex: none; }
+.pt-cell-src .pt-icon { width: 14px; height: 14px; margin-right: 4px; }
+.pt-cell-empty { display: flex; align-items: center; justify-content: center; color: var(--hint); }
+.pt-cell-empty .pt-icon { width: 32px; height: 32px; margin: 0; }
+${ICON_CSS}
+.pt-skeleton { min-height: 72px; background: linear-gradient(90deg, var(--card), var(--separator), var(--card));
+  background-size: 200% 100%; animation: pt-shimmer 1.2s linear infinite; }
+.pt-cell.pt-skeleton { aspect-ratio: 3 / 4; }
+@keyframes pt-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) { .pt-skeleton { animation: none; } }
+.pt-filters { margin: 0 0 8px; }
+.pt-filter { min-height: 44px; padding: 0 16px; border-radius: 22px; border: 1px solid var(--separator); background: transparent;
+  color: var(--text); font: inherit; }
+.pt-filter-on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+.pt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.pt-cell { display: flex; flex-direction: column; gap: 4px; min-height: 44px; padding: 6px; border: 0; border-radius: 12px;
+  background: var(--card); color: var(--text); font: inherit; text-align: left; }
+.pt-cell-pic { width: 100%; aspect-ratio: 1 / 1; margin: 0; border-radius: 8px; overflow: hidden; }
+.pt-cell-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pt-cell-pic figcaption { display: none; }
+.pt-cell-name { font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: anywhere; }
+.pt-cell-src { font-size: 12px; }
 .pt-model { display: block; width: 100%; text-align: left; min-height: 44px; margin: 4px 0; padding: 6px 10px;
   border: 1px solid var(--separator); border-radius: 10px; background: transparent; color: var(--text); }
 .pt-picture img { width: 100%; border-radius: 10px; display: block; }
