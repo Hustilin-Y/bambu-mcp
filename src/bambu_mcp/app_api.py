@@ -47,7 +47,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
     state = service.state
     code, symbol = store.currency()
     snapshot: dict[str, Any] = {
-        "status": _status(state, service.link_status),
+        "status": _status_extras(_status(state, service.link_status), state, service),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings),
         "jobs": [_job(j, settings, service) for j in store.jobs(JOBS_SHOWN)],
@@ -128,6 +128,17 @@ def _slot(number: int | str, tray: Any, spool: Spool | None) -> dict[str, Any]:
             "remaining_g": round(spool.remaining_g),
         },
     }
+
+
+def _status_extras(status: dict[str, Any], state: Any, service: Any) -> dict[str, Any]:
+    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts."""
+    tray = getattr(state, "tray_now", None)
+    status["slot_in_use"] = tray + 1 if isinstance(tray, int) and 0 <= tray <= 15 else "external" if tray == 254 else None
+    status["plate"] = getattr(state, "plate", None)
+    text = getattr(service, "hms_text", None)
+    for entry in status.get("hms") or []:
+        entry["text"] = text(entry["code"]) if callable(text) else None
+    return status
 
 
 def _tasks(service: Any) -> dict[str, Any]:

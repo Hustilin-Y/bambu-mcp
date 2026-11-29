@@ -22,14 +22,15 @@ export function setViewerHooks(hooks) {
 }
 
 const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
+const START_FROM = ["IDLE", "FINISH", "FAILED", "UNKNOWN"];  // the service's own (events._START_FROM)
 const CLAIMABLE = ["new", "sliced", "slice_failed"];  // a job that can be sliced or evaluated now
 const JOB_STATUSES = { new: "Новое", slicing: "Нарезается…", sliced: "Готово к печати", slice_failed: "Не нарезалось" };
 
 /* What the tab shows for a state, without the DOM: the tests check this. */
-export function view(state) {
+export function view(state, now = Date.now() / 1000) {
   const snap = state?.snapshot;
   const tasks = state?.snapshot?.tasks || {};
-  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models, tasks), tasks };
+  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models, tasks), tasks, thumbs: state?.thumbs || {} };
   if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null, ...pictures };
   const status = snap.status || {};
   const printer = snap.printer || {};
@@ -62,18 +63,29 @@ export function view(state) {
     buttons,
     resume: control && gcode === "PAUSE" ? { message_id: control.message_id, index: 0 } : null,
     confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels } : null,
-    slots: (snap.slots || []).map((s) => ({
-      label: s.slot === "external" ? "Внешняя катушка" : `Слот ${s.slot}`,
-      color: colorOf(s),
-      material: [s.spool?.material || s.tray_type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
-      grams: s.spool ? grams(s.spool.remaining_g) : "",
-    })),
+    slots: (snap.slots || []).map((s) => {
+      const type = s.spool?.material || s.tray_type || "";
+      const left = s.spool ? grams(s.spool.remaining_g) : "";
+      return {
+        key: String(s.slot),
+        label: s.slot === "external" ? "Внешняя катушка" : `Слот ${s.slot}`,
+        color: colorOf(s),
+        material: [type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
+        grams: left,
+        chip: [s.slot === "external" && !type ? "Внешняя" : type || "пусто", left].filter(Boolean).join(" "),
+        inUse: (gcode === "RUNNING" || gcode === "PAUSE") && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
+      };
+    }),
     jobs: (snap.jobs || []).map((j) => ({
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
       slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
       onServer: Boolean(j.on_server), canSlice: CLAIMABLE.includes(j.status),
-      canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit",
+      canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit", kind: j.kind || "part",
+      printBlocked: down ? "Сервис не отвечает" : pending.some((p) => p.kind === "start") ? "Подтверждение уже ждёт"
+        : START_FROM.includes(gcode) ? null
+          : gcode === "PAUSE" ? "Принтер на паузе"
+            : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят",
     })),
     slotChoices: (snap.slots || []).map((s) => ({
       value: s.slot === "external" ? "0" : String(s.slot),
@@ -87,8 +99,52 @@ export function view(state) {
     symbol: snap.currency?.symbol || "",
     bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
     truncated: Boolean(snap.truncated),
+    hero: heroOf(snap, state, buttons, now),
     ...pictures,
   };
+}
+
+/* The first screen's card for the printer's state (design 15.4): what it does, how far, what next. */
+function heroOf(snap, state, buttons, now) {
+  const status = snap.status || {};
+  const gcode = status.gcode_state || "UNKNOWN";
+  const hms = status.hms || [];
+  const grave = hms.find((h) => h.severity === "fatal" || h.severity === "serious");
+  const actions = buttons.filter((b) => b === "pause" || b === "resume");
+  const stop = buttons.includes("stop");
+  const layer = status.layer != null && status.total_layers ? `слой ${status.layer}/${status.total_layers}` : "";
+  const detail = [status.job_name, status.plate ? `стол ${status.plate}` : "", layer].filter(Boolean).join(" · ") || null;
+  const base = { progress: null, line: null, detail: null, codes: [], actions, stop, print: null };
+  if (state.down) {
+    const at = state.updated ? ` Данные на ${clock(state.updated)}.` : "";
+    return { ...base, tone: "down", word: "Нет связи с сервисом принтера", line: at.trim() || null, actions: [], stop: false };
+  }
+  if (grave && gcode !== "PAUSE") {
+    return { ...base, tone: "error", word: "Ошибка принтера", line: grave?.text || "принтер сообщил об ошибке",
+      codes: hms.map((h) => h.code), detail: status.job_name || null };
+  }
+  if (gcode === "RUNNING" || gcode === "PREPARE") {
+    const left = status.remaining_min;
+    const until = left != null ? clock(now + left * 60) : null;
+    return { ...base, tone: "run", word: gcode === "RUNNING" ? "Печатает" : "Готовится",
+      progress: gcode === "RUNNING" && status.percent != null ? status.percent : null,
+      line: gcode === "RUNNING" && left != null ? `ещё ${minutes(left)}, до ${until}` : null, detail };
+  }
+  if (gcode === "PAUSE") {
+    return { ...base, tone: "pause", word: "На паузе", progress: status.percent ?? null,
+      line: [hms[0]?.text || (hms.length ? "принтер остановился сам" : "на паузе"),
+        actions.includes("resume") ? "" : "продолжить можно на принтере"].filter(Boolean).join(". "),
+      codes: hms.map((h) => h.code), detail };
+  }
+  if (gcode === "FAILED") {  // a stop by the owner ends here too: no alarm without a grave HMS
+    return { ...base, tone: "done", word: "Печать прервана", line: "сними деталь со стола, если она там", detail: status.job_name || null };
+  }
+  if (gcode === "FINISH") {
+    return { ...base, tone: "done", word: "Готово", line: "сними деталь со стола", detail: status.job_name || null };
+  }
+  const next = (snap.jobs || []).find((j) => j.status === "sliced" && j.kind !== "kit" && (j.plates || []).length);
+  return { ...base, tone: gcode === "IDLE" ? "idle" : "unknown", word: STATES[gcode] || gcode,
+    print: next ? { job_id: next.id, plate: next.plates[0].index, name: next.name } : null };
 }
 
 /* The pictures the router put for this page: the newest camera frame, and plates by "<job>:<plate>". */
@@ -178,6 +234,11 @@ export function mount(root, api) {
   const sheet = el("div", { className: "pt-sheet", hidden: true });
   root.append(style(el), el("div", { className: "pt-root" }, body, viewerBox, sheet));
   let modelsOpen = false;
+  let allHistory = false;
+  let slotPicked = null;
+  const expanded = new Set();  // job ids whose full controls are open (until step 3's detail view)
+  const thumbsAsked = new Set();
+  const thumbsSeen = new Set();  // asked names the state has named since
   let search = "";
   let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error}
   // Kept across draws, so typing isn't cut off by a redraw (polling, a toast).
@@ -212,9 +273,16 @@ export function mount(root, api) {
       return;
     }
     parts.push(statusCard(v), ...v.notes.map((n) => el("p", { className: "pt-note" }, n)));
-    parts.push(section("Слоты", v.slots.length ? v.slots.map(slotNode) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
-    parts.push(section("Задания", v.jobs.length ? v.jobs.map((j) => jobNode(j, v)) : [el("p", { className: "sub" }, "Заданий нет.")]));
-    parts.push(section("История", v.history.length ? v.history.map((h) => historyNode(h, v)) : [el("p", { className: "sub" }, "Печатей ещё не было.")]));
+    parts.push(section("Слоты", v.slots.length ? slotStrip(v) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
+    const readyJobs = v.jobs.filter((j) => j.status === "sliced");
+    const working = v.jobs.filter((j) => j.status !== "sliced");
+    if (readyJobs.length) parts.push(section("Готово к печати", readyJobs.map((j) => jobRow(j, v))));
+    if (working.length) parts.push(section("В работе", working.map((j) => jobRow(j, v))));
+    if (!v.jobs.length) parts.push(section("Задания", [el("p", { className: "sub" }, "Заданий нет.")]));
+    const shownHistory = allHistory ? v.history : v.history.slice(0, 3);
+    parts.push(section("История", v.history.length ? [...shownHistory.map((h) => historyNode(h, v)),
+      v.history.length > 3 && !allHistory ? el("button", { className: "pt-link", onclick: () => { allHistory = true; draw(); } }, "Вся история ▸") : null]
+      : [el("p", { className: "sub" }, "Печатей ещё не было.")]));
     if (v.truncated) parts.push(el("p", { className: "sub" }, "Старые задания не поместились."));
     parts.push(modelsSection(v));
     parts.push(el("button", { className: "pt-button", onclick: capabilities }, "Что умеет система ▸"));
@@ -223,7 +291,22 @@ export function mount(root, api) {
     syncViewer(v);
     drawActions(v);
     refreshAfterBuilds(v);
+    askThumbs(v);
     if (opened?.error) drawViewer();  // its picture may have come
+  }
+
+  /* Rows' plate pictures: asked once per page life, at most 12 names a request (design 15.4). */
+  function askThumbs(v) {
+    for (const name of thumbsAsked) {
+      if (v.thumbs[name]) thumbsSeen.add(name);
+      else if (thumbsSeen.has(name)) { thumbsSeen.delete(name); thumbsAsked.delete(name); }  // dropped: old or re-sliced
+    }
+    const names = v.jobs.filter((j) => j.status === "sliced" && j.plates[0]?.picture)
+      .map((j) => `plate:${j.id}:${j.plates[0].index}`)
+      .filter((name) => !thumbsAsked.has(name) && !v.thumbs[name]).slice(0, 12);
+    if (!names.length) return;
+    names.forEach((name) => thumbsAsked.add(name));
+    api.request("thumbs", { names: names.join(",") });
   }
 
   /* A finished build makes its model printable: ask for the catalog again, once per build. */
@@ -357,47 +440,62 @@ export function mount(root, api) {
   }
 
   function statusCard(v) {
-    const s = v.status;
-    const line = [s.model, s.label, s.percent != null && s.state !== "IDLE" ? `${s.percent}%` : "",
-      s.layer != null && s.layers ? `слой ${s.layer}/${s.layers}` : "", s.remaining ? `ещё ${minutes(s.remaining)}` : ""]
-      .filter(Boolean).join(" · ");
+    const h = v.hero;
     const actions = {
-      snapshot: ["📷 Снимок", () => ask("camera")],
       pause: ["⏸ Пауза", () => ask("pause")],
       resume: ["▶️ Продолжить", () => ask("confirm", { message_id: v.resume.message_id, index: String(v.resume.index) })],
-      stop: ["⏹ Стоп", () => ask("stop")],
     };
-    return el("div", { className: "pt-card" },
-      el("div", { className: "pt-title" }, line),
+    const waiting = Boolean(v.confirm);
+    const primary = [
+      ...h.actions.map((b) => el("button", { className: "pt-button primary", disabled: busy, onclick: actions[b][1] }, actions[b][0])),
+      h.print ? el("button", { className: "pt-button primary", disabled: busy || waiting,
+        onclick: () => ask("prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) }) },
+      `🖨 Печатать ${h.print.name}`) : null,
+      v.down ? null : el("button", { className: "pt-button", disabled: busy, onclick: () => ask("camera") }, "📷 Снимок"),
+    ];
+    return el("div", { className: `pt-card pt-hero pt-${h.tone}` },
       v.camera ? picture(v.camera, "Снимок") : null,
-      s.job ? el("div", { className: "sub" }, s.job) : null,
-      ...s.hms.map((h) => el("div", { className: "pt-warn" }, `⚠ HMS ${h}`)),
-      el("div", { className: "pt-row" }, ...v.buttons.map((b) =>
-        el("button", { className: "pt-button", disabled: busy, onclick: actions[b][1] }, actions[b][0]))));
+      el("div", { className: "pt-hero-head" }, el("span", { className: "pt-dot" }), el("span", { className: "pt-word" }, h.word),
+        h.progress != null ? el("span", { className: "pt-percent" }, `${h.progress}%`) : null),
+      h.progress != null ? el("div", { className: "pt-bar" }, el("div", { className: "pt-bar-fill", style: `width:${Math.max(0, Math.min(100, h.progress))}%` })) : null,
+      h.line ? el("div", {}, h.line) : null,
+      h.detail ? el("div", { className: "sub" }, h.detail) : null,
+      h.codes.length ? el("div", { className: "sub pt-codes" }, h.codes.join(", ")) : null,
+      el("div", { className: "pt-row pt-hero-actions" }, ...primary,
+        h.stop ? el("button", { className: "pt-danger", disabled: busy, onclick: () => ask("stop") }, "Стоп…") : null));
   }
 
   /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
   function picture(file, label, className = "pt-picture") {
     const time = new Date(file.at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
     const url = loaded.get(file.key);
+    const row = className === "pt-row-thumb";
+    if (row && (!url || url === "expired" || url === "failed")) {
+      if (!url) load(file);
+      return el("div", { className: "pt-row-thumb pt-placeholder" });
+    }
     if (url === "expired") return el("p", { className: "sub" }, "Картинка устарела, обнови.");
     if (url === "failed") return el("p", { className: "sub" }, "Картинка не загрузилась.");
     if (!url) {
-      if (!loading.has(file.key) && api.file) {
-        loading.add(file.key);
-        api.file(file.key).then((got) => loaded.set(file.key, got),
-          (error) => loaded.set(file.key, error?.message === "expired" ? "expired" : "failed"))
-          .finally(() => { loading.delete(file.key); draw(); });
-      }
+      load(file);
       return el("p", { className: "sub" }, "Загружаю картинку…");
     }
     return el("figure", { className }, el("img", { src: url, alt: label }),
       el("figcaption", { className: "sub" }, `${label}, ${time}`));
   }
 
+  function load(file) {
+    if (loading.has(file.key) || !api.file) return;
+    loading.add(file.key);
+    api.file(file.key).then((got) => loaded.set(file.key, got),
+      (error) => loaded.set(file.key, error?.message === "expired" ? "expired" : "failed"))
+      .finally(() => { loading.delete(file.key); draw(); });
+  }
+
   /* Let go of pictures the state no longer names (api.file keeps them until then). */
   function forgetGone(v) {
     const shown = new Set([v.camera?.key, ...Object.values(v.plates || {}).map((p) => p.key),
+      ...Object.values(v.thumbs || {}).map((t) => t.key),
       ...Object.values(v.modelFiles || {}).map((f) => f.key)].filter(Boolean));
     for (const key of [...loaded.keys()]) {
       if (shown.has(key)) continue;
@@ -406,10 +504,48 @@ export function mount(root, api) {
     }
   }
 
+  /* Slots as a strip of chips (design 15.4): a tap shows that slot's full line under it. */
+  function slotStrip(v) {
+    const picked = v.slots.find((s) => s.key === slotPicked);
+    return [el("div", { className: "pt-strip" }, ...v.slots.map((s) => el("button", {
+      className: `pt-chip${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
+      onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; draw(); } },
+    el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
+    picked ? slotNode(picked) : null];
+  }
+
   function slotNode(s) {
     return el("div", { className: "pt-slot" },
       el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }),
       el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null);
+  }
+
+  /* A slim row: thumbnail, name, status, the numbers, one primary button. Its full controls open
+   * under it (step 3 moves them to the detail view). */
+  function jobRow(j, v) {
+    const open = expanded.has(j.id);
+    const toggle = () => { if (open) expanded.delete(j.id); else expanded.add(j.id); draw(); };
+    const thumb = v.thumbs[`plate:${j.id}:${j.plates[0]?.index}`];
+    const plates = j.plates;
+    const sum = (key) => plates.reduce((total, p) => total + (Number(p[key]) || 0), 0);
+    const numbers = plates.length ? [plates.length > 1 ? `${plates.length} стола` : "", minutes(sum("minutes")),
+      grams(sum("grams")), money(plates.every((p) => p.cost == null) ? null : sum("cost"), v.symbol)].filter(Boolean).join(" · ") : "";
+    const printable = j.status === "sliced" && j.kind !== "kit" && plates.length;
+    const primary = printable
+      ? el("button", { className: "pt-button primary", disabled: busy || Boolean(j.printBlocked),
+        onclick: () => ask("prepare", { job_id: String(j.id), plate: String(plates[0].index) }) }, "🖨 Печать")
+      : el("button", { className: "pt-button primary", onclick: toggle }, open ? "Свернуть" : "Открыть");
+    return el("div", { className: "pt-card pt-job" },
+      el("div", { className: "pt-job-head" },
+        thumb ? picture(thumb, j.name, "pt-row-thumb") : el("div", { className: "pt-row-thumb pt-placeholder" }),
+        el("div", { className: "pt-job-text" },
+          el("button", { className: "pt-row-title", "aria-expanded": String(open), onclick: toggle }, j.name),
+          el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
+          numbers ? el("div", { className: "sub" }, numbers) : null),
+        primary),
+      printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null,
+      open ? el("div", { className: "pt-job-body" }, ...jobNode(j, v),
+        printable ? el("button", { className: "pt-link", onclick: toggle }, "Свернуть") : null) : null);
   }
 
   function jobNode(j, v) {
@@ -423,12 +559,11 @@ export function mount(root, api) {
       p.picture ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
         onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Превью слайсера") : null,
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
-    return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, j.name),
-      el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
+    return [
       j.model_id ? null : el("div", { className: "sub" }, "3D-превью для этого задания нет"),
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
       j.model_id ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates, ...flowOf(j, v));
+        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates, ...flowOf(j, v)];
   }
 
   /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
@@ -517,6 +652,37 @@ function style(el) {
 .pt-card { margin: 8px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
 .pt-title { font-weight: 600; overflow-wrap: anywhere; }
 .pt-warn { color: var(--warn); }
+.pt-hero { padding: 12px 14px; }
+.pt-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.pt-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px; border-radius: 22px;
+  border: 1px solid var(--separator); background: var(--card); color: var(--text); font: inherit; }
+.pt-chip .pt-swatch { width: 16px; height: 16px; border-radius: 50%; }
+.pt-in-use { box-shadow: 0 0 0 2px var(--accent); border-color: transparent; }
+.pt-picked { border-color: var(--accent); }
+.pt-job-head { display: flex; gap: 10px; align-items: center; }
+.pt-job-text { flex: 1; min-width: 0; }
+.pt-row-thumb { width: 56px; height: 56px; flex: none; margin: 0; border-radius: 8px; overflow: hidden; }
+.pt-row-thumb img { width: 56px; height: 56px; object-fit: cover; display: block; }
+.pt-row-thumb figcaption { display: none; }
+.pt-placeholder { background: var(--bg); box-shadow: inset 0 0 0 1px var(--separator); }
+.pt-row-title { display: block; padding: 0; min-height: 0; border: 0; background: transparent; color: var(--text);
+  font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; }
+.pt-reason { margin-top: 6px; }
+.pt-job-body { margin-top: 8px; border-top: 1px solid var(--separator); padding-top: 6px; }
+.pt-link { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; }
+.pt-hero-head { display: flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 600; margin-top: 4px; }
+.pt-percent { margin-left: auto; font-variant-numeric: tabular-nums; }
+.pt-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--hint); flex: none; }
+.pt-run .pt-dot, .pt-bar-fill { background: var(--accent); }
+.pt-pause .pt-dot { background: #e0a100; }
+.pt-done .pt-dot { background: #31b545; }
+.pt-error .pt-dot, .pt-down .pt-dot { background: #e5484d; }
+.pt-bar { height: 8px; border-radius: 4px; background: var(--separator); overflow: hidden; margin: 8px 0 6px; }
+.pt-bar-fill { height: 100%; border-radius: 4px; }
+.pt-codes { font-family: ui-monospace, monospace; font-size: 12px; }
+.pt-hero-actions { margin-top: 10px; }
+.pt-danger { margin-left: auto; min-height: 44px; padding: 0 10px; border: 0; background: transparent; color: #e5484d; font: inherit; }
+.pt-danger:disabled { opacity: 0.45; }
 .pt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
 .addon-tab:has(> .pt-root) { background: var(--bg); }
 .pt-root { background: var(--bg); min-height: 100%; }

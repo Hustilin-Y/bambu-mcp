@@ -35,6 +35,12 @@ MODELS_MIN = 20  # kept before the snapshot's lists are cut
 MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
 FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
+THUMB_RE = re.compile(r"plate:([1-9][0-9]{0,9}):([1-9][0-9]{0,2})")  # a job's plate picture (design 15.4)
+THUMBS_ASKED = 12  # names in one request
+THUMBS_KEPT = 60
+THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
+THUMB_STALE_S = THUMB_FRESH_S - 3600  # shown no longer than this: the page asks again before the relay drops it
+THUMB_RETRY_S = 3600  # a picture the service has not: asked again after this
 NO_FILES = "Файлы недоступны: relay не принял картинку."
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
@@ -61,6 +67,7 @@ class _Person:
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
         self.models = None     # the 3D catalog as the tab last asked for it
+        self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
 
 
 def make_client():
@@ -124,6 +131,8 @@ def chat_tab_action(user, action, values):
             answer = _models(user)
         elif action in FLOW:
             answer = _flow(user, action, values)
+        elif action == "thumbs":
+            return _thumbs(user, values)  # no quick reads after it: nothing about the printer changed
         else:
             return {"error": f"Вкладка попросила {action!r}, такого действия нет."}
     except client.ServiceDown:
@@ -183,6 +192,77 @@ def _file(user, action, values):
                     *[f for f in person.files if f["name"] != name]][:FILES_KEPT]
     _put_state(user, person)
     return {"text": FILES[action]}
+
+
+_thumbing = [0]  # thumbs fetches started and not finished
+
+
+def thumbing():
+    return _thumbing[0] > 0
+
+
+def _thumbs(user, values):
+    """Small pictures for rows on the page: fetched and put in the background, their keys in the
+    state's thumbs. Answers at once (a dozen pictures would outlast a tab action)."""
+    names = [n for n in str(values.get("names") or "").split(",") if n]
+    if not names or len(names) > THUMBS_ASKED or not all(THUMB_RE.fullmatch(n) for n in names):
+        return {"error": "Не понял, какие картинки нужны."}
+    person = _people.setdefault(user.name, _Person())
+    now = time.time()
+    wanted = []
+    for name in dict.fromkeys(names):
+        kept = person.thumbs.get(name) or {}
+        if kept.get("key") and now - kept["at"] < THUMB_STALE_S:
+            continue
+        if kept.get("failed") and now - kept["failed"] < THUMB_RETRY_S:
+            continue
+        wanted.append(name)
+    if wanted:
+        with _lock:
+            _thumbing[0] += 1
+        threading.Thread(target=_fetch_thumbs, args=(user, person, wanted), daemon=True).start()
+    return {"text": f"Картинок: {len(wanted)}."}
+
+
+def _fetch_thumbs(user, person, names):
+    try:
+        with _thumb_lock:
+            for name in names:
+                job, plate = THUMB_RE.fullmatch(name).groups()
+                fd, temp = tempfile.mkstemp(prefix="bambu-thumb-")
+                os.close(fd)
+                try:
+                    content_type = _service().get_file(f"/v1/jobs/{job}/plates/{plate}.png", temp)
+                    key = _chat_module().put_file(user, ADDON, temp, content_type)
+                except Exception as e:  # noqa: BLE001 - one picture failing leaves the others
+                    if not isinstance(e, client.FileRefused):
+                        _log(f"bambu: a thumbnail failed: {e!r}")
+                    key = None
+                finally:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+                thumbs = dict(person.thumbs)  # a new dict swapped in whole: _state reads the old one meanwhile
+                thumbs.pop(name, None)
+                thumbs[name] = {"key": key, "at": time.time()} if key else {"failed": time.time()}
+                while len(thumbs) > THUMBS_KEPT:
+                    thumbs.pop(next(iter(thumbs)))
+                person.thumbs = thumbs
+            _put_state(user, person)
+    finally:
+        with _lock:
+            _thumbing[0] -= 1
+
+
+_thumb_lock = threading.Lock()
+
+
+def _drop_unsliced_thumbs(person, snapshot):
+    """A job re-sliced (or failed) shows a new plate: its old pictures go, the page asks again."""
+    gone = {str(j.get("id")) for j in (snapshot or {}).get("jobs") or [] if isinstance(j, dict) and j.get("status") != "sliced"}
+    if gone and any(name.split(":")[1] in gone for name in person.thumbs):
+        person.thumbs = {name: kept for name, kept in person.thumbs.items() if name.split(":")[1] not in gone}
 
 
 def _flow(user, action, values):
@@ -258,6 +338,9 @@ def _put_state(user, person):
 def _state(person):
     state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
     state["files"] = list(person.files)
+    fresh = time.time() - THUMB_STALE_S
+    thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
+    state["thumbs"] = thumbs
     if person.models is not None:
         # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
         models = list(person.models)
@@ -266,9 +349,11 @@ def _state(person):
             models.pop()
         if _size(state) > client.STATE_MAX and state.get("snapshot"):
             state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
-                         files=state["files"], models=models)
+                         files=state["files"], models=models, thumbs=thumbs)
         while models and _size(state) > client.STATE_MAX:
             models.pop()
+    while thumbs and _size(state) > client.STATE_MAX:  # the thumbnails give way last
+        thumbs.pop(next(iter(thumbs)))
     return state
 
 
@@ -278,7 +363,7 @@ def _size(state):
 
 def _trimmed(snapshot, state):
     """The snapshot cut so that it fits beside the state's files and models."""
-    extra = _size({"files": state["files"], "models": state.get("models", [])})
+    extra = _size({"files": state["files"], "models": state.get("models", []), "thumbs": state.get("thumbs", {})})
     cut = dict(snapshot)
     for key in ("history", "jobs"):
         items = list(cut.get(key) or [])
@@ -314,6 +399,7 @@ def _read(chat, user, person):
             raise client.ServiceDown("not configured")
         snapshot = service.snapshot()
         person.snapshot, person.last_ok, person.down = snapshot, time.time(), None
+        _drop_unsliced_thumbs(person, snapshot)
     except client.ServiceDown as e:
         person.down = str(e)
     except Exception as e:  # noqa: BLE001 - a background read: logged, tried again later
