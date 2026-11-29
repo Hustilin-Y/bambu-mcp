@@ -130,7 +130,7 @@ test("mount draws every state without throwing, and buttons send strings", async
   const buttons = find(root, (n) => n.tag === "button");
   const go = buttons.find((b) => b.children.includes("Стол чистый, печатать"));
   await go.props.onclick();
-  const resume = buttons.find((b) => b.children.includes("▶️ Продолжить"));
+  const resume = buttons.find((b) => b.children.includes("Продолжить"));
   await resume.props.onclick();
   assert.deepEqual(api.requests, [["confirm", { message_id: "901", index: "0" }], ["confirm", { message_id: "9", index: "0" }]]);
   for (const [, values] of api.requests) for (const v of Object.values(values)) assert.equal(typeof v, "string");
@@ -154,7 +154,7 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
   await find(root, (n) => n.tag === "button" && n.children.includes("Снимок"))[0].props.onclick();
   expandAll(root);  // the job's detail holds its plate's preview button
-  await find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && String(n.props["aria-label"] || "").startsWith("Превью слайсера, стол"))[0].props.onclick();
   assert.deepEqual(api.requests.filter(([a]) => a !== "thumbs"), [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
 });
 
@@ -182,7 +182,7 @@ test("the plate button shows only where the service kept a picture", async () =>
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [
     { index: 1, minutes: 5, grams: 1, cost: 2, picture: true }, { index: 2, minutes: 5, grams: 1, cost: 2, picture: false }] }] }));
     expandAll(root);
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера")).length, 1);
+  assert.equal(find(root, (n) => n.tag === "button" && String(n.props["aria-label"] || "").startsWith("Превью слайсера, стол")).length, 1);
 });
 
 test("a picture the state no longer names is released", async () => {
@@ -253,7 +253,7 @@ test("an opened model is drawn by the viewer, with a plate switch for a kit", as
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
   assert.equal(mounted.length, 1);
-  const plate2 = find(root, (n) => n.tag === "button" && n.children.includes("Стол 2"));
+  const plate2 = find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"));
   assert.equal(plate2.length, 1);
   plate2[0].props.onclick();
   assert.deepEqual(mounted.slice(1), [2]);
@@ -454,8 +454,8 @@ test("a job sends its slot and goal with slice and evaluate, and a variant is ch
   const [slotSelect, goalSelect] = find(root, (n) => n.tag === "select");
   slotSelect.props.onchange({ target: { value: "0" } });
   goalSelect.props.onchange({ target: { value: "speed" } });
-  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("🔬 Подобрать варианты"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Нарезать"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Подобрать"))[0].props.onclick();
   const choose = find(root, (n) => n.tag === "button" && n.children.includes("Выбрать"));
   assert.equal(choose.length, 1);  // only the ok one that isn't chosen
   await choose[0].props.onclick();
@@ -476,7 +476,7 @@ test("a slicing job shows its progress and offers nothing, a sliced one says whe
   api.listeners[0](flowState({ jobs: [slicing] }));
   expandAll(root);
   assert.ok(find(root, (n) => n.children?.includes?.("Варианты 3/6")).length);
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Нарезать")).length, 0);
   const sliced = { ...slicing, status: "sliced", progress: null, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] };
   api.listeners[0](flowState({ jobs: [{ ...sliced, on_server: true }] }));
   assert.ok(find(root, (n) => n.children?.includes?.("печать без ПК")).length);
@@ -500,10 +500,10 @@ test("slicing after an evaluation keeps its winner: the stored goal is not sent 
     variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }], on_server: false }];
   api.listeners[0](flowState({ jobs }));
   expandAll(root);
-  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Нарезать"))[0].props.onclick();
   const [, goalSelect] = find(root, (n) => n.tag === "select");
   goalSelect.props.onchange({ target: { value: "balanced" } });
-  await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Нарезать"))[0].props.onclick();
   assert.deepEqual(api.requests, [
     ["slice", { job_id: "3", slot: "", goal: "" }],
     ["slice", { job_id: "3", slot: "", goal: "balanced" }],
@@ -634,8 +634,8 @@ test("a kit opens on its first plate, and opening a model scrolls it into view",
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
   assert.equal(options[0].plate, 1);
-  const chip = find(root, (n) => n.tag === "button" && n.children.includes("Стол 1"))[0];
-  assert.match(chip.props.className, /primary/);
+  const chip = find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 1"))[0];
+  assert.match(chip.props.className, /pt-seg-card-on/);
 });
 
 
@@ -745,8 +745,8 @@ test("the hero card draws Stop as a separate red text button and the progress ba
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("RUNNING"));
-  const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп…"))[0];
-  assert.match(stop.props.className, /pt-danger/);
+  const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп"))[0];
+  assert.match(stop.props.className, /pt-stop/);
   assert.ok(find(root, (n) => n.props?.className === "pt-bar").length);
   await stop.props.onclick();
   assert.deepEqual(api.requests.at(-1), ["stop", {}]);
@@ -790,9 +790,9 @@ test("Открыть shows the job's full controls and hides them again", async 
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [], slot: null, goal: null }] }));
   const open = find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0];
   open.props.onclick();
-  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length);
+  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("Нарезать")).length);
   goBack(root);
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Нарезать")).length, 0);
 });
 
 test("a disabled Печать says why", async () => {
@@ -982,7 +982,7 @@ test("a job row opens the job's detail, with Back through the Telegram button", 
   api.listeners[0](flowState({ jobs: [job] }));
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
   assert.equal(typeof api.backs.at(-1), "function");
-  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length);
+  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("Нарезать")).length);
   assert.ok(api.requests.some(([a, v]) => a === "model" && v.id === "j-8"));  // its 3D on top
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
   api.backs.at(-1)();
@@ -1540,7 +1540,7 @@ function pathsStub(log = [], file = { simplified: false, plates: [TP_PLATE(1, 31
     },
     toolpath: async () => ({
       parse: () => file,
-      lines: (plate, opts) => ({ plate: plate.index, upTo: opts.upTo, above: Boolean(opts.above), hidden: [...(opts.hidden || [])].sort() }),
+      lines: (plate, opts) => ({ plate: plate.index, upTo: opts.upTo, ghost: Boolean(opts.ghost), hidden: [...(opts.hidden || [])].sort() }),
     }),
   };
 }
@@ -1585,7 +1585,7 @@ test("Траектории asks the router once and draws the plate's layers in 
   api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
   await ticks();
   assert.ok(log.some(([w, n]) => w === "model" && n === 0));
-  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, above: false, hidden: [] });
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, ghost: true, hidden: [] });
   assert.ok(plainText(textNodes(root)).includes("слой 31 из 31 · 6,2 мм"));
   assert.ok(!textNodes(root).includes("упрощено"));
 });
@@ -1600,10 +1600,10 @@ test("the slider, the toggle and the chips change the drawn lines", async () => 
   assert.equal(slider.props.max, "30");
   slider.props.oninput({ target: { value: "12" } });
   await ticks();
-  assert.deepEqual(lastLines(log), { plate: 1, upTo: 12, above: false, hidden: [] });
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 12, ghost: true, hidden: [] });
   assert.ok(plainText(textNodes(root)).includes("слой 13 из 31 · 2,6 мм"));
-  find(root, (n) => n.tag === "button" && textNodes(n).includes("Все слои"))[0].props.onclick();
-  assert.equal(lastLines(log).above, true);
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Слои выше"))[0].props.onclick();
+  assert.equal(lastLines(log).ghost, false);  // on by default: a tap hides the see-through layers above
   find(root, (n) => n.tag === "button" && textNodes(n).includes("Поддержки"))[0].props.onclick();
   find(root, (n) => n.tag === "button" && textNodes(n).includes("Заполнение"))[0].props.onclick();
   assert.deepEqual(lastLines(log).hidden, ["internal_solid_infill", "sparse_infill", "support"]);
@@ -1618,14 +1618,14 @@ test("a kit opens the toolpaths of the plate chosen in the detail, and switches 
   const { root, s, api } = await openPathsDetail(log, kit);
   api.listeners[0]({ ...s, files: [{ name: "model:j-8", key: "m1", at: 1 }] });
   await ticks();
-  find(root, (n) => n.tag === "button" && n.children.includes("Стол 2"))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"))[0].props.onclick();
   await segButton(root, "Траектории")[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 2 }, { name: "model:j-8", key: "m1", at: 1 }] });
   await ticks();
   assert.equal(lastLines(log).plate, 2);
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Все столы")).length, 0);
-  find(root, (n) => n.tag === "button" && n.children.includes("Стол 1"))[0].props.onclick();
-  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, above: false, hidden: [] });
+  assert.equal(find(root, (n) => n.tag === "button" && textNodes(n).includes("Все")).length, 0);
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 1"))[0].props.onclick();
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, ghost: true, hidden: [] });
 });
 
 test("a thinned file says упрощено, and Модель goes back to the model", async () => {
@@ -1708,4 +1708,73 @@ test("new toolpaths of the same job (a re-slice done while away) send the view b
   await ticks();
   assert.equal(api.requests.filter(([a]) => a === "model").length, models + 1);
   assert.equal(find(root, (n) => n.tag === "input" && n.props.type === "range").length, 0);
+});
+
+test("mount survives a state handed over at once, as the real api does with a cached state", async () => {
+  // The chat shell calls onState's listener inside onState when it already holds a state, so the
+  // first draw runs in the middle of mount: helpers it calls must exist by then (no TDZ error).
+  const { api, root } = fakeApi();
+  const s = state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] }] });
+  api.onState = function (fn) { this.listeners.push(fn); fn(s); };
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  assert.doesNotThrow(() => mount(root, api));
+});
+
+test("a sliced kit's detail: a row per plate with icon buttons, and the print bar for the first plate", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 9, name: "flakes", kind: "kit", status: "sliced", plates: [
+    { index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }], slot: null, goal: null };
+  api.listeners[0](flowState({ jobs: [job] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const rows = find(root, (n) => (n.props?.className || "").split(" ").includes("pt-plate-row"));
+  assert.equal(rows.length, 2);
+  assert.ok(find(rows[1], (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2").length);
+  const bar = find(root, (n) => n.tag === "button" && textNodes(n).includes("Печатать стол 1"));
+  assert.equal(bar.length, 1);
+  await bar[0].props.onclick();
+  assert.ok(api.requests.some(([a, v]) => a === "prepare" && v.job_id === "9" && v.plate === "1"));
+});
+
+test("a model opened from Модели shows its job the same way as the job itself", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 9, name: "lamp", kind: "kit", status: "sliced", model_id: SRV, slot: null, goal: null,
+    plates: [{ index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }] };
+  api.listeners[0](flowState({ jobs: [job] }));
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && /pt-cell/.test(n.props?.className || "") && textNodes(n).includes("lamp"))[0].props.onclick();
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-plate-row")).length, 2);
+  assert.equal(find(root, (n) => n.tag === "button" && textNodes(n).includes("Печатать стол 1")).length, 1);
+});
+
+test("the print bar follows the plate picked in the viewer", async () => {
+  const log = [];
+  const kit = { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] };
+  const { root, s, api } = await openPathsDetail(log, kit);
+  api.listeners[0]({ ...s, files: [{ name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  const bar = () => find(root, (n) => n.tag === "button" && /pt-bar-main/.test(n.props?.className || ""))[0];
+  assert.ok(textNodes(bar()).includes("Печатать стол 1"));
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"))[0].props.onclick();
+  assert.ok(textNodes(bar()).includes("Печатать стол 2"));
+  await bar().props.onclick();
+  assert.deepEqual(api.requests.filter(([a]) => a === "prepare").at(-1), ["prepare", { job_id: "8", plate: "2" }]);
+});
+
+test("a blocked print disables the plate row's print button too", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 9, name: "flakes", kind: "kit", status: "sliced", slot: null, goal: null,
+    plates: [{ index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }] };
+  api.listeners[0](flowState({ jobs: [job], pending: [{ message_id: "1", kind: "start", text: "t", labels: ["a"] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const rowPrint = find(root, (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2")[0];
+  assert.equal(rowPrint.props.disabled, true);
 });

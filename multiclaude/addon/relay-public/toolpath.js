@@ -84,25 +84,34 @@ function boundsOf(plate) {
   return plate.bounds;
 }
 
-/* Line pairs for viewer.setLines: {pos, col (rgb per vertex), count (vertices), bounds}.
- * upTo: the current layer (default the last), drawn at full colour, the others dimmer. above: draw the
- * layers over it too. hidden: features left out. */
-export function lines(plate, { upTo, above = false, hidden = new Set() } = {}) {
+/* Line pairs for viewer.setLines: {pos, col (rgb per vertex), count (vertices), bounds, ghost}.
+ * upTo: the current layer (default the last), drawn at full colour, the ones below dimmer. above: draw the
+ * layers over it too, as solid. ghost: the layers over it as a see-through set of their own ({pos, col,
+ * count}, drawn translucent by the viewer), so the current layer shows in place. hidden: features left out. */
+export function lines(plate, { upTo, above = false, ghost = false, hidden = new Set() } = {}) {
   const top = plate.layers.length - 1;
   const current = upTo == null ? top : Math.max(0, Math.min(top, upTo));
   const last = above || upTo == null ? top : current;
+  const out = pack(plate, 0, last, (l) => (l === current ? 1 : DIM), hidden);
+  out.bounds = boundsOf(plate);
+  out.ghost = ghost && last < top ? pack(plate, last + 1, top, () => 1, hidden) : null;
+  return out;
+}
+
+function pack(plate, from, to, shade, hidden) {
   let n = 0;
-  for (let l = 0; l <= last; l++) {
+  let seg = 0;
+  for (let l = 0; l < from; l++) plate.layers[l].counts.forEach((c) => { seg += c; });
+  for (let l = from; l <= to; l++) {
     plate.layers[l].counts.forEach((c, f) => { if (!hidden.has(FEATURES[f])) n += c; });
   }
   const pos = new Float32Array(n * 6);
   const col = new Float32Array(n * 6);
   const s = plate.segments;
-  let seg = 0;
   let o = 0;
-  for (let l = 0; l <= last; l++) {
+  for (let l = from; l <= to; l++) {
     const { z, counts } = plate.layers[l];
-    const k = l === current ? 1 : DIM;
+    const k = shade(l);
     counts.forEach((c, f) => {
       const name = FEATURES[f];
       if (hidden.has(name)) { seg += c; return; }
@@ -115,5 +124,5 @@ export function lines(plate, { upTo, above = false, hidden = new Set() } = {}) {
       }
     });
   }
-  return { pos, col, count: n * 2, bounds: boundsOf(plate) };
+  return { pos, col, count: n * 2 };
 }

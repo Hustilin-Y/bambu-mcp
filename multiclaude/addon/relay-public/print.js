@@ -263,6 +263,15 @@ const ICONS = {
   camera: "<path d='M4 8h3l2-3h6l2 3h3v11H4z'/><circle cx='12' cy='13' r='3.5'/>",
   print: "<path d='M7 9V3h10v6M7 17H4v-7h16v7h-3'/><rect x='7' y='14' width='10' height='7'/>",
   cube: "<path d='M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10'/>",
+  image: "<rect x='3' y='5' width='18' height='14' rx='2'/><path d='M3 16l5-5 4 4 3-3 6 6'/>",
+  layers: "<path d='M12 3l9 5-9 5-9-5z'/><path d='M3 13l9 5 9-5'/>",
+  support: "<path d='M4 20V10M10 20V4M16 20v-8M21 20H3'/>",
+  infill: "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>",
+  slice: "<circle cx='6' cy='6' r='3'/><circle cx='6' cy='18' r='3'/><path d='M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12'/>",
+  pause: "<rect x='6' y='5' width='4' height='14' rx='1'/><rect x='14' y='5' width='4' height='14' rx='1'/>",
+  play: "<path d='M7 5l12 7-12 7z'/>",
+  stop: "<rect x='6' y='6' width='12' height='12' rx='2'/>",
+  spark: "<path d='M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6'/>",
 };
 const ICON_CSS = Object.entries(ICONS).map(([name, body]) => {
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>${body}</svg>`;
@@ -283,6 +292,7 @@ function put(node, ...children) {
 export function mount(root, api) {
   const { el } = api;
   let state = null;
+  let shownSwitch = "";  // the paths switch last drawn (switchKey); before the first draw runs
   const running = new Set();  // keys of the actions sent and not answered yet (design 15.6)
   const loaded = new Map();  // key -> blob URL, or "expired"
   const loading = new Set();
@@ -359,10 +369,12 @@ export function mount(root, api) {
   }
 
   /* A button for an action: disabled while it waits (or when off), its label a wait sign while it runs. */
-  function act(label, action, values = {}, { className = "pt-button", off = false, icon: name = null } = {}) {
+  function act(label, action, values = {}, { className = "pt-button", off = false, icon: name = null, aria = null } = {}) {
     const mine = running.has(keyOf(action, values)) || (action === "prepare" && inFlight(values.job_id, values.plate));
-    return el("button", { className, disabled: off || waits(action, values), onclick: () => ask(action, values) },
-      mine ? (action === "prepare" ? "⏳ Готовлю…" : "⏳ …") : [name ? icon(name) : null, label]);
+    const busy = aria ? "⏳" : action === "prepare" ? "⏳ Готовлю…" : "⏳ …";  // an icon-only button stays its size
+    return el("button", { className, disabled: off || waits(action, values), onclick: () => ask(action, values),
+      ...(aria ? { "aria-label": aria, title: aria } : {}) },
+      mine ? busy : [name ? icon(name) : null, label]);
   }
 
   function icon(name) {
@@ -443,9 +455,15 @@ export function mount(root, api) {
     } else if (opened?.error || (detail && !opened) || switchKey(job) !== shownSwitch) drawViewer();  // its picture may have come
   }
 
-  const detailJob = (v) => (detail?.kind === "job" ? v.jobs.find((j) => j.id === detail.id) : null);
-  const switchKey = (job) => (job ? `${job.status}:${job.toolpath}` : "");
-  let shownSwitch = "";
+  // function declarations, so the first draw (run before this point in mount) can call them
+  // The job a detail shows: the job itself, or for a model the newest job made from it, so a model
+  // opened from Модели looks the same as its job opened from the printer page.
+  function detailJob(v) {
+    if (detail?.kind === "job") return v.jobs.find((j) => j.id === detail.id) || null;
+    if (detail?.kind === "model") return v.jobs.filter((j) => j.model_id === detail.id).sort((a, b) => b.id - a.id)[0] || null;
+    return null;
+  }
+  function switchKey(job) { return job ? `${job.status}:${job.toolpath}` : ""; }
 
   /* A sliced job's view: Модель · Траектории, or when its toolpaths come (spec 18.4). */
   function pathsSwitch() {
@@ -467,7 +485,7 @@ export function mount(root, api) {
     if (opened?.key) api.file?.release?.(opened.key);
     const id = `tp:${job.id}`;
     opened = { id, job, version: job.toolpath, name: job.name, mode: "paths", stale: view(state).modelFiles?.[id]?.key || null, key: null, handle: null,
-      plates: [], plate, upTo: null, above: false, hidden: new Set(), error: null };
+      plates: [], plate, upTo: null, ghost: true, hidden: new Set(), error: null };
     drawViewer("Загружаю траектории…");
     const mine = opened;
     const answer = await api.request("toolpath", { job_id: String(job.id) });
@@ -484,7 +502,7 @@ export function mount(root, api) {
     const plate = o.file.plates.find((p) => p.index === o.plate);
     if (!plate) return;
     if (o.upTo == null) o.upTo = plate.layers.length - 1;
-    o.handle?.setLines?.(o.tp.lines(plate, { upTo: o.upTo, above: o.above, hidden: o.hidden }));
+    o.handle?.setLines?.(o.tp.lines(plate, { upTo: o.upTo, ghost: o.ghost, hidden: o.hidden }));
     o.size = o.handle?.size?.() || o.size;
   }
 
@@ -504,7 +522,8 @@ export function mount(root, api) {
       drawLines(o);
       drawViewer();
     };
-    const chip = (text, on, go) => el("button", { className: `pt-filter${on ? " pt-filter-on" : ""}`, "aria-pressed": String(on), onclick: go }, text);
+    const chip = (text, on, go, name) => el("button", { className: `pt-tile${on ? " pt-tile-on" : ""}`, "aria-pressed": String(on), onclick: go },
+      icon(name), el("span", {}, text));
     return el("div", {},
       el("input", { type: "range", className: "pt-range", min: "0", max: String(layers - 1), value: String(o.upTo), "aria-label": "Слой",
         oninput: (event) => {
@@ -513,10 +532,10 @@ export function mount(root, api) {
           if (!o.frame) o.frame = nextFrame(() => { o.frame = 0; if (opened === o) drawLines(o); });  // one rebuild per frame
         } }),
       label,
-      el("div", { className: "pt-strip" },
-        chip("Все слои", o.above, () => { o.above = !o.above; drawLines(o); drawViewer(); }),
-        chip("Поддержки", !o.hidden.has("support"), () => flip(["support"])),
-        chip("Заполнение", !o.hidden.has("sparse_infill"), () => flip(["sparse_infill", "internal_solid_infill"]))),
+      el("div", { className: "pt-tiles" },
+        chip("Слои выше", o.ghost, () => { o.ghost = !o.ghost; drawLines(o); drawViewer(); }, "layers"),
+        chip("Поддержки", !o.hidden.has("support"), () => flip(["support"]), "support"),
+        chip("Заполнение", !o.hidden.has("sparse_infill"), () => flip(["sparse_infill", "internal_solid_infill"]), "infill")),
       o.file.simplified ? el("div", { className: "sub" }, "упрощено") : null);
   }
 
@@ -590,8 +609,8 @@ export function mount(root, api) {
 
   function detailBody(v) {
     if (detail.kind === "spool") return spools.card();
-    if (detail.kind !== "job") return [];  // a model's way to a print sits under its viewer (actionsBox)
-    const j = v.jobs.find((x) => x.id === detail.id);
+    const j = detailJob(v);
+    if (detail.kind !== "job" && !j) return [];  // a model with no job: its way to a print sits under its viewer (actionsBox)
     if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
     return [el("div", { className: "pt-card" },
       el("div", { className: "pt-title" }, j.name),
@@ -804,10 +823,15 @@ export function mount(root, api) {
       o.plate = n;
       if (paths) { o.upTo = null; drawLines(o); } else { o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; }
       drawViewer();
+      if (detail) draw();  // the job's print bar below prints the plate shown: redraw it with the new one
     };
-    const plates = o.plates.length > 1 ? el("div", { className: "pt-row" },
-      ...(paths ? o.plates : [0, ...o.plates]).map((n) => el("button", { className: `pt-button${o.plate === n ? " primary" : ""}`,
-        onclick: () => pick(n) }, n ? `Стол ${n}` : "Все столы"))) : null;
+    const job = detailJob(view(state));
+    const plateMeta = (n) => minutes(job?.plates?.find((p) => p.index === n)?.minutes);
+    const choicesShown = paths ? o.plates : [0, ...o.plates];
+    const plates = o.plates.length > 1 ? el("div", { className: "pt-seg-cards", style: `grid-template-columns: repeat(${Math.min(choicesShown.length, 4)}, minmax(0, 1fr))` },
+      ...choicesShown.map((n) => el("button", { className: `pt-seg-card${o.plate === n ? " pt-seg-card-on" : ""}`,
+        "aria-pressed": String(o.plate === n), onclick: () => pick(n) },
+        el("span", {}, n ? `Стол ${n}` : "Все"), n && plateMeta(n) ? el("span", { className: "sub" }, plateMeta(n)) : null))) : null;
     const size = o.size ? o.size.map((x) => Math.round(x)).join(`${NB}×${NB}`) + `${NB}мм` : null;
     const ready = o.canvas && !o.error && o.handle;
     const frame = el("div", { className: `pt-frame${o.full ? " pt-full" : ""}` },
@@ -819,8 +843,8 @@ export function mount(root, api) {
         o.full ? el("button", { className: "pt-tool", onclick: () => fullScreen(false) }, "Свернуть")
           : el("button", { className: "pt-tool", "aria-label": "Во весь экран", onclick: () => fullScreen(true) }, "⤢")) : null);
     put(viewerBox,
-      detail?.kind === "model" ? el("div", { className: "pt-title" }, o.name) : null,
-      detail?.kind === "model" ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
+      detail?.kind === "model" && !job ? el("div", { className: "pt-title" }, o.name) : null,
+      detail?.kind === "model" && !job ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
       switcher,
       frame,
       o.error ? el("p", { className: "sub" }, o.error) : null,
@@ -855,12 +879,12 @@ export function mount(root, api) {
   function statusCard(v) {
     const h = v.hero;
     const actions = {
-      pause: ["⏸ Пауза", "pause", {}],
-      resume: ["▶️ Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}],
+      pause: ["Пауза", "pause", {}, "pause"],
+      resume: ["Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}, "play"],
     };
     const waiting = Boolean(v.confirm);
     const primary = [
-      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary" })),
+      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary", icon: actions[b][3] })),
       h.print ? act(`Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
         { className: "pt-button primary", off: waiting, icon: "print" }) : null,
       v.down ? null : act("Снимок", "camera", {}, { icon: "camera" }),
@@ -871,11 +895,16 @@ export function mount(root, api) {
       el("div", { className: "pt-hero-head" }, el("span", { className: "pt-dot" }), el("span", { className: "pt-word" }, h.word),
         h.progress != null ? el("span", { className: "pt-percent" }, `${h.progress}%`) : null),
       h.progress != null ? el("div", { className: "pt-bar" }, el("div", { className: "pt-bar-fill", style: `width:${Math.max(0, Math.min(100, h.progress))}%` })) : null,
-      h.line ? el("div", {}, h.line) : null,
+      h.line ? el("div", { className: "pt-hero-line" }, h.line) : null,
       h.detail ? el("div", { className: "sub" }, h.detail) : null,
       h.codes.length ? el("div", { className: "sub pt-codes" }, h.codes.join(", ")) : null,
-      el("div", { className: "pt-row pt-hero-actions" }, ...primary,
-        h.stop ? act("Стоп…", "stop", {}, { className: "pt-danger" }) : null));
+      heroActions([...primary, h.stop ? act("Стоп", "stop", {}, { className: "pt-button pt-stop", icon: "stop" }) : null]));
+  }
+
+  /* The status card's buttons: one row of equal width, however many there are (design: variant C). */
+  function heroActions(buttons) {
+    const shown = buttons.filter(Boolean);
+    return el("div", { className: "pt-hero-actions", style: `grid-template-columns: repeat(${Math.max(shown.length, 1)}, minmax(0, 1fr))` }, ...shown);
   }
 
   /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
@@ -920,8 +949,8 @@ export function mount(root, api) {
   /* Slots as a strip of chips (design 15.4): a tap shows that slot's full line under it. */
   function slotStrip(v) {
     const picked = v.slots.find((s) => s.key === slotPicked);
-    return [el("div", { className: "pt-strip" }, ...v.slots.map((s) => el("button", {
-      className: `pt-chip${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
+    return [el("div", { className: "pt-slot-grid" }, ...v.slots.map((s) => el("button", {
+      className: `pt-chip pt-slot-tile${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
       onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
     el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
     picked ? slotNode(picked) : null,
@@ -959,19 +988,38 @@ export function mount(root, api) {
         : printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null);
   }
 
+  /* A job's plates as one list: a row each (number, its numbers, preview and print as icons), the
+   * slicer picture under its row once asked for, then the job's own settings (design: variant B rows). */
   function jobNode(j, v) {
-    const plates = j.plates.map((p) => el("div", { className: "pt-row" },
-      el("span", { className: "sub" }, [`стол ${p.index}`, minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)]
-        .filter(Boolean).join(" · ")),
-      ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down
-        ? act("Печать", "prepare", { job_id: String(j.id), plate: String(p.index) },
-          { off: v.status.state !== "IDLE" && v.status.state !== "FINISH", icon: "print" })
-        : null,
-      p.picture ? act("🖼 Превью слайсера", "plate", { job_id: String(j.id), plate: String(p.index) }, { off: Boolean(v.down) }) : null,
-      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
+    const canPrint = ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down;
+    const busy = v.status.state !== "IDLE" && v.status.state !== "FINISH";
+    const rows = j.plates.map((p) => [el("div", { className: "pt-plate-row" },
+      el("div", { className: "pt-plate-num" }, String(p.index)),
+      el("div", { className: "pt-plate-text" },
+        el("div", { className: "pt-plate-name" }, `Стол ${p.index}`),
+        el("div", { className: "sub" }, [minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)].filter(Boolean).join(" · "))),
+      p.picture ? act("", "plate", { job_id: String(j.id), plate: String(p.index) },
+        { className: "pt-icon-btn", off: Boolean(v.down), icon: "image", aria: `Превью слайсера, стол ${p.index}` }) : null,
+      canPrint ? act("", "prepare", { job_id: String(j.id), plate: String(p.index) },
+        { className: "pt-icon-btn primary", off: busy || Boolean(j.printBlocked), icon: "print", aria: `Печатать стол ${p.index}` }) : null),
+      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null]);
     return [
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
-      ...plates, ...flowOf(j, v)];
+      rows.length ? el("div", { className: "pt-plates" }, ...rows.flat()) : null,
+      ...flowOf(j, v),
+      canPrint && j.plates.length ? printBar(j, v, busy) : null];
+  }
+
+  /* The job's main action, pinned to the bottom of the screen (design: variant C): print the plate the
+   * viewer shows, else the first; the slicer picture of that plate beside it. */
+  function printBar(j, v, busy) {
+    const shown = opened?.plate && j.plates.some((p) => p.index === opened.plate) ? opened.plate : j.plates[0].index;
+    const p = j.plates.find((x) => x.index === shown);
+    const values = { job_id: String(j.id), plate: String(shown) };
+    return el("div", { className: "pt-actionbar" },
+      p.picture ? act("", "plate", values, { className: "pt-icon-btn pt-bar-side", off: Boolean(v.down), icon: "image", aria: "Превью слайсера" }) : null,
+      act(j.plates.length > 1 ? `Печатать стол ${shown}` : "Печатать", "prepare", values,
+        { className: "pt-button primary pt-bar-main", off: busy || Boolean(j.printBlocked), icon: "print" }));
   }
 
   /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
@@ -992,13 +1040,13 @@ export function mount(root, api) {
       onchange: (event) => { choices.set(j.id, { ...(choices.get(j.id) || {}), [key]: event.target.value }); draw(); } },
       el("option", { value: "", selected: pick[key] === "" }, empty),
       ...options.map((o) => el("option", { value: o.value, selected: pick[key] === o.value }, o.label)));
-    parts.push(el("div", { className: "pt-row" },
+    parts.push(el("div", { className: "pt-grid2" },
       select("slot", "Слот по материалу", v.slotChoices),
       select("goal", "Цель задания", v.goals.map((g) => ({ value: g.key, label: g.label })))));
     const values = { job_id: String(j.id), slot: touched.slot ?? "", goal: touched.goal ?? "" };
-    parts.push(el("div", { className: "pt-row" },
-      act("✂️ Нарезать", "slice", values, { off }),
-      j.canEvaluate ? act("🔬 Подобрать варианты", "evaluate", values, { off }) : null));
+    parts.push(el("div", { className: j.canEvaluate ? "pt-grid2" : "pt-grid1" },
+      act("Нарезать", "slice", values, { off, icon: "slice" }),
+      j.canEvaluate ? act("Подобрать", "evaluate", values, { off, icon: "spark" }) : null));
     for (const x of j.variants || []) {
       parts.push(el("div", { className: "pt-row" }, el("span", { className: "sub" }, variantLine(x, v.symbol)),
         x.ok && !x.chosen ? act("Выбрать", "variant", { job_id: String(j.id), n: String(x.n) }, { off }) : null));
@@ -1098,10 +1146,43 @@ function style(el) {
 .pt-bar { height: 8px; border-radius: 4px; background: var(--separator); overflow: hidden; margin: 8px 0 6px; }
 .pt-bar-fill { height: 100%; border-radius: 4px; }
 .pt-codes { font-family: ui-monospace, monospace; font-size: 12px; }
-.pt-hero-actions { margin-top: 10px; }
+.pt-hero-actions { display: grid; gap: 8px; margin-top: 12px; }
+.pt-hero-actions > * { width: 100%; min-width: 0; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-hero-line { font-weight: 600; line-height: 1.35; margin-top: 2px; }
+.pt-stop { color: #e5484d; border-color: color-mix(in srgb, #e5484d 45%, transparent); }
+.pt-slot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.pt-slot-tile { width: 100%; min-width: 0; justify-content: flex-start; border-radius: 14px; overflow: hidden; white-space: nowrap; }
 .pt-danger { margin-left: auto; min-height: 44px; padding: 0 10px; border: 0; background: transparent; color: #e5484d; font: inherit; }
 .pt-danger:disabled { opacity: 0.45; }
 .pt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
+.pt-grid1, .pt-grid2 { display: grid; gap: 8px; margin-top: 8px; }
+.pt-grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pt-grid1 > *, .pt-grid2 > * { width: 100%; min-width: 0; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-plates { margin-top: 8px; border-radius: 12px; overflow: hidden; background: var(--bg); }
+.pt-plate-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; }
+.pt-plate-row + .pt-plate-row, .pt-plates > .pt-thumb + .pt-plate-row { border-top: 1px solid var(--separator); }
+.pt-plate-num { flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--card); display: flex;
+  align-items: center; justify-content: center; font-weight: 700; }
+.pt-plate-text { flex: 1; min-width: 0; }
+.pt-plate-name { font-weight: 600; }
+.pt-icon-btn { flex: none; width: 44px; height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--separator); border-radius: 12px; background: transparent; color: var(--text); font: inherit; }
+.pt-icon-btn.primary { background: var(--accent); color: var(--accent-text); border: 0; }
+.pt-icon-btn:disabled { opacity: 0.45; }
+.pt-icon-btn .pt-icon { width: 20px; height: 20px; }
+.pt-actionbar { display: flex; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--separator); }
+.pt-bar-main { flex: 1; min-height: 52px; border-radius: 14px; font-weight: 600; justify-content: center; }
+.pt-bar-side { width: 52px; height: 52px; border-radius: 14px; }
+.pt-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.pt-tile { min-height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  border: 0; border-radius: 14px; background: var(--bg); color: var(--hint, #7d8b99); font: inherit; font-size: 12px; }
+.pt-tile .pt-icon { width: 20px; height: 20px; }
+.pt-tile-on { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.pt-seg-cards { display: grid; gap: 8px; margin-top: 8px; }
+.pt-seg-card { min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  border: 1px solid var(--separator); border-radius: 14px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; }
+.pt-seg-card .sub { font-weight: 400; font-size: 11px; }
+.pt-seg-card-on { border: 2px solid var(--accent); }
 .addon-tab:has(> .pt-root) { background: var(--bg); }
 .pt-root { background: var(--bg); min-height: 100%; }
 .pt-button { min-height: 44px; padding: 0 14px; border: 1px solid var(--separator); border-radius: 10px;
