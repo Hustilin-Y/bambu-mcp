@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Every PR that lands adds its entry under "Unreleased" in the same PR. A deploy to the server moves "Unreleased" into a dated section.
+
+## [Unreleased]
+
+### Added
+- This changelog.
+
+## 2026-11-29
+
+### Changed
+- MCP cost fields are currency-neutral: `cost_filament`, `cost_power`, `cost_total` instead of `cost_*_uah` (#23).
+
+### Fixed
+- Four deferred review minors in the add-in teardown, `install.sh` and the printer check (#23).
+
+### Added
+- `docs/backlog.md`: open owner checks and deferred review findings (#22).
+- Spool inventory in the Print tab: numbered spools, search, colour palette, grams, retire and restore (#21).
+- AMS slot control from the tab: material, colour, putting a spool into a slot, a question when a spool is inserted (#21).
+- AMS 2 Pro drying: start and stop from the tab and as MCP tools, per-material presets, a text when it ends. Listed in `unverified` until checked live (#21).
+- Print tab UX rework in five steps: quick wins, a state-driven printer screen, a detail view with 3D on top, a start checklist with a fresh frame of the bed and the camera refreshing while printing, a models grid with pictures (#16, #17, #18, #19, #20).
+
+## 2026-11-28
+
+### Added
+- Print tab phase 4: from a cad-workshop model to a print in the tab, slicing and variants with progress, printing while the PC sleeps (#15).
+- Print tab phase 3: 3D view of every cad-workshop model from a light preview written at build (#13).
+- Print tab phase 2: camera snapshots and plate pictures over R2 (#9).
+- Print tab phase 1 in the multiclaude Mini App: status, slots, jobs, pause, resume, stop and start with in-tab confirmation (#7).
+- `upload_to_printer` for printers kept in cloud mode (#11, by korsicheg).
+- A text when a finished print has cooled enough to come off the plate, bed temperature in `printer_status` (#12, by korsicheg).
+- P2S external spool, verified live, slot 0 in jobs (#14).
+- Printer profiles (P2S, A1), external spool support and the multiclaude add-in (#5).
+
+### Changed
+- The add-in sets up beside a system unit and needs no `ALL` line on a core that finds add-ins (#8).
+
+### Fixed
+- A print start after a finished print is announced once, command echoes no longer change the state (#6).
+- A1: external spool jobs, FTPS uploads without a false failure, the 0.6 nozzle (#10, by korsicheg).
+- No print start while an AMS dries (#14).
+
+## 2026-11-27
+
+### Added
+- Evaluation mode, print goals and the full cost: filament, power and amortization (#4).
+- Print start behind a Telegram confirmation button (#3).
+- Slicing on the PC through slice-agent, jobs, proposals and `load_spool` (#2).
+- Printer monitor, Telegram notifications, print journal and the MCP server (#1).
