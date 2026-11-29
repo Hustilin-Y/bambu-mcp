@@ -715,6 +715,8 @@ Status: approved by the owner, 2026-11-29 ("Утверждаю"). This is the PM
 
 ### 18.5 Part B: live camera
 
+**Dropped for now (owner, 2026-11-29):** "не вижу смысла в лайв просмотре пока". A server measurement for a later return: the P2S sends a keyframe every 1 s, and a keyframe-only 640 px JPEG is about 18 KB at about 18% of one core and 81 MB RSS for the whole process.
+
 - **The service.** `camera.py` gains a live reader: one RTSPS session in a worker thread.
   - It decodes keyframes only (`skip_frame = "NONKEY"`) and keeps the newest frame as a JPEG scaled to 640 px wide.
   - It starts on the first `GET /v1/camera.jpg?live=1` and stops 20 s after the last such request. [call] At most one live reader exists.
@@ -731,6 +733,8 @@ Status: approved by the owner, 2026-11-29 ("Утверждаю"). This is the PM
 - **The cost.** About 30 relay files a minute while live, each about 40 KB, which is about 70 MB an hour. Unattended, live runs at most 5 minutes.
 
 ### 18.6 Part C: timelapse
+
+**Dropped for now (owner, 2026-11-29).** Bambu Studio already keeps the timelapse of a print it started. What remains is that prints the service starts record one too: the P2S profile's `print_flags.timelapse` is on (PR #29). The video stays on the printer, and Studio lists it. Fetching it to Telegram, below, is not built.
 
 - **C0, a live check first**, with the owner: one print with `timelapse = true` in `project_file`. It notes:
   - where the P2S writes the video on the USB stick (a folder like `/timelapse/`);

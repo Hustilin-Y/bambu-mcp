@@ -34,7 +34,7 @@ standard = "0.20mm Standard @BBL P2S"
 PLA = 200.0
 
 [print_flags]  # project_file fields, as verified in phase 0
-timelapse = false
+timelapse = true  # recorded on the printer as with a Bambu Studio print, Studio lists it (owner, 2026-11-29)
 bed_type = "auto"
 bed_leveling = true
 bed_levelling = true
