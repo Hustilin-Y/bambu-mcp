@@ -33,7 +33,7 @@ def test_p2s_matches_current_constants():
     assert p.power_w == {"PLA": 200.0}
     assert p.heatup_kwh == 0.05
     assert p.print_flags == {
-        "timelapse": False,
+        "timelapse": True,  # the owner wants a timelapse of prints started from here too (2026-11-29)
         "bed_type": "auto",
         "bed_leveling": True,
         "bed_levelling": True,

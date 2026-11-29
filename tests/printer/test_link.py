@@ -423,7 +423,7 @@ PROJECT_PAYLOAD = {
         "profile_id": "0",
         "task_id": "1795385330",
         "subtask_id": "0",
-        "timelapse": False,
+        "timelapse": True,
         "bed_type": "auto",
         "bed_leveling": True,
         "bed_levelling": True,
@@ -642,7 +642,7 @@ def _pf_without(key: str) -> dict:
         _pf(project_id="1"),
         _pf(profile_id="1"),
         _pf(sequence_id="1"),
-        _pf(timelapse=True),
+        _pf(timelapse=False),  # not the profile's value
         _pf(timelapse=0),
         _pf(use_ams=1),
         _pf(bed_type="textured_plate"),

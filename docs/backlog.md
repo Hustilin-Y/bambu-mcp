@@ -4,11 +4,14 @@ Open checks and deferred work, newest first. Each item names where its details l
 
 ## Owner checks, not done yet
 
-### Toolpaths in 3D (PR #28, not deployed yet)
+### Timelapse for prints the service starts (PR #29)
+
+- [ ] After the deploy, one print started from Telegram or the tab: its timelapse shows in Bambu Studio's device page like a Studio print's. If it does not, the P2S may want another flag in `project_file` (Studio's own payload is the reference).
+
+### Toolpaths in 3D (PR #28, deployed 2026-11-29)
 
 Details: `docs/miniapp-toolpaths-check.md`.
 
-- [ ] Deploy: slice-agent restart on the PC, then the service, `install.sh`, a `bambu-service` restart while not printing, `relay deploy`.
 - [ ] AC8.3: the checks in `docs/miniapp-toolpaths-check.md` on the phone, including how smooth the slider is on a big plate.
 
 ### Prints started elsewhere (PR #25, deployed 2026-11-29)
