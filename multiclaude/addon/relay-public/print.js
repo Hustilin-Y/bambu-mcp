@@ -232,15 +232,16 @@ export function mount(root, api) {
   const choices = new Map();  // job id -> {slot, goal} the owner picked in the tab
   const refreshed = new Set();  // finished builds the catalog was asked again for
   const sheet = el("div", { className: "pt-sheet", hidden: true });
-  root.append(style(el), el("div", { className: "pt-root" }, body, viewerBox, sheet));
-  let modelsOpen = false;
+  const nav = el("div", { className: "pt-nav" });
+  root.append(style(el), el("div", { className: "pt-root" }, nav, viewerBox, body, sheet));
+  let page = "printer";  // or "models" (design 15.5)
+  let detail = null;  // {kind: "job" | "model", id}: a view of its own, 3D on top
   let allHistory = false;
   let slotPicked = null;
-  const expanded = new Set();  // job ids whose full controls are open (until step 3's detail view)
   const thumbsAsked = new Set();
   const thumbsSeen = new Set();  // asked names the state has named since
   let search = "";
-  let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error}
+  let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error, touched, full, size}
   // Kept across draws, so typing isn't cut off by a redraw (polling, a toast).
   const searchInput = el("input", { type: "search", className: "pt-search", placeholder: "Поиск модели" });
   searchInput.addEventListener?.("input", () => { search = searchInput.value; draw(); });
@@ -272,6 +273,17 @@ export function mount(root, api) {
       drawSheet(null);
       return;
     }
+    drawNav(v);
+    if (detail) {
+      put(body, ...parts, ...detailBody(v));
+      finishDraw(v);
+      return;
+    }
+    if (page === "models") {
+      put(body, ...parts, modelsList(v));
+      finishDraw(v);
+      return;
+    }
     parts.push(statusCard(v), ...v.notes.map((n) => el("p", { className: "pt-note" }, n)));
     parts.push(section("Слоты", v.slots.length ? slotStrip(v) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
     const readyJobs = v.jobs.filter((j) => j.status === "sliced");
@@ -284,15 +296,83 @@ export function mount(root, api) {
       v.history.length > 3 && !allHistory ? el("button", { className: "pt-link", onclick: () => { allHistory = true; draw(); } }, "Вся история ▸") : null]
       : [el("p", { className: "sub" }, "Печатей ещё не было.")]));
     if (v.truncated) parts.push(el("p", { className: "sub" }, "Старые задания не поместились."));
-    parts.push(modelsSection(v));
     parts.push(el("button", { className: "pt-button", onclick: capabilities }, "Что умеет система ▸"));
     put(body, ...parts);
+    finishDraw(v);
+  }
+
+  function finishDraw(v) {
     drawSheet(v.confirm);
     syncViewer(v);
     drawActions(v);
     refreshAfterBuilds(v);
     askThumbs(v);
-    if (opened?.error) drawViewer();  // its picture may have come
+    if (opened?.error || (detail && !opened)) drawViewer();  // its picture may have come
+  }
+
+  /* Under the tab bar: Принтер | Модели, or the way back from a detail. */
+  function drawNav(v) {
+    if (detail) {
+      put(nav, api.back ? null : el("button", { className: "pt-link", onclick: closeDetail }, "‹ Назад"));
+      return;
+    }
+    const seg = (id, label) => el("button", { className: `pt-seg${page === id ? " pt-seg-on" : ""}`, "aria-pressed": String(page === id),
+      onclick: async () => {
+        page = id;
+        draw();
+        if (id === "models") await api.request("models", {});  // a fresh catalog each visit, never dropped as busy
+      } }, label);
+    put(nav, el("div", { className: "pt-segs" }, seg("printer", "Принтер"), seg("models", "Модели")));
+  }
+
+  /* A job or a model in a view of its own: the viewer above (viewerBox), this below it. */
+  function openDetail(kind, id) {
+    detail = { kind, id };
+    api.back?.(backPressed);
+    const v = view(state);
+    if (kind === "job") {
+      const job = v.jobs.find((j) => j.id === id);
+      if (job?.model_id) openModel(job.model_id, job.name);
+      else { closeModel(); draw(); }
+    } else {
+      const model = (v.models || []).find((m) => m.id === id);
+      openModel(id, model?.name || "", Boolean(model?.has_png));
+    }
+    draw();
+    nav.scrollIntoView?.({ block: "start" });
+  }
+
+  function backPressed() {
+    if (opened?.full) fullScreen(false);
+    else closeDetail();
+  }
+
+  function closeDetail() {
+    detail = null;
+    api.back?.(null);
+    closeModel();
+    draw();
+  }
+
+  function detailBody(v) {
+    if (detail.kind !== "job") return [];  // a model's way to a print sits under its viewer (actionsBox)
+    const j = v.jobs.find((x) => x.id === detail.id);
+    if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
+    return [el("div", { className: "pt-card" },
+      el("div", { className: "pt-title" }, j.name),
+      el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
+      j.status === "sliced" && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null,
+      ...jobNode(j, v))];
+  }
+
+  function modelsList(v) {
+    if (!v.models) return el("p", { className: "sub" }, "Загружаю модели…");
+    const words = search.trim().toLowerCase();
+    const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
+    return section("Модели", [searchInput, ...(shown.length ? shown.map((m) =>
+      el("button", { className: "pt-model", disabled: busy, onclick: () => openDetail("model", m.id) }, m.name,
+        el("span", { className: "sub" }, ` ${m.badge}`)))
+      : [el("p", { className: "sub" }, "Моделей нет.")])]);
   }
 
   /* Rows' plate pictures: asked once per page life, at most 12 names a request (design 15.4). */
@@ -315,7 +395,7 @@ export function mount(root, api) {
       const key = `${id}:${task.started_at}`;
       if (task.kind !== "build" || task.state !== "done" || refreshed.has(key)) continue;
       refreshed.add(key);
-      if (modelsOpen) api.request("models", {});
+      if (v.models) api.request("models", {});
     }
   }
 
@@ -345,18 +425,6 @@ export function mount(root, api) {
     put(actionsBox, ...parts);
   }
 
-  function modelsSection(v) {
-    const open = el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-      onclick: async () => { modelsOpen = true; await ask("models"); } }, "🧊 Модели");
-    if (!modelsOpen || !v.models) return section("Модели", [open]);
-    const words = search.trim().toLowerCase();
-    const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
-    return section("Модели", [open, searchInput, ...(shown.length ? shown.map((m) =>
-      el("button", { className: "pt-model", disabled: busy, onclick: () => openModel(m.id, m.name, m.has_png) }, m.name,
-        el("span", { className: "sub" }, ` ${m.badge}`)))
-      : [el("p", { className: "sub" }, "Моделей нет.")])]);
-  }
-
   async function openModel(id, name, hasPng = false) {
     opened?.handle?.destroy?.();
     if (opened?.key) api.file?.release?.(opened.key);
@@ -366,9 +434,12 @@ export function mount(root, api) {
     drawActions(view(state));
     drawViewer("Загружаю модель…");
     viewerBox.scrollIntoView?.({ behavior: "smooth", block: "start" });
-    const answer = await ask("model", { id });
+    const mine = opened;
+    // Straight to the router, not through ask(): a read starts nothing, and a busy tab must not drop it.
+    const answer = await api.request("model", { id });
+    if (opened !== mine) return;
     if (answer?.error) {
-      opened.error = answer.error;
+      mine.error = answer.error;
       drawViewer();
     }
   }
@@ -393,11 +464,14 @@ export function mount(root, api) {
         mine.plates = model.plates || [];
         mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
         mine.error = null;
-        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: mine.plate, onLost: () => {
-          if (opened !== mine) return;
-          mine.error = "Телефон выгрузил 3D, открой модель снова.";
-          drawViewer();
-        } });
+        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: mine.plate, inline: !mine.full,
+          onTouch: () => { mine.touched = true; mine.hint?.remove?.(); },  // no redraw mid-touch
+          onLost: () => {
+            if (opened !== mine) return;
+            mine.error = "Телефон выгрузил 3D, открой модель снова.";
+            drawViewer();
+          } });
+        mine.size = mine.handle.size?.() || null;
         drawViewer();
       } catch (error) {
         if (opened !== mine) return;
@@ -408,23 +482,42 @@ export function mount(root, api) {
   }
 
   function drawViewer(note) {
-    viewerBox.hidden = !opened;
-    if (!opened) return put(viewerBox);
-    const plates = opened.plates.length > 1 ? el("div", { className: "pt-row" },
-      ...[0, ...opened.plates].map((n) => el("button", { className: `pt-button${opened.plate === n ? " primary" : ""}`,
-        onclick: () => { opened.plate = n; opened.handle?.setPlate(n); drawViewer(); } }, n ? `Стол ${n}` : "Все столы"))) : null;
+    viewerBox.hidden = !opened && !detail;
+    if (!opened) {
+      // a job without a model preview: say so where the 3D would be
+      return put(viewerBox, detail ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
+    }
+    const o = opened;
+    const plates = o.plates.length > 1 ? el("div", { className: "pt-row" },
+      ...[0, ...o.plates].map((n) => el("button", { className: `pt-button${o.plate === n ? " primary" : ""}`,
+        onclick: () => { o.plate = n; o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; drawViewer(); } }, n ? `Стол ${n}` : "Все столы"))) : null;
+    const size = o.size ? o.size.map((x) => Math.round(x)).join(`${NB}×${NB}`) + `${NB}мм` : null;
+    const ready = o.canvas && !o.error && o.handle;
+    const frame = el("div", { className: `pt-frame${o.full ? " pt-full" : ""}` },
+      !o.error && !o.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || "Загружаю модель…") : null,
+      o.canvas && !o.error ? o.canvas : null,
+      ready && !o.touched ? (o.hint = el("div", { className: "pt-hint" }, "Крути пальцем · щипок: зум · двойной тап: сброс")) : null,
+      ready ? el("div", { className: "pt-tools" },
+        el("button", { className: "pt-tool", "aria-label": "Сбросить вид", onclick: () => o.handle.reset?.() }, "⟲"),
+        o.full ? el("button", { className: "pt-tool", onclick: () => fullScreen(false) }, "Свернуть")
+          : el("button", { className: "pt-tool", "aria-label": "Во весь экран", onclick: () => fullScreen(true) }, "⤢")) : null);
     put(viewerBox,
-      el("div", { className: "pt-row" }, el("div", { className: "pt-title" }, opened.name),
-        el("button", { className: "pt-button", onclick: closeModel }, "Закрыть")),
-      actionsBox,
-      opened.error ? el("p", { className: "sub" }, opened.error) : null,
-      opened.error && opened.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: opened.id }) }, "Показать картинку") : null,
-      !opened.error && note && opened.canvas ? el("p", { className: "sub" }, note) : null,
-      // until the canvas comes, a frame its size holds the place (and the scroll lands on it)
-      !opened.error && !opened.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || "Загружаю модель…") : null,
-      opened.canvas && !opened.error ? opened.canvas : null,
+      detail?.kind === "model" ? el("div", { className: "pt-title" }, o.name) : null,
+      frame,
+      o.error ? el("p", { className: "sub" }, o.error) : null,
+      o.error ? el("button", { className: "pt-button", onclick: () => openModel(o.id, o.name, o.hasPng) }, "Повторить") : null,
+      o.error && o.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: o.id }) }, "Показать картинку") : null,
       plates,
-      opened.error && state?.files ? pngOf(view(state)) : null);
+      size ? el("div", { className: "sub" }, size) : null,
+      actionsBox,
+      o.error && state?.files ? pngOf(view(state)) : null);
+  }
+
+  function fullScreen(on) {
+    if (!opened) return;
+    opened.full = on;
+    opened.handle?.setInline?.(!on);
+    drawViewer();
   }
 
   function pngOf(v) {
@@ -520,11 +613,9 @@ export function mount(root, api) {
       el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null);
   }
 
-  /* A slim row: thumbnail, name, status, the numbers, one primary button. Its full controls open
-   * under it (step 3 moves them to the detail view). */
+  /* A slim row: thumbnail, name, status, the numbers, one primary button. Its name opens the job's view. */
   function jobRow(j, v) {
-    const open = expanded.has(j.id);
-    const toggle = () => { if (open) expanded.delete(j.id); else expanded.add(j.id); draw(); };
+    const toggle = () => openDetail("job", j.id);  // a row opens the job's detail view (design 15.5)
     const thumb = v.thumbs[`plate:${j.id}:${j.plates[0]?.index}`];
     const plates = j.plates;
     const sum = (key) => plates.reduce((total, p) => total + (Number(p[key]) || 0), 0);
@@ -534,18 +625,16 @@ export function mount(root, api) {
     const primary = printable
       ? el("button", { className: "pt-button primary", disabled: busy || Boolean(j.printBlocked),
         onclick: () => ask("prepare", { job_id: String(j.id), plate: String(plates[0].index) }) }, "🖨 Печать")
-      : el("button", { className: "pt-button primary", onclick: toggle }, open ? "Свернуть" : "Открыть");
+      : el("button", { className: "pt-button primary", onclick: toggle }, "Открыть");
     return el("div", { className: "pt-card pt-job" },
       el("div", { className: "pt-job-head" },
         thumb ? picture(thumb, j.name, "pt-row-thumb") : el("div", { className: "pt-row-thumb pt-placeholder" }),
         el("div", { className: "pt-job-text" },
-          el("button", { className: "pt-row-title", "aria-expanded": String(open), onclick: toggle }, j.name),
+          el("button", { className: "pt-row-title", onclick: toggle }, j.name),
           el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
           numbers ? el("div", { className: "sub" }, numbers) : null),
         primary),
-      printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null,
-      open ? el("div", { className: "pt-job-body" }, ...jobNode(j, v),
-        printable ? el("button", { className: "pt-link", onclick: toggle }, "Свернуть") : null) : null);
+      printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null);
   }
 
   function jobNode(j, v) {
@@ -560,10 +649,8 @@ export function mount(root, api) {
         onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Превью слайсера") : null,
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
     return [
-      j.model_id ? null : el("div", { className: "sub" }, "3D-превью для этого задания нет"),
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
-      j.model_id ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-        onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates, ...flowOf(j, v)];
+      ...plates, ...flowOf(j, v)];
   }
 
   /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
@@ -700,8 +787,21 @@ function style(el) {
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
 .pt-picture { margin: 8px 0 0; }
 .pt-viewer { margin: 12px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
-.pt-canvas { width: 100%; height: 60vh; display: block; border-radius: 10px; border: 1px solid var(--separator);
-  background: var(--bg); touch-action: none; box-sizing: border-box; }
+.pt-segs { display: flex; gap: 4px; padding: 3px; margin: 4px 0 8px; border-radius: 12px; background: var(--card); }
+.pt-seg { flex: 1; min-height: 40px; border: 0; border-radius: 9px; background: transparent; color: var(--text); font: inherit; }
+.pt-seg-on { background: var(--accent); color: var(--accent-text); }
+.pt-frame { position: relative; }
+.pt-frame.pt-full { position: fixed; inset: 0; z-index: 20; background: var(--bg);
+  padding: calc(8px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)) 8px
+    calc(8px + var(--tg-safe-area-inset-bottom, 0px)); }
+.pt-frame.pt-full .pt-tools { top: calc(8px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)); }
+.pt-frame.pt-full .pt-canvas { height: 100%; max-height: none; aspect-ratio: auto; }
+.pt-hint { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: 8px; font-size: 13px;
+  background: rgba(0, 0, 0, 0.55); color: #fff; pointer-events: none; }
+.pt-tools { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; }
+.pt-tool { min-width: 44px; min-height: 44px; border: 0; border-radius: 10px; background: rgba(0, 0, 0, 0.45); color: #fff; font: inherit; }
+.pt-canvas { width: 100%; aspect-ratio: 1 / 1; max-height: 50vh; display: block; border-radius: 10px; border: 1px solid var(--separator);
+  background: var(--bg); touch-action: pan-y; box-sizing: border-box; }
 .pt-loading { display: flex; align-items: center; justify-content: center; color: var(--hint); }
 .pt-search { width: 100%; min-height: 44px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
   border-radius: 10px; background: var(--card); color: var(--text); font: inherit; }

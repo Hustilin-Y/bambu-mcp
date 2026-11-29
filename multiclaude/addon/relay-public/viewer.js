@@ -111,6 +111,28 @@ export function fitDistance(radius, aspect, fov = FOV) {
   return (radius / Math.sin(half)) * FIT_MARGIN;
 }
 
+/* The size of what a plate shows, [x, y, z] in mm (plate 0: everything). */
+export function sizeOf(groups, plate) {
+  const [x0, y0, z0, x1, y1, z1] = boundsOf(groups, plate);
+  return [x1 - x0, y1 - y0, z1 - z0];
+}
+
+/* What a one-finger drag means. Inline the page must still scroll: a mostly vertical drag is the page's,
+ * a mostly sideways one turns the model. Full screen, every drag orbits. */
+export function gestureOf(dx, dy, inline) {
+  if (!inline) return "orbit";
+  return Math.abs(dx) >= Math.abs(dy) ? "yaw" : "scroll";
+}
+
+/* The short turn on opening, unless the person asked their system for less motion. */
+export function spinWanted(win) {
+  return !win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+}
+
+const SPIN_MS = 2500;
+const SPIN_TURN = 1.05;  // radians the model turns into its home view
+const GRID_MM = 10;
+
 function perspective(fov, aspect, near, far) {
   const f = 1 / Math.tan(fov / 2);
   const r = 1 / (near - far);
@@ -135,10 +157,11 @@ const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / 
 const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; varying vec3 vn; varying vec3 vc;
 void main() { vn = n; vc = c; gl_Position = m * vec4(p, 1.0); }`;
 const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uniform vec3 light; uniform float lit;
-void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.35 + 0.65 * d, lit), 1.0); }`;
+void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.3 + 0.7 * d, lit), 1.0); }`;
 
 /* Draw model on canvas: {setPlate(n), destroy()}. bed: [x, y] mm, drawn as an outline under the model. */
-export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0 } = {}) {
+export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0, inline: startInline = true, spin = true, onTouch } = {}) {
+  let inline = startInline;
   const gl = canvas.getContext("webgl", { antialias: true });
   if (!gl) throw new Error("WebGL is off");
   const program = gl.createProgram();
@@ -183,13 +206,19 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     }
     const [hx, hy] = [bed[0] / 2, bed[1] / 2];
-    const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy], [-hx, -hy]].map(([x, y]) => [centre[0] + x, centre[1] + y, floor]);
+    const at = ([x, y]) => [centre[0] + x, centre[1] + y, floor];
+    const lines = [];  // segment pairs: the outline, then a faint grid every GRID_MM for scale
+    const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+    for (let i = 0; i < 4; i++) lines.push(at(corners[i]), at(corners[(i + 1) % 4]));
+    const edge = lines.length;
+    for (let x = -hx + GRID_MM; x < hx; x += GRID_MM) lines.push(at([x, -hy]), at([x, hy]));
+    for (let y = -hy + GRID_MM; y < hy; y += GRID_MM) lines.push(at([-hx, y]), at([hx, y]));
     if (outline) { gl.deleteBuffer(outline.p); gl.deleteBuffer(outline.c); }
-    outline = { p: gl.createBuffer(), c: gl.createBuffer(), count: corners.length };
+    outline = { p: gl.createBuffer(), c: gl.createBuffer(), count: lines.length };
     gl.bindBuffer(gl.ARRAY_BUFFER, outline.p);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flat()), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lines.flat()), gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, outline.c);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners.flatMap(() => [0.55, 0.55, 0.6])), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lines.flatMap((_, i) => (i < edge ? [0.55, 0.55, 0.6] : [0.3, 0.32, 0.36]))), gl.STATIC_DRAW);
     redraw();
   }
 
@@ -220,7 +249,11 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     const matrix = multiply(perspective(FOV, aspect, radius / 50, radius * 50),
       lookAt(eye, target, [0, 0, 1]));
     gl.uniformMatrix4fv(loc.m, false, new Float32Array(matrix));
-    gl.uniform3fv(loc.light, new Float32Array(norm(sub(eye, target))));
+    // A key light from the viewer's upper left, so faces of one colour read apart.
+    const toEye = norm(sub(eye, target));
+    const right = norm([-Math.sin(view.yaw), Math.cos(view.yaw), 0]);
+    const key = norm([toEye[0] - right[0] * 0.6, toEye[1] - right[1] * 0.6, toEye[2] + 0.8]);
+    gl.uniform3fv(loc.light, new Float32Array(key));
     gl.uniform1f(loc.lit, 1);
     attribute(loc.p, buffers.p);
     attribute(loc.n, buffers.n);
@@ -234,7 +267,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
         gl.disableVertexAttribArray(loc.n);
         gl.vertexAttrib3f(loc.n, 0, 0, 1);  // a disabled normal of (0,0,0) normalizes to NaN on some GPUs
       }
-      gl.drawArrays(gl.LINE_STRIP, 0, outline.count);
+      gl.drawArrays(gl.LINES, 0, outline.count);
     }
   }
 
@@ -248,23 +281,39 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   let lastTap = 0;
   const spread = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
   const middle = () => { const [a, b] = [...pointers.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+  let touched = false;
+  let moved = false;
+  function took() {  // the owner turned or zoomed the model: the spin and the hint go
+    if (!touched) { touched = true; spinning = null; onTouch?.(); }
+  }
   function down(event) {
+    moved = false;
     canvas.setPointerCapture?.(event.pointerId);
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     last = pointers.size === 2 ? { spread: spread(), middle: middle() } : { x: event.clientX, y: event.clientY };
-    if (pointers.size === 1) {
-      if (event.timeStamp - lastTap < 300) reset();
-      lastTap = event.timeStamp;
-    }
+
   }
   function move(event) {
     if (!pointers.has(event.pointerId)) return;
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 1 && last?.x !== undefined) {
-      view.yaw -= (event.clientX - last.x) * 0.01;
-      view.pitch = Math.max(-1.5, Math.min(1.5, view.pitch + (event.clientY - last.y) * 0.01));
+      const [dx, dy] = [event.clientX - last.x, event.clientY - last.y];
+      const kind = gestureOf(dx, dy, inline);
+      if (Math.hypot(dx, dy) > 3) moved = true;
+      if (kind !== "scroll") { view.yaw -= dx * 0.01; took(); }
+      if (kind === "orbit") view.pitch = Math.max(-1.5, Math.min(1.5, view.pitch + dy * 0.01));
       last = { x: event.clientX, y: event.clientY };
+    } else if (pointers.size === 2 && last?.spread && inline) {
+      // inline: pinch zooms, two fingers up or down tilt the view
+      moved = true;
+      took();
+      const now = { spread: spread(), middle: middle() };
+      view.distance = Math.max(radius * 0.3, Math.min(radius * 20, current() * (last.spread / Math.max(now.spread, 1))));
+      view.pitch = Math.max(-1.5, Math.min(1.5, view.pitch + (now.middle.y - last.middle.y) * 0.01));
+      last = now;
     } else if (pointers.size === 2 && last?.spread) {
+      moved = true;
+      took();
       const now = { spread: spread(), middle: middle() };
       view.distance = Math.max(radius * 0.3, Math.min(radius * 20, current() * (last.spread / Math.max(now.spread, 1))));
       const scale = current() / Math.max(canvas.clientHeight, 1);
@@ -277,6 +326,10 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     redraw();
   }
   function up(event) {
+    if (event.type === "pointerup" && pointers.size === 1 && !moved) {  // a tap: two of them reset the view
+      if (event.timeStamp - lastTap < 300) reset();
+      lastTap = event.timeStamp;
+    }
     pointers.delete(event.pointerId);
     const [rest] = [...pointers.values()];
     last = rest ? { x: rest.x, y: rest.y } : null;
@@ -297,7 +350,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     onLost?.();
   }
   canvas.addEventListener("webglcontextlost", contextLost);
-  canvas.style.touchAction = "none";
+  canvas.style.touchAction = inline ? "pan-y" : "none";
   const listeners = [["pointerdown", down], ["pointermove", move], ["pointerup", up], ["pointercancel", up], ["wheel", wheel]];
   for (const [name, fn] of listeners) canvas.addEventListener(name, fn, { passive: name !== "wheel" });
   window.addEventListener("resize", redraw);
@@ -305,10 +358,30 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   const sized = typeof ResizeObserver === "function" ? new ResizeObserver(() => redraw()) : null;
   sized?.observe(canvas);
   upload(first);
+  let spinning = spin && spinWanted(typeof window === "undefined" ? null : window) ? { start: null } : null;
+  if (spinning) {
+    const goal = view.yaw;
+    view.yaw = goal - SPIN_TURN;
+    const step = (t) => {
+      if (!spinning || lost) return;
+      spinning.start ??= t;
+      const k = Math.min(1, (t - spinning.start) / SPIN_MS);
+      view.yaw = goal - SPIN_TURN * (1 - k) ** 3;  // ease out
+      redraw();
+      if (k < 1) requestAnimationFrame(step); else spinning = null;
+    };
+    requestAnimationFrame(step);
+  }
+  let shownPlate = first;
 
   return {
-    setPlate(plate) { upload(plate); },
+    setPlate(plate) { spinning = null; shownPlate = plate; upload(plate); },
+    reset() { spinning = null; reset(); },
+    /* Inline: the page scrolls past the canvas. Full screen: every gesture is the model's. */
+    setInline(value) { inline = Boolean(value); canvas.style.touchAction = inline ? "pan-y" : "none"; },
+    size() { return sizeOf(model.groups, shownPlate); },
     destroy() {
+      spinning = null;
       for (const [name, fn] of listeners) canvas.removeEventListener(name, fn);
       canvas.removeEventListener("webglcontextlost", contextLost);
       window.removeEventListener("resize", redraw);
