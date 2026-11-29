@@ -29,7 +29,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 15
+_SCHEMA_VERSION = 16
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -133,6 +133,13 @@ _MIGRATIONS = {
     "    ask_since REAL,\n"
     "    PRIMARY KEY (ams, slot)\n"
     ");",
+    # A print started elsewhere: its plate's grams read from the file on the printer (plan_g),
+    # or why there are none (plan_note), and the percent it ended at, to book the share printed.
+    # keep_buttons: the message goes out with once=false (a snapshot button stays on).
+    16: "ALTER TABLE prints ADD COLUMN plan_g REAL;\n"
+    "ALTER TABLE prints ADD COLUMN plan_note TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN end_percent REAL;\n"
+    "ALTER TABLE outbox ADD COLUMN keep_buttons INTEGER NOT NULL DEFAULT 0;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -168,6 +175,9 @@ _PRINT_FIELDS = frozenset(
         "source",
         "job_id",
         "plate",
+        "plan_g",
+        "plan_note",
+        "end_percent",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -238,6 +248,9 @@ def _print(row: sqlite3.Row) -> PrintRow:
         plate=row["plate"],
         cost_amort=row["cost_amort"],
         currency=row["currency"],
+        plan_g=row["plan_g"],
+        plan_note=row["plan_note"],
+        end_percent=row["end_percent"],
     )
 
 
@@ -770,6 +783,7 @@ class Store:
         now: float,
         expires_at: float | None = None,
         ref: str | None = None,
+        keep_buttons: bool = False,
     ) -> bool:
         """Queue a message. False when one with the same dedupe key is already waiting.
 
@@ -778,7 +792,7 @@ class Store:
         with self._tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO outbox (kind, text, buttons, snapshot, dedupe, created_at,"
-                " next_attempt_at, expires_at, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " next_attempt_at, expires_at, ref, keep_buttons) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     kind,
                     text,
@@ -789,6 +803,7 @@ class Store:
                     now,
                     expires_at,
                     ref,
+                    int(keep_buttons),
                 ),
             )
             return cur.rowcount == 1
@@ -822,6 +837,7 @@ class Store:
             next_attempt_at=row["next_attempt_at"],
             expires_at=row["expires_at"],
             ref=row["ref"],
+            keep_buttons=bool(row["keep_buttons"]),
         )
 
     def outbox_defer(self, id: int, attempts: int, next_attempt_at: float) -> None:

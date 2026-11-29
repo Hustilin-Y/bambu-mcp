@@ -59,6 +59,7 @@ from bambu_mcp.evaluation import (
     score,
     strength_proxy,
 )
+from bambu_mcp.foreign import Plan, file_picker, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
@@ -91,7 +92,7 @@ from bambu_mcp.messages import (
     spool_question,
     start_buttons,
     control_buttons,
-    stop_ask_buttons,
+    snap_buttons,
     stop_buttons,
     tariff_reminder,
     variant_buttons,
@@ -99,7 +100,7 @@ from bambu_mcp.messages import (
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Notifier, Press, SendError, ServiceNotifyClient, paragraphs
 from bambu_mcp.printer import ftps
-from bambu_mcp.printer.ftps import UploadError
+from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.hms import HmsTexts
 from bambu_mcp.printer.link import (
     GCODE_3MF_SUFFIX,
@@ -153,7 +154,12 @@ log = logging.getLogger(__name__)
 DEFAULT_ENV = "/srv/bambu/.env"
 DB_NAME = "bambu.db"
 SNAPSHOT_NAME = "snapshot.jpg"
-SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.FINISHED, EventKind.FAILED})
+LOCAL_KEY_META = "control_local"
+FOREIGN_DIR = "foreign"  # under data_dir: the file of a print started elsewhere, while it is read
+FOREIGN_FETCH_TIMEOUT_S = 300.0
+SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY, EventKind.FINISHED, EventKind.FAILED})
+SNAP_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY})  # their message has "📷 Снимок сейчас"
+SNAP_BUTTON_LIFE_S = 24 * 3600
 ACTIVE_STATES = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 AUTH_FAILED_TEXT = "Принтер отклонил код доступа: проверь, не сменился ли он"
 TARIFF_META_KEY = "tariff_reminded_on"
@@ -274,6 +280,8 @@ Clock = Callable[[], datetime]
 Sleep = Callable[[float], Awaitable[None]]
 # ftps.upload(host, serial, access_code, ca_file, local, remote_name): blocking, run in a thread.
 Uploader = Callable[[str, str, str, Path, Path, str], None]
+# ftps.download: host, serial, access code, CA file, pick, dest -> the name read
+Fetcher = Callable[[str, str, str, Path, Callable[[list[str]], str | None], Path], str]
 
 
 class Link(Protocol):
@@ -498,6 +506,7 @@ class Service:
         slicer: Slicer | None = None,
         waker: Waker | None = None,
         uploader: Uploader = ftps.upload,
+        fetcher: Fetcher = ftps.download,
         watch_s: float = START_WATCH_S,
         report_wait_s: float = REPORT_WAIT_S,
         upload_timeout_s: float = UPLOAD_TIMEOUT_S,
@@ -545,6 +554,10 @@ class Service:
         self._eval_progress: dict[int, dict[str, Any]] = {}  # job id -> variants done of the run (14.6)
         # Printing (phase 3).
         self._uploader = uploader
+        self._fetcher = fetcher
+        self._snap_minute: int | None = None  # the minute of the last camera frame queued on request
+        self._plan_tasks: set[asyncio.Task] = set()  # file lookups of prints started elsewhere
+        self._plan_reading: set[int] = set()  # journal rows whose file is being read now
         self._watch_s = watch_s
         self._report_wait_s = report_wait_s
         self._upload_timeout_s = upload_timeout_s
@@ -562,7 +575,9 @@ class Service:
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
-        self._own_tasks: set[str] = set()  # task ids this process sent: their start gets the stop button
+        # A print without a usable task id (the printer screen reports "0"): its control key, kept
+        # in meta so its buttons keep working after a restart. (identity, key) or None.
+        self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
 
     # -- public ----------------------------------------------------------------
@@ -818,7 +833,12 @@ class Service:
                 text, buttons, expires_in = f"{text}\n\n{expired}", None, None
         try:
             message_id = await self._notifier.send(
-                text, buttons=buttons, files=files, dedupe=row.dedupe, expires_in=expires_in
+                text,
+                buttons=buttons,
+                files=files,
+                dedupe=row.dedupe,
+                expires_in=expires_in,
+                once=not row.keep_buttons,
             )
         except SendError as exc:
             return self._delivery_failed(row, exc)
@@ -1096,6 +1116,7 @@ class Service:
         snapshot: bool = False,
         expires_at: float | None = None,
         ref: str | None = None,
+        keep_buttons: bool = False,
     ) -> bool:
         """Queue a message. ``expires_at`` (epoch seconds): when its buttons stop working.
 
@@ -1111,6 +1132,7 @@ class Service:
             now=self._clock().timestamp(),
             expires_at=expires_at,
             ref=ref,
+            keep_buttons=keep_buttons,
         )
         if self._outbox_wake is not None:
             self._outbox_wake.set()
@@ -1244,6 +1266,9 @@ class Service:
                 return
             if _control_press(press.button_id) is not None:
                 await self._on_control_press(press)
+                return
+            if _snap_press(press.button_id) is not None:
+                await self._on_snap_press(press)
                 return
             if _print_press(press.button_id) is not None:
                 await self._on_print_press(press)
@@ -1389,6 +1414,12 @@ class Service:
                     first_seen = self._job_seen[1]
                 slot = None if event.lost else self._slot
                 print_id = self._journal.on_event(event, slot=slot, first_seen=first_seen)
+                # A print started elsewhere: its file's grams, read at the start, or at the end
+                # when the start was missed (a restart mid-print).
+                if print_id is not None and not event.lost and (
+                    event.kind is EventKind.STARTED or event.kind in TERMINAL_KINDS
+                ):
+                    self._look_up_plan(print_id, event.state)
                 if event.kind in TERMINAL_KINDS and print_id is not None:
                     row = self._store.print_by_id(print_id)
                     if row is not None and row.actual_min is not None:
@@ -1400,19 +1431,103 @@ class Service:
 
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
-        buttons = ref = None
+        if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
+            return
+        buttons = ref = expires_at = None
+        keep = False
         task_id = event.state.task_id
-        if event.kind is EventKind.STARTED and _control_task(task_id):
-            buttons, ref = control_buttons(task_id, False), f"control:{task_id}"  # any print: pause and stop
-            self._control[task_id] = False
+        if event.kind is EventKind.STARTED:
+            # Any print, wherever it was started: pause, the stop question and a camera frame.
+            key = self.print_key(event.state) or self._new_local_key(event)
+            buttons, ref = _control_rows(key, False), f"control:{key}"
+            self._control[key] = False
+        elif event.kind in SNAP_KINDS and (key := self.print_key(event.state)) is not None:
+            # once=false: the button stays, each tap is one frame (at most one a minute).
+            buttons, keep = snap_buttons(key), True
+            expires_at = self._clock().timestamp() + SNAP_BUTTON_LIFE_S
         self._enqueue(
-            str(event.kind), text, event.dedupe_key, buttons=buttons, snapshot=event.kind in SNAPSHOT_KINDS, ref=ref
+            str(event.kind),
+            text,
+            event.dedupe_key,
+            buttons=buttons,
+            snapshot=event.kind in SNAPSHOT_KINDS,
+            ref=ref,
+            keep_buttons=keep,
+            expires_at=expires_at,
         )
-        if buttons is not None and self._watch is not None and self._watch.task_id == task_id:
+        if event.kind is EventKind.STARTED and self._watch is not None and self._watch.task_id == task_id:
             self._watch.announced = True
         # No questions for a print interrupted unseen: there is no finished part to ask about.
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
+
+    def _halfway_wanted(self, state: PrinterState) -> bool:
+        """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
+        than ``halfway_min_left`` minutes to go (its "finished" comes soon anyway)."""
+        settings = self._settings
+        if not settings.halfway_message:
+            return False
+        return state.remaining_min is None or state.remaining_min >= settings.halfway_min_left
+
+    def _look_up_plan(self, print_id: int, state: PrinterState) -> None:
+        """A print started elsewhere: read its plate's grams from its file on the USB stick, in the
+        background (design 2026-11-29 section 2). Our own prints have them from the job."""
+        try:
+            row = self._store.print_by_id(print_id)
+            if row is None or row.source != "external" or row.plan_g is not None or row.plan_note is not None:
+                return
+            if print_id in self._plan_reading:
+                return
+            self._plan_from_state(print_id, state)
+        except Exception:  # never costs the journal row its event
+            log.exception("starting the file lookup of a foreign print failed")
+
+    def _plan_from_state(self, print_id: int, state: PrinterState) -> None:
+        if state.sdcard is False:
+            self._journal.set_plan(print_id, Plan(None, "no_usb"))
+            return
+        if self._ftps_problem() is not None:
+            self._journal.set_plan(print_id, Plan(None, "ftps_failed"))
+            return
+        task = asyncio.create_task(
+            self._read_plan(print_id, state.subtask_name, state.gcode_file, state.plate), name="bambu-foreign-plan"
+        )
+        self._plan_tasks.add(task)
+        self._plan_reading.add(print_id)
+        task.add_done_callback(self._plan_tasks.discard)
+        task.add_done_callback(lambda _t: self._plan_reading.discard(print_id))
+
+    async def _read_plan(self, print_id: int, name: str | None, gcode_file: str | None, plate: int | None) -> None:
+        secrets, settings = self._secrets, self._settings
+        assert settings.ca_file is not None  # _ftps_problem
+        folder = settings.data_dir / FOREIGN_DIR
+        dest = folder / f"print-{print_id}.3mf"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            fetch = asyncio.to_thread(
+                self._fetcher,
+                secrets.host,
+                secrets.serial,
+                secrets.access_code,
+                settings.ca_file,
+                file_picker(name, gcode_file),
+                dest,
+            )
+            await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
+            plan = await asyncio.to_thread(plate_plan, dest, plate)
+        except StorageReadError as exc:
+            plan = Plan(None, exc.code)
+        except Exception as exc:  # the message may echo the printer's secrets: its type only
+            log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
+            plan = Plan(None, "ftps_failed")
+        finally:
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+        log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+        try:
+            self._journal.set_plan(print_id, plan)
+        except Exception:
+            log.exception("recording a foreign print's grams failed")
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
@@ -3041,7 +3156,6 @@ class Service:
         task_id = self._new_task_id()
         watch = _StartWatch(task_id, asyncio.Event())
         self._watch = watch
-        self._own_tasks.add(task_id)
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.
             link.start_project(
@@ -3175,10 +3289,50 @@ class Service:
         if press.via == "miniapp":
             self._app_note(_plain(text))
 
-    def send_snapshot(self) -> bool:
+    def print_key(self, state: PrinterState | None = None) -> str | None:
+        """The control key of the print ``state`` names (the current one by default): its task id
+        when that tells prints apart, else the local key given at its start. None without one."""
+        state = self._state if state is None else state
+        if _control_task(state.task_id):
+            return state.task_id
+        local = self._local_key
+        if local is not None and local[0] == event_identity(state):
+            return local[1]
+        return None
+
+    def _new_local_key(self, event: Event) -> str:
+        """A fresh control key for a print without a usable task id. A second print of the same
+        file gets another one, so an old message's button never reaches it."""
+        seed = f"{event.identity}|{event.at.timestamp()}|{uuid.uuid4().hex}"
+        key = "l" + hashlib.sha256(seed.encode()).hexdigest()[:12]
+        self._local_key = (tuple(event.identity), key)  # type: ignore[assignment]
+        self._store.set_meta(LOCAL_KEY_META, json.dumps({"identity": list(event.identity), "key": key}))
+        return key
+
+    def send_snapshot(self, text: str = SNAPSHOT_TEXT) -> bool:
         """One camera frame to the owner's Telegram, at most one queued a minute."""
         minute = int(self._clock().timestamp() // 60)
-        return self._enqueue("snapshot", SNAPSHOT_TEXT, f"snap|{minute}", snapshot=True)
+        if minute == self._snap_minute:  # sent already this minute (the outbox forgets it once sent)
+            return False
+        self._snap_minute = minute
+        return self._enqueue("snapshot", text, f"snap|{minute}", snapshot=True)
+
+    async def _on_snap_press(self, press: Press) -> None:
+        """"📷 Снимок сейчас": one frame now, named after the print while it runs. Only the camera:
+        never a printer command. On the STARTED message (sent with once=true) the buttons go back."""
+        key = _snap_press(press.button_id)
+        assert key is not None  # _handle_press
+        state = self._state
+        text = SNAPSHOT_TEXT
+        if self.print_key(state) == key and state.gcode_state in ACTIVE_STATES:
+            text = f"{SNAPSHOT_TEXT}: {job_name(state.subtask_name)}"
+            if state.percent is not None:
+                text += f", {state.percent}%"
+        queued = self.send_snapshot(text)
+        log.info("snapshot press (via %s): %s", press.via, "queued" if queued else "one this minute already")
+        sent = self._store.sent_message(f"control:{key}")
+        if sent is not None and sent.message_id == press.message_id:
+            await self._put_control(key)
 
     async def pause_print(self) -> dict[str, str | None]:
         """Pause the running print, once. Only while ``RUNNING``. Resume is the owner's button only.
@@ -3383,7 +3537,7 @@ class Service:
         if not self.state_fresh:
             return STOP_NOT_FRESH_TEXT.replace("остановка", "команда")
         state = self._state
-        if (state.task_id or "") != task_id:
+        if self.print_key(state) != task_id:
             return CONTROL_OTHER_TEXT
         if action == "pause" and state.gcode_state != "RUNNING":
             return CONTROL_NOT_RUNNING_TEXT
@@ -3402,11 +3556,11 @@ class Service:
         if sent is None:
             return
         state = self._state
-        live = (state.task_id or "") == task_id and state.gcode_state in self._settings.profile.stoppable_states
+        live = self.print_key(state) == task_id and state.gcode_state in self._settings.profile.stoppable_states
         if live:
             paused = state.gcode_state == "PAUSE"
             self._control[task_id] = paused
-            buttons = control_buttons(task_id, paused)
+            buttons = _control_rows(task_id, paused)
         else:
             self._control.pop(task_id, None)
             self._resumed.pop(task_id, None)
@@ -3416,10 +3570,11 @@ class Service:
     def _sync_control(self, state: PrinterState) -> None:
         """After a state report: control messages whose buttons no longer fit the printer get
         them changed (a pause from the printer's screen shows Resume, an ended print none)."""
-        if state.gcode_state != "PAUSE":
-            self._resumed.pop(state.task_id or "", None)
+        current = self.print_key(state)
+        if state.gcode_state != "PAUSE" and current is not None:
+            self._resumed.pop(current, None)
         for task_id, paused in list(self._control.items()):
-            live = (state.task_id or "") == task_id and state.gcode_state in self._settings.profile.stoppable_states
+            live = current == task_id and state.gcode_state in self._settings.profile.stoppable_states
             if live and paused == (state.gcode_state == "PAUSE"):
                 continue
             if not live:
@@ -3435,7 +3590,7 @@ class Service:
         if not self.state_fresh:
             await self._refresh_state()
         problem = self._stop_problem()
-        if problem is None and (self._state.task_id or "") != task_id:
+        if problem is None and self.print_key() != task_id:
             problem = _StopProblem("print_over", "the print of this button is over", STOP_OVER_TEXT)
         if problem is not None:
             log.info("stop ask press refused: %s", problem.reason)
@@ -3460,7 +3615,34 @@ def _plain(text: str) -> str:
     return re.sub(r"\\(.)", r"\1", text)
 
 
-_CONTROL_PRESS_RE = re.compile(r"(pause|resume):([0-9]{1,19})", re.ASCII)
+# A print's control key: its task id, or "l" + 12 hex for a print without a usable one.
+_KEY = r"[0-9]{1,19}|l[0-9a-f]{12}"
+_KEY_RE = re.compile(_KEY, re.ASCII)
+_CONTROL_PRESS_RE = re.compile(rf"(pause|resume):({_KEY})", re.ASCII)
+_SNAP_PRESS_RE = re.compile(rf"snap:({_KEY})", re.ASCII)
+
+
+def _control_rows(key: str, paused: bool) -> list[list[Button]]:
+    """The STARTED message's buttons: pause or resume and the stop question, then a camera frame."""
+    return [*control_buttons(key, paused), *snap_buttons(key)]
+
+
+def _snap_press(button_id: str) -> str | None:
+    """The print key of a ``snap:<key>`` button, else None."""
+    match = _SNAP_PRESS_RE.fullmatch(button_id)
+    return match.group(1) if match else None
+
+
+def _load_local_key(store: Store) -> tuple[tuple[str, str, str], str] | None:
+    """The local control key kept in meta, None when absent or unreadable."""
+    try:
+        data = json.loads(store.get_meta(LOCAL_KEY_META) or "null")
+        identity, key = tuple(data["identity"]), data["key"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if len(identity) != 3 or not all(isinstance(p, str) for p in identity) or not isinstance(key, str):
+        return None
+    return (identity, key) if _KEY_RE.fullmatch(key) and key.startswith("l") else None
 
 
 def _control_press(button_id: str) -> tuple[str, str] | None:
@@ -3476,7 +3658,7 @@ def _stop_press(button_id: str) -> tuple[str, str] | None:
     if len(parts) != 3 or parts[0] != "stop":
         return None
     if parts[1] == "ask":
-        return (parts[2], "ask") if TASK_ID_RE.fullmatch(parts[2]) else None
+        return (parts[2], "ask") if _KEY_RE.fullmatch(parts[2]) else None
     if parts[2] not in ("go", "cancel") or not _CONFIRM_ID_RE.fullmatch(parts[1]):
         return None
     return parts[1], parts[2]

@@ -331,3 +331,16 @@ async def test_press_via_parsed():
         if len(got) == 3:
             break
     assert [p.via for p in got] == ["miniapp", "telegram", "telegram"]
+
+
+async def test_send_once_false_keeps_buttons_on():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["json"] = json.loads(request.content)
+        return httpx.Response(200, json={"message_id": "1"})
+
+    await make(handler).send("hi", buttons=[[Button("snap:1", "📷")]], once=False)
+    assert seen["json"]["once"] is False
+    await make(handler).send("hi", buttons=[[Button("snap:1", "📷")]])
+    assert "once" not in seen["json"]  # the add-in's default (true)

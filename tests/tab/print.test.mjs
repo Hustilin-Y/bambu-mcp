@@ -816,6 +816,16 @@ test("history shows the last three, all of them on a tap", async () => {
   assert.equal(find(root, (n) => n.props?.className === "pt-hist").length, 5);
 });
 
+test("history says why the grams of a print started elsewhere are unknown", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const history = [{ name: "ring", outcome: "finished", grams: null, grams_note: "файла печати нет на флешке принтера", cost: 1 }];
+  api.listeners[0](state("IDLE", { history }));
+  const [row] = find(root, (n) => n.props?.className === "pt-hist");
+  assert.match(JSON.stringify(row), /граммы неизвестны: файла печати нет на флешке принтера/);
+});
+
 test("rows ask for their thumbnails once, at most 12 at a time, and show them", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });

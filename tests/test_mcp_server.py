@@ -667,6 +667,16 @@ def test_print_history_shows_amortization_and_currency(h):
     assert row["cost_total"] == round(row["cost_power"] + 8.0, 2)
 
 
+def test_print_history_says_why_grams_are_unknown(h):
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "ring", start, start.replace(hour=11))
+    h.store.set_print_fields(print_id, plan_note="no_file")
+    (row,) = h.call("print_history")["prints"]
+    assert row["grams"] is None and row["grams_note"] == "файла печати нет на флешке принтера"
+    h.store.set_print_fields(print_id, grams=5.0)
+    assert h.call("print_history")["prints"][0]["grams_note"] is None
+
+
 def test_update_print_deducts_and_moves_grams(h):
     start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
     print_id = _run_print(h.store, h.settings, "gear", start, start.replace(hour=11))

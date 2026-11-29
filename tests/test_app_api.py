@@ -29,6 +29,10 @@ class StubService:
     state: PrinterState
     link_status: LinkStatus = LinkStatus.CONNECTED
     app_notes: list = field(default_factory=list)
+    local_key: str | None = None
+
+    def print_key(self, state: PrinterState) -> str | None:
+        return self.local_key or state.task_id
 
 
 @dataclass
@@ -182,6 +186,15 @@ def test_pending_control_follows_the_state(api_env):
     assert build_snapshot(*api_env, now=NOW)["pending"][0]["labels"][0] == "▶️ Продолжить"
     api_env.service.state = replace(api_env.service.state, gcode_state="FINISH")
     assert build_snapshot(*api_env, now=NOW)["pending"] == []
+
+
+def test_pending_control_by_the_print_key(api_env):
+    # a print started on the printer screen reports task id 0: its control message has a local key
+    api_env.service.state = replace(api_env.service.state, task_id="0")
+    api_env.service.local_key = "l0123456789ab"
+    api_env.store.record_sent("control:l0123456789ab", "m9", "▶️ Печать началась", NOW)
+    (control,) = build_snapshot(*api_env, now=NOW)["pending"]
+    assert control["message_id"] == "m9" and control["labels"] == ["⏸ Пауза", "Остановить…"]
 
 
 def test_notes_are_listed(api_env):

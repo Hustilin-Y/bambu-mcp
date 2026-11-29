@@ -47,6 +47,15 @@ class UploadError(Exception):
         self.text = text
 
 
+class StorageReadError(Exception):
+    """A file was not read from the printer. ``code`` says why, in words for the journal:
+    ``no_file``, ``too_big`` or ``ftps_failed``. Never carries the access code or the serial."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class ImplicitFTPS(ftplib.FTP_TLS):
     """FTP_TLS that wraps the control socket at connect and reuses its TLS session on data sockets."""
 
@@ -81,6 +90,19 @@ class ImplicitFTPS(ftplib.FTP_TLS):
             if unwrap is not None:
                 conn.settimeout(UNWRAP_WAIT_S)
                 with contextlib.suppress(OSError):  # TimeoutError and ssl.SSLError among them
+                    unwrap()
+        return self.voidresp()
+
+    def retrbinary(self, cmd: str, callback: Any, blocksize: int = 8192, rest: Any = None) -> str:
+        """ftplib's, with the same bounded TLS shutdown as ``storbinary``."""
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd, rest) as conn:
+            while data := conn.recv(blocksize):
+                callback(data)
+            unwrap = getattr(conn, "unwrap", None)
+            if unwrap is not None:
+                conn.settimeout(UNWRAP_WAIT_S)
+                with contextlib.suppress(OSError):
                     unwrap()
         return self.voidresp()
 
@@ -169,6 +191,12 @@ def upload(
 def _transfer(
     ftp: Any, host: str, serial: str, access_code: str, local: Path, remote: str, local_size: int
 ) -> None:
+    _login(ftp, host, serial, access_code)
+    _store(ftp, local, remote, local_size)
+
+
+def _login(ftp: Any, host: str, serial: str, access_code: str) -> None:
+    """Connect, check the printer's certificate CN, log in and protect the data channel."""
     # Every except clause raises "from None": the original messages may echo
     # the serial or the access code.
     try:
@@ -208,6 +236,8 @@ def _transfer(
             "connection to the printer lost during FTPS login", "связь с принтером прервалась при входе"
         ) from None
 
+
+def _store(ftp: Any, local: Path, remote: str, local_size: int) -> None:
     try:
         with local.open("rb") as fh:
             ftp.storbinary(f"STOR {remote}", fh)
@@ -248,3 +278,78 @@ def _transfer(
             f"uploaded size {remote_size} differs from the local size {local_size}",
             f"размер файла на принтере {remote_size} не совпадает с исходным {local_size}",
         )
+
+
+def download(
+    host: str,
+    serial: str,
+    access_code: str,
+    ca_file: Path,
+    pick: Callable[[list[str]], str | None],
+    dest: Path,
+    *,
+    max_bytes: int = 256 * 1024 * 1024,
+    timeout_s: float = 60,
+    ftp_factory: Callable[..., Any] = ImplicitFTPS,
+) -> str:
+    """Read one file from the stick's root into ``dest``. Returns its name.
+
+    ``pick`` gets the root's file names and chooses one (None: none fits). Files over
+    ``max_bytes`` are refused, by ``SIZE`` and again while streaming. Read only: nothing on the
+    stick changes. Raises ``StorageReadError``. Blocking: run it in a worker thread.
+    """
+    try:
+        context = build_ftps_context(ca_file, serial)
+    except (ValueError, OSError, ssl.SSLError):
+        raise StorageReadError("ftps_failed", "FTPS needs a readable CA file and the printer serial") from None
+    with _UPLOAD_LOCK:
+        ftp = ftp_factory(context=context, server_hostname=serial, timeout=timeout_s)
+        try:
+            try:
+                _login(ftp, host, serial, access_code)
+            except UploadError as exc:
+                raise StorageReadError("ftps_failed", str(exc)) from None
+            return _fetch(ftp, pick, Path(dest), max_bytes)
+        finally:
+            _close(ftp)
+
+
+def _fetch(ftp: Any, pick: Callable[[list[str]], str | None], dest: Path, max_bytes: int) -> str:
+    try:
+        names = [str(n).rsplit("/", 1)[-1] for n in ftp.nlst("/")]
+    except (ftplib.Error, OSError, EOFError) as err:
+        raise StorageReadError("ftps_failed", f"cannot list the printer's storage ({_reply_code(err)})") from None
+    name = pick([n for n in names if n])
+    if name is None:
+        raise StorageReadError("no_file", "no file on the printer's storage matches the print")
+    _check_remote_name(name)
+    try:
+        size = ftp.size(f"/{name}")
+    except (ftplib.Error, OSError, EOFError, ValueError) as err:
+        raise StorageReadError("ftps_failed", f"cannot read the file size ({_reply_code(err)})") from None
+    if size is not None and size > max_bytes:
+        raise StorageReadError("too_big", f"the file is {size} bytes, over {max_bytes}")
+    got = 0
+
+    class _TooBig(Exception):
+        pass
+
+    try:
+        with dest.open("wb") as fh:
+
+            def write(chunk: bytes) -> None:
+                nonlocal got
+                got += len(chunk)
+                if got > max_bytes:
+                    raise _TooBig
+                fh.write(chunk)
+
+            ftp.retrbinary(f"RETR /{name}", write)
+    except _TooBig:
+        dest.unlink(missing_ok=True)
+        raise StorageReadError("too_big", f"the file grew past {max_bytes} bytes") from None
+    except (ftplib.Error, OSError, EOFError) as err:
+        dest.unlink(missing_ok=True)
+        raise StorageReadError("ftps_failed", f"reading the file failed ({_reply_code(err)})") from None
+    log.info("read %d bytes from the printer's storage", got)
+    return name

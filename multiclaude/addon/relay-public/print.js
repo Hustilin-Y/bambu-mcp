@@ -108,6 +108,7 @@ export function view(state, now = Date.now() / 1000) {
     goals: snap.goals || [],
     history: (snap.history || []).map((h) => ({
       name: h.name, outcome: OUTCOMES[h.outcome] || h.outcome || "идёт", grams: h.grams, cost: h.cost,
+      gramsNote: h.grams == null && h.grams_note ? `граммы неизвестны: ${h.grams_note}` : null,
     })),
     notes: (snap.notes || []).map((n) => n.text),
     symbol: snap.currency?.symbol || "",
@@ -906,7 +907,7 @@ export function mount(root, api) {
 
   function historyNode(h, v) {
     return el("div", { className: "pt-hist" }, el("span", {}, h.name),
-      el("span", { className: "sub" }, [h.outcome, grams(h.grams), money(h.cost, v.symbol)]
+      el("span", { className: "sub" }, [h.outcome, grams(h.grams) || h.gramsNote, money(h.cost, v.symbol)]
         .filter(Boolean).join(" · ")));
   }
 

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import threading
+import re
 import zipfile
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -22,7 +23,7 @@ from bambu_mcp.evaluation import GOALS
 from bambu_mcp.messages import render_cost, render_proposal, render_sliced
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotifyClient
-from bambu_mcp.printer.ftps import UploadError
+from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
 from bambu_mcp.printer.state import PrinterState, Tray
 from bambu_mcp.printgate import gate_hash
@@ -98,12 +99,19 @@ class RecordingNotifier:
         self.fail = False
         self.attempts = 0
 
-    async def send(self, text, buttons=None, files=None, dedupe=None, expires_in=None, silent=False):
+    async def send(self, text, buttons=None, files=None, dedupe=None, expires_in=None, silent=False, once=True):
         self.attempts += 1
         if self.fail:
             raise SendError(503, "telegram_unreachable")
         self.sent.append(
-            {"text": text, "buttons": buttons or [], "files": files or [], "dedupe": dedupe, "expires_in": expires_in}
+            {
+                "text": text,
+                "buttons": buttons or [],
+                "files": files or [],
+                "dedupe": dedupe,
+                "expires_in": expires_in,
+                "once": once,
+            }
         )
         return f"m{len(self.sent)}"
 
@@ -648,6 +656,18 @@ async def test_outbox_backoff_is_capped_and_gives_up_after_a_day(tmp_path, caplo
     assert head.dedupe == "k2"
     assert any("given up" in r.getMessage() and "finished" in r.getMessage() for r in caplog.records)
     assert "secret job text" not in caplog.text
+    store.close()
+
+
+async def test_outbox_sends_keep_buttons_with_once_false(tmp_path):
+    clock = Clock(T0)
+    notifier = RecordingNotifier()
+    service, store = bare_service(tmp_path, notifier, clock)
+    store.outbox_add("halfway", "t", "k1", now=clock().timestamp(), keep_buttons=True)
+    store.outbox_add("started", "t", "k2", now=clock().timestamp())
+    assert await service.send_next() == 0
+    assert await service.send_next() == 0
+    assert [m["once"] for m in notifier.sent] == [False, True]
     store.close()
 
 
@@ -2849,7 +2869,8 @@ async def test_prepare_refused_lists_reasons_and_sends_nothing(harness):
     assert "занят" in str(info.value)  # Claude sees the same reasons
     await until(lambda: harness.store.outbox_count() == 0)  # the phase 1 "started" news only
     assert confirmations(harness.store) == 0
-    assert [b for m in harness.notifier.sent for row in m["buttons"] for b in row] == []
+    # only the running print's own control buttons, no start button
+    assert not any(b.id.startswith("start:") for m in harness.notifier.sent for row in m["buttons"] for b in row)
     assert not any("Печатать" in m["text"] for m in harness.notifier.sent)
     assert harness.links[-1].projects == [] and harness.uploader.calls == []
 
@@ -2904,7 +2925,7 @@ async def test_press_starts_once_then_started_message(harness):
     }
     started = [m for m in harness.notifier.sent if "Печать началась" in m["text"]]
     assert len(started) == 1
-    assert plain(started[0]["buttons"]) == [[(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]]
+    assert plain(started[0]["buttons"])[0] == [(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]
 
 
 async def test_a_start_after_a_finished_print_is_announced_once(harness):
@@ -2929,7 +2950,7 @@ async def test_a_start_after_a_finished_print_is_announced_once(harness):
     await until(lambda: harness.store.outbox_count() == 0)
     started = [m for m in harness.notifier.sent if "Печать началась" in m["text"]]
     assert len(started) == 1
-    assert plain(started[0]["buttons"]) == [[(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]]
+    assert plain(started[0]["buttons"])[0] == [(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]
 
 
 async def test_double_press_and_restart_replay_start_once(harness):
@@ -3780,15 +3801,75 @@ async def test_started_gets_control_buttons(harness):
     _service, _job, printer = await print_harness(harness)
     await _printing(harness, printer)
     message_id, message = _control_message(harness)
-    assert plain(message["buttons"]) == [[("pause:777", "⏸ Пауза"), ("stop:ask:777", "Остановить…")]]
+    assert plain(message["buttons"]) == [
+        [("pause:777", "⏸ Пауза"), ("stop:ask:777", "Остановить…")],
+        [("snap:777", "📷 Снимок сейчас")],
+    ]
     assert harness.store.sent_message("control:777") == SentRef(message_id, message["text"])
 
 
-async def test_started_without_task_id_gets_no_control_buttons(harness):
-    _service, _job, printer = await print_harness(harness)
-    await _printing(harness, printer, task_id="x12")
-    assert not any(b.id.startswith("pause:") for m in harness.notifier.sent for row in m["buttons"] for b in row)
-    assert harness.store.sent_message("control:x12") is None
+def _local_key(harness) -> str:
+    for message in harness.notifier.sent:
+        for row in message["buttons"]:
+            for b in row:
+                if re.fullmatch(r"pause:l[0-9a-f]{12}", b.id):
+                    return b.id.split(":")[1]
+    raise AssertionError("no control message with a local key")
+
+
+@pytest.mark.parametrize("task_id", ["0", "", "x12"])
+async def test_started_without_a_usable_task_id_gets_a_local_key(harness, task_id):
+    service, _job, printer = await print_harness(harness)
+    await _printing(harness, printer, task_id=task_id, name="screen-print")
+    key = _local_key(harness)
+    message_id, message = _control_message(harness, key)
+    assert plain(message["buttons"])[0] == [(f"pause:{key}", "⏸ Пауза"), (f"stop:ask:{key}", "Остановить…")]
+    assert harness.store.sent_message(f"control:{key}") == SentRef(message_id, message["text"])
+    assert service.print_key(service.state) == key
+    assert harness.store.sent_message(f"control:{task_id}") is None
+
+
+async def test_stop_ask_for_a_print_from_the_printer_screen(harness):
+    service, _job, printer = await print_harness(harness)
+    await _printing(harness, printer, task_id="0", name="screen-print")
+    key = _local_key(harness)
+    message_id, _message = _control_message(harness, key)
+    sent = len(harness.notifier.sent)
+    await press(harness, f"stop:ask:{key}", message_id)
+    await until(lambda: len(harness.notifier.sent) > sent)
+    cid = harness.notifier.sent[-1]["buttons"][0][0].id.split(":")[1]
+    assert harness.store.confirmation(cid).kind == "stop"
+    assert "stop" not in harness.events
+    await press(harness, f"stop:{cid}:go", "m99")
+    assert await pressed_to_the_end(harness, cid) == "sent"
+    assert harness.events.count("stop") == 1
+
+
+async def test_an_old_local_key_never_reaches_the_next_print(harness):
+    service, _job, printer = await print_harness(harness)
+    await _printing(harness, printer, task_id="0", name="screen-print")
+    old = _local_key(harness)
+    await running(harness, printer, task_id="0", name="screen-print", state="FINISH")
+    harness.notifier.sent.clear()
+    await _printing(harness, printer, task_id="0", name="screen-print-2")
+    new = _local_key(harness)
+    assert new != old and service.print_key(service.state) == new
+    sent = len(harness.notifier.sent)
+    await press(harness, f"stop:ask:{old}", "m1")
+    await until(lambda: len(harness.notifier.sent) > sent)
+    assert "уже не идёт" in harness.notifier.sent[-1]["text"]
+    assert confirmations(harness.store) == 0
+    await press(harness, f"pause:{old}", "m1")
+    await until(lambda: len(harness.notifier.sent) > sent + 1)
+    assert "pause" not in harness.events
+
+
+async def test_local_key_survives_a_restart(harness):
+    service, _job, printer = await print_harness(harness)
+    await _printing(harness, printer, task_id="0", name="screen-print")
+    key = _local_key(harness)
+    other = Service(SECRETS, harness.settings, harness.store, RecordingNotifier(), FakeLink, Camera(), clock=harness.clock)
+    assert other.print_key(service.state) == key
 
 
 async def test_pause_press_pauses_and_buttons_follow_the_printer(harness):
@@ -3803,7 +3884,7 @@ async def test_pause_press_pauses_and_buttons_follow_the_printer(harness):
     assert plain(harness.notifier.edit_buttons[-1])[0][0][0] == "pause:777"
     await running(harness, printer, state="PAUSE")
     await until(lambda: len(harness.notifier.edits) >= 2)
-    assert plain(harness.notifier.edit_buttons[-1]) == [[("resume:777", "▶️ Продолжить"), ("stop:ask:777", "Остановить…")]]
+    assert plain(harness.notifier.edit_buttons[-1])[0] == [("resume:777", "▶️ Продолжить"), ("stop:ask:777", "Остановить…")]
 
 
 async def test_resume_press_sends_once(harness):
@@ -4122,3 +4203,194 @@ async def test_reports_without_exist_bits_change_nothing(harness):
     await harness.feed_report(_ams("5"))
     await harness.feed_report({"print": {"ams": {"ams": [{"id": "0", "tray": [{"id": "1", "tray_type": "PLA"}]}]}}})
     assert harness.store.slot_questions() == {}
+
+
+# -- prints started elsewhere: grams from the file on the printer (2026-11-29) --------
+
+
+class FakeFetcher:
+    """``ftps.download`` stand-in: the stick holds ``files``."""
+
+    def __init__(self, files: dict[str, bytes], error: Exception | None = None) -> None:
+        self.files, self.error = files, error
+        self.calls: list[dict] = []
+
+    def __call__(self, host, serial, access_code, ca_file, pick, dest) -> str:
+        name = pick(list(self.files))
+        self.calls.append({"host": host, "serial": serial, "access_code": access_code, "picked": name})
+        if self.error is not None:
+            raise self.error
+        if name is None:
+            raise StorageReadError("no_file", "no match")
+        Path(dest).write_bytes(self.files[name])
+        return name
+
+
+async def _foreign_print(harness, fetcher, *, sdcard=True, name="Spool Ring", percent=100, state="FINISH"):
+    service, _job, printer = await print_harness(harness)
+    service._fetcher = fetcher
+    printer["print"].update(sdcard=sdcard, mc_percent=10)
+    printer["print"]["ams"]["tray_now"] = "0"  # slot 1, the harness spool
+    await _printing(harness, printer, task_id="5693", name=name)
+    row = harness.store.history(None, 1)[0]
+    await until(lambda: harness.store.print_by_id(row.id).plan_note is not None or harness.store.print_by_id(row.id).plan_g is not None)
+    printer["print"].update(mc_percent=percent)
+    await running(harness, printer, task_id="5693", name=name, state=state)
+    await until(lambda: harness.store.outbox_count() == 0)
+    return service, harness.store.print_by_id(row.id)
+
+
+async def test_foreign_print_books_grams_and_cost_from_its_file(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))})
+    _service, row = await _foreign_print(harness, fetcher)
+    assert fetcher.calls[0]["picked"] == "Spool Ring.gcode.3mf"
+    assert row.source == "external" and row.plan_g == 20.0 and row.grams == pytest.approx(20.0)
+    assert row.spool_id == harness.spool
+    assert harness.store.spools()[0].remaining_g == pytest.approx(980.0)
+    finished = next(m["text"] for m in harness.notifier.sent if m["text"].startswith("✅"))
+    assert "пластик" in finished
+    assert not any((harness.settings.data_dir / "foreign").glob("*"))  # the copy is gone
+
+
+async def test_foreign_print_failed_halfway_books_the_share(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))})
+    _service, row = await _foreign_print(harness, fetcher, percent=50, state="FAILED")
+    assert row.grams == pytest.approx(10.0)
+
+
+async def test_foreign_print_without_usb_says_so(harness):
+    fetcher = FakeFetcher({})
+    _service, row = await _foreign_print(harness, fetcher, sdcard=False)
+    assert fetcher.calls == [] and row.plan_note == "no_usb" and row.grams is None
+    finished = next(m["text"] for m in harness.notifier.sent if m["text"].startswith("✅"))
+    assert "пластик: граммы неизвестны, в принтере нет флешки" in finished
+
+
+async def test_foreign_print_without_its_file_says_so(harness):
+    fetcher = FakeFetcher({"other.gcode.3mf": b"x"})
+    _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_note == "no_file" and row.grams is None
+    assert harness.store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+
+async def test_foreign_print_fetch_error_keeps_secrets_out(harness, caplog):
+    fetcher = FakeFetcher({}, error=RuntimeError(f"boom {SECRETS.access_code}"))
+    with caplog.at_level(logging.DEBUG):
+        _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_note == "ftps_failed"
+    assert SECRETS.access_code not in caplog.text
+
+
+async def test_our_own_print_never_reads_the_stick(harness):
+    service, job, printer = await print_harness(harness)
+    fetcher = FakeFetcher({})
+    service._fetcher = fetcher
+    name = f"{slug(job.name)}-{job.id}-p1"
+    await _printing(harness, printer, task_id="5693", name=name)
+    await asyncio.sleep(0.05)
+    assert fetcher.calls == []
+
+
+# -- mid-print progress and "📷 Снимок сейчас" (2026-11-29) -------------------------
+
+
+async def _halfway(harness, *, left=60, settings=None):
+    service, _job, printer = await print_harness(harness)
+    if settings is not None:
+        service._settings = settings
+    printer["print"].update(mc_percent=10, mc_remaining_time=120)
+    await _printing(harness, printer, task_id="5693", name="Spool Ring")
+    printer["print"].update(mc_percent=50, mc_remaining_time=left)
+    await running(harness, printer, task_id="5693", name="Spool Ring")
+    await until(lambda: harness.store.outbox_count() == 0)
+    return service, printer
+
+
+def _halfway_messages(harness) -> list[dict]:
+    return [m for m in harness.notifier.sent if m["text"].startswith("🕐")]
+
+
+async def test_halfway_message_with_a_frame_and_a_snapshot_button(harness):
+    await _halfway(harness)
+    (message,) = _halfway_messages(harness)
+    assert "Готово 50%, осталось 1 ч 00 мин" in message["text"]
+    assert message["files"] == [("snapshot.jpg", JPEG)]
+    assert plain(message["buttons"]) == [[("snap:5693", "📷 Снимок сейчас")]]
+    assert message["once"] is False and message["expires_in"] is not None
+
+
+async def test_halfway_skipped_for_a_short_print(harness):
+    await _halfway(harness, left=10)
+    assert _halfway_messages(harness) == []
+
+
+async def test_halfway_off_in_settings(harness):
+    settings = replace(Settings(data_dir=harness.settings.data_dir), halfway_message=False)
+    await _halfway(harness, settings=replace(harness.settings, halfway_message=False))
+    assert _halfway_messages(harness) == [] and settings
+
+
+async def test_first_layer_message_carries_the_snapshot_button(harness):
+    _service, _job, printer = await print_harness(harness)
+    printer["print"].update(layer_num=1)
+    await _printing(harness, printer, task_id="5693", name="Spool Ring")
+    printer["print"].update(layer_num=2)
+    await running(harness, printer, task_id="5693", name="Spool Ring")
+    await until(lambda: harness.store.outbox_count() == 0)
+    (message,) = [m for m in harness.notifier.sent if m["text"].startswith("🧱")]
+    assert plain(message["buttons"]) == [[("snap:5693", "📷 Снимок сейчас")]] and message["once"] is False
+
+
+async def test_snap_press_sends_a_frame_at_most_once_a_minute(harness):
+    service, printer = await _halfway(harness)
+    sent = len(harness.notifier.sent)
+    await press(harness, "snap:5693", "m9")
+    await until(lambda: len(harness.notifier.sent) == sent + 1)
+    frame = harness.notifier.sent[-1]
+    assert frame["files"] == [("snapshot.jpg", JPEG)] and "Spool Ring" in frame["text"] and "50%" in frame["text"]
+    await press(harness, "snap:5693", "m9")
+    await asyncio.sleep(0.05)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert len(harness.notifier.sent) == sent + 1  # the same minute
+    harness.clock.advance(seconds=61)
+    await press(harness, "snap:5693", "m9")
+    await until(lambda: len(harness.notifier.sent) == sent + 2)
+
+
+async def test_snap_press_on_the_started_message_puts_its_buttons_back(harness):
+    _service, _printer = await _halfway(harness)
+    message_id, message = _control_message(harness, "5693")
+    edits = len(harness.notifier.edits)
+    await press(harness, "snap:5693", message_id)
+    await until(lambda: len(harness.notifier.edits) > edits)
+    assert harness.notifier.edits[-1] == (message_id, message["text"])
+    assert plain(harness.notifier.edit_buttons[-1])[1] == [("snap:5693", "📷 Снимок сейчас")]
+
+
+async def test_snap_press_after_the_print_still_sends_a_frame(harness):
+    _service, printer = await _halfway(harness)
+    await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")
+    await until(lambda: harness.store.outbox_count() == 0)
+    sent = len(harness.notifier.sent)
+    harness.clock.advance(seconds=61)
+    await press(harness, "snap:5693", "m9")
+    await until(lambda: len(harness.notifier.sent) == sent + 1)
+    assert harness.notifier.sent[-1]["files"] == [("snapshot.jpg", JPEG)]
+    assert "snap" not in "".join(harness.events)  # never a printer command
+
+
+async def test_foreign_print_whose_start_was_missed_reads_its_file_at_the_end(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))})
+    service, _job, printer = await print_harness(harness)
+    service._fetcher = fetcher
+    printer["print"].update(mc_percent=10)
+    printer["print"]["ams"]["tray_now"] = "0"
+    await _printing(harness, printer, task_id="5693", name="Spool Ring")
+    row = harness.store.history(None, 1)[0]
+    await until(lambda: harness.store.print_by_id(row.id).plan_g is not None)
+    harness.store.set_print_fields(row.id, plan_g=None)  # as if the service restarted before reading
+    printer["print"].update(mc_percent=100)
+    await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")
+    await until(lambda: harness.store.print_by_id(row.id).grams is not None)
+    assert harness.store.print_by_id(row.id).grams == pytest.approx(20.0)
+    assert len(fetcher.calls) == 2

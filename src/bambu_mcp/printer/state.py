@@ -83,6 +83,7 @@ class PrinterState:
     tray_now: int | None = None  # print.ams.tray_now: 0..15 the slot number - 1, 254 external, 255 none
     dryers: tuple[AmsDryer, ...] = ()  # per AMS unit, for the drying controls
     drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
+    gcode_file: str | None = None  # the file the print runs, as the printer names it (a print started elsewhere)
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -284,6 +285,7 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         ("subtask_name", "subtask_name", _str),
         ("task_id", "task_id", _str),
         ("gcode_start_time", "gcode_start_time", _str),
+        ("gcode_file", "gcode_file", _str),
     ):
         if key in p:
             changes[field] = conv(p[key])
