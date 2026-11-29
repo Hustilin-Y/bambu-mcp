@@ -79,6 +79,20 @@ _GOAL_EMOJI = {"strength": EMOJI["strength"]}  # "strength" is also the table's 
 EVAL_BUTTON_TEXT = f"{EMOJI['evaluate']} Подобрать"
 RESET_BUTTON_TEXT = f"{EMOJI['reset']} Сбросить мои настройки"
 CHOSEN_MARK = f"{EMOJI['chosen']} "
+# The external strand left in the head after a print from the external spool (printgate.manual_unload_needed).
+UNLOAD_ASK_TEXT = (
+    f"{EMOJI['plastic']} Последняя печать шла с внешней катушки. Принтер не может сам выгрузить эту нить: "
+    "она остаётся в голове, и печать из AMS пойдёт ею.\n"
+    "Вытащи нить внешней катушки из головы руками и нажми кнопку."
+)
+UNLOAD_BUTTON_TEXT = f"{EMOJI['chosen']} Вытащил"
+UNLOAD_DONE_TEXT = f"{EMOJI['chosen']} Отметил: нити внешней катушки в голове нет, можно печатать из AMS."
+UNLOAD_STALE_TEXT = "Эта кнопка уже не действует: источник нити с тех пор сменился."
+
+
+def unload_buttons(at: int) -> list[list[Button]]:
+    """«✅ Вытащил» (``feed:unloaded:<at>``): ``at`` names the external-feed record it clears."""
+    return [[Button(f"feed:unloaded:{at}", UNLOAD_BUTTON_TEXT)]]
 
 
 def keycap(n: int) -> str:

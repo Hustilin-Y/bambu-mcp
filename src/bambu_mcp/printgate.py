@@ -14,7 +14,7 @@ from pathlib import Path
 from bambu_mcp.manifest import ManifestError, parse_manifest
 from bambu_mcp.messages import _HINT_WORDS, md_literal
 from bambu_mcp.printer.hms import hms_code, severity
-from bambu_mcp.printer.state import PrinterState, ordered_states
+from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, ordered_states
 from bambu_mcp.proposal import EXTERNAL_SLOT_NUMBER, SlotChoice, _color_match, job_material, slot_number, slot_words
 from bambu_mcp.store.models import CONFIRMATION_TTL_S, Job, Spool
 from bambu_profiles import PrinterProfile, load_profile
@@ -273,6 +273,34 @@ def _warnings(
     return out
 
 
+EXTERNAL_IN_HEAD_TEXT = (
+    "В голове осталась нить с внешней катушки: принтер не выгружает её сам и напечатает ею. "
+    "Вытащи нить из головы руками и нажми «Вытащил» в сообщении о внешней катушке"
+)
+AMS_TO_EXTERNAL_TEXT = (
+    "Прошлая печать шла из AMS, а эта с внешней катушки: проверь, что нить AMS выгружена "
+    "и в голову вставлена нить внешней катушки"
+)
+
+
+def manual_unload_needed(last_feed: tuple[int, int] | None, slot_choice: SlotChoice) -> bool:
+    """True when the last print fed from the external spool and this one asks for an AMS slot.
+
+    The printer cannot pull external filament back: its end-of-print unload cuts it and then
+    reports nothing loaded, while the strand stays gripped in the extruder. A start from an
+    AMS slot then prints with that strand (2026-11-29, job 7 plate 5).
+    """
+    external = (EXTERNAL_AMS, EXTERNAL_TRAY)
+    if last_feed != external or slot_choice.ams is None or slot_choice.slot is None:
+        return False
+    return (slot_choice.ams, slot_choice.slot) != external
+
+
+def _ams_to_external(last_feed: tuple[int, int] | None, slot_choice: SlotChoice) -> bool:
+    external = (EXTERNAL_AMS, EXTERNAL_TRAY)
+    return last_feed is not None and last_feed != external and (slot_choice.ams, slot_choice.slot) == external
+
+
 def preflight(
     state: PrinterState,
     job: Job,
@@ -286,6 +314,7 @@ def preflight(
     *,
     fresh: bool,
     profile: PrinterProfile | None = None,
+    last_feed: tuple[int, int] | None = None,
 ) -> Preflight:
     """The hard stops and warnings of a start, in the Global Constraints' order.
 
@@ -295,6 +324,8 @@ def preflight(
     recorded at slicing (None for a job sliced before phase 3), ``file_sha256`` the one of
     the fetched file (None when it is missing). ``profile`` (default P2S) gives the
     idle states a print may start from and the storage the printer prints from.
+    ``last_feed``: the source the service saw feeding the last print (``Service.last_feed``),
+    None when unknown or cleared by the owner.
     """
     profile = profile or load_profile()
     start_states = ordered_states(profile.idle_states)
@@ -323,6 +354,8 @@ def preflight(
             blocking.append(nozzle_line)
     slot_lines = _slot_lines(state, fresh, slot_choice, spool, info)
     blocking += slot_lines
+    if manual_unload_needed(last_feed, slot_choice):
+        blocking.append(EXTERNAL_IN_HEAD_TEXT)
     if spool is not None and slot_choice.ams is not None:
         need = info.grams * SPOOL_MARGIN
         if spool.remaining_g < need:
@@ -343,4 +376,7 @@ def preflight(
         blocking.append(
             f"Файл нарезан под стол {info.bed_xy[0]}x{info.bed_xy[1]}, а у принтера {profile.bed_area}: нарежь заново"
         )
-    return Preflight(blocking=blocking, warnings=_warnings(state, fresh, job, plate, slot_choice, spool))
+    warnings = _warnings(state, fresh, job, plate, slot_choice, spool)
+    if _ams_to_external(last_feed, slot_choice):
+        warnings.insert(0, AMS_TO_EXTERNAL_TEXT)
+    return Preflight(blocking=blocking, warnings=warnings)
