@@ -248,3 +248,27 @@ def test_plate_cooled_needs_a_finished_job_crossing_the_limit():
     assert run(detector, [replace(finished, bed_temp=None)], start=replace(finished, bed_temp=60.0)) == []
     nameless = replace(finished, subtask_name=None, task_id=None, bed_temp=39.0)
     assert run(detector, [nameless], start=replace(nameless, bed_temp=60.0)) == []
+
+
+def _at(percent, state="RUNNING", name="cube", task="5"):
+    return replace(PrinterState.empty(), gcode_state=state, percent=percent, subtask_name=name, task_id=task)
+
+
+def test_halfway_once_when_the_percent_crosses_50():
+    d = EventDetector(FakeSeen())
+    events = run(d, [_at(10), _at(49), _at(50), _at(51), _at(49), _at(60)], start=_at(5))
+    assert kinds(events) == [EventKind.HALFWAY]  # the start was before the first state here
+    assert events[0].state.percent == 50
+
+
+@pytest.mark.parametrize(
+    ("prev", "new"),
+    [
+        (_at(None), _at(70)),  # after a restart the percent is unknown before: no late halfway
+        (_at(40), _at(60, state="PAUSE")),  # crossed while paused: not announced
+        (_at(40), _at(60, name="", task="")),  # no job
+    ],
+)
+def test_halfway_not_announced(prev, new):
+    events = EventDetector(FakeSeen()).feed(prev, new, AT)
+    assert EventKind.HALFWAY not in kinds(events)

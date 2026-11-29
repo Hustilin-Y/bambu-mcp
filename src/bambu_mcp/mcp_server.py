@@ -47,6 +47,7 @@ from bambu_mcp import camera as camera_module
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_mcp.cost import tariff_reminder_enabled
+from bambu_mcp.foreign import note_text
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
@@ -67,13 +68,13 @@ from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
     NOZZLE_TEMP_RANGE,
     TRAY_INFO_IDX_RE,
-    TRAY_TYPES,
     LinkStatus,
-    PrinterNotConnected,
 )
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, ordered_states
+from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
+from bambu_mcp.drying import DryRefused
+from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff
 from slice_agent.runner import (
@@ -188,6 +189,10 @@ class StatusSource(Protocol):
     async def pause_print(self) -> dict[str, str | None]: ...
 
     async def request_stop(self) -> Any: ...
+
+    def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]: ...
+
+    def stop_drying(self, ams: int) -> None: ...
 
     async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]: ...
 
@@ -327,11 +332,12 @@ def _print(row: PrintRow, tz: ZoneInfo) -> dict[str, Any]:
         "duration_min": None if row.actual_min is None else round(row.actual_min),
         "spool_id": row.spool_id,
         "grams": row.grams,
+        "grams_note": note_text(row.plan_note) if row.grams is None else None,  # why they are unknown
         "kwh": None if row.kwh is None else round(row.kwh, 3),
-        "cost_filament_uah": _money(row.cost_filament_uah),
-        "cost_power_uah": _money(row.cost_power_uah),
+        "cost_filament": _money(row.cost_filament_uah),
+        "cost_power": _money(row.cost_power_uah),
         "cost_amort": _money(row.cost_amort),
-        "cost_total_uah": _money(sum(costs)) if costs else None,
+        "cost_total": _money(sum(costs)) if costs else None,
         "currency": row.currency,
         "fit": row.fit,
     }
@@ -499,10 +505,10 @@ def _job_plates(result: dict) -> list[dict[str, Any]]:
                 "index": plate.get("index"),
                 "minutes": plate.get("minutes"),
                 "grams": round(sum(grams.values()), 2) if isinstance(grams, dict) else None,
-                "cost_filament_uah": _money(cost.get("filament_uah")),
-                "cost_power_uah": _money(cost.get("power_uah")),
+                "cost_filament": _money(cost.get("filament_uah")),
+                "cost_power": _money(cost.get("power_uah")),
                 "cost_amort": _money(cost.get("amort")),
-                "cost_total_uah": _money(cost.get("total_uah")),
+                "cost_total": _money(cost.get("total_uah")),
                 "currency": cost.get("currency"),
             }
         )
@@ -627,83 +633,19 @@ def _check_color_hex(color_hex: str | None) -> None:
         raise ToolError(f"color_hex must be #RRGGBB (6 hex digits), got {color_hex!r}")
 
 
-def _tray_color(color_hex: str) -> str | None:
-    """A spool's ``#RRGGBB`` as the AMS wants it: ``RRGGBBFF`` upper-case (always opaque)."""
-    return f"{color_hex[1:].upper()}FF" if _SPOOL_HEX_RE.fullmatch(color_hex) else None
-
-
 def _tray_fields(spool: Spool) -> dict[str, Any]:
     """``set_tray`` keyword arguments from a spool, or ``ToolError`` naming what is missing."""
-    if not spool.active:
-        raise ToolError(f"spool {spool.id} is inactive (retired): reactivate it with update_spool first")
-    missing = [
-        name
-        for name, value in (
-            ("material", spool.material),
-            ("color_hex", spool.color_hex),
-            ("tray_info_idx", spool.tray_info_idx),
-            ("nozzle_temp_min", spool.nozzle_temp_min),
-            ("nozzle_temp_max", spool.nozzle_temp_max),
-        )
-        if value is None or (isinstance(value, str) and not value.strip())
-    ]
-    if missing:
-        raise ToolError(
-            f"spool {spool.id} lacks {', '.join(missing)}: set them with update_spool "
-            "(tray_info_idx and the nozzle range are printed by `slice-agent flatten`)"
-        )
-    tray_type = spool.material.strip().upper()
-    if tray_type not in TRAY_TYPES:
-        raise ToolError(
-            f"spool {spool.id} material {spool.material!r} is not an AMS type: {', '.join(TRAY_TYPES)}"
-        )
-    color = _tray_color(spool.color_hex)
-    if color is None:  # a row written before the spool tools checked colours
-        raise ToolError(
-            f"spool {spool.id} color_hex {spool.color_hex!r} is not #RRGGBB: fix it with update_spool"
-        )
-    return {
-        "tray_info_idx": spool.tray_info_idx,
-        "tray_type": tray_type,
-        "color_rgba": color,
-        "nozzle_temp_min": spool.nozzle_temp_min,
-        "nozzle_temp_max": spool.nozzle_temp_max,
-    }
+    try:
+        return tray_fields(spool)
+    except SpoolRefused as exc:
+        raise ToolError(exc.reason) from None
 
 
 def _check_printer_ready(service: StatusSource, ams: int, slot: int, profile: PrinterProfile) -> None:
-    external = (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
-    if external and not profile.external_spool:
-        raise ToolError(f"the {profile.model_name} profile has no external spool")
-    if not external and not (0 <= ams < profile.ams_units and 0 <= slot < profile.ams_slots):
-        if not profile.has_ams:
-            raise ToolError(f"the {profile.model_name} has no AMS: use ams 255, slot 254 (the external spool)")
-        raise ToolError(
-            f"ams must be 0..{profile.ams_units - 1} and slot 0..{profile.ams_slots - 1}, "
-            "or ams 255, slot 254 for the external spool"
-        )
-    link = service.link_status
-    if link is not LinkStatus.CONNECTED:
-        raise ToolError(f"the printer is not connected (link {link.value}), nothing was sent")
-    if not service.state_fresh:
-        raise ToolError(
-            "waiting for the printer's first report since it connected, try again in a few seconds; "
-            "nothing was sent"
-        )
-    state = service.state
-    loadable = profile.idle_states
-    if state.gcode_state not in loadable:
-        raise ToolError(
-            f"the printer is {state.gcode_state}: load_spool works only when it is "
-            f"{', '.join(ordered_states(loadable))}, nothing was sent"
-        )
-    units = sorted({t.ams for t in state.trays if t.ams != EXTERNAL_AMS})
-    if external:
-        if not any(t.ams == EXTERNAL_AMS for t in state.trays):
-            raise ToolError("the printer's last report has no external spool, nothing was sent")
-    elif ams not in units:
-        found = ", ".join(map(str, units)) or "none"
-        raise ToolError(f"no AMS unit {ams} in the printer's last report (units: {found}), nothing was sent")
+    try:
+        check_ready(service, ams, slot, profile)
+    except SpoolRefused as exc:
+        raise ToolError(exc.reason) from None
 
 
 # -- app ---------------------------------------------------------------------------
@@ -746,7 +688,8 @@ def build_mcp(
 
     @mcp.tool(annotations=READ)
     async def ams_status() -> dict[str, Any]:
-        """AMS trays as last reported, each with the spool mapped to its slot (or null)."""
+        """AMS trays as last reported, each with the spool mapped to its slot (or null), and each
+        unit's dryer: status, minutes left, target, and whether the last dry_ams start was taken."""
         trays = []
         for t in service.state.trays:
             spool = store.slot_spool(t.ams, t.slot)
@@ -760,7 +703,15 @@ def build_mcp(
                     "spool": _spool(spool) if spool else None,
                 }
             )
-        return {"trays": trays}
+        watch_of = getattr(service, "drying_watch", None)
+        watch = watch_of() if callable(watch_of) else {}
+        dryers = [
+            {"ams": d.ams, "status": d.status, "minutes_left": d.minutes_left, "temp": d.temp, "hours": d.hours,
+             "filament": d.filament, "reasons": list(d.reasons),
+             "start": (watch.get(d.ams) or {}).get("state"), "why": (watch.get(d.ams) or {}).get("why")}
+            for d in getattr(service.state, "dryers", ())
+        ]
+        return {"trays": trays, "dryers": dryers}
 
     @mcp.tool(annotations=READ)
     async def camera_snapshot() -> Image:
@@ -777,7 +728,7 @@ def build_mcp(
     async def print_history(part: str | None = None, limit: int = 20) -> dict[str, Any]:
         """Print journal, newest first; `part` matches a substring of the job name.
 
-        Costs are in the row's `currency` (the `_uah` names predate currencies).
+        Costs (`cost_filament`, `cost_power`, `cost_amort`, `cost_total`) are in the row's `currency`.
         """
         limit = max(1, min(limit, HISTORY_MAX))
         return {"prints": [_print(r, tz) for r in store.history(part, limit)]}
@@ -901,7 +852,9 @@ def build_mcp(
             raise ToolError("ams and slot must not be negative")
         if spool_id is not None:
             _spool_by_id(store, spool_id)
-        store.map_slot(ams, slot, spool_id)
+        with store.transaction():
+            store.map_slot(ams, slot, spool_id)
+            store.answer_slot(ams, slot)
         spool = store.slot_spool(ams, slot)
         return {"ams": ams, "slot": slot, "spool": _spool(spool) if spool else None}
 
@@ -915,22 +868,12 @@ def build_mcp(
         Sent once: check the printer screen afterwards.
         """
         spool = _spool_by_id(store, spool_id)
-        fields = _tray_fields(spool)
-        # Synchronous from here on: no await between the checks and the send.
-        _check_printer_ready(service, ams, slot, profile)
         try:
-            sent = service.set_tray(ams=ams, slot=slot, **fields)["print"]
-        except PrinterNotConnected as exc:
-            raise ToolError(str(exc)) from None
-        except ValueError as exc:
-            raise ToolError(f"refused before sending: {exc}") from None
-        store.map_slot(ams, slot, spool_id)
-        try:
-            service.request_full_report()
-        except PrinterNotConnected:
-            log.warning("load_spool sent, but the follow-up full report could not be requested")
+            sent = load_tray(service, store, profile, spool, ams, slot, place=False)
+        except SpoolRefused as exc:
+            raise ToolError(exc.reason) from None
         return {
-            "sent": {k: v for k, v in sent.items() if k != "sequence_id"},
+            "sent": sent,
             "ams": ams,
             "slot": slot,
             "spool": _spool(_spool_by_id(store, spool_id)),
@@ -1308,6 +1251,29 @@ def build_mcp(
         except ControlRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": "pause", **paused, "note": PAUSE_NOTE}
+
+    @mcp.tool(annotations=DESTRUCTIVE)
+    async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
+        """Start drying an AMS unit (ams 0 is the first). Runs the AMS heater: only when the owner asks.
+
+        Needs an idle printer and a unit that reports no reason against drying. Without temp the
+        lowest preset among the unit's loaded slots (safe for all of them), without hours 12. Sent
+        once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
+        """
+        try:
+            sent = service.start_drying(ams, temp=temp, hours=hours)
+        except DryRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
+
+    @mcp.tool(annotations=DESTRUCTIVE)
+    async def stop_drying(ams: int) -> dict[str, Any]:
+        """Stop drying an AMS unit. Sent once."""
+        try:
+            service.stop_drying(ams)
+        except DryRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": "stop", "ams": ams}
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def request_stop() -> dict[str, Any]:

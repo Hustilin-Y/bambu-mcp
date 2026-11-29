@@ -1,0 +1,269 @@
+"""The tab's spool inventory and slot control under ``/v1/`` (design 2026-11-28, 16.4, 16.5).
+
+A printer write happens only here on the owner's press, only while the printer is idle, through
+``spools.load_tray`` (sent once). While it prints, a put changes only our mapping. Answers are in
+Russian for the tab.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from bambu_mcp.config import Settings
+from bambu_mcp.materials import Material, material_key, material_of, materials, preset_name
+from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
+from bambu_mcp.proposal import slot_number, slot_position
+from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
+from bambu_mcp.store.db import Store
+from bambu_mcp.store.models import Spool
+
+TEXT_MAX = 40
+NET_MAX = 10_000.0
+PRICE_MAX = 1_000_000.0
+
+
+def slot_in_use(state: Any, settings: Settings) -> int | None:
+    """The owner's number of the slot feeding a print now, None when nothing prints."""
+    if state.gcode_state not in settings.profile.stoppable_states:
+        return None
+    tray = getattr(state, "tray_now", None)
+    if isinstance(tray, int) and 0 <= tray <= 15:
+        return tray + 1
+    return 0 if tray == 254 else None
+
+
+def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
+                listed: list[Material]) -> dict[str, Any]:
+    key = material_key(spool, settings.profile)
+    label = next((m.label for m in listed if m.key == key), spool.material)
+    numbers = sorted(slot_number(a, s) for a, s in slots)
+    return {
+        "id": spool.id, "brand": spool.brand, "material": spool.material, "key": key, "label": label,
+        "color_name": spool.color_name, "color_hex": spool.color_hex, "net_g": spool.net_g,
+        "remaining_g": round(spool.remaining_g, 1), "price": round(spool.price_uah, 2),
+        "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
+    }
+
+
+def inventory(store: Store, settings: Settings, everything: bool) -> dict[str, Any]:
+    every = store.spools(active_only=False)
+    listed = materials(settings.profile, every)
+    mappings = store.all_slot_mappings()
+    shown = [s for s in every if everything or s.active]
+    defaults: dict[str, dict[str, Any]] = {}
+    for s in every:  # by id: the newest spool of a material wins, retired ones included
+        key = material_key(s, settings.profile)
+        if key is not None:
+            defaults[key] = {"brand": s.brand, "price": round(s.price_uah, 2), "net_g": s.net_g}
+    return {
+        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed) for s in shown],
+        "materials": [{"key": m.key, "label": m.label, "type": m.tray_type} for m in listed],
+        "defaults": defaults,
+    }
+
+
+def _refused(status: int, error: str) -> JSONResponse:
+    return JSONResponse({"error": error}, status_code=status)
+
+
+async def _body(request: Request) -> dict[str, Any] | None:
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _number(value: object, low: float, high: float, *, low_open: bool = False) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    if number != number or number > high or number < low or (low_open and number == low):
+        return None
+    return number
+
+
+def _text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if 0 < len(text) <= TEXT_MAX else None
+
+
+class _Bad(Exception):
+    pass
+
+
+def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spool | None) -> dict[str, Any]:
+    """Store fields from the tab's body. A new spool needs them all. _Bad with the reason."""
+    out: dict[str, Any] = {}
+    needed = ("brand", "material", "color_name", "color_hex", "price", "net_g") if current is None else ()
+    for name in needed:
+        if name not in body:
+            raise _Bad("не хватает полей катушки")
+    if "brand" in body:
+        out["brand"] = _text(body["brand"]) or _raise("бренд: от 1 до 40 знаков")
+    if "color_name" in body:
+        out["color_name"] = _text(body["color_name"]) or _raise("название цвета: от 1 до 40 знаков")
+    if "color_hex" in body:
+        hex_ = body["color_hex"]
+        if not (isinstance(hex_, str) and SPOOL_HEX_RE.fullmatch(hex_)):
+            raise _Bad("цвет должен быть #RRGGBB")
+        out["color_hex"] = hex_.upper()
+    if "price" in body:
+        price = _number(body["price"], 0, PRICE_MAX)
+        out["price_uah"] = price if price is not None else _raise("цена: число от 0")
+    if "net_g" in body:
+        net = _number(body["net_g"], 0, NET_MAX, low_open=True)
+        out["net_g"] = net if net is not None else _raise("вес катушки: от 1 до 10000 г")
+    net_g = out.get("net_g", current.net_g if current else None)
+    if "remaining_g" in body:
+        left = _number(body["remaining_g"], 0, net_g or 0)
+        out["remaining_g"] = left if left is not None else _raise("осталось: от 0 до веса катушки")
+    elif current is not None and "net_g" in out and current.remaining_g > out["net_g"]:
+        out["remaining_g"] = out["net_g"]
+    if "material" in body:
+        try:
+            material = material_of(str(body["material"]), settings.profile, store.spools(active_only=False))
+        except KeyError:
+            raise _Bad("такого материала нет") from None
+        out.update(material=material.tray_type, filament_preset=preset_name(material, settings.profile),
+                   tray_info_idx=material.tray_info_idx, nozzle_temp_min=material.nozzle_min,
+                   nozzle_temp_max=material.nozzle_max)
+    if "active" in body:
+        if not isinstance(body["active"], bool):
+            raise _Bad("active: да или нет")
+        out["active"] = body["active"]
+    return out
+
+
+def _raise(reason: str) -> Any:
+    raise _Bad(reason)
+
+
+def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
+    profile = settings.profile
+
+    def entry(spool_id: int) -> dict[str, Any]:
+        every = store.spools(active_only=False)
+        spool = next(s for s in every if s.id == spool_id)
+        return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every))
+
+    async def list_spools(request: Request) -> Response:
+        return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1"))
+
+    async def add(request: Request) -> Response:
+        body = await _body(request)
+        if body is None:
+            return _refused(422, "не понял катушку")
+        try:
+            f = _fields(body, store, settings, None)
+        except _Bad as exc:
+            return _refused(422, str(exc))
+        spool_id = store.add_spool(
+            f["brand"], f["material"], f["color_name"], f["color_hex"], f["filament_preset"], f["price_uah"],
+            f["net_g"], tray_info_idx=f["tray_info_idx"], nozzle_temp_min=f["nozzle_temp_min"],
+            nozzle_temp_max=f["nozzle_temp_max"])
+        return JSONResponse(entry(spool_id))
+
+    async def edit(request: Request) -> Response:
+        spool_id = request.path_params["spool_id"]
+        current = next((s for s in store.spools(active_only=False) if s.id == spool_id), None)
+        if current is None:
+            return _refused(404, "нет такой катушки")
+        body = await _body(request)
+        if body is None:
+            return _refused(422, "не понял катушку")
+        try:
+            f = _fields(body, store, settings, current)
+        except _Bad as exc:
+            return _refused(422, str(exc))
+        active = f.pop("active", None)
+        retire = active is False
+        if active is True:
+            f["active"] = True
+        if retire:
+            in_use = slot_in_use(service.state, settings)
+            if in_use is not None and in_use in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
+                return _refused(409, "катушка печатает сейчас")
+        with store.transaction():
+            if f:
+                store.update_spool(spool_id, **f)
+            if retire:
+                store.retire_spool(spool_id)
+        return JSONResponse(entry(spool_id))
+
+    def position(number: int) -> tuple[int, int] | None:
+        try:
+            ams, slot = slot_position(number, profile.max_slot_number)
+        except ValueError:
+            return None
+        if (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY) and not profile.external_spool:
+            return None
+        return ams, slot
+
+    async def put(request: Request) -> Response:
+        number = request.path_params["slot"]
+        where = position(number)
+        if where is None:
+            return _refused(422, RU["bad_slot"])
+        body = await _body(request)
+        if body is None or "spool_id" not in body:
+            return _refused(422, "не понял, какую катушку")
+        spool_id = body["spool_id"]
+        if spool_id is not None and (isinstance(spool_id, bool) or not isinstance(spool_id, int)):
+            return _refused(422, "не понял, какую катушку")
+        if slot_in_use(service.state, settings) == number:
+            return _refused(409, "слот печатает сейчас")
+        answer = {"slot": number, "spool_id": spool_id, "sent": False, "why": None}
+        if spool_id is None:
+            store.place_spool(*where, None)
+            return JSONResponse(answer)
+        spool = next((s for s in store.spools(active_only=False) if s.id == spool_id), None)
+        if spool is None:
+            return _refused(404, "нет такой катушки")
+        if not spool.active:
+            return _refused(422, "катушка убрана со склада, сначала верни её")
+        feeding = slot_in_use(service.state, settings)
+        if feeding is not None and feeding in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
+            where = "внешняя катушка" if feeding == 0 else f"слот {feeding}"
+            return _refused(409, f"катушка сейчас в печати, {where}")
+        if service.state.gcode_state not in profile.idle_states:
+            store.place_spool(*where, spool_id)
+            return JSONResponse({**answer, "why": RU["busy"]})
+        try:
+            load_tray(service, store, profile, spool, *where, place=True)
+        except SpoolRefused as exc:
+            store.place_spool(*where, spool_id)
+            return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason)})
+        return JSONResponse({**answer, "sent": True})
+
+    async def send(request: Request) -> Response:
+        where = position(request.path_params["slot"])
+        if where is None:
+            return _refused(422, RU["bad_slot"])
+        spool = store.slot_spool(*where)
+        if spool is None:
+            return _refused(404, "в слоте нет катушки")
+        try:
+            load_tray(service, store, profile, spool, *where, place=False)
+        except SpoolRefused as exc:
+            if exc.code == "busy":
+                return _refused(409, "Принтер занят, отправить можно после печати.")
+            return _refused(409, RU.get(exc.code, exc.reason))
+        return JSONResponse({"sent": True})
+
+    return [
+        Route("/v1/spools", list_spools, methods=["GET"]),
+        Route("/v1/spools", add, methods=["POST"]),
+        Route("/v1/spools/{spool_id:int}", edit, methods=["POST"]),
+        Route("/v1/slots/{slot:int}", put, methods=["POST"]),
+        Route("/v1/slots/{slot:int}/send", send, methods=["POST"]),
+    ]
+

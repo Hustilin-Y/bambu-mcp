@@ -35,7 +35,16 @@ MODELS_MIN = 20  # kept before the snapshot's lists are cut
 MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
 FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
+THUMB_RE = re.compile(r"plate:([1-9][0-9]{0,9}):([1-9][0-9]{0,2})")  # a job's plate picture (design 15.4)
+MODEL_THUMB_RE = re.compile(r"model:([sp]-[0-9a-f]{16})")  # a catalog model's picture (design 15.7)
+THUMBS_ASKED = 12  # names in one request
+THUMBS_KEPT = 60
+THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
+THUMB_STALE_S = THUMB_FRESH_S - 3600  # shown no longer than this: the page asks again before the relay drops it
+THUMB_RETRY_S = 3600  # a picture the service has not: asked again after this
 NO_FILES = "Файлы недоступны: relay не принял картинку."
+CAMERA_EVERY = 60  # seconds between frames while printing with the page open (design 15.6)
+CAMERA_STATES = ("RUNNING", "PAUSE")
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
 POSTS = {  # action -> (path, what the tab shows when the service took it)
@@ -61,6 +70,13 @@ class _Person:
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
         self.models = None     # the 3D catalog as the tab last asked for it
+        self.spools = None     # the spool inventory as the tab last asked for it, plus "all"
+        self.page_list = None  # "models" or "spools": the state carries only the one asked last
+        self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
+        self.framing = False   # a camera frame is being fetched
+        self.framed = {}       # message id of a start confirmation -> when its frame was last asked
+        self.lock = threading.RLock()  # files and the state put on the page: one writer at a time
+        self.camera_tried = 0.0  # when the camera was last asked while printing
 
 
 def make_client():
@@ -122,8 +138,14 @@ def chat_tab_action(user, action, values):
             answer = _file(user, action, values)
         elif action == "models":
             answer = _models(user)
+        elif action in SPOOL_ACTIONS:
+            answer = _spool_action(user, action, values)
+        elif action in ("dry", "drystop"):
+            answer = _dry(action, values)
         elif action in FLOW:
             answer = _flow(user, action, values)
+        elif action == "thumbs":
+            return _thumbs(user, values)  # no quick reads after it: nothing about the printer changed
         else:
             return {"error": f"Вкладка попросила {action!r}, такого действия нет."}
     except client.ServiceDown:
@@ -179,10 +201,166 @@ def _file(user, action, values):
     if key is None:
         return {"error": NO_FILES}
     person = _people.setdefault(user.name, _Person())
-    person.files = [{"name": name, "key": key, "at": time.time()},
-                    *[f for f in person.files if f["name"] != name]][:FILES_KEPT]
-    _put_state(user, person)
+    with person.lock:
+        _keep_files(person, [name], key)
+        _put_state(user, person)
     return {"text": FILES[action]}
+
+
+def _keep_files(person, names, key):
+    now = time.time()
+    person.files = [*({"name": name, "key": key, "at": now} for name in names),
+                    *[f for f in person.files if f["name"] not in names]][:FILES_KEPT]
+
+
+def framing():
+    """Whether a camera frame is being fetched (for the tests)."""
+    return any(p.framing for p in _people.values())
+
+
+def _frames_due(person, snapshot, now):
+    """The names a camera frame is wanted for now: each new start confirmation once, and the camera
+    once a minute while printing or paused. Called only while the page is open."""
+    if not isinstance(snapshot, dict):
+        return []
+    starts = {str(p.get("message_id")) for p in snapshot.get("pending") or []
+              if isinstance(p, dict) and p.get("kind") == "start" and str(p.get("message_id") or "").isdigit()}
+    person.framed = {m: at for m, at in person.framed.items() if m in starts}  # gone confirmations are forgotten
+    kept = {f["name"] for f in person.files}
+    # a frame refused (camera busy) or pushed out by newer pictures is asked again, at most once a minute
+    names = [f"confirm:{m}" for m in sorted(starts)
+             if f"confirm:{m}" not in kept and now - person.framed.get(m, float("-inf")) >= CAMERA_EVERY]
+    for name in names:
+        person.framed[name.split(":", 1)[1]] = now
+    state = (snapshot.get("status") or {}).get("gcode_state") if isinstance(snapshot.get("status"), dict) else None
+    if state in CAMERA_STATES and now - person.camera_tried >= CAMERA_EVERY:
+        shown = next((f["at"] for f in person.files if f["name"] == "camera"), 0.0)
+        if now - shown >= CAMERA_EVERY:
+            names.append("camera")
+    if "camera" in names:
+        person.camera_tried = now
+    return names
+
+
+def _fetch_frame(user, person, names):
+    """One camera frame put once, its key under every wanted name. A busy camera is skipped quietly."""
+    fd, temp = tempfile.mkstemp(prefix="bambu-frame-")
+    os.close(fd)
+    try:
+        try:
+            content_type = _service().get_file("/v1/camera.jpg", temp)
+            key = _chat_module().put_file(user, ADDON, temp, content_type)
+        except client.FileRefused:
+            key = None
+        except Exception as e:  # noqa: BLE001 - a background frame: logged, tried at the next minute
+            key = None
+            _log(f"bambu: a camera frame failed: {e!r}")
+        if key:
+            with person.lock:
+                _keep_files(person, names, key)
+                _put_state(user, person)
+    finally:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        person.framing = False
+
+
+_thumbing = [0]  # thumbs fetches started and not finished
+
+
+def thumbing():
+    return _thumbing[0] > 0
+
+
+def _thumbs(user, values):
+    """Small pictures for rows on the page: fetched and put in the background, their keys in the
+    state's thumbs. Answers at once (a dozen pictures would outlast a tab action)."""
+    names = [n for n in str(values.get("names") or "").split(",") if n]
+    if not names or len(names) > THUMBS_ASKED or not all(THUMB_RE.fullmatch(n) or MODEL_THUMB_RE.fullmatch(n) for n in names):
+        return {"error": "Не понял, какие картинки нужны."}
+    person = _people.setdefault(user.name, _Person())
+    now = time.time()
+    wanted = []
+    for name in dict.fromkeys(names):
+        kept = person.thumbs.get(name) or {}
+        if kept.get("key") and now - kept["at"] < THUMB_STALE_S:
+            continue
+        if kept.get("failed") and now - kept["failed"] < THUMB_RETRY_S:
+            continue
+        wanted.append(name)
+    if wanted:
+        with _lock:
+            _thumbing[0] += 1
+        threading.Thread(target=_fetch_thumbs, args=(user, person, wanted), daemon=True).start()
+    return {"text": f"Картинок: {len(wanted)}."}
+
+
+def _fetch_thumbs(user, person, names):
+    try:
+        with _thumb_lock:
+            for name in names:
+                fd, temp = tempfile.mkstemp(prefix="bambu-thumb-")
+                os.close(fd)
+                try:
+                    content_type = _service().get_file(_thumb_path(name), temp)
+                    key = _chat_module().put_file(user, ADDON, temp, content_type)
+                except Exception as e:  # noqa: BLE001 - one picture failing leaves the others
+                    if not isinstance(e, client.FileRefused):
+                        _log(f"bambu: a thumbnail failed: {e!r}")
+                    key = None
+                finally:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+                thumbs = dict(person.thumbs)  # a new dict swapped in whole: _state reads the old one meanwhile
+                thumbs.pop(name, None)
+                thumbs[name] = {"key": key, "at": time.time()} if key else {"failed": time.time()}
+                if name.startswith("model:"):  # the build it shows, compared as a value: the PC's clock is not ours
+                    thumbs[name]["built"] = _built_at(person, name[6:])
+                while len(thumbs) > THUMBS_KEPT:
+                    thumbs.pop(next(iter(thumbs)))
+                person.thumbs = thumbs
+            _put_state(user, person)
+    finally:
+        with _lock:
+            _thumbing[0] -= 1
+
+
+_thumb_lock = threading.Lock()
+
+
+def _thumb_path(name):
+    model = MODEL_THUMB_RE.fullmatch(name)
+    if model:
+        return f"/v1/models/{model.group(1)}/png"
+    job, plate = THUMB_RE.fullmatch(name).groups()
+    return f"/v1/jobs/{job}/plates/{plate}.png"
+
+
+def _built_at(person, model_id):
+    return next((m.get("built_at") for m in person.models or () if isinstance(m, dict) and m.get("id") == model_id), None)
+
+
+def _drop_rebuilt_thumbs(person, models):
+    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes."""
+    built = {m.get("id"): m.get("built_at") for m in models if isinstance(m, dict)}
+    stale = [name for name, kept in person.thumbs.items() if name.startswith("model:") and name[6:] in built
+             and kept.get("built") != built[name[6:]]]
+    if stale:
+        person.thumbs = {name: kept for name, kept in person.thumbs.items() if name not in stale}
+
+
+def _drop_unsliced_thumbs(person, snapshot):
+    """A job re-sliced (or failed) shows a new plate: its old pictures go, the page asks again."""
+    gone = {str(j.get("id")) for j in (snapshot or {}).get("jobs") or [] if isinstance(j, dict) and j.get("status") != "sliced"}
+
+    def dropped(name):
+        return name.startswith("plate:") and name.split(":")[1] in gone
+    if gone and any(dropped(name) for name in person.thumbs):
+        person.thumbs = {name: kept for name, kept in person.thumbs.items() if not dropped(name)}
 
 
 def _flow(user, action, values):
@@ -241,6 +419,8 @@ def _models(user):
     listed = _service().models().get("models")
     person = _people.setdefault(user.name, _Person())
     person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
+    _drop_rebuilt_thumbs(person, person.models)
+    person.page_list = "models"
     _put_state(user, person)
     return {"text": f"Моделей: {len(person.models)}."}
 
@@ -250,15 +430,21 @@ def _put_state(user, person):
     chat = _chat()
     if chat is None:
         return
-    state = _state(person)
-    if chat.feed_add(user, _event(state)):
-        person.state = state
+    with person.lock:
+        state = _state(person)
+        if chat.feed_add(user, _event(state)):
+            person.state = state
 
 
 def _state(person):
     state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
     state["files"] = list(person.files)
-    if person.models is not None:
+    fresh = time.time() - THUMB_STALE_S
+    thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
+    state["thumbs"] = thumbs
+    if person.page_list == "spools" and person.spools is not None:
+        _fit_spools(state, person)
+    elif person.models is not None and person.page_list != "spools":
         # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
         models = list(person.models)
         state["models"] = models
@@ -266,10 +452,158 @@ def _state(person):
             models.pop()
         if _size(state) > client.STATE_MAX and state.get("snapshot"):
             state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
-                         files=state["files"], models=models)
+                         files=state["files"], models=models, thumbs=thumbs)
         while models and _size(state) > client.STATE_MAX:
             models.pop()
+    while thumbs and _size(state) > client.STATE_MAX:  # the thumbnails give way last
+        thumbs.pop(next(iter(thumbs)))
     return state
+
+
+SPOOL_DROPPED = ("currency",)  # the same for every spool: the snapshot carries the currency
+
+
+def _fit_spools(state, person):
+    """The inventory into the state, compact. Over budget: retired spools give way first, then the
+    oldest numbers, never a spool in a slot (design 16.6). "total" says how many there are."""
+    inv = dict(person.spools)
+    spools = sorted(({k: v for k, v in s.items() if k not in SPOOL_DROPPED} for s in inv.get("spools") or []
+                     if isinstance(s, dict)), key=lambda s: s.get("id") or 0)
+    inv["spools"] = spools
+    inv["total"] = len(spools)
+    state["spools"] = inv
+
+    def drop(retired):
+        gone = next((s for s in spools if s.get("slot") is None and (not s.get("active")) == retired), None)
+        if gone is not None:
+            spools.remove(gone)
+        return gone is not None
+
+    while _size(state) > client.STATE_MAX and drop(True):
+        pass
+    if _size(state) > client.STATE_MAX and state.get("snapshot"):
+        state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
+                     files=state["files"], thumbs=state["thumbs"], spools=inv)
+    while _size(state) > client.STATE_MAX and drop(False):
+        pass
+
+
+SPOOL_ACTIONS = ("spools", "spool", "slot", "slotsend")
+
+
+def _dry(action, values):
+    """Start or stop drying an AMS unit (design 17.5). The tab counts units from 1."""
+    unit = _number(values.get("unit"))
+    if unit is None:
+        return {"error": "Не понял, какой AMS."}
+    if action == "drystop":
+        status, answer = _service().post(f"/v1/ams/{unit}/dry-stop")
+        if status == 200:
+            return {"text": f"Сушка AMS {unit} остановлена."}
+        return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+    body = {}
+    for key in ("temp", "hours"):
+        if values.get(key) in (None, ""):
+            continue
+        number = _number(values.get(key))
+        if number is None:
+            return {"error": "Не понял температуру или время."}
+        body[key] = number
+    status, answer = _service().post(f"/v1/ams/{unit}/dry", body)
+    if status in (200, 202):
+        return {"text": f"Сушка AMS {unit} запускается…"}
+    return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+SPOOL_TEXT = ("brand", "material", "color_name", "color_hex")
+SPOOL_NUMBERS = ("price", "net_g", "remaining_g")
+
+
+def _spool_action(user, action, values):
+    """The Склад page and the slot strip (design 16.6): read the inventory, add or change a spool,
+    put a spool into a slot or empty it, send a slot to the printer. Writes re-read the inventory."""
+    person = _people.setdefault(user.name, _Person())
+    if action == "spools":
+        everything = values.get("all") in ("1", True)
+        return _read_spools(user, person, everything)
+    if action == "spool":
+        spool_id = None
+        if values.get("id") not in (None, ""):
+            spool_id = _number(values.get("id"))
+            if spool_id is None:
+                return {"error": "Не понял, какая катушка."}
+        body = {k: str(values[k]).strip() for k in SPOOL_TEXT if values.get(k) not in (None, "")}
+        for key in SPOOL_NUMBERS:
+            if values.get(key) in (None, ""):
+                continue
+            number = _float(values[key])
+            if number is None:
+                return {"error": "Не понял число: цена и граммы пишутся цифрами."}
+            body[key] = number
+        if values.get("active") not in (None, ""):
+            body["active"] = values["active"] in ("1", True)
+        status, answer = _service().post(f"/v1/spools/{spool_id}" if spool_id else "/v1/spools", body)
+        if status != 200:
+            return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+        number = answer.get("id", spool_id)
+        text = f"Катушка №{number} сохранена." if spool_id else f"Катушка №{number} добавлена. Напиши №{number} на катушке."
+        _refresh_spools(user, person)
+        return {"text": text}
+    slot = _number(values.get("slot"), minimum=0)
+    if slot is None:
+        return {"error": "Не понял, какой слот."}
+    name = "Внешняя катушка" if slot == 0 else f"Слот {slot}"
+    if action == "slotsend":
+        status, answer = _service().post(f"/v1/slots/{slot}/send")
+        if status != 200:
+            return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+        _refresh_spools(user, person)
+        return {"text": "Отправил на принтер."}
+    spool_id = None
+    if values.get("spool_id") not in (None, ""):
+        spool_id = _number(values.get("spool_id"))
+        if spool_id is None:
+            return {"error": "Не понял, какая катушка."}
+    status, answer = _service().post(f"/v1/slots/{slot}", {"spool_id": spool_id})
+    if status != 200:
+        return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+    _refresh_spools(user, person)
+    if spool_id is None:
+        return {"text": f"{name} пуст." if slot else "Внешняя катушка снята."}
+    if answer.get("sent"):
+        return {"text": f"{name}: №{spool_id}, отправил на принтер."}
+    return {"text": " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))}
+
+
+def _read_spools(user, person, everything):
+    listed = _service().spools(everything)
+    person.spools = {**(listed if isinstance(listed, dict) else {}), "all": everything}
+    person.page_list = "spools"
+    _put_state(user, person)
+    count = len(person.spools.get("spools") or [])
+    return {"text": f"Катушек: {count}."}
+
+
+def _refresh_spools(user, person):
+    """After a write: the inventory again when the page shows it. A failed read leaves the old one."""
+    if person.page_list != "spools":
+        return
+    try:
+        _read_spools(user, person, bool((person.spools or {}).get("all")))
+    except client.ServiceDown:
+        pass
+
+
+def _float(value):
+    """A non-negative number from the tab's text ("640,5" too), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        number = float(value)
+    else:
+        try:
+            number = float(str(value).strip().replace(",", ".").replace(" ", ""))
+        except ValueError:
+            return None
+    return number if number == number and 0 <= number < 1e9 else None
 
 
 def _size(state):
@@ -278,7 +612,7 @@ def _size(state):
 
 def _trimmed(snapshot, state):
     """The snapshot cut so that it fits beside the state's files and models."""
-    extra = _size({"files": state["files"], "models": state.get("models", [])})
+    extra = _size({"files": state["files"], "models": state.get("models", []), "thumbs": state.get("thumbs", {})})
     cut = dict(snapshot)
     for key in ("history", "jobs"):
         items = list(cut.get(key) or [])
@@ -314,24 +648,32 @@ def _read(chat, user, person):
             raise client.ServiceDown("not configured")
         snapshot = service.snapshot()
         person.snapshot, person.last_ok, person.down = snapshot, time.time(), None
+        _drop_unsliced_thumbs(person, snapshot)
     except client.ServiceDown as e:
         person.down = str(e)
     except Exception as e:  # noqa: BLE001 - a background read: logged, tried again later
         person.down = type(e).__name__
         _log(f"bambu: reading the printer's snapshot failed: {e!r}")
     try:
-        state = _state(person)
-        same = person.state is not None and {**person.state, "updated": 0} == {**state, "updated": 0}
         now = time.time()
         every = client.POLL_ACTIVE if now < person.fast_until else client.poll_every(person.snapshot)
         again = 0.0 if person.dirty else now + every
         person.dirty = False
-        if not same:
-            if chat.feed_add(user, _event(state)):
-                person.state = state
-            else:
-                again = 0.0  # the page closed meanwhile: read again when it opens
+        with person.lock:  # built and put together: a frame put meanwhile is never overwritten by an older state
+            state = _state(person)
+            same = person.state is not None and {**person.state, "updated": 0} == {**state, "updated": 0}
+            if not same:
+                if chat.feed_add(user, _event(state)):
+                    person.state = state
+                else:
+                    again = 0.0  # the page closed meanwhile: read again when it opens
         person.due = again
+        if person.down is None and not person.framing and chat.is_open(user):
+            names = _frames_due(person, person.snapshot, now)
+            if names:
+                person.framing = True
+                threading.Thread(target=_fetch_frame, args=(user, person, names), name="bambu-tab-frame",
+                                 daemon=True).start()
     finally:
         person.reading = False
 

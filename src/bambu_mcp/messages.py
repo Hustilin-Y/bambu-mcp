@@ -108,6 +108,7 @@ _MARKDOWN_SPECIAL = re.compile(r"([\\`*_~=|\[\]$])")
 _TITLES: dict[EventKind, str] = {
     EventKind.STARTED: "▶️ Печать началась",
     EventKind.FIRST_LAYER_DONE: "🧱 Первый слой готов",
+    EventKind.HALFWAY: "🕐 Половина печати",
     EventKind.PAUSED: "⏸ Печать на паузе",
     EventKind.RESUMED: "▶️ Печать продолжена",
     EventKind.FINISHED: "✅ Печать завершена",
@@ -203,7 +204,9 @@ def render_cost(
     symbol = currency_label(cost.currency, symbol, code)
     sym = md_literal(symbol)
     lines = []
-    if cost.plastic is None:
+    if cost.plastic is None and cost.plastic_note:
+        lines.append(f"{EMOJI['plastic']} пластик: граммы неизвестны, {md_literal(cost.plastic_note)}")
+    elif cost.plastic is None:
         lines.append(f"{EMOJI['plastic']} пластик: цена неизвестна")
     elif cost.grams is not None and cost.price_per_kg is not None:
         lines.append(
@@ -279,7 +282,12 @@ def render_event(
     if event.end_unknown:
         lines.append(END_UNKNOWN_TEXT)
         duration_min = cost = None  # neither is known without the end time
-    if event.kind in (EventKind.PAUSED, EventKind.RESUMED, EventKind.FIRST_LAYER_DONE):
+    if event.kind is EventKind.HALFWAY and state.percent is not None:
+        done = f"Готово {state.percent}%"
+        if state.remaining_min is not None:
+            done += f", осталось {_duration(state.remaining_min)}"
+        lines.append(done)
+    if event.kind in (EventKind.PAUSED, EventKind.RESUMED, EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY):
         if state.layer is not None and state.total_layers:
             lines.append(f"Слой {state.layer} из {state.total_layers}")
     if event.kind is EventKind.PLATE_COOLED and state.bed_temp is not None:
@@ -807,16 +815,13 @@ def start_buttons(confirm_id: str) -> list[list[Button]]:
     return [[Button(f"start:{confirm_id}:go", START_BUTTON_TEXT), Button(f"start:{confirm_id}:cancel", START_CANCEL_TEXT)]]
 
 
-def stop_ask_buttons(task_id: str) -> list[list[Button]]:
-    return [[Button(f"stop:ask:{task_id}", STOP_ASK_TEXT)]]
-
-
 PAUSE_BUTTON_TEXT = "⏸ Пауза"
 RESUME_BUTTON_TEXT = "▶️ Продолжить"
 
 
 def control_buttons(task_id: str, paused: bool) -> list[list[Button]]:
     """A print's buttons: Pause (or Resume while paused) first, then the stop question.
+    ``task_id`` is the print's control key: its task id, or a local key for a print without one.
 
     The Mini App relies on the order: index 0 pauses or resumes, index 1 asks to stop.
     """
@@ -824,6 +829,14 @@ def control_buttons(task_id: str, paused: bool) -> list[list[Button]]:
         Button(f"resume:{task_id}", RESUME_BUTTON_TEXT) if paused else Button(f"pause:{task_id}", PAUSE_BUTTON_TEXT)
     )
     return [[first, Button(f"stop:ask:{task_id}", STOP_ASK_TEXT)]]
+
+
+SNAP_NOW_TEXT = "📷 Снимок сейчас"
+
+
+def snap_buttons(key: str) -> list[list[Button]]:
+    """A print's "📷 Снимок сейчас": one camera frame now. ``key`` is the print's control key."""
+    return [[Button(f"snap:{key}", SNAP_NOW_TEXT)]]
 
 
 def stop_buttons(confirm_id: str) -> list[list[Button]]:
@@ -900,4 +913,5 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (owner's press only, no tool can)"},
     {"label": STOP_ASK_TEXT, "what": "asks for a stop confirmation"},
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
+    {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},
 )

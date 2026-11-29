@@ -126,7 +126,10 @@ def mc(monkeypatch):
     bambu = importlib.reload(bambu)
     fake = FakeClient()
     monkeypatch.setattr(bambu, "make_client", lambda: fake)
-    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put)
+    frames_due = bambu._frames_due
+    monkeypatch.setattr(bambu, "_frames_due", lambda *a: [])  # camera frames: only in the tests that turn them on
+    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put,
+                           frames_on=lambda: monkeypatch.setattr(bambu, "_frames_due", frames_due))
 
 
 def desk(*users):
@@ -447,3 +450,275 @@ def test_flow_action_shows_the_service_refusal(mc):
 def test_flow_actions_are_owner_only(mc):
     assert mc.bambu.chat_tab_action(MEMBER, "build", {"model": MODEL}) == {"error": "Только для владельца."}
     assert mc.client.posts == []
+
+
+# -- UX step 2: thumbnails (design 15.4, 15.7) ---------------------------------------------------
+
+
+def _thumbs_done(mc, timeout=3):
+    deadline = time.time() + timeout
+    while mc.bambu.thumbing() and time.time() < deadline:
+        time.sleep(0.01)
+
+
+def _png(mc, *names):
+    for name in names:
+        _, job, plate = name.split(":")
+        mc.client.files[f"/v1/jobs/{job}/plates/{plate}.png"] = (b"\x89PNG" + name.encode(), "image/png")
+
+
+def test_thumbs_put_once_and_land_in_the_state(mc):
+    mc.chat.open = {"alice"}
+    _png(mc, "plate:7:1", "plate:8:1", "plate:9:2")
+    assert "text" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:7:1,plate:8:1,plate:9:2"})
+    _thumbs_done(mc)
+    assert len(mc.put["calls"]) == 3
+    thumbs = states(mc)[-1]["thumbs"]
+    assert set(thumbs) == {"plate:7:1", "plate:8:1", "plate:9:2"} and thumbs["plate:7:1"]["key"] == "K" * 32
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:7:1"})
+    _thumbs_done(mc)
+    assert len(mc.put["calls"]) == 3  # kept: not fetched again
+
+
+@pytest.mark.parametrize("names", ["plate:7", "model:x", "plate:7:1,../x", "plate:a:1", ",".join(f"plate:{i}:1" for i in range(13))])
+def test_thumbs_refuse_odd_or_too_many_names(mc, names):
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": names})
+    _thumbs_done(mc)
+    assert mc.client.gets == []
+
+
+def test_a_missing_thumb_is_not_asked_again_for_an_hour(mc):
+    mc.chat.open = {"alice"}
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:5:1"})
+    _thumbs_done(mc)
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:5:1"})
+    _thumbs_done(mc)
+    assert mc.client.gets == ["/v1/jobs/5/plates/1.png"]
+    assert "plate:5:1" not in (states(mc)[-1].get("thumbs") or {}) if states(mc) else True
+
+
+def test_thumbs_keep_the_newest_sixty(mc):
+    mc.chat.open = {"alice"}
+    names = [f"plate:{i}:1" for i in range(1, 62)]
+    _png(mc, *names)
+    for start in range(0, 61, 12):
+        mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": ",".join(names[start:start + 12])})
+        _thumbs_done(mc)
+    thumbs = states(mc)[-1]["thumbs"]
+    assert len(thumbs) == 60 and "plate:61:1" in thumbs
+
+
+def test_thumbs_survive_the_state_cut(mc):
+    import json as _json
+    mc.chat.open = {"alice"}
+    mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
+    mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
+                             "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
+    tick_and_wait(mc)
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    names = [f"plate:{i}:1" for i in range(1, 13)]
+    _png(mc, *names)
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": ",".join(names)})
+    _thumbs_done(mc)
+    state = states(mc)[-1]
+    assert len(_json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
+    assert len(state["thumbs"]) == 12
+
+
+
+def test_old_thumbs_leave_the_state(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    _png(mc, "plate:7:1")
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:7:1"})
+    _thumbs_done(mc)
+    later = time.time() + mc.bambu.THUMB_FRESH_S
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: later)
+    person = mc.bambu._people["alice"]
+    assert "plate:7:1" not in mc.bambu._state(person)["thumbs"]
+
+
+def test_a_job_that_is_no_longer_sliced_loses_its_thumbs(mc):
+    mc.chat.open = {"alice"}
+    _png(mc, "plate:7:1", "plate:8:1")
+    mc.client.snap = {**SNAPSHOT, "jobs": [{"id": 7, "status": "sliced"}, {"id": 8, "status": "sliced"}]}
+    tick_and_wait(mc, now=0)
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": "plate:7:1,plate:8:1"})
+    _thumbs_done(mc)
+    mc.client.snap = {**SNAPSHOT, "jobs": [{"id": 7, "status": "slicing"}, {"id": 8, "status": "sliced"}]}
+    tick_and_wait(mc, now=10**10)
+    assert set(states(mc)[-1]["thumbs"]) == {"plate:8:1"}
+
+
+# -- camera frames (design 15.6, step 4) ----------------------------------------------------------
+
+
+def _framed(mc, timeout=3):
+    deadline = time.time() + timeout
+    while (mc.bambu.reading() or mc.bambu.framing()) and time.time() < deadline:
+        time.sleep(0.01)
+
+
+def _read_now(mc, now=None):
+    mc.frames_on()
+    for person in mc.bambu._people.values():
+        person.due = 0.0
+    tick_and_wait(mc, now)
+    _framed(mc)
+
+
+def _idle(mc, pending=True):
+    mc.client.snap = {**SNAPSHOT, "status": {"gcode_state": "IDLE"}, **({} if pending else {"pending": []})}
+
+
+def _names(mc):
+    return [f["name"] for f in states(mc)[-1]["files"]]
+
+
+def test_a_new_start_confirmation_gets_one_frame(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc)
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"] and "confirm:901" in _names(mc)
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"]  # once per confirmation
+
+
+def test_a_refused_start_frame_is_asked_again_after_a_minute(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    _idle(mc)
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    mc.client.files["/v1/camera.jpg"] = bambu_client.FileRefused(409, "камера занята")
+    _read_now(mc)
+    clock[0] += 30
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"] and mc.put["calls"] == [] and mc.logs == []
+    mc.client.files["/v1/camera.jpg"] = (b"\xff\xd8cam", "image/jpeg")
+    clock[0] += 31
+    _read_now(mc)
+    assert len(mc.client.gets) == 2 and "confirm:901" in _names(mc)
+    clock[0] += 120
+    _read_now(mc)
+    assert len(mc.client.gets) == 2  # it has its frame
+
+
+def test_a_start_frame_pushed_out_by_newer_pictures_is_taken_again(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    _idle(mc)
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    _read_now(mc)
+    person = mc.bambu._people["alice"]
+    person.files = [f for f in person.files if f["name"] != "confirm:901"]  # ten newer pictures came
+    clock[0] += 61
+    _read_now(mc)
+    assert len(mc.client.gets) == 2 and "confirm:901" in _names(mc)
+
+
+def test_printing_refreshes_the_camera_once_a_minute(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    mc.client.snap = {**SNAPSHOT, "pending": []}
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"] and "camera" in _names(mc)
+    clock[0] += 30
+    _read_now(mc)
+    assert len(mc.client.gets) == 1
+    clock[0] += 31
+    _read_now(mc)
+    assert len(mc.client.gets) == 2
+
+
+def test_a_busy_camera_while_printing_waits_a_minute(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    mc.client.snap = {**SNAPSHOT, "pending": []}
+    mc.client.files["/v1/camera.jpg"] = bambu_client.FileRefused(409, "камера занята")
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    _read_now(mc)
+    clock[0] += 10
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"] and mc.logs == []
+
+
+def test_idle_or_closed_page_takes_no_frames(mc):
+    _idle(mc, pending=False)
+    mc.chat.open = {"alice"}
+    _read_now(mc)
+    mc.client.snap = {**SNAPSHOT, "pending": []}
+    mc.chat.open = set()
+    _read_now(mc)
+    assert mc.client.gets == []
+
+
+def test_a_failing_camera_is_logged_once(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc)
+    mc.client.files["/v1/camera.jpg"] = RuntimeError("boom")
+    _read_now(mc)
+    assert len(mc.logs) == 1 and mc.put["calls"] == []
+
+
+# -- model pictures in the grid (design 15.7, step 5) ---------------------------------------------
+
+M1, M2 = "s-0000000000000001", "p-00000000000000aa"
+
+
+def test_a_model_picture_is_fetched_from_its_png(mc):
+    mc.chat.open = {"alice"}
+    mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGpc", "image/png")
+    _png(mc, "plate:7:1")
+    assert "text" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1},plate:7:1,model:{M2}"})
+    _thumbs_done(mc)
+    assert set(mc.client.gets) == {f"/v1/models/{M1}/png", "/v1/jobs/7/plates/1.png", f"/v1/models/{M2}/png"}
+    assert {f"model:{M1}", f"model:{M2}", "plate:7:1"} <= set(states(mc)[-1]["thumbs"])
+
+
+@pytest.mark.parametrize("name", ["model:j-7", "model:s-1", "model:../x", "model:"])
+def test_odd_model_names_are_refused(mc, name):
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": name})
+    assert mc.client.gets == []
+
+
+def test_a_rebuilt_model_loses_its_picture(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 900, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
+    _thumbs_done(mc)
+    assert f"model:{M1}" in states(mc)[-1]["thumbs"]
+    mc.bambu.chat_tab_action(OWNER, "models", {})  # same build: kept
+    assert f"model:{M1}" in states(mc)[-1]["thumbs"]
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 1500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
+
+
+def test_a_rebuild_is_seen_whatever_the_pc_clock_says(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    clock = [10_000.0]  # the server's clock, ahead of the PC's
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
+    _thumbs_done(mc)
+    mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 600, "has_png": True}]  # still before "at"
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
+
+
+def test_a_missing_model_picture_is_asked_again_after_a_rebuild(mc):
+    mc.chat.open = {"alice"}
+    mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 500, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})  # no PNG yet: failed
+    _thumbs_done(mc)
+    mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 600, "has_png": True}]
+    mc.bambu.chat_tab_action(OWNER, "models", {})
+    mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGb", "image/png")
+    mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})
+    _thumbs_done(mc)
+    assert f"model:{M2}" in states(mc)[-1]["thumbs"]

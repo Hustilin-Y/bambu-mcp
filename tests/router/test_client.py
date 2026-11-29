@@ -181,3 +181,9 @@ def test_poll_every_is_quick_while_something_runs():
     assert poll_every({**idle, "tasks": {"p-" + "a" * 16: {"state": "done"}}}) == 30
     assert poll_every({**idle, "jobs": [{"id": 3, "status": "slicing"}]}) == 5
     assert poll_every({**idle, "jobs": [{"id": 3, "status": "sliced"}]}) == 30
+
+
+def test_poll_is_quick_while_the_apps_prepare_runs():
+    idle = {"status": {"gcode_state": "IDLE"}, "printer": {"stoppable_states": ["RUNNING"]}}
+    assert poll_every(idle) == 30
+    assert poll_every({**idle, "preparing": {"job_id": 7, "plate": 1}}) == 5

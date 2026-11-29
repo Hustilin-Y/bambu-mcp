@@ -29,6 +29,10 @@ class StubService:
     state: PrinterState
     link_status: LinkStatus = LinkStatus.CONNECTED
     app_notes: list = field(default_factory=list)
+    local_key: str | None = None
+
+    def print_key(self, state: PrinterState) -> str | None:
+        return self.local_key or state.task_id
 
 
 @dataclass
@@ -117,9 +121,56 @@ def test_pending_lists_sent_unexpired_confirmations(api_env):
     (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
     assert pending == {
         "message_id": "4242", "kind": "start", "text": "🖨 Печатать «bracket»?",
-        "labels": ["Стол чистый, печатать", "Отмена"], "expires_at": c.expires_at,
+        "labels": ["Стол чистый, печатать", "Отмена"], "expires_at": c.expires_at, "facts": None,
     }
     assert c.id not in json.dumps(build_snapshot(*api_env, now=NOW + 1))
+
+
+FACTS = {"job_id": 0, "name": "bracket", "plate": 1, "slot": 2, "material": "PETG", "color": "синий",
+         "color_hex": "#0000FF", "grams": 28.0, "spool_grams": 994, "minutes": 85, "cost": 30.99,
+         "plate_type": "Textured PEI Plate"}
+
+
+def _start(store, job_id, facts=True):
+    payload = {"file": "x.gcode.3mf", "plate": 1, **({"facts": {**FACTS, "job_id": job_id}} if facts else {})}
+    c = store.add_confirmation(None, "start", job_id=job_id, plate=1, gate_hash="h", payload_json=json.dumps(payload), now=NOW)
+    store.record_sent(f"confirm:{c.id}", "4242", "🖨 Печатать «bracket»?", NOW)
+    return c
+
+
+def test_pending_start_carries_the_checklist_facts(api_env):
+    store = api_env.store
+    job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    store.update_job(job_id, status="sliced", sliced_file="bracket-1-p1.gcode.3mf", result_json="{}")
+    _start(store, job_id)
+    (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
+    assert pending["facts"] == {**FACTS, "job_id": job_id, "on_server": False}
+    cache = api_env.settings.data_dir / "print-cache"
+    cache.mkdir(parents=True)
+    (cache / "bracket-1-p1.gcode.3mf").write_bytes(b"sliced")
+    assert build_snapshot(*api_env, now=NOW + 1)["pending"][0]["facts"]["on_server"] is True
+
+
+def test_pending_start_without_facts_gives_null(api_env):
+    store = api_env.store
+    job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    _start(store, job_id, facts=False)  # sent before the service kept them
+    c = store.add_confirmation(None, "start", job_id=job_id, plate=1, gate_hash="h", payload_json="not json", now=NOW)
+    store.record_sent(f"confirm:{c.id}", "4243", "🖨 Печатать?", NOW)
+    assert [p["facts"] for p in build_snapshot(*api_env, now=NOW + 1)["pending"]] == [None, None]
+
+
+def test_pending_stop_has_no_facts(api_env):
+    c = api_env.store.add_confirmation(None, "stop", job_id=None, plate=None, gate_hash=None, payload_json="{}", now=NOW)
+    api_env.store.record_sent(f"confirm:{c.id}", "77", "⏹ Остановить?", NOW)
+    (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
+    assert "facts" not in pending
+
+
+def test_snapshot_names_the_apps_prepare_in_flight(api_env):
+    assert build_snapshot(*api_env, now=NOW)["preparing"] is None
+    api_env.service.app_preparing = lambda: {"job_id": 7, "plate": 2}
+    assert build_snapshot(*api_env, now=NOW)["preparing"] == {"job_id": 7, "plate": 2}
 
 
 def test_pending_skips_unsent(api_env):
@@ -135,6 +186,15 @@ def test_pending_control_follows_the_state(api_env):
     assert build_snapshot(*api_env, now=NOW)["pending"][0]["labels"][0] == "▶️ Продолжить"
     api_env.service.state = replace(api_env.service.state, gcode_state="FINISH")
     assert build_snapshot(*api_env, now=NOW)["pending"] == []
+
+
+def test_pending_control_by_the_print_key(api_env):
+    # a print started on the printer screen reports task id 0: its control message has a local key
+    api_env.service.state = replace(api_env.service.state, task_id="0")
+    api_env.service.local_key = "l0123456789ab"
+    api_env.store.record_sent("control:l0123456789ab", "m9", "▶️ Печать началась", NOW)
+    (control,) = build_snapshot(*api_env, now=NOW)["pending"]
+    assert control["message_id"] == "m9" and control["labels"] == ["⏸ Пауза", "Остановить…"]
 
 
 def test_notes_are_listed(api_env):
@@ -571,4 +631,28 @@ def test_snapshot_stays_under_its_cap_with_many_variants(tmp_path, monkeypatch):
     snapshot = build_snapshot(env.service, env.store, env.settings, now=NOW)
     assert len(json.dumps(snapshot, ensure_ascii=False).encode()) <= 6000
     assert snapshot["jobs"]  # variants go before jobs
+    env.store.close()
+
+
+# -- UX step 2: the hero's facts (design 15.4) -----------------------------------------------
+
+from bambu_mcp.printer.state import Hms  # noqa: E402
+
+
+@pytest.mark.parametrize("tray, slot", [(3, 4), (0, 1), (254, "external"), (255, None), (None, None), (40, None)])
+def test_snapshot_names_the_slot_in_use(tmp_path, tray, slot):
+    env = _env(tmp_path, tray_now=tray, plate=2)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert status["slot_in_use"] == slot and status["plate"] == 2
+    env.store.close()
+
+
+def test_snapshot_hms_carries_the_service_text(tmp_path):
+    env = _env(tmp_path, hms=(Hms(0x03000100, 0x00010007),))
+    env.service.hms_text = lambda code: f"text for {code}"
+    (entry,) = build_snapshot(*env, now=NOW)["status"]["hms"]
+    assert entry["text"] == f"text for {entry['code']}"
+    del env.service.hms_text
+    (entry,) = build_snapshot(*env, now=NOW)["status"]["hms"]
+    assert entry["text"] is None
     env.store.close()

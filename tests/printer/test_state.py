@@ -170,14 +170,14 @@ def _ext(state):
 def test_vt_tray_parsed_as_external():
     report = {"print": {"vt_tray": {"id": "254", "tray_type": "PLA", "tray_color": "FFFFFFFF", "remain": 80}}}
     state = apply(PrinterState.empty(), report)
-    assert state.trays == (Tray(EXTERNAL_AMS, EXTERNAL_TRAY, "PLA", "FFFFFFFF", 80),)
+    assert state.trays == (Tray(EXTERNAL_AMS, EXTERNAL_TRAY, "PLA", "FFFFFFFF", 80, present=True),)
 
 
 @pytest.mark.synthetic
 def test_vir_slot_parsed_as_external():
     report = {"print": {"vir_slot": [{"id": "255", "tray_type": "PETG", "tray_color": "000000FF", "remain": -1}]}}
     state = apply(PrinterState.empty(), report)
-    assert state.trays == (Tray(EXTERNAL_AMS, EXTERNAL_TRAY, "PETG", "000000FF", None),)
+    assert state.trays == (Tray(EXTERNAL_AMS, EXTERNAL_TRAY, "PETG", "000000FF", None, present=True),)
 
 
 @pytest.mark.synthetic
@@ -235,3 +235,52 @@ def test_drying_cleared_when_it_stops_and_kept_without_an_ams_block():
     state = apply(PrinterState.empty(), {"print": {"ams": {"ams": [{"id": "0", "dry_time": 30}]}}})
     assert apply(state, {"print": {"mc_percent": 5}}).drying == (0,)
     assert apply(state, {"print": {"ams": {"ams": [{"id": "0", "dry_time": 0}]}}}).drying == ()
+
+
+@pytest.mark.parametrize("raw, expected", [("3", 3), (0, 0), (254, 254), (255, 255), ("x", None)])
+def test_tray_now_is_kept(raw, expected):
+    state = apply(PrinterState.empty(), {"print": {"ams": {"tray_now": raw}}})
+    assert state.tray_now == expected
+
+
+def test_a_report_without_ams_keeps_tray_now():
+    state = apply(PrinterState.empty(), {"print": {"ams": {"tray_now": "2"}}})
+    state = apply(state, {"print": {"mc_percent": 5}})
+    assert state.tray_now == 2
+
+
+# -- slot presence (design 2026-11-28, 16.5a) ------------------------------------------
+
+
+def test_tray_exist_bits_set_presence():
+    state = apply(PrinterState.empty(), load("pushall_idle"))
+    assert [t.present for t in state.trays if t.ams == 0] == [True, True, True, False]
+
+
+def test_no_exist_bits_means_unknown():
+    report = {"print": {"ams": {"ams": [{"id": "0", "tray": [{"id": "0", "tray_type": "PLA"}]}]}}}
+    assert apply(PrinterState.empty(), report).trays[0].present is None
+
+
+def test_bad_exist_bits_means_unknown():
+    report = {"print": {"ams": {"tray_exist_bits": "zz", "ams": [{"id": "0", "tray": [{"id": "0"}]}]}}}
+    assert apply(PrinterState.empty(), report).trays[0].present is None
+
+
+def test_second_unit_uses_its_own_bits():
+    report = {"print": {"ams": {"tray_exist_bits": "20", "ams": [{"id": "1", "tray": [{"id": "0"}, {"id": "1"}]}]}}}
+    assert [t.present for t in apply(PrinterState.empty(), report).trays] == [False, True]
+
+
+def test_external_presence_follows_its_type():
+    report = {"print": {"vt_tray": {"id": "254", "tray_type": "PETG", "tray_color": "161616FF"}}}
+    assert apply(PrinterState.empty(), report).trays[0].present is True
+    report = {"print": {"vt_tray": {"id": "254", "tray_type": ""}}}
+    assert apply(PrinterState.empty(), report).trays[0].present is False
+
+
+def test_gcode_file_is_kept():
+    from bambu_mcp.printer.state import PrinterState, apply
+
+    state = apply(PrinterState.empty(), {"print": {"gcode_state": "RUNNING", "gcode_file": "/mnt/sdcard/cube.gcode.3mf"}})
+    assert state.gcode_file == "/mnt/sdcard/cube.gcode.3mf"

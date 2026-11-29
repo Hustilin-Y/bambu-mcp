@@ -44,6 +44,8 @@ READ_COMMANDS: Final = (GET_VERSION, PUSH_ALL)
 
 # The one write: field set of ha-bambulab's AMS_FILAMENT_SETTING_TEMPLATE.
 AMS_FILAMENT_SETTING: Final = "ams_filament_setting"
+AMS_FILAMENT_DRYING: Final = "ams_filament_drying"  # Bambu Studio DevDryer.cpp, not sent on the P2S yet
+DRY_COOLING_MIN: Final = 45  # a lower cooling_temp makes the printer ignore the command (ha-bambulab #1448)
 # Bambu filament_type spellings; support material is PLA-S (no bare "SUPPORT" type exists).
 TRAY_TYPES: Final = ("PLA", "PETG", "ABS", "ASA", "TPU", "PC", "PA", "PLA-CF", "PETG-CF", "PVA", "PLA-S")
 AMS_UNITS: Final = range(4)  # the P2S geometry; a printer's own comes from its profile
@@ -350,12 +352,64 @@ def _is_project_file(payload: Any, profile: PrinterProfile) -> bool:
     return _same_json(rebuilt, payload)
 
 
+def drying_setting(*, ams: int, filament: str, temp: int, hours: int, cooling_temp: int,
+                   profile: PrinterProfile | None = None) -> dict:
+    """Start drying an AMS unit by time (``ams_filament_drying``, mode 1). ``ValueError`` on a value
+    outside the profile's ``ams_drying`` range, an unknown type or a printer that can't dry.
+    ``cooling_temp`` is raised to ``DRY_COOLING_MIN``."""
+    profile = profile or load_profile()
+    rng = profile.ams_drying
+    if rng is None:
+        raise ValueError(f"the {profile.model_name} profile can't dry an AMS")
+    if not (_is_int(ams) and 0 <= ams < profile.ams_units):
+        raise ValueError(f"ams must be 0..{profile.ams_units - 1}")
+    if not isinstance(filament, str) or filament not in TRAY_TYPES:
+        raise ValueError(f"filament must be one of {', '.join(TRAY_TYPES)}")
+    if not (_is_int(temp) and rng.temp_min <= temp <= rng.temp_max):
+        raise ValueError(f"temp must be an integer {rng.temp_min}..{rng.temp_max}")
+    if not (_is_int(hours) and 1 <= hours <= rng.hours_max):
+        raise ValueError(f"hours must be an integer 1..{rng.hours_max}")
+    if not _is_int(cooling_temp):
+        raise ValueError("cooling_temp must be an integer")
+    return {"print": {"sequence_id": "0", "command": AMS_FILAMENT_DRYING, "ams_id": ams, "zone_id": 0, "mode": 1,
+                      "filament": filament, "temp": temp, "duration": hours, "humidity": 0, "rotate_tray": False,
+                      "cooling_temp": max(DRY_COOLING_MIN, cooling_temp), "close_power_conflict": False}}
+
+
+def drying_stop(*, ams: int, profile: PrinterProfile | None = None) -> dict:
+    """Stop drying an AMS unit (mode 0)."""
+    profile = profile or load_profile()
+    if profile.ams_drying is None:
+        raise ValueError(f"the {profile.model_name} profile can't dry an AMS")
+    if not (_is_int(ams) and 0 <= ams < profile.ams_units):
+        raise ValueError(f"ams must be 0..{profile.ams_units - 1}")
+    return {"print": {"sequence_id": "0", "command": AMS_FILAMENT_DRYING, "ams_id": ams, "mode": 0, "filament": "",
+                      "temp": 0, "duration": 0, "humidity": 0, "rotate_tray": False, "cooling_temp": 0,
+                      "close_power_conflict": False}}
+
+
+def _is_drying(payload: Any, profile: PrinterProfile) -> bool:
+    """True only for a payload ``drying_setting`` or ``drying_stop`` builds itself."""
+    body = payload.get("print") if isinstance(payload, dict) and set(payload) == {"print"} else None
+    if not isinstance(body, dict) or body.get("command") != AMS_FILAMENT_DRYING:
+        return False
+    try:
+        if body.get("mode") == 0:
+            rebuilt = drying_stop(ams=body.get("ams_id"), profile=profile)
+        else:
+            rebuilt = drying_setting(ams=body.get("ams_id"), filament=body.get("filament"), temp=body.get("temp"),
+                                     hours=body.get("duration"), cooling_temp=body.get("cooling_temp"), profile=profile)
+    except (ValueError, TypeError):
+        return False
+    return _same_json(rebuilt, payload)
+
+
 def _is_allowed(payload: Any, profile: PrinterProfile) -> bool:
     """The whole write allowlist: the reads, a tray setting, project_file, pause, resume,
-    stop, each as built for ``profile``."""
+    stop, AMS drying start and stop, each as built for ``profile``."""
     if any(_same_json(payload, fixed) for fixed in (*READ_COMMANDS, PAUSE_PRINT, RESUME_PRINT, STOP_PRINT)):
         return True
-    return _is_tray_setting(payload, profile) or _is_project_file(payload, profile)
+    return _is_tray_setting(payload, profile) or _is_project_file(payload, profile) or _is_drying(payload, profile)
 
 
 class LinkStatus(Enum):
@@ -570,6 +624,24 @@ class PrinterLink:
         )
         self._send_once(payload)
         log.info("sent project_file: %s plate %d task_id %s AMS %d slot %d", file, plate, task_id, ams, slot)
+
+    def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict:
+        """Start drying an AMS unit. Returns the payload published. ``ValueError`` on a bad value,
+        ``PrinterNotConnected`` when nothing was sent. Never retried."""
+        payload = drying_setting(ams=ams, filament=filament, temp=temp, hours=hours, cooling_temp=cooling_temp,
+                                 profile=self._profile)
+        if not self._publish(payload):
+            raise PrinterNotConnected("printer link is not connected, nothing was sent")
+        log.info("sent ams_filament_drying: AMS %d %s %d C %d h", ams, filament, temp, hours)
+        return payload
+
+    def dry_stop(self, ams: int) -> dict:
+        """Stop drying an AMS unit. Never retried."""
+        payload = drying_stop(ams=ams, profile=self._profile)
+        if not self._publish(payload):
+            raise PrinterNotConnected("printer link is not connected, nothing was sent")
+        log.info("sent ams_filament_drying stop: AMS %d", ams)
+        return payload
 
     def pause(self) -> None:
         """Pause the running print. ``PrinterNotConnected`` when nothing was sent."""

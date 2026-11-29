@@ -94,6 +94,7 @@ class Notifier(Protocol):
         dedupe: str | None = None,
         expires_in: int | None = None,
         silent: bool = False,
+        once: bool = True,
     ) -> str | None: ...
 
     async def edit(
@@ -117,6 +118,7 @@ class LogNotifier:
         dedupe: str | None = None,
         expires_in: int | None = None,
         silent: bool = False,
+        once: bool = True,
     ) -> str | None:
         log.info(
             "notify (log only): %d chars, %d buttons, %d files",
@@ -229,6 +231,7 @@ class ServiceNotifyClient:
         dedupe: str | None = None,
         expires_in: int | None = None,
         silent: bool = False,
+        once: bool = True,
     ) -> str | None:
         payload: dict[str, Any] = {"text": paragraphs(text)}
         if buttons:
@@ -244,6 +247,8 @@ class ServiceNotifyClient:
             payload["expires_in"] = expires_in
         if silent:
             payload["silent"] = True
+        if not once:
+            payload["once"] = False  # the buttons stay on, every tap is a press
         # One attempt: the caller's outbox retries, safely thanks to ``dedupe``.
         try:
             resp = await self._client.post("/v1/messages", json=payload)

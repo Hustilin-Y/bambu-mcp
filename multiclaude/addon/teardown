@@ -16,12 +16,15 @@ if [ -z "$(systemctl show bambu-service -p FragmentPath --value 2>/dev/null || t
   rm -f "$HOME/.config/systemd/user/bambu-service.service"
   systemctl --user daemon-reload 2>/dev/null || true
 
-  "$ROOT/bin/assistant" service revoke bambu || true
-  if [ -f "$ENV_FILE" ]; then  # a revoked token is useless: setup issues a new one next time
-    tmp=$(mktemp "$CONF_DIR/.env.XXXXXX")
-    grep -vE '^NOTIFY_TOKEN=' "$ENV_FILE" > "$tmp" || true
-    chmod 600 "$tmp"
-    mv "$tmp" "$ENV_FILE"
+  if "$ROOT/bin/assistant" service revoke bambu; then
+    if [ -f "$ENV_FILE" ]; then  # a revoked token is useless: setup issues a new one next time
+      tmp=$(mktemp "$CONF_DIR/.env.XXXXXX")
+      grep -vE '^NOTIFY_TOKEN=' "$ENV_FILE" > "$tmp" || true
+      chmod 600 "$tmp"
+      mv "$tmp" "$ENV_FILE"
+    fi
+  else  # the key is still live: keep it, so the next setup reuses it instead of issuing a second one
+    echo "warning: could not revoke the service-notify key, kept NOTIFY_TOKEN in $ENV_FILE" >&2
   fi
 fi
 
@@ -35,5 +38,6 @@ if [ -f "$claude_json" ]; then
   chmod 600 "$tmp"
   mv "$tmp" "$claude_json"
 fi
+rm -f "$claude_json.bak-bambu"  # setup's backup holds the MCP entry with its token
 
 echo "bambu is off. Kept: settings and secrets in $CONF_DIR, the journal and inventory in $DATA_DIR."

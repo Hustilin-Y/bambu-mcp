@@ -83,3 +83,42 @@ test("the camera fits the plate shown, not the whole kit", async () => {
   assert.ok(all[3] - all[0] > 100);
   assert.ok(Math.abs((second[0] + second[3]) / 2 - 100) < 0.01 && second[3] - second[0] < 6);
 });
+
+
+test("the camera distance fits a sphere in both the height and the width of the canvas", async () => {
+  const { fitDistance } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const fov = 0.8;
+  for (const aspect of [0.6, 1, 1.6]) {
+    const d = fitDistance(10, aspect, fov);
+    const vertical = Math.asin(10 / d);  // the sphere's half angle seen from d
+    const halfH = Math.atan(Math.tan(fov / 2) * aspect);
+    assert.ok(vertical < fov / 2 && vertical < halfH, `aspect ${aspect}`);
+  }
+  assert.ok(fitDistance(10, 0.6, fov) > fitDistance(10, 1.6, fov));  // a portrait canvas stands further back
+});
+
+
+// -- UX step 3 (design 15.5) ---------------------------------------------------------------------
+
+test("a model's size is its plate's bounding box in millimetres", async () => {
+  const { sizeOf } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  assert.deepEqual(sizeOf(parse(fixture("box.preview.bin")).groups, 0).map((v) => Math.round(v)), [40, 20, 10]);
+  const kit = parse(fixture("kit.preview.bin")).groups;
+  const second = sizeOf(kit, 2);
+  assert.ok(second[0] < 6 && sizeOf(kit, 0)[0] > 100);
+});
+
+test("inline, a sideways drag turns the model and a vertical one is the page's scroll", async () => {
+  const { gestureOf } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  assert.equal(gestureOf(12, 3, true), "yaw");
+  assert.equal(gestureOf(2, 14, true), "scroll");
+  assert.equal(gestureOf(2, 14, false), "orbit");
+  assert.equal(gestureOf(12, 3, false), "orbit");
+});
+
+test("the opening spin respects reduced motion", async () => {
+  const { spinWanted } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  assert.equal(spinWanted({ matchMedia: () => ({ matches: true }) }), false);
+  assert.equal(spinWanted({ matchMedia: () => ({ matches: false }) }), true);
+  assert.equal(spinWanted({}), true);
+});

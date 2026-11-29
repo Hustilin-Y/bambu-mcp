@@ -11,6 +11,7 @@ from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.state import Hms, PrinterState
 
 CANCEL_ERROR = 50348044
+HALFWAY_PERCENT = 50
 _START_FROM = frozenset({"IDLE", "FINISH", "FAILED", "UNKNOWN"})
 _ACTIVE = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 
@@ -18,6 +19,7 @@ _ACTIVE = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 class EventKind(StrEnum):
     STARTED = "started"
     FIRST_LAYER_DONE = "first_layer_done"
+    HALFWAY = "halfway"  # the percent crossed 50 while printing, once per print
     PAUSED = "paused"
     RESUMED = "resumed"
     HMS_WARNING = "hms_warning"
@@ -115,6 +117,14 @@ class EventDetector:
 
         if (new.layer or 0) >= 2 and (prev.layer or 0) < 2 and now in _ACTIVE:
             found.append((EventKind.FIRST_LAYER_DONE, None, new))
+        if (
+            now == "RUNNING"
+            and has_job
+            and prev.percent is not None  # unknown before (a restart): never a late halfway
+            and new.percent is not None
+            and prev.percent < HALFWAY_PERCENT <= new.percent
+        ):
+            found.append((EventKind.HALFWAY, None, new))
         if changed and now == "PAUSE" and before in ("PREPARE", "RUNNING"):
             found.append((EventKind.PAUSED, None, new))
         if changed and before == "PAUSE" and now == "RUNNING":

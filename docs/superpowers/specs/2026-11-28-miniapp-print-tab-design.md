@@ -1,6 +1,6 @@
 # Print tab in the multiclaude Mini App: design
 
-Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
+Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Section 15 (UX rework) approved 2026-11-29 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
 
 ## 1. Intent
 
@@ -349,3 +349,305 @@ New `/v1/` endpoints, control scope, each answering at once:
 - The service: `start_build`, `start_model_job`, `model_tasks`, `eval_progress`, `start_evaluate(..., slot=)` (the tab's slot is stored in the run's own claim, so a refused run changes nothing), `sync_models_soon()` (an event the models loop waits on). A build is `done` only after the catalog was synced, and three failed status reads in a row end it. A kit folder is built only while none of its kits has a manifest (`cad.py kit` rebuilds them all). The tab sends a slot or goal only when the owner changed it, so slicing after an evaluation keeps its winner. An old start confirmation never starts a newer kept slice: the gate hash holds the file's sha256 (pinned by a test). An unfinished job is matched on its 3MF sha256 alone (status `new`, `slicing` or `sliced` and no print row with its `job_id`, `Store.job_printed`). The PC's 3MF is streamed to `jobs/.incoming`, then the intake reads it once as every intake does.
 - `/v1/` errors for the tab are Russian (`_job_refusal` in `app_api.py`), the service's own messages stay English for MCP clients.
 - The tab: the build and job buttons are under the opened model, the slot and goal selects, slice, evaluate, progress and variants on the job card. A finished build asks for the catalog again once.
+
+## 15. The tab's look and flow (UX rework)
+
+Owner's words (2026-11-29), after opening the tab on the phone: it looks bad, and the part seemed not to rotate. Input: the UX review `.superpowers/miniapp/ux-review-2026-11-29.md` (findings F1 to F17, mockups A and B). The owner chose all five steps of its order: "Все 5 шагов".
+
+### 15.1 Intent
+
+The owner glances at the tab for seconds, on a phone. It should show first what matters in the printer's present state, make 3D obvious, keep the print path to a few large buttons, and look finished in both Telegram themes. Nothing about what the tab can do changes, except the camera frames of 15.6.
+
+Goals: each printer state has its own first screen. A job or a model opens a detail view with the 3D viewer on top. Numbers, statuses and errors in plain Russian. 44 px touch targets. No "null", no float noise.
+Non-goals: new printer actions, toolpaths, a live video stream, other people than the owner.
+Anti-goals: a start or resume path other than the service's own buttons (6.3 unchanged). A page that only works in one theme. Gestures on the 3D view that trap the page's scroll.
+
+### 15.2 Checked against the code (2026-11-29)
+
+- The viewer rotates (`viewer.js` pointer handlers). The owner saw the slicer's plate PNG from «🖼 Стол», drawn full width in the job card, and j7 has no `model_id`, so no 3D button. The viewer opens below the whole page with no scroll (`print.js` appends `viewerBox` after `body`).
+- `drawViewer` passes `null` children to `replaceChildren`, which a real DOM turns into the text "null". The tests' fake `el` hid it.
+- `minutes()` does not round, plate minutes are floats: "1 ч 25.129999999999995 мин". Money uses a dot.
+- The tab's page is painted `--chat-bg` (`bg_color`), cards `--card` (`section_bg_color`), equal in many dark themes: no card edges.
+- The shell's `backButtonClicked` only closes its own sheet, and the tab API (`onState`, `fill`, `request`, `toast`, `el`, `markdown`, `file`) has no back button.
+
+### 15.3 Step 1: quick wins (one PR, ships first)
+
+- F2: no `null` child ever reaches `replaceChildren` (a helper filters), with a test that fails on a text node "null".
+- F10: `minutes()` rounds, money through `Intl.NumberFormat("ru-RU", {maximumFractionDigits: 2})` ("30,99 грн"), grams rounded, a no-break space between number and unit.
+- F3: opening a model scrolls the viewer into view and shows "Загружаю модель…" in place at once.
+- F4: the tab's root gets `background: var(--bg)` from the tab's own style (no shell change), cards keep `--card`, the canvas gets a 1 px `--separator` border and its own tone.
+- F7 part: the viewer opens on plate 1 when there are plates (spec 8.1), and fits the camera by both the vertical and the horizontal field of view.
+- F11 part: status chips in Russian (Новое, Нарезается…, Готово к печати, Не нарезалось), no "j7" in titles (kept in the detail view), the "3D" section named "Модели".
+- F13 part: buttons and list rows at least 44 px, slot swatches 20 px with a ring and the spool's colour name.
+- F1 stopgap: the plate PNG shows as a 72 px thumbnail with the caption "Превью слайсера", and every job whose model has a preview gets **🧊 3D** next to it. A job created before phase 3 has no preview: its row says so instead of showing nothing.
+
+- Built (2026-11-29): every `replaceChildren` goes through `put()`, which drops null. `minutes`, `money` and `grams` are exported from `print.js`. The page background comes from `.addon-tab:has(> .pt-root)` and `.pt-root` in the tab's own CSS. `viewer.js` exports `fitDistance(radius, aspect, fov)` and `mount` takes `plate`: the home distance is fitted to the canvas at each draw until the owner zooms. The test fake now behaves like a browser for `null` children.
+
+### 15.4 Step 2: the printer screen (mockup A, F5, F6, F14)
+
+- A hero status card per printer state:
+  - printing: state word with a coloured dot, a progress bar with %, "ещё 52 мин, до 14:35", layer, job and plate;
+  - paused: why (HMS line or "на паузе"), Продолжить first;
+  - finished: "Готово · сними деталь со стола";
+  - error: plain text, the code small;
+  - idle: "Свободен" and the first ready job as the primary button.
+- Stop is a red text button set apart from Pause. The printer's model name moves to the capabilities screen.
+- Job rows are slim: thumbnail, name, status chip, time · grams · cost, one primary button («Печать» on a sliced job, else «Открыть»). A disabled «Печать» says why ("Принтер занят до 14:35"). The slot, goal, slice, evaluate and variant controls leave the main screen for the detail view (15.5).
+- Groups: "Готово к печати" (sliced), "В работе" (new, slicing, failed), "История" (the last 3, "Вся история ▸").
+- Slots as a compact strip of chips (swatch, material, grams), the slot in use highlighted while printing.
+- bambu-service gains what the hero needs in the snapshot's `status`: the slot in use (from the report's `tray_now`, as a slot number), the plate of our own print, and per HMS line the table's text when the service has one (the HMS table is English: the hero says «Ошибка принтера» in Russian and shows that text and the code under it). [call]
+- Job row thumbnails: the plate 1 PNG only for a sliced job whose plate has a picture, fetched lazily for rows on screen like the model thumbnails of 15.7. Other rows show a neutral placeholder. [call]
+
+- Built (2026-11-29): `PrinterState.tray_now` and `service.hms_text(code)` feed the snapshot's `status.slot_in_use`, `status.plate` and `hms[].text`. The router's `thumbs {names}` fetches plate pictures in a background thread into a `thumbs` map (60 kept, a failed one not asked again for an hour, cut last). `view(state, now).hero` drives the card. Rows ask thumbnails for all ready jobs in chunks of 12 (the snapshot has at most 20 jobs), not through an IntersectionObserver. Until step 3 the row's name or «Открыть» opens its phase 4 controls under it.
+
+### 15.5 Step 3: detail view with 3D on top (mockup B, F1, F7, F8)
+
+- Inside the tab, two views under a segmented control, **Принтер** and **Модели**, and a detail view for a job or a model that replaces them. The Telegram BackButton closes the detail view.
+- The detail view: the 3D viewer first (square canvas, at most 50vh), plate chips, size from the bbox ("120 × 80 × 15 мм"), then for a job the flow of phase 4 (slot, goal, Нарезать заново, Подобрать варианты, variants, Печатать стол N) and for a model its way to a print (build, create job).
+- Viewer: a key light from the upper left plus ambient (faces of one colour read apart), a faint bed grid under the part, a slow turntable spin of 2 to 3 s on open (none under `prefers-reduced-motion`), a hint "Крути пальцем · щипок: зум · двойной тап: сброс" that fades after the first touch, and a visible ⟲ reset button. Inline, `touch-action: pan-y` with one-finger horizontal drag turning the model and two fingers for pitch, zoom and pan. A ⤢ full-screen mode has all gestures with `touch-action: none`.
+- Shell API (multiclaude, the owner's fork `Hustilin-Y/multi-claude-eco`, local clone `E:\Projects\multiclaude`, topic `own/chat-addin` merged into `live`, not upstream for now): `api.back(handler)` shows the Telegram BackButton and routes its press to `handler`, `api.back(null)` hides it. The shell's own sheet keeps priority: while it is open the button closes the sheet. Switching to another tab (the shell's `showTab`) hides the button and keeps the handler, so coming back shows it again (the tab is never told it was shown again). Handlers are keyed by the tab's id (`<addon>:<tab>`). The shell change is deployed before step 3. `print.js` checks for `api.back` and, with an older shell, shows its own «‹ Назад» button at the top of the detail view. [call]
+
+- Built (2026-11-29): the shell's `backRouter` in `chatfeed.js` (multiclaude `own/chat-back`) decides who owns the Back button: the shell's sheet, else the current tab's `api.back` handler. The tab keeps `page` (`printer`, `models`) and `detail` (`{kind, id}`), the viewer above the detail's body. `viewer.js` exports `sizeOf`, `gestureOf` and `spinWanted`, and its handle has `reset`, `size` and `setInline` (full screen switches the canvas to every-gesture mode). The Модели page asks for a fresh catalog on each visit. The plate chips keep "Все столы". Reads (`model`, `models`) go straight to `api.request`, never dropped by the busy gate. Back in full screen leaves full screen first. Only a move the model takes counts as the first touch, and a double tap is two taps without a drag.
+
+### 15.6 Step 4: start confirmation and feedback (F9, F12)
+
+- bambu-service lists in each pending start confirmation of the snapshot what the sheet shows: job id and name, plate, slot number, material and colour name, grams needed and the spool's grams, minutes, cost, and whether the file is on the server. These come from the stored confirmation and its job, so a confirmation sent from Telegram or by the assistant shows the same checklist. [call]
+- The confirmation sheet is a checklist: plate thumbnail, "Слот 2 · PETG синий · нужно 28 г из 994 г", time, cost, "без ПК" or "разбудит ПК", and a **fresh camera frame of the bed** (owner, 2026-11-29: in the tab only, the Telegram message stays text). The router takes the frame when a start confirmation without a frame is in the snapshot while the tab is open, once per confirmation (a confirmation from Telegram gets its frame when the tab opens), and the sheet shows the frame's age. Stop confirmations get no frame. [call] Buttons: "Стол чистый, печатать" primary, "Отмена" secondary. The service's own text stays below, so nothing it says is lost.
+- Camera while printing (owner, 2026-11-29): the router refreshes the frame once a minute while the tab is open and the printer is printing or paused, and on a tap on the frame. That is about 60 relay files an hour of open tab, kept a day by the bucket rule. Idle and finished: the last frame, refreshed only by a tap.
+- Per-button pending state instead of one global `busy`: the pressed button shows a spinner and its own label ("Готовлю…"), other buttons stay usable where that is safe. "Start-like" means `prepare` and a `confirm` press: while one of them runs the tab refuses another. Build, job, slice, evaluate and variant only disable their own button, the service refuses a busy job itself. [call] A long action (prepare up to 120 s, a build) shows its status inline in its card, not only a toast.
+
+- Built (2026-11-29): `prepare_print` keeps the checklist's facts in the confirmation's `payload_json` (`facts`: job, name, plate, slot, material, colour and its hex, grams, the spool's grams, minutes, cost, plate type), as the pre-flight saw them. The snapshot adds `on_server` per read and gives `facts: null` for a confirmation sent before. The router fetches one frame per pass on its own thread after a read, and puts it once under every wanted name (`confirm:<message_id>`, `camera`). A start frame is asked again at most once a minute while the confirmation has none (the camera was busy, or newer pictures pushed it out). The snapshot's `preparing` names the tab's prepare while the service runs it, so its wait lasts until the confirmation is out, not only the 202, and the router reads every 5 s meanwhile. A per-person lock keeps the router's files and the state it puts on the page in step across the read, action and frame threads. The camera while printing is asked at most once a minute, a busy camera is skipped without a log. The tab keys each action by its name and values: a button waits only for its own key, a start-like one (`prepare`, a `confirm` press other than a sheet's Отмена, a resume included) also for any other start-like key and for the service's prepare in flight. The hero's Печать and the row's are the same key. The sheet adds the plate type and the plate's thumbnail when the router has it.
+
+### 15.7 Step 5: models grid, states, icons (F15, F16, F17)
+
+- Models: always-visible search, a source filter (все, сервер, ПК), a two-column grid with the model's PNG thumbnail, name and a small source icon. Thumbnails are fetched only for the cells on screen, at most 12 per request, through the file channel. A new tab action `thumbs {ids}` asks for them. The router keeps their keys in a `thumbs` map apart from the catalog list (at most 60, about 5 KB): when the state is over 64 KB the catalog list is cut first, the snapshot's lists next, the thumbnails last. A key older than a day is fetched again. [call]
+- States: skeleton cards while loading. Empty jobs: "Нет заданий. Открой модель и нажми «Создать задание»" with a button to Модели. Viewer errors with a retry button.
+- Icons: a small set of inline SVG icons with `aria-hidden`, emoji only where they carry meaning.
+
+- Built (2026-11-29): model pictures reuse the router's `thumbs` action with names `model:<id>` (catalog ids only), fetched from `/v1/models/<id>/png` into the same `thumbs` map. Each model picture (or its miss) keeps the catalog's `built_at` it was asked for. When a fresh catalog shows another value, the entry goes and the page asks again, so the PC's clock never matters. The grid observes its cells with an IntersectionObserver and asks each picture once, at most 12 names a request. Without an observer it asks the first 12. Skeletons are CSS only and stop under reduced motion. A failed or thrown `models` request shows its error and «Повторить», and only the newest request's answer counts. A redraw gives the search field its focus back while the owner types. A failed thumbs request lets its names be asked again. Icons are CSS masks of inline SVG data URIs (`.pt-i-server`, `pc`, `job`, `camera`, `print`, `cube`). They replace 🖨 and 📷, other emoji stay. A cell names its source in one word, and the PC sync time moved to the model's view.
+
+### 15.8 Acceptance criteria
+
+- **AC5.1** [auto] No text node "null" in any state's DOM. Minutes are whole, money uses a comma.
+- **AC5.2** [auto] Every button and list row is at least 44 px high (CSS checked in the tests).
+- **AC5.3** On the owner's phone in the dark theme, cards and the viewer frame are visible. A model opens in view with its loading note (owner check).
+- **AC5.4** [auto] Each printer state renders its own hero: printing shows the progress bar and Pause, idle shows the first ready job's Печать, error shows the plain error.
+- **AC5.5** [auto] A disabled Печать carries its reason.
+- **AC5.6** The detail view opens with 3D on top, the BackButton closes it, the page still scrolls with the canvas inline (owner check).
+- **AC5.7** [auto] `api.back`: shown with a handler, hidden with null, the sheet wins while open, leaving the tab hides it (multiclaude tests).
+- **AC5.8** [auto] A start confirmation gets one camera frame. Frames refresh once a minute only while the tab is open and the printer prints or pauses.
+- **AC5.9** [auto] The pressed button shows its pending state, and another start-like action is refused while one runs.
+- **AC5.10** [auto] Thumbnails are asked only for visible cells, at most 12 at a time, and the state stays under 64 KB with 60 kept.
+- **AC5.11** [auto] `print.js` and `viewer.js` stay within PN4 (60 KB and 20 KB gzip).
+
+### 15.9 Calls (the owner may override)
+
+- Step 1 ships as its own PR. Steps 2 to 5 follow one PR each, each deployed with the owner's OK.
+- The page background is changed from the tab's own CSS, not the shell's.
+- `api.back` lives in the owner's fork topic `own/chat-addin`, like the file channel.
+- The fresh frame on a start confirmation is taken by the router, not the service, so the Telegram message and the service stay as they are.
+- Thumbnails reuse the file channel, no new relay route.
+- Icons are inline SVG, no icon font or library.
+
+### 15.10 Left to the builder
+
+The exact colours per state (from the Telegram theme variables), the SVG drawings, the spin's easing, the skeleton's shape, and how the router batches thumbnail requests.
+
+## 16. Spool inventory and AMS control
+
+Owner's design, approved 2026-11-29. The owner has many spools and wants to keep track of them comfortably from the phone, and to tell the printer what sits in each slot without the assistant.
+
+### 16.1 Intent
+
+Goals: a page «Склад» with every spool, its number, colour, material and what is left. A card to edit a spool and a quick way to add a new one. From the slots strip, put a spool into a slot (or mark it empty), and when the printer is idle the printer learns the material and colour at once, so its screen and Bambu Studio show them.
+Non-goals: RFID or the printer's own remaining estimate, weighing hardware, editing presets or nozzle ranges by hand in the tab, slicing with presets slice-agent has not flattened.
+Anti-goals: a printer write while it prints, a write the owner did not press for, a write retried behind the owner's back, a free-form material string reaching `ams_filament_setting`.
+
+### 16.2 Checked against the code (2026-11-29)
+
+- `Spool` already holds brand, material, colour name and hex, preset, price, net and remaining grams, `active`, `tray_info_idx` and the nozzle range. No new column is needed.
+- `load_spool` (MCP) is `_tray_fields` + `_check_printer_ready` + `service.set_tray` (sent once) + `store.map_slot` + a full report request. `map_slot` alone writes only our store.
+- Slots 2 and 3 report `tray_type: null` on 2026-11-29 while our store maps spools to them: those spools are out drying, the slots are physically empty. Spool 3 is mapped to slot 3 and to the external spool at once.
+- The AMS reports which slots hold filament: `print.ams.tray_exist_bits`, a hex mask with bit `ams * 4 + slot` per slot (`"7"` in the P2S fixture `pushall_idle.json`, three slots loaded, the empty one reported as `{"id": "3", "state": 0}`). `printer/state.py` does not read it yet. What a freshly inserted spool without RFID reports before the owner sets it is not checked on the P2S.
+- `filament_preset` is what slice-agent slices with, and slice-agent accepts only the names in its own TOML (`filaments`, flattened by `slice-agent flatten`). On 2026-11-29 the PC lists Generic PLA, PETG, ABS and ASA `@BBL P2S`.
+- The Studio presets `Generic <X> @BBL P2S` carry these ids and ranges (Studio 02.08.02.61): PLA GFL99, PLA Silk GFL96, PLA High Speed GFL95, PLA-CF GFL98 (190 to 240 °C), PETG GFG99, PETG HF GFG96 (220 to 270), PETG-CF GFG98 (240 to 270), ABS GFB99, ASA GFB98 (240 to 280), PA GFN99 (240 to 280), PC GFC99 (260 to 290), TPU GFU99 (200 to 250), PVA GFS99 (190 to 240). The AMS type of a silk or high speed PLA is `PLA`.
+- Tab values travel as strings, at most 20 per action (`relay/src/chat.js`).
+
+### 16.3 Materials
+
+- A built-in table in `bambu_mcp/materials.py`: per entry a key (the Studio base name, "Generic PETG"), a label for the tab ("PETG", "PLA Silk"), the AMS type (within `TRAY_TYPES`), `tray_info_idx` and the nozzle range, the values of 16.2.
+- The stored preset is the base name plus the printer profile's own suffix, taken from the profile's `filaments` ("Generic PETG @BBL P2S" for the P2S, "@BBL A1" for the A1). No P2S name in code. [call]
+- The tab's list is the table plus every preset already on the owner's spools that the table lacks (with that spool's type, idx and range). Nothing else: the tab sends a key, the service looks it up, an unknown key is refused.
+- A spool whose preset slice-agent does not list can be stored and loaded into a slot, but slicing for it fails with slice-agent's "unknown filament". The service can't see the PC's list without waking it, so the tab doesn't guess: the check doc tells the owner how to add a preset to slice-agent. [call]
+
+### 16.4 bambu-service
+
+New `/v1/` endpoints:
+
+| Endpoint | Scope | Does |
+| --- | --- | --- |
+| `GET /v1/spools?all=1` | read | Active spools (all with `all=1`), each `{id, brand, material, key, label, color_name, color_hex, net_g, remaining_g, price, currency, active, slot}`, `slot` being the owner's slot number it sits in or null. Plus `materials` (16.3) and `defaults` per material key: brand, price and net grams of the newest spool of that material, retired ones included. |
+| `POST /v1/spools` | control | A new full spool `{brand, material (key), color_name, color_hex, price, net_g}`: remaining = net, the preset, idx and range from the material. Answers the spool. |
+| `POST /v1/spools/{id}` | control | Changes the given fields: brand, material (key), colour name and hex, price, net grams, remaining grams, `active`. A material change copies the new preset, idx and range. `active: false` also empties the spool's slots. |
+| `POST /v1/slots/{n}` | control | `{spool_id}` puts a spool into slot n (0 is the external spool), `{spool_id: null}` empties it. Then, when the printer is idle (16.5), sends the material and colour to it. Answers `{slot, spool_id, sent, why}`: `sent: false` with `why` when only our mapping changed. |
+| `POST /v1/slots/{n}/send` | control | Sends the mapped spool's material and colour to the printer (idle only). |
+
+- Putting a spool into a slot takes it out of any other slot: a physical spool sits in one place. The MCP `map_slot` keeps its current behaviour. [call]
+- While the printer prints, prepares or is paused, the slot it feeds from (`status.slot_in_use`) can't be changed: the print's grams are taken from the spool mapped there. Other slots can, mapping only. [call]
+- The printer write is `load_spool`'s path moved into one function both use (`spools.load_tray`): the spool's tray fields, the ready check, `set_tray` sent once, the mapping, a full report request. Refusals stay English for MCP and are Russian for the tab. Emptying a slot never writes to the printer. [call]
+- The snapshot's slot entries gain the spool's `id`, `present` (filament in the slot, from `tray_exist_bits`, null when not reported), `ask` (16.5a) and `differs: true` when filament is present and the printer's report for that slot does not match the mapped spool (type or colour differ, or no type). An empty slot never differs. Derived each time. [call]
+- Grams and price live only in our store. The printer gets type, colour, idx and range only.
+
+### 16.5 When the printer is written to
+
+Only on the owner's press in the tab, only when the printer is idle (the profile's `idle_states`, connected, report fresh, the AMS unit reported), and never retried. A put while printing saves the mapping, and the slot shows «Отправить на принтер» once the printer is idle and `differs` is true. A refused send answers why, and the mapping stays. The tab never sends on its own after a state change.
+
+### 16.5a Filament inserted: which spool is it
+
+Owner's request (2026-11-29): when a slot was empty and then gets filament, ask which spool is in it.
+
+- `Tray` gains `present`, read from `tray_exist_bits` (the external spool: its tray type, the holder has no sensor).
+- bambu-service keeps the last presence per slot in the store (new table `slot_presence`: ams, slot, present, ask_since), so an insertion while the service was down is caught at its next report. The first report ever only records. [call]
+- Empty to loaded: the slot gets a question (`ask_since` set). Loaded to empty: the question goes, and the mapping stays, so a spool out drying keeps its slot. [call]
+- The question is answered by any put or «Слот пуст» on that slot from the tab, or by `map_slot` / `load_spool` over MCP. It is not answered by time.
+- On a new question the service sends one Telegram text through the outbox, no buttons: «В слот 2 вставили филамент. Какая это катушка? Вкладка Печать, слоты.» A printer write stays a tab press (16.5). [call]
+- The tab: the chip shows «❓» and the slot opens with the question. When a spool is mapped there: «Это №2 PETG синий?» [Да, она] [Другая катушка]. «Да, она» is a put of the same spool (so it sends to the printer when idle and `differs`), «Другая катушка» opens the picker. Without a mapping, the picker opens with the material the printer now reports first.
+- An empty slot with a mapping shows «пусто · №2 вынута» so the owner sees where a drying spool belongs.
+
+### 16.6 Router `bambu`
+
+- Tab actions: `spools {all?}` reads the inventory into the state, `spool {id?, brand, material, color_name, color_hex, price, net_g, remaining_g, active}` creates (no id) or edits, `slot {slot, spool_id}` puts or empties (`spool_id` empty), `slotsend {slot}`. Each answers within 5 s, then the snapshot and the inventory are read again.
+- The state carries the inventory or the model catalog, whichever page asked last, not both, so the 64 KB budget holds with hundreds of spools. When it is still too big, retired spools go first, then the oldest. [call]
+
+### 16.7 The tab
+
+```
+[ Принтер | Модели | Склад ]
+Склад                                   [+ Новая катушка]
+  [поиск: №, бренд, цвет]   [Все] [PLA] [PETG] [ABS] …
+  ● №12 PETG синий · SUNLU        640 из 1000 г  ▓▓▓▓▓▓░░░  Слот 2
+  ● №7  PLA розовый шёлк · SUNLU  1000 из 1000 г ▓▓▓▓▓▓▓▓▓  на складе
+  Показать убранные ▸
+Катушка №12 (detail view, BackButton)
+  Цвет: [палитра 16 цветов] [свой ▢]  Название: [синий]
+  Материал: [PETG ▾]   Бренд: [SUNLU]
+  Осталось: [640] г  [Полная катушка]
+  Цена: [700] грн за [1000] г
+  [Сохранить]   [Убрать со склада]
+Слот 2 (tap a chip in the strip)
+  ● №12 PETG синий · 640 г      ⚠ принтер не знает, что здесь
+  [Поставить катушку]  [Слот пуст]  [Отправить на принтер]
+```
+
+- «Склад» is the third segment. The number «№12» is the spool's id, the one the owner writes on the spool. [call]
+- List: spools in slots first by slot, then the rest by number, newest first. Search over number, brand, colour name and material. Filter chips per material present.
+- Card: a palette of 16 common filament colours with Russian names (a tap sets the hex and the name, the name stays editable), plus a custom colour input. Material from the list only. Remaining: «Полная катушка» (remaining = net) and a number input. Price and net grams. «Убрать со склада» asks once («Убрать №12? Она уйдёт из слота 2»).
+- «Новая катушка»: material first, then brand, price and net prefilled from `defaults` of that material, then colour. After saving, the card shows the new number large: «Напиши №13 на катушке».
+- Retired spools: «Показать убранные» lists them with «Вернуть на склад».
+- Slot (15.4's strip): «Поставить катушку» opens a picker: spools in no slot first, among them the material the printer reports for that slot first, then spools from other slots marked «из слота 3». While printing the answer says the mapping is saved and «Отправить на принтер» appears once the printer is free. The slot in use while printing shows «Слот печатает сейчас» and no put.
+- The Склад page lives in its own module `spools.js` beside `print.js`, imported by it, so `print.js` stays well under PN4. [call]
+
+### 16.8 Acceptance criteria
+
+- **AC6.1** [auto] A spool is created only with a material key from the list. Its preset, idx and range come from the table or the owner's own spools, an unknown key gets 422.
+- **AC6.2** [auto] Putting a spool into a slot while the printer is idle sends one `ams_filament_setting` with the spool's type, colour, idx and range, and maps it. While printing it sends nothing and answers `sent: false` with the reason. No retry in either case.
+- **AC6.3** [auto] The slot in use during a print refuses a put. A spool put into a slot leaves its other slot. Retiring a spool empties its slots.
+- **AC6.4** [auto] The snapshot marks a slot `differs` when the printer's report for it does not match the mapped spool, and the tab offers «Отправить на принтер» only then and only while idle.
+- **AC6.5** [auto] `defaults` gives the newest spool's brand, price and net grams per material, retired spools included.
+- **AC6.6** [auto] The state stays under 64 KB with 300 spools and carries the inventory or the catalog, not both.
+- **AC6.7** [auto] `load_spool` (MCP) and the tab's put share one path, and its existing tests still pass.
+- **AC6.8** On the owner's phone: add a spool, write its number on it, put it into a slot while idle, and the printer's screen and Studio show the material and colour (owner check).
+- **AC6.9** [auto] `print.js` and `spools.js` stay within PN4.
+- **AC6.10** [auto] `tray_exist_bits` sets each tray's `present`. A slot going from empty to loaded (in one run or across a restart) gets a question and one Telegram text. Loaded to empty drops the question and keeps the mapping. A put, «Слот пуст», `map_slot` or `load_spool` on the slot answers it.
+- **AC6.11** The owner takes a drying spool out and puts it back: the tab asks «Это №N?», «Да, она» makes the printer show it again (owner check).
+
+### 16.9 Calls (the owner may override)
+
+- The spool's number is its id, no separate label field.
+- The preset suffix comes from the printer profile, so the A1 gets its own names.
+- A spool sits in one slot only (tab path), retiring it empties its slots.
+- The slot feeding the current print can't be changed until the print ends.
+- `differs` is derived from the printer's report each time, nothing stored.
+- The state carries the inventory or the catalog, whichever page was opened last.
+- The Склад page is its own module.
+- Presets outside slice-agent's list are allowed, slicing with them needs the owner's step on the PC.
+- Slot presence is kept in the store, so insertions while the service was down are asked too. Taking a spool out keeps its mapping.
+- A new question sends one Telegram text without buttons, the answer is given in the tab.
+
+### 16.10 Left to the builder
+
+The palette's colours, the exact JSON shapes, the sort inside groups, how the material filter chips wrap.
+
+### 16.11 Built (2026-11-29)
+
+- `materials.py` (table, `preset_suffix` from the profile), `spools.py` (`load_tray`, `SpoolRefused`, `RU`), `app_spools.py` (the five endpoints), store migration 15 (`slot_presence`, `place_spool`, `retire_spool`), `Service._track_presence`. MCP `load_spool` and `map_slot` answer the slot's question too.
+- The external holder never asks (no sensor) and counts as `differs` when a spool is mapped and the printer's type or colour differs. The snapshot's `printer` gains `idle_states` for the tab.
+- A put refuses a spool that sits in the slot feeding the print, not only a put into that slot. A busy printer saves the mapping and says «Отправить на принтер» will appear after the print: nothing is sent later on its own.
+- The router keeps the inventory compact (no per-spool currency) and, over budget, drops retired spools first, then the oldest numbers, never a spool in a slot. `total` tells the tab how many there are, and the page says how many old ones did not fit.
+- `spools.js` holds the page, the card and the slot panel. Confirm-once is a second press within 4 s. The new-spool form starts on the newest spool's material.
+
+## 17. AMS drying
+
+Owner's words (2026-11-29): "Надо бы еще добавить возможность запускать сушку, функционал+multiapp", and to put it with the spool inventory. Start and stop drying of an AMS unit, as a service feature (MCP tools) and in the Print tab.
+
+### 17.1 Intent
+
+Goals: start drying an AMS unit with a temperature and time fitting the spools in it, see the time left and the target, stop it, and get a Telegram text when it ends.
+Non-goals: drying by humidity (`mode` 2), the AMS HT, rotating trays, schedules.
+Anti-goals: a heater started without the owner's press or word, a command the printer drops silently and the tab reports as started, a drying start while a print runs.
+
+### 17.2 What exists and what is known (2026-11-29)
+
+- Detection only: `printer/state.py` `_parse_drying` reads `dry_time > 0` per unit, and the pre-flight refuses a print while a unit dries (the P2S ignores `project_file` then, a power limit). There is no drying command in `printer/link.py`, whose write allowlist (`_is_allowed`) lists reads, the tray setting, `project_file`, pause, resume and stop.
+- The command, from Bambu Studio (`DevDryer.cpp`) and ha-bambulab, not checked on this printer: `{"print": {"command": "ams_filament_drying", "sequence_id", "ams_id", "zone_id": 0, "mode": 1, "filament": "<type>", "temp", "duration" (whole hours 1..24), "humidity": 0, "rotate_tray": false, "cooling_temp", "close_power_conflict": false}}`. Stop: `mode` 0, `filament` "", `temp`, `duration` and `cooling_temp` 0, no `zone_id`.
+- Quirks: `cooling_temp` below 45 makes the printer ignore the command. `duration` 0 while drying garbles `dry_time`.
+- Report, per `print.ams.ams[i]`: `dry_time` (minutes left), `dry_setting {dry_filament, dry_temperature, dry_duration}` (-1 unset), `dry_sf_reason[]` (why it can't dry: 0 task occupied, 1 insufficient power, 2 AMS busy, 3 filament at the outlet, 4 initiating, 5 not in 2D mode, 6 already drying, 7 upgrading, 8 needs plugin power, 9 closing, 10 unload filament at the outlet), `info` hex with the dry status in bits 4..7 (0 off, 1 checking, 2 drying, 3 cooling, 4 stopping, 5 error, 6 heat out of control). Live on 2026-11-28: `dry_setting` all -1, `dry_sf_reason` [], `info` "10001003".
+- AMS 2 Pro range 45 to 65 °C. Studio's per-material presets for it (idle): PLA 45 °C, PETG 65, ABS 65, ASA 65, TPU 65, PA 65, PC 65, all 12 h. Its `cooling_temp`: PLA 45, PETG 55, ABS 75, ASA 85, TPU 40, PA 150, PC 90.
+- Whether the printer's LAN authorization lock (which refuses `project_file` from us) also refuses this command is unknown.
+
+### 17.3 Printer side
+
+- The profile gains `ams_drying = {temp_min, temp_max, hours_max}` (`[45, 65, 24]` for the P2S, listed in `unverified` until the live check of 17.7), absent for a printer that can't dry (the A1). [call]
+- `printer/link.py`: `drying_setting(ams, filament, temp, hours, cooling_temp, profile)` and `drying_stop(ams)` build the two payloads, checked: a reported unit id, `filament` in `TRAY_TYPES`, `temp` within the profile's range, `hours` 1..`hours_max`, `cooling_temp` raised to at least 45. `_is_allowed` admits exactly these shapes. `Link.dry(...)` and `Link.dry_stop(ams)` send once, never retried.
+- `printer/state.py`: per unit `AmsDryer(ams, status, minutes_left, temp, hours, filament, reasons)` from the fields of 17.2, `drying` kept as it is for the pre-flight.
+
+### 17.4 Service
+
+- Presets per AMS type in `materials.py` (`DRY_PRESETS`, the Studio values of 17.2, `cooling_temp` at least 45), for types without one (PVA, PLA-CF, PETG-CF) the base type's. [call]
+- `start_drying(ams, temp=None, hours=None)`: refused while the printer is not idle (the power limit of 17.2), while that unit reports a `dry_sf_reason`, or while it dries already (then «уже сушит, сначала останови»). Without a temperature: the lowest preset temperature among the active spools mapped to that unit's loaded slots (safe for all of them), PLA when none is known, 12 h. The `filament` sent is that preset's type. [call]
+- After the send, the service watches the reports for 30 s: a dry status of checking or drying, or `dry_time > 0`, means it started. Otherwise the answer is «Принтер не принял команду сушки» with the reason when one came, and nothing is sent again. [call]
+- `stop_drying(ams)`: sends the stop when the unit dries, cools or checks.
+- When a unit goes from drying or cooling to off on its own (not after our stop), one Telegram text «Сушка AMS N закончилась». A stop from us or from the printer's screen says nothing more. [call]
+- MCP tools `dry_ams(ams, temp?, hours?)` (no tool name holds "start", a guard test keeps print starts out of MCP) and `stop_drying(ams)`, class destructive like `pause_print` (a printer write), and the snapshot's `ams` list `{unit, status, minutes_left, temp, hours, filament, reasons, preset}` where `preset` is what a start would use now.
+
+### 17.5 `/v1/`, router, tab
+
+- `POST /v1/ams/{unit}/dry {temp?, hours?}` and `POST /v1/ams/{unit}/dry-stop` (control), Russian refusals. The start answers at once (202) and the 30 s watch shows in the snapshot (`ams[].starting`). Router actions `dry {unit, temp?, hours?}` and `drystop {unit}`.
+- The tab, Принтер page, under the slots: a card per AMS unit. Off: «Сушка» opens a small panel with the preset («PETG · 65 °C · 12 ч», from the spools in it), − / + for temperature (by 5 °C within the range) and hours, «Начать сушку». Drying: «Сушит · 65 °C · ещё 7 ч 40 мин» with «Остановить» (asks once). Cooling: «Остывает». A reason from the printer in plain Russian («Принтер печатает», «Не хватает мощности», «Филамент в выходе AMS: выгрузи его»). While printing the button is off with «Во время печати сушка недоступна».
+- The A1 profile (no `ams_drying`): no card.
+
+### 17.6 Acceptance criteria
+
+- **AC7.1** [auto] `drying_setting` builds the Studio payload, refuses a temperature out of the profile's range, hours out of 1..24, a type outside `TRAY_TYPES`, and raises `cooling_temp` to 45. `_is_allowed` admits it and the stop, and nothing else new.
+- **AC7.2** [auto] A start while printing, while the unit reports a reason, or while it dries sends nothing and says why. A start sends once.
+- **AC7.3** [auto] The preset is the lowest temperature among the unit's loaded spools. PLA and PETG together give 45 °C.
+- **AC7.4** [auto] No dry status within 30 s after a start: the answer says the printer did not take it, and nothing is resent.
+- **AC7.5** [auto] Drying to off on its own sends one Telegram text, a stop from us sends none.
+- **AC7.6** [auto] The A1 profile shows no drying card and the tools refuse.
+- **AC7.7** Live check, the owner present and only on the owner's word: start PLA 45 °C for 1 h from the tab, the printer's screen shows drying, `dry_time` counts down, stop from the tab, the printer stops. Until then the profile lists `ams_drying` as unverified (owner check).
+
+### 17.7 Calls (the owner may override)
+
+- No drying while a print runs: the printer already ignores a print start while drying (power), and drying during a print is left out.
+- The default temperature is the lowest among the spools in the unit, so no spool in it softens.
+- A start is confirmed by the printer's next reports within 30 s, never resent.
+- The end text only for drying that ends by itself.
+- The MCP tools are destructive like `pause_print`: the assistant may start drying when the owner asks it to.
+- `ams_drying` stays unverified in the profile until AC7.7 passes.
+
+### 17.8 Built (2026-11-29)
+
+- `printer/link.py` `drying_setting`, `drying_stop`, `_is_drying` (the allowlist rebuilds the payload and compares it), `Link.dry`, `Link.dry_stop`. `printer/state.py` `AmsDryer` and `PrinterState.dryers`. The profile's `ams_drying` is optional, the P2S has `[45, 65, 24]` and lists it unverified.
+- `drying.py` (refusals, the printer's reasons in Russian), `materials.py` `DRY_PRESETS` and `dry_preset`, `Service.start_drying`, `stop_drying`, `drying_watch`, `_track_drying`, `app_drying.py` (endpoints and the snapshot's `ams`), router `dry` and `drystop`, the tab's drying card in `spools.js`.
+- The MCP tool is `dry_ams`, since a guard test forbids "start" in any tool name. It and `stop_drying` are destructive like `pause_print`. `ams_status` gains `dryers` with the last start's state, so the assistant can tell a dropped command.
+- The preset counts every loaded slot of the unit: the mapped spool, else the type the printer reports. Owner values are checked against the range first. A second start waits until the first is confirmed or 30 s pass. A start confirmed after the 30 s (or drying started from the printer's screen) clears the "not taken" note.

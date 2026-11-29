@@ -29,7 +29,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 14
+_SCHEMA_VERSION = 16
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -124,6 +124,22 @@ _MIGRATIONS = {
     "UPDATE jobs SET slot_any = slot;\n"
     "ALTER TABLE jobs DROP COLUMN slot;\n"
     "ALTER TABLE jobs RENAME COLUMN slot_any TO slot;",
+    # Whether each slot held filament at the last report, and since when a slot loaded after
+    # being empty waits for the owner to say which spool it is (NULL: no question).
+    15: "CREATE TABLE slot_presence (\n"
+    "    ams INTEGER NOT NULL,\n"
+    "    slot INTEGER NOT NULL,\n"
+    "    present INTEGER NOT NULL,\n"
+    "    ask_since REAL,\n"
+    "    PRIMARY KEY (ams, slot)\n"
+    ");",
+    # A print started elsewhere: its plate's grams read from the file on the printer (plan_g),
+    # or why there are none (plan_note), and the percent it ended at, to book the share printed.
+    # keep_buttons: the message goes out with once=false (a snapshot button stays on).
+    16: "ALTER TABLE prints ADD COLUMN plan_g REAL;\n"
+    "ALTER TABLE prints ADD COLUMN plan_note TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN end_percent REAL;\n"
+    "ALTER TABLE outbox ADD COLUMN keep_buttons INTEGER NOT NULL DEFAULT 0;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -159,6 +175,9 @@ _PRINT_FIELDS = frozenset(
         "source",
         "job_id",
         "plate",
+        "plan_g",
+        "plan_note",
+        "end_percent",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -229,6 +248,9 @@ def _print(row: sqlite3.Row) -> PrintRow:
         plate=row["plate"],
         cost_amort=row["cost_amort"],
         currency=row["currency"],
+        plan_g=row["plan_g"],
+        plan_note=row["plan_note"],
+        end_percent=row["end_percent"],
     )
 
 
@@ -499,6 +521,62 @@ class Store:
         )
         return _spool(row) if row else None
 
+    def place_spool(self, ams: int, slot: int, spool_id: int | None) -> None:
+        """Put a spool into a slot and out of every other one (a spool sits in one place), or empty
+        the slot with None. Either answers the slot's question."""
+        with self._tx() as conn:
+            if spool_id is not None:
+                conn.execute("DELETE FROM slots WHERE spool_id = ? AND NOT (ams = ? AND slot = ?)",
+                             (spool_id, ams, slot))
+            self.map_slot(ams, slot, spool_id)
+            self.answer_slot(ams, slot)
+
+    def spool_slots(self, spool_id: int) -> list[tuple[int, int]]:
+        rows = self._conn().execute(
+            "SELECT ams, slot FROM slots WHERE spool_id = ? ORDER BY ams, slot", (spool_id,))
+        return [(r["ams"], r["slot"]) for r in rows]
+
+    def all_slot_mappings(self) -> dict[int, list[tuple[int, int]]]:
+        """Spool id -> the slots it is mapped to, in slot order."""
+        out: dict[int, list[tuple[int, int]]] = {}
+        for r in self._conn().execute("SELECT ams, slot, spool_id FROM slots ORDER BY ams, slot"):
+            out.setdefault(r["spool_id"], []).append((r["ams"], r["slot"]))
+        return out
+
+    def retire_spool(self, spool_id: int) -> None:
+        """active = 0 and out of every slot, together."""
+        with self._tx() as conn:
+            self.update_spool(spool_id, active=False)
+            conn.execute("DELETE FROM slots WHERE spool_id = ?", (spool_id,))
+
+    # -- slot presence (design 2026-11-28, 16.5a) ---------------------------
+
+    def record_presence(self, ams: int, slot: int, present: bool, now: float) -> bool:
+        """Store whether a slot holds filament. True only when it was empty and now is loaded: the
+        slot then asks which spool it is. Emptied: the question goes. A first record only records."""
+        with self._tx() as conn:
+            row = conn.execute("SELECT present FROM slot_presence WHERE ams = ? AND slot = ?",
+                               (ams, slot)).fetchone()
+            inserted = row is not None and not row["present"] and present
+            if row is None:
+                conn.execute("INSERT INTO slot_presence (ams, slot, present) VALUES (?, ?, ?)",
+                             (ams, slot, int(present)))
+            elif inserted:
+                conn.execute("UPDATE slot_presence SET present = 1, ask_since = ? WHERE ams = ? AND slot = ?",
+                             (now, ams, slot))
+            elif bool(row["present"]) != present:
+                conn.execute("UPDATE slot_presence SET present = ?, ask_since = NULL WHERE ams = ? AND slot = ?",
+                             (int(present), ams, slot))
+            return inserted
+
+    def slot_questions(self) -> dict[tuple[int, int], float]:
+        rows = self._conn().execute("SELECT ams, slot, ask_since FROM slot_presence WHERE ask_since IS NOT NULL")
+        return {(r["ams"], r["slot"]): r["ask_since"] for r in rows}
+
+    def answer_slot(self, ams: int, slot: int) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE slot_presence SET ask_since = NULL WHERE ams = ? AND slot = ?", (ams, slot))
+
     # -- plates ----------------------------------------------------------
 
     def add_plate(self, name: str, bed_type: str) -> int:
@@ -705,6 +783,7 @@ class Store:
         now: float,
         expires_at: float | None = None,
         ref: str | None = None,
+        keep_buttons: bool = False,
     ) -> bool:
         """Queue a message. False when one with the same dedupe key is already waiting.
 
@@ -713,7 +792,7 @@ class Store:
         with self._tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO outbox (kind, text, buttons, snapshot, dedupe, created_at,"
-                " next_attempt_at, expires_at, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " next_attempt_at, expires_at, ref, keep_buttons) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     kind,
                     text,
@@ -724,6 +803,7 @@ class Store:
                     now,
                     expires_at,
                     ref,
+                    int(keep_buttons),
                 ),
             )
             return cur.rowcount == 1
@@ -757,6 +837,7 @@ class Store:
             next_attempt_at=row["next_attempt_at"],
             expires_at=row["expires_at"],
             ref=row["ref"],
+            keep_buttons=bool(row["keep_buttons"]),
         )
 
     def outbox_defer(self, id: int, attempts: int, next_attempt_at: float) -> None:

@@ -82,6 +82,9 @@ class PrintRow:
     plate: int | None = None  # its plate, None when the printer did not say
     cost_amort: float | None = None  # amortization for the actual minutes
     currency: str = "UAH"  # ISO code the row's costs are in
+    plan_g: float | None = None  # a print started elsewhere: its plate's grams from the file on the printer
+    plan_note: str | None = None  # why plan_g is unknown (foreign.NOTES), None when known or not looked up
+    end_percent: float | None = None  # percent the print ended at, to book the share printed
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,7 @@ class OutboxRow:
     next_attempt_at: float
     expires_at: float | None = None  # epoch seconds the buttons stop working (a confirmation's)
     ref: str | None = None  # what the message is for, to find its Telegram id later ("confirm:<id>", "control:<task>")
+    keep_buttons: bool = False  # sent with once=false: the buttons stay on after a press
 
 
 @dataclass(frozen=True)

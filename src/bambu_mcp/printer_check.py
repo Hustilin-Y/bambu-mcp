@@ -214,7 +214,7 @@ def run_checks(probe: Probe, settings: Settings, secrets: Secrets, out_dir: Path
         units = report.get("ams", {}).get("ams") if isinstance(report.get("ams"), dict) else None
         unit_count = len(units) if isinstance(units, list) else 0
         if unit_count:
-            slots = max(len(u.get("tray") or []) for u in units if isinstance(u, dict))
+            slots = max((len(u.get("tray") or []) for u in units if isinstance(u, dict)), default=0)
             add("OK", f"AMS: {unit_count} unit{'s' if unit_count > 1 else ''}", f"{slots} slots each")
             matches = (unit_count <= profile.ams_units, slots == profile.ams_slots)
         else:

@@ -129,6 +129,7 @@ class CostBreakdown:
     two_zone: bool = False
     minutes: float | None = None
     amort_rate: float | None = None  # per hour of printing
+    plastic_note: str | None = None  # why the plastic is unknown, in the owner's words (a print started elsewhere)
 
 
 @dataclass(frozen=True)

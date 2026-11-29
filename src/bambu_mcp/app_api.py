@@ -17,7 +17,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from bambu_mcp.app_drying import ams_entries, drying_routes
 from bambu_mcp.config import Settings
+from bambu_mcp.foreign import note_text
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
@@ -47,14 +49,16 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
     state = service.state
     code, symbol = store.currency()
     snapshot: dict[str, Any] = {
-        "status": _status(state, service.link_status),
+        "status": _status_extras(_status(state, service.link_status), state, service),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings),
+        "ams": ams_entries(service, settings),
         "jobs": [_job(j, settings, service) for j in store.jobs(JOBS_SHOWN)],
         "tasks": _tasks(service),
         "goals": [{"key": g.key, "label": g.label} for g in GOALS.values()],
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
-        "pending": _pending(state, store, settings, now),
+        "pending": _pending(state, store, settings, now, service.print_key(state)),
+        "preparing": preparing() if callable(preparing := getattr(service, "app_preparing", None)) else None,
         "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
         "currency": {"code": code, "symbol": symbol},
         "truncated": False,
@@ -94,6 +98,9 @@ def _printer(settings: Settings) -> dict[str, Any]:
         "camera": str(getattr(p.camera, "value", p.camera)),
         "storage": str(getattr(p.storage, "value", p.storage)),
         "stoppable_states": sorted(p.stoppable_states),
+        "idle_states": sorted(p.idle_states),
+        "ams_drying": None if p.ams_drying is None else {
+            "temp_min": p.ams_drying.temp_min, "temp_max": p.ams_drying.temp_max, "hours_max": p.ams_drying.hours_max},
         "unverified": sorted(p.unverified),
     }
 
@@ -102,32 +109,60 @@ def _slots(state: Any, store: Store, settings: Settings) -> list[dict[str, Any]]
     """The trays the printer reported, numbered as the owner counts them. Without an AMS, the
     external spool, reported or not."""
     profile = settings.profile
+    questions = store.slot_questions()
     slots = []
     for tray in state.trays:
         external = (tray.ams, tray.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
         if not external and not profile.has_ams:
             continue
-        slots.append(_slot("external" if external else slot_number(tray.ams, tray.slot), tray, store.slot_spool(tray.ams, tray.slot)))
+        slots.append(_slot("external" if external else slot_number(tray.ams, tray.slot), tray,
+                           store.slot_spool(tray.ams, tray.slot), (tray.ams, tray.slot) in questions))
     if not profile.has_ams and not slots:
-        slots.append(_slot("external", None, store.slot_spool(EXTERNAL_AMS, EXTERNAL_TRAY)))
+        slots.append(_slot("external", None, store.slot_spool(EXTERNAL_AMS, EXTERNAL_TRAY), False))
     return slots
 
 
-def _slot(number: int | str, tray: Any, spool: Spool | None) -> dict[str, Any]:
+def _differs(tray: Any, spool: Spool | None) -> bool:
+    """Filament is in the slot and the printer's idea of it is not the mapped spool's (design 16.4)."""
+    if tray is None or spool is None:
+        return False
+    external = (tray.ams, tray.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
+    if not external and getattr(tray, "present", None) is not True:  # the holder has no sensor
+        return False
+    color = (spool.color_hex or "")[1:].upper()
+    return tray.tray_type != (spool.material or "").strip().upper() or (tray.color_rgba or "")[:6].upper() != color
+
+
+def _slot(number: int | str, tray: Any, spool: Spool | None, ask: bool) -> dict[str, Any]:
     return {
         "slot": number,
         "tray_type": tray.tray_type if tray else None,
         "color_rgba": tray.color_rgba if tray else None,
         "remain_pct": tray.remain_pct if tray else None,
+        "present": getattr(tray, "present", None) if tray else None,
+        "ask": ask,
+        "differs": _differs(tray, spool),
         "spool": None
         if spool is None
         else {
+            "id": spool.id,
             "material": spool.material,
             "color_name": spool.color_name,
             "color_hex": spool.color_hex,
             "remaining_g": round(spool.remaining_g),
         },
     }
+
+
+def _status_extras(status: dict[str, Any], state: Any, service: Any) -> dict[str, Any]:
+    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts."""
+    tray = getattr(state, "tray_now", None)
+    status["slot_in_use"] = tray + 1 if isinstance(tray, int) and 0 <= tray <= 15 else "external" if tray == 254 else None
+    status["plate"] = getattr(state, "plate", None)
+    text = getattr(service, "hms_text", None)
+    for entry in status.get("hms") or []:
+        entry["text"] = text(entry["code"]) if callable(text) else None
+    return status
 
 
 def _tasks(service: Any) -> dict[str, Any]:
@@ -190,32 +225,34 @@ def _history(row: PrintRow) -> dict[str, Any]:
         "ended_at": row.ended_at.timestamp() if row.ended_at else None,
         "outcome": row.outcome,
         "grams": row.grams,
+        "grams_note": note_text(row.plan_note) if row.grams is None else None,
         "cost": round(sum(costs), 2) if costs else None,
         "currency": row.currency,
     }
 
 
-def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[dict[str, Any]]:
+def _pending(state: Any, store: Store, settings: Settings, now: float, key: str | None) -> list[dict[str, Any]]:
     """Messages with buttons the owner may press from the tab: start and stop confirmations
     that went out and are still valid, and the current print's control message."""
     pending = []
     for confirmation in store.pending_confirmations(now):
         sent = store.sent_message(f"confirm:{confirmation.id}")
         if sent is not None:
-            pending.append(
-                {
-                    "message_id": sent.message_id,
-                    "kind": confirmation.kind,
-                    "text": sent.text,
-                    "labels": _labels(confirmation),
-                    "expires_at": confirmation.expires_at,
-                }
-            )
-    task_id = state.task_id or ""
-    if task_id and state.gcode_state in settings.profile.stoppable_states:
-        sent = store.sent_message(f"control:{task_id}")
+            entry = {
+                "message_id": sent.message_id,
+                "kind": confirmation.kind,
+                "text": sent.text,
+                "labels": _labels(confirmation),
+                "expires_at": confirmation.expires_at,
+            }
+            if confirmation.kind == "start":
+                entry["facts"] = _start_facts(confirmation, store, settings)
+            pending.append(entry)
+    # ``key``: the current print's control key (its task id, or a local key for a print without one).
+    if key and state.gcode_state in settings.profile.stoppable_states:
+        sent = store.sent_message(f"control:{key}")
         if sent is not None:
-            buttons = control_buttons(task_id, state.gcode_state == "PAUSE")
+            buttons = control_buttons(key, state.gcode_state == "PAUSE")
             pending.append(
                 {
                     "message_id": sent.message_id,
@@ -226,6 +263,16 @@ def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[d
                 }
             )
     return pending
+
+
+def _start_facts(confirmation: Confirmation, store: Store, settings: Settings) -> dict[str, Any] | None:
+    """The start checklist the service kept with the confirmation (design 15.6), and whether its
+    file is still on the server. None for a confirmation sent without them."""
+    facts = _loads(confirmation.payload_json).get("facts")
+    if not isinstance(facts, dict):
+        return None
+    job = store.job(confirmation.job_id) if confirmation.job_id is not None else None
+    return {**facts, "on_server": job is not None and sliced_on_server(settings, job)}
 
 
 def _labels(confirmation: Confirmation) -> list[str]:
@@ -407,7 +454,11 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "нет картинки стола, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    from bambu_mcp.app_spools import spool_routes
+
     return [
+        *spool_routes(service, store, settings),
+        *drying_routes(service, settings),
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),

@@ -59,6 +59,7 @@ from bambu_mcp.evaluation import (
     score,
     strength_proxy,
 )
+from bambu_mcp.foreign import Plan, file_picker, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
@@ -95,7 +96,7 @@ from bambu_mcp.messages import (
     spool_question,
     start_buttons,
     control_buttons,
-    stop_ask_buttons,
+    snap_buttons,
     stop_buttons,
     tariff_reminder,
     variant_buttons,
@@ -103,7 +104,7 @@ from bambu_mcp.messages import (
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Notifier, Press, SendError, ServiceNotifyClient, paragraphs
 from bambu_mcp.printer import ftps
-from bambu_mcp.printer.ftps import UploadError
+from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.hms import HmsTexts
 from bambu_mcp.printer.link import (
     GCODE_3MF_SUFFIX,
@@ -124,6 +125,7 @@ from bambu_mcp.printgate import (
     print_file_info,
 )
 from bambu_mcp.proposal import (
+    EXTERNAL_SLOT_NUMBER,
     SlotChoice,
     SlotUnusable,
     UsableSlot,
@@ -149,13 +151,20 @@ from bambu_mcp.slicer import (
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
+from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
+from bambu_mcp.materials import dry_preset
 
 log = logging.getLogger(__name__)
 
 DEFAULT_ENV = "/srv/bambu/.env"
 DB_NAME = "bambu.db"
 SNAPSHOT_NAME = "snapshot.jpg"
-SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.FINISHED, EventKind.FAILED})
+LOCAL_KEY_META = "control_local"
+FOREIGN_DIR = "foreign"  # under data_dir: the file of a print started elsewhere, while it is read
+FOREIGN_FETCH_TIMEOUT_S = 300.0
+SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY, EventKind.FINISHED, EventKind.FAILED})
+SNAP_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY})  # their message has "📷 Снимок сейчас"
+SNAP_BUTTON_LIFE_S = 24 * 3600
 ACTIVE_STATES = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 AUTH_FAILED_TEXT = "Принтер отклонил код доступа: проверь, не сменился ли он"
 TARIFF_META_KEY = "tariff_reminded_on"
@@ -280,6 +289,8 @@ Clock = Callable[[], datetime]
 Sleep = Callable[[float], Awaitable[None]]
 # ftps.upload(host, serial, access_code, ca_file, local, remote_name): blocking, run in a thread.
 Uploader = Callable[[str, str, str, Path, Path, str], None]
+# ftps.download: host, serial, access code, CA file, pick, dest -> the name read
+Fetcher = Callable[[str, str, str, Path, Callable[[list[str]], str | None], Path], str]
 
 
 class Link(Protocol):
@@ -305,6 +316,10 @@ class Link(Protocol):
     ) -> None: ...
 
     def pause(self) -> None: ...
+
+    def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict: ...
+
+    def dry_stop(self, ams: int) -> dict: ...
 
     def stop_print(self) -> None: ...
 
@@ -500,6 +515,7 @@ class Service:
         slicer: Slicer | None = None,
         waker: Waker | None = None,
         uploader: Uploader = ftps.upload,
+        fetcher: Fetcher = ftps.download,
         watch_s: float = START_WATCH_S,
         report_wait_s: float = REPORT_WAIT_S,
         upload_timeout_s: float = UPLOAD_TIMEOUT_S,
@@ -527,6 +543,9 @@ class Service:
         self._link_status = LinkStatus.DISCONNECTED
         self._link: Link | None = None  # while run() is running
         self._state_fresh = False  # a report with gcode_state arrived since the last CONNECTED
+        self._presence_synced = False  # the store's slot presence was compared with a report this run
+        self._dry_watch: dict[int, dict[str, Any]] = {}  # AMS unit -> the last drying start (design 17.4)
+        self._dry_stopped: dict[int, float] = {}  # AMS unit -> when we sent a stop
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
@@ -545,6 +564,10 @@ class Service:
         self._eval_progress: dict[int, dict[str, Any]] = {}  # job id -> variants done of the run (14.6)
         # Printing (phase 3).
         self._uploader = uploader
+        self._fetcher = fetcher
+        self._snap_minute: int | None = None  # the minute of the last camera frame queued on request
+        self._plan_tasks: set[asyncio.Task] = set()  # file lookups of prints started elsewhere
+        self._plan_reading: set[int] = set()  # journal rows whose file is being read now
         self._watch_s = watch_s
         self._report_wait_s = report_wait_s
         self._upload_timeout_s = upload_timeout_s
@@ -556,12 +579,15 @@ class Service:
         self._watch: _StartWatch | None = None
         self.app_notes: collections.deque[dict[str, Any]] = collections.deque(maxlen=APP_NOTES_KEPT)
         self._app_preparing: asyncio.Task | None = None  # the Mini App's prepare, one at a time
+        self._app_preparing_for: dict[str, int] | None = None  # its job and plate, for the tab's wait
         self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
         self._models_wake = asyncio.Event()  # set: the models loop syncs now, not in 10 minutes
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
-        self._own_tasks: set[str] = set()  # task ids this process sent: their start gets the stop button
+        # A print without a usable task id (the printer screen reports "0"): its control key, kept
+        # in meta so its buttons keep working after a restart. (identity, key) or None.
+        self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
 
     # -- public ----------------------------------------------------------------
@@ -674,6 +700,112 @@ class Service:
     def request_full_report(self) -> None:
         self._running_link().request_full_report()
 
+    # -- AMS drying (design 2026-11-28, 17.4) --------------------------------
+
+    def _dryer(self, ams: int) -> Any:
+        return next((d for d in self._state.dryers if d.ams == ams), None)
+
+    def _dry_ready(self, ams: int) -> Any:
+        """The unit's dryer when a drying command may go out now, else DryRefused."""
+        if self._settings.profile.ams_drying is None:
+            raise DryRefused("unsupported", f"the {self._settings.profile.model_name} can't dry an AMS")
+        if self._link_status is not LinkStatus.CONNECTED:
+            raise DryRefused("offline", "the printer is not connected, nothing was sent")
+        if not self.state_fresh:
+            raise DryRefused("stale", "waiting for the printer's first report, nothing was sent")
+        dryer = self._dryer(ams)
+        if dryer is None:
+            raise DryRefused("no_unit", f"no AMS unit {ams} in the printer's last report, nothing was sent")
+        return dryer
+
+    def unit_spools(self, ams: int) -> list[Spool | str]:
+        """What sits in the unit's loaded slots: the active spool mapped there, else the type the
+        printer reports (an RFID spool not in the inventory). A slot with neither counts as nothing."""
+        out: list[Spool | str] = []
+        for tray in self._state.trays:
+            loaded = tray.present if tray.present is not None else bool(tray.tray_type)
+            if tray.ams == ams and loaded:
+                spool = self._store.slot_spool(tray.ams, tray.slot)
+                if spool is not None and spool.active:
+                    out.append(spool)
+                elif tray.tray_type:
+                    out.append(tray.tray_type)
+        return out
+
+    def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
+        """Start drying an AMS unit: idle printer, no reason from the unit, not drying already. Sent
+        once. The next reports show whether the printer took it (``drying_watch``)."""
+        dryer = self._dry_ready(ams)
+        rng = self._settings.profile.ams_drying
+        if (temp is not None and not (type(temp) is int and rng.temp_min <= temp <= rng.temp_max)) or (
+                hours is not None and not (type(hours) is int and 1 <= hours <= rng.hours_max)):
+            raise DryRefused("range", f"temp must be {rng.temp_min}..{rng.temp_max} C and hours 1..{rng.hours_max}")
+        if self._state.gcode_state not in self._settings.profile.idle_states:
+            raise DryRefused("busy", f"the printer is {self._state.gcode_state}: no drying during a print")
+        if dryer.status in ACTIVE or (dryer.minutes_left or 0) > 0:
+            raise DryRefused("already", f"AMS unit {ams} is {dryer.status} already: stop it first")
+        if (self._dry_watch.get(ams) or {}).get("state") == "starting" and not self._dry_late(ams):
+            raise DryRefused("already", f"AMS unit {ams}: the last start is not confirmed yet, wait {DRY_WATCH_S:.0f} s")
+        if dryer.reasons:
+            raise DryRefused("reason", f"the printer says AMS unit {ams} can't dry now: {list(dryer.reasons)}",
+                             reason_text(dryer.reasons))
+        preset = dry_preset(self.unit_spools(ams))
+        temp = min(max(preset.temp, rng.temp_min), rng.temp_max) if temp is None else temp
+        hours = preset.hours if hours is None else hours
+        try:
+            sent = self._running_link().dry(ams=ams, filament=preset.type, temp=temp, hours=hours,
+                                            cooling_temp=preset.cooling)
+        except PrinterNotConnected:
+            raise DryRefused("offline", "the printer link is not connected, nothing was sent") from None
+        except ValueError as exc:
+            raise DryRefused("range", f"refused before sending: {exc}") from None
+        self._dry_watch[ams] = {"state": "starting", "at": self._clock().timestamp(), "why": None,
+                                "temp": temp, "hours": hours, "filament": preset.type}
+        return {k: v for k, v in sent["print"].items() if k != "sequence_id"}
+
+    def stop_drying(self, ams: int) -> None:
+        dryer = self._dry_ready(ams)
+        if dryer.status not in ACTIVE and not (dryer.minutes_left or 0) > 0:
+            raise DryRefused("not_drying", f"AMS unit {ams} is not drying")
+        try:
+            self._running_link().dry_stop(ams)
+        except PrinterNotConnected:
+            raise DryRefused("offline", "the printer link is not connected, nothing was sent") from None
+        self._dry_stopped[ams] = self._clock().timestamp()
+        self._dry_watch.pop(ams, None)
+
+    def _dry_late(self, ams: int) -> bool:
+        watch = self._dry_watch.get(ams) or {}
+        return self._clock().timestamp() - watch.get("at", 0.0) > DRY_WATCH_S
+
+    def drying_watch(self) -> dict[int, dict[str, Any]]:
+        """Each unit's last start: starting, started, or ignored after DRY_WATCH_S with no sign."""
+        now = self._clock().timestamp()
+        for ams, watch in self._dry_watch.items():
+            if watch["state"] == "starting" and now - watch["at"] > DRY_WATCH_S:
+                dryer = self._dryer(ams)
+                why = TEXTS["refused"]
+                if dryer is not None and dryer.reasons:
+                    why += " " + reason_text(dryer.reasons)
+                watch.update(state="ignored", why=why)
+                log.warning("AMS unit %d: no drying status %.0f s after the start", ams, DRY_WATCH_S)
+        return {ams: dict(w) for ams, w in self._dry_watch.items()}
+
+    def _track_drying(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
+        """A start the reports confirm, and one Telegram text when drying ends by itself."""
+        before = {d.ams: d for d in prev.dryers}
+        now = at.timestamp()
+        for dryer in new.dryers:
+            watch = self._dry_watch.get(dryer.ams)
+            if watch and watch["state"] in ("starting", "ignored") and (dryer.status in ("checking", "drying")
+                                                          or (dryer.minutes_left or 0) > 0):
+                watch["state"] = "started"
+            old = before.get(dryer.ams)
+            if old is not None and old.status in ("drying", "cooling") and dryer.status == "off":
+                if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
+                    self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
+                                  f"dry-done|{dryer.ams}|{int(now // 60)}")
+
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._inbox = asyncio.Queue()
@@ -776,7 +908,12 @@ class Service:
                 text, buttons, expires_in = f"{text}\n\n{expired}", None, None
         try:
             message_id = await self._notifier.send(
-                text, buttons=buttons, files=files, dedupe=row.dedupe, expires_in=expires_in
+                text,
+                buttons=buttons,
+                files=files,
+                dedupe=row.dedupe,
+                expires_in=expires_in,
+                once=not row.keep_buttons,
             )
         except SendError as exc:
             return self._delivery_failed(row, exc)
@@ -869,6 +1006,10 @@ class Service:
             await self.sync_models()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._models_wake.wait(), models_module.SYNC_EVERY_S)
+
+    def hms_text(self, code: str) -> str | None:
+        """The HMS table's (English) text for a code like 0300_0100_0001_0007, None when it has none."""
+        return self._hms_texts.text(code)
 
     def sync_models_soon(self) -> None:
         self._models_wake.set()
@@ -1050,6 +1191,7 @@ class Service:
         snapshot: bool = False,
         expires_at: float | None = None,
         ref: str | None = None,
+        keep_buttons: bool = False,
     ) -> bool:
         """Queue a message. ``expires_at`` (epoch seconds): when its buttons stop working.
 
@@ -1065,6 +1207,7 @@ class Service:
             now=self._clock().timestamp(),
             expires_at=expires_at,
             ref=ref,
+            keep_buttons=keep_buttons,
         )
         if self._outbox_wake is not None:
             self._outbox_wake.set()
@@ -1202,6 +1345,9 @@ class Service:
             if _control_press(press.button_id) is not None:
                 await self._on_control_press(press)
                 return
+            if _snap_press(press.button_id) is not None:
+                await self._on_snap_press(press)
+                return
             if _print_press(press.button_id) is not None:
                 await self._on_print_press(press)
                 return
@@ -1247,6 +1393,8 @@ class Service:
                 self._job_seen = (identity, at)
         # Seen keys, journal rows and outbox messages of one report commit together.
         with self._store.transaction():
+            self._track_presence(prev, new, at)
+            self._track_drying(prev, new, at)
             events = self._detector.feed(prev, new, at)
             if any(e.kind is EventKind.STARTED for e in events):
                 self._slot = None
@@ -1278,6 +1426,28 @@ class Service:
         watch = self._watch
         if watch is not None and new.task_id == watch.task_id and new.gcode_state in START_REPORTED:
             watch.event.set()
+
+    def _track_presence(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
+        """Keep each AMS slot's presence in the store. A slot that held nothing and now holds
+        filament asks which spool it is, with one Telegram text (design 16.5a). The external
+        holder has no sensor and never asks."""
+        before = {(t.ams, t.slot): t.present for t in prev.trays}
+        reported = False
+        for tray in new.trays:
+            if tray.present is None or tray.ams == EXTERNAL_AMS:
+                continue
+            reported = True
+            if self._presence_synced and before.get((tray.ams, tray.slot)) == tray.present:
+                continue
+            if self._store.record_presence(tray.ams, tray.slot, tray.present, at.timestamp()):
+                where = slot_number(tray.ams, tray.slot)
+                self._enqueue(
+                    "slot",
+                    f"🧵 В слот {where} вставили филамент. Какая это катушка? Вкладка Печать, слоты.",
+                    f"slot-inserted|{tray.ams}|{tray.slot}|{int(at.timestamp())}",
+                )
+        if reported:
+            self._presence_synced = True
 
     def _unseen_ends(self, new: PrinterState, at: datetime, ended: set[tuple]) -> list[Event]:
         """Close journal rows of prints whose end the service did not see.
@@ -1331,6 +1501,12 @@ class Service:
                     first_seen = self._job_seen[1]
                 slot = None if event.lost else self._slot
                 print_id = self._journal.on_event(event, slot=slot, first_seen=first_seen)
+                # A print started elsewhere: its file's grams, read at the start, or at the end
+                # when the start was missed (a restart mid-print).
+                if print_id is not None and not event.lost and (
+                    event.kind is EventKind.STARTED or event.kind in TERMINAL_KINDS
+                ):
+                    self._look_up_plan(print_id, event.state)
                 if event.kind in TERMINAL_KINDS and print_id is not None:
                     row = self._store.print_by_id(print_id)
                     if row is not None and row.actual_min is not None:
@@ -1342,19 +1518,103 @@ class Service:
 
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
-        buttons = ref = None
+        if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
+            return
+        buttons = ref = expires_at = None
+        keep = False
         task_id = event.state.task_id
-        if event.kind is EventKind.STARTED and _control_task(task_id):
-            buttons, ref = control_buttons(task_id, False), f"control:{task_id}"  # any print: pause and stop
-            self._control[task_id] = False
+        if event.kind is EventKind.STARTED:
+            # Any print, wherever it was started: pause, the stop question and a camera frame.
+            key = self.print_key(event.state) or self._new_local_key(event)
+            buttons, ref = _control_rows(key, False), f"control:{key}"
+            self._control[key] = False
+        elif event.kind in SNAP_KINDS and (key := self.print_key(event.state)) is not None:
+            # once=false: the button stays, each tap is one frame (at most one a minute).
+            buttons, keep = snap_buttons(key), True
+            expires_at = self._clock().timestamp() + SNAP_BUTTON_LIFE_S
         self._enqueue(
-            str(event.kind), text, event.dedupe_key, buttons=buttons, snapshot=event.kind in SNAPSHOT_KINDS, ref=ref
+            str(event.kind),
+            text,
+            event.dedupe_key,
+            buttons=buttons,
+            snapshot=event.kind in SNAPSHOT_KINDS,
+            ref=ref,
+            keep_buttons=keep,
+            expires_at=expires_at,
         )
-        if buttons is not None and self._watch is not None and self._watch.task_id == task_id:
+        if event.kind is EventKind.STARTED and self._watch is not None and self._watch.task_id == task_id:
             self._watch.announced = True
         # No questions for a print interrupted unseen: there is no finished part to ask about.
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
+
+    def _halfway_wanted(self, state: PrinterState) -> bool:
+        """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
+        than ``halfway_min_left`` minutes to go (its "finished" comes soon anyway)."""
+        settings = self._settings
+        if not settings.halfway_message:
+            return False
+        return state.remaining_min is None or state.remaining_min >= settings.halfway_min_left
+
+    def _look_up_plan(self, print_id: int, state: PrinterState) -> None:
+        """A print started elsewhere: read its plate's grams from its file on the USB stick, in the
+        background (design 2026-11-29 section 2). Our own prints have them from the job."""
+        try:
+            row = self._store.print_by_id(print_id)
+            if row is None or row.source != "external" or row.plan_g is not None or row.plan_note is not None:
+                return
+            if print_id in self._plan_reading:
+                return
+            self._plan_from_state(print_id, state)
+        except Exception:  # never costs the journal row its event
+            log.exception("starting the file lookup of a foreign print failed")
+
+    def _plan_from_state(self, print_id: int, state: PrinterState) -> None:
+        if state.sdcard is False:
+            self._journal.set_plan(print_id, Plan(None, "no_usb"))
+            return
+        if self._ftps_problem() is not None:
+            self._journal.set_plan(print_id, Plan(None, "ftps_failed"))
+            return
+        task = asyncio.create_task(
+            self._read_plan(print_id, state.subtask_name, state.gcode_file, state.plate), name="bambu-foreign-plan"
+        )
+        self._plan_tasks.add(task)
+        self._plan_reading.add(print_id)
+        task.add_done_callback(self._plan_tasks.discard)
+        task.add_done_callback(lambda _t: self._plan_reading.discard(print_id))
+
+    async def _read_plan(self, print_id: int, name: str | None, gcode_file: str | None, plate: int | None) -> None:
+        secrets, settings = self._secrets, self._settings
+        assert settings.ca_file is not None  # _ftps_problem
+        folder = settings.data_dir / FOREIGN_DIR
+        dest = folder / f"print-{print_id}.3mf"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            fetch = asyncio.to_thread(
+                self._fetcher,
+                secrets.host,
+                secrets.serial,
+                secrets.access_code,
+                settings.ca_file,
+                file_picker(name, gcode_file),
+                dest,
+            )
+            await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
+            plan = await asyncio.to_thread(plate_plan, dest, plate)
+        except StorageReadError as exc:
+            plan = Plan(None, exc.code)
+        except Exception as exc:  # the message may echo the printer's secrets: its type only
+            log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
+            plan = Plan(None, "ftps_failed")
+        finally:
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+        log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+        try:
+            self._journal.set_plan(print_id, plan)
+        except Exception:
+            log.exception("recording a foreign print's grams failed")
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
@@ -2466,6 +2726,11 @@ class Service:
             cost=cost,
             symbol=self._store.currency()[1],
         )
+        try:
+            facts = self._start_facts(target, info, cost, plate)
+        except Exception:
+            log.exception("job %d: the tab's checklist failed, sent without it", target.job.id)
+            facts = None
         with self._store.transaction():
             confirmation = self._store.add_confirmation(
                 None,
@@ -2473,7 +2738,10 @@ class Service:
                 job_id=target.job.id,
                 plate=plate,
                 gate_hash=self._gate(target, file_sha),
-                payload_json=json.dumps({"file": target.file, "plate": plate}),
+                payload_json=json.dumps(
+                    {"file": target.file, "plate": plate, "facts": facts},
+                    ensure_ascii=False,
+                ),
                 now=self._clock().timestamp(),
             )
             self._enqueue(
@@ -2624,6 +2892,31 @@ class Service:
             nozzle=_nozzle_text(result.get("nozzle")),
             plate_type=str(result.get("plate_type") or ""),
         )
+
+    def _start_facts(self, target: _PrintTarget, info: PrintFileInfo, cost: object, plate: int) -> dict[str, Any]:
+        """What the tab's start checklist shows, as the pre-flight saw it (design 15.6). No path, no serial."""
+        choice = self._label_choice(target)
+        spool = target.spool
+        slot = (
+            None if choice.ams is None or choice.slot is None
+            else "external" if slot_number(choice.ams, choice.slot) == EXTERNAL_SLOT_NUMBER
+            else slot_number(choice.ams, choice.slot)
+        )
+        total = getattr(getattr(cost, "total", None), "amount", None)
+        return {
+            "job_id": target.job.id,
+            "name": target.job.name,
+            "plate": plate,
+            "slot": slot,
+            "material": choice.tray_type or (spool.material if spool else None),
+            "color": spool.color_name if spool else choice.color_name,
+            "color_hex": spool.color_hex if spool else None,
+            "grams": round(info.grams, 1),
+            "spool_grams": round(spool.remaining_g) if spool else None,
+            "minutes": round(info.minutes),
+            "cost": round(total, 2) if isinstance(total, int | float) else None,
+            "plate_type": target.plate_type,
+        }
 
     def _label_choice(self, target: _PrintTarget) -> SlotChoice:
         """The slot as the confirmation names it: number, the tray's material, the spool's colour."""
@@ -2953,7 +3246,6 @@ class Service:
         task_id = self._new_task_id()
         watch = _StartWatch(task_id, asyncio.Event())
         self._watch = watch
-        self._own_tasks.add(task_id)
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.
             link.start_project(
@@ -3059,9 +3351,15 @@ class Service:
         if self._app_preparing is not None and not self._app_preparing.done():
             return False
         self._app_preparing = asyncio.create_task(self._prepare_for_app(job_id, plate), name=f"bambu-app-prepare-{job_id}")
+        self._app_preparing_for = {"job_id": job_id, "plate": plate}
         self._press_tasks.add(self._app_preparing)
         self._app_preparing.add_done_callback(self._press_tasks.discard)
         return True
+
+    def app_preparing(self) -> dict[str, int] | None:
+        """The job and plate of the Mini App's prepare while it runs (design 15.6), else None."""
+        task = self._app_preparing
+        return dict(self._app_preparing_for) if task is not None and not task.done() and self._app_preparing_for else None
 
     async def _prepare_for_app(self, job_id: int, plate: int) -> None:
         try:
@@ -3084,10 +3382,50 @@ class Service:
         if press.via == "miniapp":
             self._app_note(_plain(text))
 
-    def send_snapshot(self) -> bool:
+    def print_key(self, state: PrinterState | None = None) -> str | None:
+        """The control key of the print ``state`` names (the current one by default): its task id
+        when that tells prints apart, else the local key given at its start. None without one."""
+        state = self._state if state is None else state
+        if _control_task(state.task_id):
+            return state.task_id
+        local = self._local_key
+        if local is not None and local[0] == event_identity(state):
+            return local[1]
+        return None
+
+    def _new_local_key(self, event: Event) -> str:
+        """A fresh control key for a print without a usable task id. A second print of the same
+        file gets another one, so an old message's button never reaches it."""
+        seed = f"{event.identity}|{event.at.timestamp()}|{uuid.uuid4().hex}"
+        key = "l" + hashlib.sha256(seed.encode()).hexdigest()[:12]
+        self._local_key = (tuple(event.identity), key)  # type: ignore[assignment]
+        self._store.set_meta(LOCAL_KEY_META, json.dumps({"identity": list(event.identity), "key": key}))
+        return key
+
+    def send_snapshot(self, text: str = SNAPSHOT_TEXT) -> bool:
         """One camera frame to the owner's Telegram, at most one queued a minute."""
         minute = int(self._clock().timestamp() // 60)
-        return self._enqueue("snapshot", SNAPSHOT_TEXT, f"snap|{minute}", snapshot=True)
+        if minute == self._snap_minute:  # sent already this minute (the outbox forgets it once sent)
+            return False
+        self._snap_minute = minute
+        return self._enqueue("snapshot", text, f"snap|{minute}", snapshot=True)
+
+    async def _on_snap_press(self, press: Press) -> None:
+        """"📷 Снимок сейчас": one frame now, named after the print while it runs. Only the camera:
+        never a printer command. On the STARTED message (sent with once=true) the buttons go back."""
+        key = _snap_press(press.button_id)
+        assert key is not None  # _handle_press
+        state = self._state
+        text = SNAPSHOT_TEXT
+        if self.print_key(state) == key and state.gcode_state in ACTIVE_STATES:
+            text = f"{SNAPSHOT_TEXT}: {job_name(state.subtask_name)}"
+            if state.percent is not None:
+                text += f", {state.percent}%"
+        queued = self.send_snapshot(text)
+        log.info("snapshot press (via %s): %s", press.via, "queued" if queued else "one this minute already")
+        sent = self._store.sent_message(f"control:{key}")
+        if sent is not None and sent.message_id == press.message_id:
+            await self._put_control(key)
 
     async def pause_print(self) -> dict[str, str | None]:
         """Pause the running print, once. Only while ``RUNNING``. Resume is the owner's button only.
@@ -3292,7 +3630,7 @@ class Service:
         if not self.state_fresh:
             return STOP_NOT_FRESH_TEXT.replace("остановка", "команда")
         state = self._state
-        if (state.task_id or "") != task_id:
+        if self.print_key(state) != task_id:
             return CONTROL_OTHER_TEXT
         if action == "pause" and state.gcode_state != "RUNNING":
             return CONTROL_NOT_RUNNING_TEXT
@@ -3311,11 +3649,11 @@ class Service:
         if sent is None:
             return
         state = self._state
-        live = (state.task_id or "") == task_id and state.gcode_state in self._settings.profile.stoppable_states
+        live = self.print_key(state) == task_id and state.gcode_state in self._settings.profile.stoppable_states
         if live:
             paused = state.gcode_state == "PAUSE"
             self._control[task_id] = paused
-            buttons = control_buttons(task_id, paused)
+            buttons = _control_rows(task_id, paused)
         else:
             self._control.pop(task_id, None)
             self._resumed.pop(task_id, None)
@@ -3325,10 +3663,11 @@ class Service:
     def _sync_control(self, state: PrinterState) -> None:
         """After a state report: control messages whose buttons no longer fit the printer get
         them changed (a pause from the printer's screen shows Resume, an ended print none)."""
-        if state.gcode_state != "PAUSE":
-            self._resumed.pop(state.task_id or "", None)
+        current = self.print_key(state)
+        if state.gcode_state != "PAUSE" and current is not None:
+            self._resumed.pop(current, None)
         for task_id, paused in list(self._control.items()):
-            live = (state.task_id or "") == task_id and state.gcode_state in self._settings.profile.stoppable_states
+            live = current == task_id and state.gcode_state in self._settings.profile.stoppable_states
             if live and paused == (state.gcode_state == "PAUSE"):
                 continue
             if not live:
@@ -3344,7 +3683,7 @@ class Service:
         if not self.state_fresh:
             await self._refresh_state()
         problem = self._stop_problem()
-        if problem is None and (self._state.task_id or "") != task_id:
+        if problem is None and self.print_key() != task_id:
             problem = _StopProblem("print_over", "the print of this button is over", STOP_OVER_TEXT)
         if problem is not None:
             log.info("stop ask press refused: %s", problem.reason)
@@ -3369,7 +3708,34 @@ def _plain(text: str) -> str:
     return re.sub(r"\\(.)", r"\1", text)
 
 
-_CONTROL_PRESS_RE = re.compile(r"(pause|resume):([0-9]{1,19})", re.ASCII)
+# A print's control key: its task id, or "l" + 12 hex for a print without a usable one.
+_KEY = r"[0-9]{1,19}|l[0-9a-f]{12}"
+_KEY_RE = re.compile(_KEY, re.ASCII)
+_CONTROL_PRESS_RE = re.compile(rf"(pause|resume):({_KEY})", re.ASCII)
+_SNAP_PRESS_RE = re.compile(rf"snap:({_KEY})", re.ASCII)
+
+
+def _control_rows(key: str, paused: bool) -> list[list[Button]]:
+    """The STARTED message's buttons: pause or resume and the stop question, then a camera frame."""
+    return [*control_buttons(key, paused), *snap_buttons(key)]
+
+
+def _snap_press(button_id: str) -> str | None:
+    """The print key of a ``snap:<key>`` button, else None."""
+    match = _SNAP_PRESS_RE.fullmatch(button_id)
+    return match.group(1) if match else None
+
+
+def _load_local_key(store: Store) -> tuple[tuple[str, str, str], str] | None:
+    """The local control key kept in meta, None when absent or unreadable."""
+    try:
+        data = json.loads(store.get_meta(LOCAL_KEY_META) or "null")
+        identity, key = tuple(data["identity"]), data["key"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if len(identity) != 3 or not all(isinstance(p, str) for p in identity) or not isinstance(key, str):
+        return None
+    return (identity, key) if _KEY_RE.fullmatch(key) and key.startswith("l") else None
 
 
 def _control_press(button_id: str) -> tuple[str, str] | None:
@@ -3385,7 +3751,7 @@ def _stop_press(button_id: str) -> tuple[str, str] | None:
     if len(parts) != 3 or parts[0] != "stop":
         return None
     if parts[1] == "ask":
-        return (parts[2], "ask") if TASK_ID_RE.fullmatch(parts[2]) else None
+        return (parts[2], "ask") if _KEY_RE.fullmatch(parts[2]) else None
     if parts[2] not in ("go", "cancel") or not _CONFIRM_ID_RE.fullmatch(parts[1]):
         return None
     return parts[1], parts[2]

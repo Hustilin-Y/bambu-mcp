@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from bambu_mcp.printer import ftps as ftps_module
-from bambu_mcp.printer.ftps import ImplicitFTPS, UploadError, build_ftps_context, upload
+from bambu_mcp.printer.ftps import StorageReadError, ImplicitFTPS, UploadError, build_ftps_context, download, upload
 
 TLS = Path(__file__).parent.parent / "fixtures" / "synthetic" / "tls"
 CA = TLS / "ca.pem"
@@ -443,3 +443,95 @@ def test_storbinary_sends_close_notify_but_waits_briefly_for_the_printers():
 @pytest.mark.parametrize("error", [TimeoutError("The read operation timed out"), ssl.SSLError("bad record")])
 def test_storbinary_outlives_a_printer_that_never_answers_close_notify(error):
     assert _store(_DataConn(unwrap_error=error)) == "226 Transfer complete"
+
+
+# --- download() ----------------------------------------------------------------
+
+
+class ReadFTP(FakeFTP):
+    """The stick holds ``files``; RETR streams one in chunks."""
+
+    files: dict[str, bytes] = {}
+    nlst_error: BaseException | None = None
+
+    def nlst(self, path):
+        self.calls.append(("nlst", path))
+        if self.nlst_error:
+            raise self.nlst_error
+        return [f"/{name}" for name in self.files]
+
+    def size(self, name):
+        self.calls.append(("size", name))
+        return len(self.files[name.lstrip("/")])
+
+    def retrbinary(self, cmd, callback, blocksize=8192, rest=None):
+        self.calls.append(("retrbinary", cmd))
+        data = self.files[cmd.partition(" ")[2].lstrip("/")]
+        for i in range(0, len(data), 4):
+            callback(data[i : i + 4])
+        return "226 done"
+
+
+def fetch(factory, dest, pick=lambda names: names[0] if names else None, **kw):
+    return download(HOST, SERIAL, ACCESS_CODE, CA, pick, dest, ftp_factory=factory, **kw)
+
+
+def test_download_picks_a_name_and_saves_it(fake, tmp_path):
+    factory = type("F", (ReadFTP,), {"files": {"a.txt": b"no", "cube.gcode.3mf": b"PK-data-here"}})
+    dest = tmp_path / "out.3mf"
+    seen = []
+
+    def pick(names):
+        seen.append(list(names))
+        return "cube.gcode.3mf"
+
+    assert fetch(factory, dest, pick) == "cube.gcode.3mf"
+    assert seen == [["a.txt", "cube.gcode.3mf"]]  # the root listing, without the leading slash
+    assert dest.read_bytes() == b"PK-data-here"
+    (ftp,) = FakeFTP.instances
+    assert ftp.names() == ["connect", "login", "prot_p", "nlst", "size", "retrbinary", "quit"]
+    assert ("retrbinary", "RETR /cube.gcode.3mf") in ftp.calls
+
+
+def test_download_without_a_match_says_no_file(fake, tmp_path):
+    factory = type("F", (ReadFTP,), {"files": {"other.3mf": b"x"}})
+    with pytest.raises(StorageReadError) as info:
+        fetch(factory, tmp_path / "out", lambda names: None)
+    assert info.value.code == "no_file"
+    assert not (tmp_path / "out").exists()
+
+
+def test_download_refuses_a_file_over_the_cap(fake, tmp_path):
+    factory = type("F", (ReadFTP,), {"files": {"big.3mf": b"x" * 100}})
+    with pytest.raises(StorageReadError) as info:
+        fetch(factory, tmp_path / "out", max_bytes=50)
+    assert info.value.code == "too_big"
+    assert not any(c[0] == "retrbinary" for c in FakeFTP.instances[0].calls)
+
+
+def test_download_stops_a_stream_past_the_cap(fake, tmp_path, monkeypatch):
+    class Lying(ReadFTP):
+        files = {"big.3mf": b"x" * 100}
+
+        def size(self, name):
+            return 10
+
+    with pytest.raises(StorageReadError) as info:
+        fetch(Lying, tmp_path / "out", max_bytes=50)
+    assert info.value.code == "too_big"
+    assert not (tmp_path / "out").exists()
+
+
+def test_download_listing_error_is_ftps_failed_and_keeps_secrets_out(fake, tmp_path):
+    factory = type("F", (ReadFTP,), {"files": {}, "nlst_error": ftplib.error_perm(f"550 {ACCESS_CODE}")})
+    with pytest.raises(StorageReadError) as info:
+        fetch(factory, tmp_path / "out")
+    assert info.value.code == "ftps_failed"
+    assert ACCESS_CODE not in str(info.value) and SERIAL not in str(info.value)
+
+
+def test_download_login_refused_is_ftps_failed(fake, tmp_path):
+    factory = type("F", (ReadFTP,), {"files": {}, "login_error": ftplib.error_perm("530 no")})
+    with pytest.raises(StorageReadError) as info:
+        fetch(factory, tmp_path / "out")
+    assert info.value.code == "ftps_failed"

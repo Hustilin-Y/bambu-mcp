@@ -234,3 +234,15 @@ def test_app_tokens_loaded(tmp_path):
     s = Secrets.load(env)
     assert s.app_tokens == {"miniapp": "t1"}
     assert s.client_tokens == {"assistant": "t2"}
+
+
+def test_halfway_settings(tmp_path):
+    assert (Settings().halfway_message, Settings().halfway_min_left) == (True, 15)
+    toml = tmp_path / "config.toml"
+    toml.write_text("halfway_message = false\nhalfway_min_left = 30\n")
+    s = Settings.load(toml)
+    assert (s.halfway_message, s.halfway_min_left) == (False, 30)
+    for bad in ('halfway_message = "yes"\n', "halfway_min_left = -1\n", "halfway_min_left = true\n"):
+        toml.write_text(bad)
+        with pytest.raises(ValueError):
+            Settings.load(toml)
