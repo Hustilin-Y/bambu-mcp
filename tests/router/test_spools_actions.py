@@ -96,7 +96,9 @@ def test_state_carries_inventory_or_catalog(mc):
     assert "models" not in state and "spools" in state
     assert len(json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
     kept = state["spools"]["spools"]
-    assert all(s["active"] for s in kept) or len(kept) == 300  # retired ones give way first
+    active_kept = sum(1 for s in kept if s["active"])
+    if any(not s["active"] for s in kept):  # retired ones give way first: no active one is gone then
+        assert active_kept == 260
     assert state["spools"]["materials"] and state["spools"]["defaults"]
     mc.bambu.chat_tab_action(OWNER, "models", {})
     assert "spools" not in states(mc)[-1]
@@ -107,3 +109,39 @@ def test_non_owner_refused_spool_actions(mc):
     for action in ("spools", "spool", "slot", "slotsend"):
         assert mc.bambu.chat_tab_action(MEMBER, action, {}) == {"error": "Только для владельца."}
     assert mc.client.posts == []
+
+
+def test_trimmed_inventory_keeps_the_newest_and_slotted(mc):
+    data = inventory(300)
+    data["spools"][0]["slot"] = 1  # №1 sits in slot 1
+    serve(mc, data)
+    mc.chat.open = {"alice"}
+    mc.bambu.chat_tab_action(OWNER, "spools", {})
+    inv = states(mc)[-1]["spools"]
+    ids = [s["id"] for s in inv["spools"]]
+    assert 300 in ids and 1 in ids and 2 not in ids
+    assert inv["total"] == 300 and len(ids) < 300
+    assert len(json.dumps(states(mc)[-1], ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
+
+
+def test_router_dry_actions_convert_strings(mc):
+    mc.client.answers["/v1/ams/1/dry"] = (202, {"pending": True})
+    assert mc.bambu.chat_tab_action(OWNER, "dry", {"unit": "1", "temp": "50", "hours": "3"}) == {
+        "text": "Сушка AMS 1 запускается…"}
+    assert mc.client.posts[-1] == ("/v1/ams/1/dry", {"temp": 50, "hours": 3})
+    mc.bambu.chat_tab_action(OWNER, "dry", {"unit": "1", "temp": "", "hours": ""})
+    assert mc.client.posts[-1] == ("/v1/ams/1/dry", {})
+    mc.client.answers["/v1/ams/2/dry-stop"] = (200, {"stopped": True})
+    assert mc.bambu.chat_tab_action(OWNER, "drystop", {"unit": "2"}) == {"text": "Сушка AMS 2 остановлена."}
+    mc.client.answers["/v1/ams/1/dry"] = (409, {"error": "Во время печати сушка недоступна."})
+    assert mc.bambu.chat_tab_action(OWNER, "dry", {"unit": "1"}) == {"error": "Во время печати сушка недоступна."}
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "dry", {"unit": "x"})
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "dry", {"unit": "1", "temp": "жарко"})
+
+
+def test_poll_fast_while_drying_starts():
+    snap = {"status": {"gcode_state": "IDLE"}, "printer": {"stoppable_states": ["RUNNING"]},
+            "ams": [{"unit": 1, "starting": True}]}
+    assert bambu_client.poll_every(snap) == bambu_client.POLL_ACTIVE
+    snap["ams"][0]["starting"] = False
+    assert bambu_client.poll_every(snap) == bambu_client.POLL_IDLE

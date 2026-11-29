@@ -210,3 +210,30 @@ def test_snapshot_slot_differs_and_ask(api):
 
 def test_snapshot_names_the_idle_states(api):
     assert build_snapshot(api.service, api.store, api.settings, NOW)["printer"]["idle_states"] == ["FAILED", "FINISH", "IDLE"]
+
+
+def test_put_cannot_take_the_spool_feeding_the_print(api):
+    api.service.state = replace(api.service.state, tray_now=1)  # slot 2 feeds the print
+    spool = create(api)
+    api.store.map_slot(0, 1, spool["id"])
+    r = api.post("/v1/slots/3", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 409 and r.json()["error"] == "катушка сейчас в печати, слот 2"
+    assert api.store.spool_slots(spool["id"]) == [(0, 1)]
+
+
+def test_busy_text_does_not_promise_an_automatic_send(api):
+    spool = create(api)
+    why = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["why"]
+    assert "отправлю" not in why and "Отправить на принтер" in why
+    api.store.map_slot(0, 0, spool["id"])
+    error = api.post("/v1/slots/1/send", headers=APP).json()["error"]
+    assert "отправлю" not in error
+
+
+def test_external_mapping_without_type_differs(tmp_path):
+    env = _env(tmp_path, printer="a1", trays=(Tray(255, 254, None, None, None, False),))
+    spool = env.store.add_spool("SUNLU", "PLA", "белый", "#FFFFFF", "Generic PLA @BBL A1", 500, 1000)
+    env.store.map_slot(255, 254, spool)
+    [slot] = build_snapshot(env.service, env.store, env.settings, NOW)["slots"]
+    assert slot["slot"] == "external" and slot["differs"] is True
+    env.store.close()

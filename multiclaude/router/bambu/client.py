@@ -166,5 +166,6 @@ def poll_every(snapshot):
         jobs = snapshot.get("jobs") if isinstance(snapshot.get("jobs"), list) else []
         active = (bool(snapshot.get("preparing"))  # the confirmation shows soon after it goes out
                   or any(isinstance(t, dict) and t.get("state") == "running" for t in tasks.values())
-                  or any(isinstance(j, dict) and j.get("status") == "slicing" for j in jobs))
+                  or any(isinstance(j, dict) and j.get("status") == "slicing" for j in jobs)
+                  or any(isinstance(a, dict) and a.get("starting") for a in snapshot.get("ams") or []))
     return POLL_ACTIVE if active else POLL_IDLE

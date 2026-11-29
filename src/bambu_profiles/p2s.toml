@@ -14,7 +14,12 @@ filaments = ["Generic PETG @BBL P2S"]
 plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Smooth PEI Plate"]
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]  # PREPARE: heating and levelling
-unverified = []
+unverified = ["ams_drying"]  # the drying command is from Bambu Studio's sources, not sent yet
+
+[ams_drying]  # AMS 2 Pro (design 2026-11-28, 17.2)
+temp_min = 45
+temp_max = 65
+hours_max = 24
 
 [machine_presets]
 "0.4" = "Bambu Lab P2S 0.4 nozzle"

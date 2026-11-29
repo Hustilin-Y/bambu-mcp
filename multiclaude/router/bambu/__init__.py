@@ -140,6 +140,8 @@ def chat_tab_action(user, action, values):
             answer = _models(user)
         elif action in SPOOL_ACTIONS:
             answer = _spool_action(user, action, values)
+        elif action in ("dry", "drystop"):
+            answer = _dry(action, values)
         elif action in FLOW:
             answer = _flow(user, action, values)
         elif action == "thumbs":
@@ -458,23 +460,59 @@ def _state(person):
     return state
 
 
+SPOOL_DROPPED = ("currency",)  # the same for every spool: the snapshot carries the currency
+
+
 def _fit_spools(state, person):
-    """The inventory into the state, retired spools giving way first, then the newest numbers last
-    in, until it fits beside the snapshot (design 16.6)."""
+    """The inventory into the state, compact. Over budget: retired spools give way first, then the
+    oldest numbers, never a spool in a slot (design 16.6). "total" says how many there are."""
     inv = dict(person.spools)
-    spools = list(inv.get("spools") or [])
+    spools = sorted(({k: v for k, v in s.items() if k not in SPOOL_DROPPED} for s in inv.get("spools") or []
+                     if isinstance(s, dict)), key=lambda s: s.get("id") or 0)
     inv["spools"] = spools
+    inv["total"] = len(spools)
     state["spools"] = inv
-    while _size(state) > client.STATE_MAX and any(not s.get("active") for s in spools):
-        spools.remove(next(s for s in reversed(spools) if not s.get("active")))
+
+    def drop(retired):
+        gone = next((s for s in spools if s.get("slot") is None and (not s.get("active")) == retired), None)
+        if gone is not None:
+            spools.remove(gone)
+        return gone is not None
+
+    while _size(state) > client.STATE_MAX and drop(True):
+        pass
     if _size(state) > client.STATE_MAX and state.get("snapshot"):
         state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
                      files=state["files"], thumbs=state["thumbs"], spools=inv)
-    while spools and _size(state) > client.STATE_MAX:
-        spools.pop()
+    while _size(state) > client.STATE_MAX and drop(False):
+        pass
 
 
 SPOOL_ACTIONS = ("spools", "spool", "slot", "slotsend")
+
+
+def _dry(action, values):
+    """Start or stop drying an AMS unit (design 17.5). The tab counts units from 1."""
+    unit = _number(values.get("unit"))
+    if unit is None:
+        return {"error": "Не понял, какой AMS."}
+    if action == "drystop":
+        status, answer = _service().post(f"/v1/ams/{unit}/dry-stop")
+        if status == 200:
+            return {"text": f"Сушка AMS {unit} остановлена."}
+        return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+    body = {}
+    for key in ("temp", "hours"):
+        if values.get(key) in (None, ""):
+            continue
+        number = _number(values.get(key))
+        if number is None:
+            return {"error": "Не понял температуру или время."}
+        body[key] = number
+    status, answer = _service().post(f"/v1/ams/{unit}/dry", body)
+    if status in (200, 202):
+        return {"text": f"Сушка AMS {unit} запускается…"}
+    return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
 SPOOL_TEXT = ("brand", "material", "color_name", "color_hex")
 SPOOL_NUMBERS = ("price", "net_g", "remaining_g")
 

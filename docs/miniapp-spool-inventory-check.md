@@ -36,3 +36,18 @@ The tab lists Bambu's generic presets (PLA, PLA Silk, PLA HS, PLA-CF, PETG, PETG
 3. Restart slice-agent's scheduled task.
 
 Anything that differs: a screenshot and the step number to Claude.
+
+## AMS drying (spec section 17)
+
+The drying command comes from Bambu Studio's sources and has not been sent to your P2S yet. The profile lists `ams_drying` as unverified until check D1 passes. Claude sends nothing to the printer for this check: you press the buttons, with the printer in front of you.
+
+| # | Do | See |
+| --- | --- | --- |
+| D1 | Printer idle, no print planned for an hour. In the tab under the slots: «Сушка» on «Сушка AMS 1». Set 45 °C and 1 ч with − / +, «Начать сушку» | "Запускаю сушку…", then within 30 s «Сушит · PLA · 45 °C · ещё 1 ч 0 мин». The printer screen shows the AMS drying (AC7.7) |
+| D2 | If instead "Принтер не принял команду сушки" | Stop here. Tell Claude the time: the LAN authorization lock may refuse this command too |
+| D3 | «Остановить», then «Точно остановить?» | The printer stops drying, the card goes back to «Не сушит». No Telegram text |
+| D4 | Start again for 1 h and let it finish | One Telegram text «🌬 Сушка AMS 1 закончилась.» |
+| D5 | While a print runs | The card says «Во время печати сушка недоступна», no button |
+| D6 | Ask the assistant "посуши AMS 1" | It uses `dry_ams`. The same card shows the drying |
+
+After D1 to D4 pass, `ams_drying` comes off the profile's `unverified` list in a small follow-up change.

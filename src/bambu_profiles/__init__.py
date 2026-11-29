@@ -41,6 +41,15 @@ PROFILE_NAMES: tuple[str, ...] = _names()
 
 
 @dataclass(frozen=True)
+class DryingRange:
+    """What the printer's AMS can dry at: degrees C and whole hours (design 2026-11-28, 17.3)."""
+
+    temp_min: int
+    temp_max: int
+    hours_max: int
+
+
+@dataclass(frozen=True)
 class PrinterProfile:
     name: str
     model_name: str
@@ -63,6 +72,7 @@ class PrinterProfile:
     idle_states: frozenset[str]
     stoppable_states: frozenset[str]
     unverified: frozenset[str]
+    ams_drying: DryingRange | None = None  # None: the printer can't dry its AMS from us
 
     @property
     def has_ams(self) -> bool:
@@ -126,7 +136,7 @@ def _parse(text: str, name: str) -> PrinterProfile:
     unknown = set(raw) - expected
     if unknown:
         raise ValueError(f"profile {name}: unknown keys {', '.join(sorted(unknown))}")
-    missing = expected - set(raw)
+    missing = expected - set(raw) - {"ams_drying"}  # optional: a printer without drying leaves it out
     if missing:
         raise ValueError(f"profile {name}: missing keys {', '.join(sorted(missing))}")
 
@@ -161,6 +171,11 @@ def _parse(text: str, name: str) -> PrinterProfile:
     _need("PLA" in power, "power_w", "a table with a PLA entry (the fallback for other materials)")
     flags = raw["print_flags"]
     _need(isinstance(flags, dict) and set(flags) == PRINT_FLAG_KEYS, "print_flags", f"exactly {', '.join(sorted(PRINT_FLAG_KEYS))}")
+    drying = raw.get("ams_drying")
+    if drying is not None:
+        _need(isinstance(drying, dict) and set(drying) == {"temp_min", "temp_max", "hours_max"}
+              and all(_is_int(v) and v > 0 for v in drying.values()) and drying["temp_min"] < drying["temp_max"],
+              "ams_drying", "a table of positive integers temp_min < temp_max and hours_max")
     unverified = _str_list(raw, "unverified")
     bad = set(unverified) - set(_FIELDS)
     _need(not bad, "unverified", f"field names, not {', '.join(sorted(bad))}")
@@ -187,6 +202,7 @@ def _parse(text: str, name: str) -> PrinterProfile:
         idle_states=frozenset(_str_list(raw, "idle_states")),
         stoppable_states=frozenset(_str_list(raw, "stoppable_states")),
         unverified=frozenset(unverified),
+        ams_drying=DryingRange(**drying) if drying is not None else None,
     )
 
 

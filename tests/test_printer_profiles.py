@@ -44,7 +44,7 @@ def test_p2s_matches_current_constants():
     }
     assert p.idle_states == frozenset({"IDLE", "FINISH", "FAILED"})
     assert p.stoppable_states == frozenset({"PREPARE", "RUNNING", "PAUSE"})
-    assert p.unverified == frozenset()
+    assert p.unverified == frozenset({"ams_drying"})  # until the live drying check (design 17.6, AC7.7)
 
 
 def test_a1_profile():
@@ -84,7 +84,7 @@ def _p2s_text():
     [
         (lambda t: 'bogus = 1\n' + t, "unknown"),
         (lambda t: t.replace('PLA = 200.0', 'PETG = 220.0'), "PLA"),
-        (lambda t: t.replace('unverified = []', 'unverified = ["nope"]'), "nope"),
+        (lambda t: t.replace('unverified = ["ams_drying"]', 'unverified = ["nope"]'), "nope"),
         (lambda t: t.replace('layer_inspect = true', 'layer_inspect = true\nextra_flag = 1'), "print_flags"),
         (lambda t: t.replace('camera = "rtsps_322"', 'camera = "hdmi"'), "camera"),
         (lambda t: t.replace('ams_units = 4', 'ams_units = "4"'), "ams_units"),
@@ -101,3 +101,11 @@ def test_bad_profile_rejected(edit, match):
 def test_hms_file_none_without_prefix():
     text = _p2s_text().replace('hms_prefix = "22E"', 'hms_prefix = ""')
     assert _parse(text, "p2s").hms_file is None
+
+
+def test_bad_drying_range_rejected():
+    from bambu_profiles import _parse
+    from importlib.resources import files
+    text = files("bambu_profiles").joinpath("p2s.toml").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="ams_drying"):
+        _parse(text.replace("temp_max = 65", "temp_max = 40"), "p2s")

@@ -17,6 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from bambu_mcp.app_drying import ams_entries, drying_routes
 from bambu_mcp.config import Settings
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
@@ -50,6 +51,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "status": _status_extras(_status(state, service.link_status), state, service),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings),
+        "ams": ams_entries(service, settings),
         "jobs": [_job(j, settings, service) for j in store.jobs(JOBS_SHOWN)],
         "tasks": _tasks(service),
         "goals": [{"key": g.key, "label": g.label} for g in GOALS.values()],
@@ -96,6 +98,8 @@ def _printer(settings: Settings) -> dict[str, Any]:
         "storage": str(getattr(p.storage, "value", p.storage)),
         "stoppable_states": sorted(p.stoppable_states),
         "idle_states": sorted(p.idle_states),
+        "ams_drying": None if p.ams_drying is None else {
+            "temp_min": p.ams_drying.temp_min, "temp_max": p.ams_drying.temp_max, "hours_max": p.ams_drying.hours_max},
         "unverified": sorted(p.unverified),
     }
 
@@ -119,7 +123,10 @@ def _slots(state: Any, store: Store, settings: Settings) -> list[dict[str, Any]]
 
 def _differs(tray: Any, spool: Spool | None) -> bool:
     """Filament is in the slot and the printer's idea of it is not the mapped spool's (design 16.4)."""
-    if tray is None or spool is None or getattr(tray, "present", None) is not True:
+    if tray is None or spool is None:
+        return False
+    external = (tray.ams, tray.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
+    if not external and getattr(tray, "present", None) is not True:  # the holder has no sensor
         return False
     color = (spool.color_hex or "")[1:].upper()
     return tray.tray_type != (spool.material or "").strip().upper() or (tray.color_rgba or "")[:6].upper() != color
@@ -449,6 +456,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
 
     return [
         *spool_routes(service, store, settings),
+        *drying_routes(service, settings),
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),

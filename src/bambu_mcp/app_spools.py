@@ -230,6 +230,10 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(404, "нет такой катушки")
         if not spool.active:
             return _refused(422, "катушка убрана со склада, сначала верни её")
+        feeding = slot_in_use(service.state, settings)
+        if feeding is not None and feeding in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
+            where = "внешняя катушка" if feeding == 0 else f"слот {feeding}"
+            return _refused(409, f"катушка сейчас в печати, {where}")
         if service.state.gcode_state not in profile.idle_states:
             store.place_spool(*where, spool_id)
             return JSONResponse({**answer, "why": RU["busy"]})
@@ -250,6 +254,8 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         try:
             load_tray(service, store, profile, spool, *where, place=False)
         except SpoolRefused as exc:
+            if exc.code == "busy":
+                return _refused(409, "Принтер занят, отправить можно после печати.")
             return _refused(409, RU.get(exc.code, exc.reason))
         return JSONResponse({"sent": True})
 

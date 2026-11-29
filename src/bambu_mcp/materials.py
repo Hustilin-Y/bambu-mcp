@@ -85,3 +85,36 @@ def material_key(spool: Spool, profile: PrinterProfile) -> str | None:
     if not preset:
         return None
     return next((m.key for m in BUILT_IN if preset_name(m, profile) == preset), preset)
+
+
+@dataclass(frozen=True)
+class DryPreset:
+    """Bambu Studio's AMS 2 Pro drying values for a type (design 2026-11-28, 17.2)."""
+
+    type: str
+    temp: int  # degrees C
+    hours: int
+    cooling: int  # cooling_temp, at least 45 (the printer ignores a lower one)
+
+
+DRY_PRESETS: dict[str, DryPreset] = {
+    "PLA": DryPreset("PLA", 45, 12, 45),
+    "PETG": DryPreset("PETG", 65, 12, 55),
+    "ABS": DryPreset("ABS", 65, 12, 75),
+    "ASA": DryPreset("ASA", 65, 12, 85),
+    "TPU": DryPreset("TPU", 65, 12, 45),  # Studio says 40, below what the printer takes
+    "PA": DryPreset("PA", 65, 12, 150),
+    "PC": DryPreset("PC", 65, 12, 90),
+}
+_DRY_BASE = {"PLA-CF": "PLA", "PLA-S": "PLA", "PVA": "PLA", "PETG-CF": "PETG"}
+
+
+def dry_preset(spools: Iterable[Spool | str]) -> DryPreset:
+    """The preset safe for every spool (or AMS type) given: the lowest temperature among them, PLA for none."""
+    found = []
+    for s in spools:
+        kind = (s if isinstance(s, str) else s.material or "").strip().upper()
+        preset = DRY_PRESETS.get(_DRY_BASE.get(kind, kind))
+        if preset is not None:
+            found.append(preset)
+    return min(found, key=lambda p: (p.temp, p.type), default=DRY_PRESETS["PLA"])

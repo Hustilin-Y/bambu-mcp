@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { changedValues, draftOf, fullSpool, inventoryView, newSpoolDraft, pickerView, slotView, PALETTE }
+import { changedValues, draftOf, dryView, fullSpool, inventoryView, newSpoolDraft, pickerView, slotView, stepDry, PALETTE }
   from "../../multiclaude/addon/relay-public/spools.js";
 import { mount, view } from "../../multiclaude/addon/relay-public/print.js";
 
@@ -54,7 +54,7 @@ const slot = (extra = {}) => ({ number: 2, spoolId: 12, spoolTitle: "PETG син
 test("slot offers send only when differs and idle", () => {
   assert.ok(slotView(slot({ differs: true }), "IDLE").actions.includes("send"));
   assert.ok(!slotView(slot({ differs: true }), "RUNNING").actions.includes("send"));
-  assert.equal(slotView(slot({ differs: true }), "RUNNING").note, "На принтер отправлю, когда он освободится");
+  assert.equal(slotView(slot({ differs: true }), "RUNNING").note, "«Отправить на принтер» появится после печати");
   assert.ok(!slotView(slot(), "IDLE").actions.includes("send"));
 });
 
@@ -238,4 +238,111 @@ test("a new spool starts on the newest spool's material", async () => {
   await button(root, "Добавить").props.onclick();
   assert.equal(api.requests.at(-1)[1].material, "Generic PLA");
   assert.equal(api.requests.at(-1)[1].brand, "Kingroon");
+});
+
+test("the external spool keeps its in-use marker while printing", () => {
+  const s = state("RUNNING", [snapSlot("external", { present: false, tray_type: "PLA" })]);
+  s.snapshot.status.slot_in_use = "external";
+  const [ext] = view(s).slots;
+  assert.equal(ext.inUse, true);
+  assert.deepEqual(slotView(ext, "RUNNING").actions, []);
+});
+
+test("the external holder is never «вынута»: it has no sensor", () => {
+  const [ext] = view(state("IDLE", [snapSlot("external", { present: false, tray_type: null, differs: true })])).slots;
+  assert.ok(!ext.chip.includes("вынута"));
+  assert.ok(slotView(ext, "IDLE").actions.includes("send"));
+});
+
+test("a saved slot while printing never promises an automatic send", () => {
+  const note = slotView(slot({ differs: true }), "RUNNING").note;
+  assert.ok(!note.includes("отправлю"), note);
+});
+
+test("a trimmed inventory says how many it shows", () => {
+  const v = inventoryView({ ...inv([spool(3), spool(4)]), total: 300 });
+  assert.equal(v.hidden, 298);
+});
+
+
+// -- AMS drying (design 17.5) ---------------------------------------------------------------------
+
+const RANGE = { temp_min: 45, temp_max: 65, hours_max: 24 };
+const ams = (extra = {}) => ({ unit: 1, status: "off", minutes_left: 0, temp: null, hours: null, filament: null, reasons: [],
+  why: null, starting: false, ignored: null, preset: { type: "PETG", temp: 65, hours: 12 }, ...extra });
+
+test("drying card shows time left and target", () => {
+  const d = dryView(ams({ status: "drying", minutes_left: 460, temp: 65, hours: 12, filament: "PETG" }), "IDLE");
+  assert.equal(d.word, "Сушит");
+  assert.equal(d.line, "PETG · 65 °C · ещё 7 ч 40 мин");
+  assert.deepEqual(d.actions, ["stop"]);
+});
+
+test("start offered only when idle", () => {
+  assert.deepEqual(dryView(ams(), "IDLE").actions, ["open"]);
+  const busy = dryView(ams(), "RUNNING");
+  assert.deepEqual(busy.actions, []);
+  assert.equal(busy.note, "Во время печати сушка недоступна");
+});
+
+test("printer reason in Russian blocks the start", () => {
+  const d = dryView(ams({ reasons: [3], why: "Филамент в выходе AMS: выгрузи его" }), "IDLE");
+  assert.deepEqual(d.actions, []);
+  assert.equal(d.note, "Филамент в выходе AMS: выгрузи его");
+});
+
+test("a start the printer ignored says so and can be tried again", () => {
+  const d = dryView(ams({ ignored: "Принтер не принял команду сушки." }), "IDLE");
+  assert.equal(d.note, "Принтер не принял команду сушки.");
+  assert.deepEqual(d.actions, ["open"]);
+  assert.deepEqual(dryView(ams({ starting: true }), "IDLE").actions, []);
+  assert.equal(dryView(ams({ starting: true }), "IDLE").word, "Запускаю сушку…");
+});
+
+test("cooling can be stopped", () => {
+  assert.equal(dryView(ams({ status: "cooling" }), "IDLE").word, "Остывает");
+  assert.deepEqual(dryView(ams({ status: "cooling" }), "IDLE").actions, ["stop"]);
+});
+
+test("steppers stay in range", () => {
+  assert.deepEqual(stepDry({ temp: 65, hours: 12 }, "temp", 5, RANGE), { temp: 65, hours: 12 });
+  assert.deepEqual(stepDry({ temp: 50, hours: 12 }, "temp", -5, RANGE), { temp: 45, hours: 12 });
+  assert.deepEqual(stepDry({ temp: 45, hours: 12 }, "temp", -5, RANGE), { temp: 45, hours: 12 });
+  assert.deepEqual(stepDry({ temp: 45, hours: 24 }, "hours", 1, RANGE), { temp: 45, hours: 24 });
+  assert.deepEqual(stepDry({ temp: 45, hours: 1 }, "hours", -1, RANGE), { temp: 45, hours: 1 });
+});
+
+function dryState(gcode, entries, range = RANGE) {
+  const s = state(gcode, [snapSlot(1)]);
+  s.snapshot.ams = entries;
+  s.snapshot.printer.ams_drying = range;
+  return s;
+}
+
+test("the drying card starts with the preset values as strings", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](dryState("IDLE", [ams()]));
+  button(root, "Сушка").props.onclick();
+  button(root, "−5 °C").props.onclick();
+  await button(root, "Начать сушку").props.onclick();
+  assert.deepEqual(api.requests.at(-1), ["dry", { unit: "1", temp: "60", hours: "12" }]);
+});
+
+test("stop asks once", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](dryState("IDLE", [ams({ status: "drying", minutes_left: 30, temp: 65 })]));
+  button(root, "Остановить").props.onclick();
+  assert.ok(!api.requests.some(([a]) => a === "drystop"));
+  await button(root, "Точно остановить?").props.onclick();
+  assert.deepEqual(api.requests.at(-1), ["drystop", { unit: "1" }]);
+});
+
+test("no drying card without ams_drying", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](dryState("IDLE", [], null));
+  assert.equal(button(root, "Сушка"), undefined);
+  assert.ok(!texts(root).includes("Сушка AMS"));
 });

@@ -72,6 +72,7 @@ from bambu_mcp.printer.link import (
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
+from bambu_mcp.drying import DryRefused
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff
@@ -187,6 +188,10 @@ class StatusSource(Protocol):
     async def pause_print(self) -> dict[str, str | None]: ...
 
     async def request_stop(self) -> Any: ...
+
+    def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]: ...
+
+    def stop_drying(self, ams: int) -> None: ...
 
     async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]: ...
 
@@ -681,7 +686,8 @@ def build_mcp(
 
     @mcp.tool(annotations=READ)
     async def ams_status() -> dict[str, Any]:
-        """AMS trays as last reported, each with the spool mapped to its slot (or null)."""
+        """AMS trays as last reported, each with the spool mapped to its slot (or null), and each
+        unit's dryer: status, minutes left, target, and whether the last dry_ams start was taken."""
         trays = []
         for t in service.state.trays:
             spool = store.slot_spool(t.ams, t.slot)
@@ -695,7 +701,15 @@ def build_mcp(
                     "spool": _spool(spool) if spool else None,
                 }
             )
-        return {"trays": trays}
+        watch_of = getattr(service, "drying_watch", None)
+        watch = watch_of() if callable(watch_of) else {}
+        dryers = [
+            {"ams": d.ams, "status": d.status, "minutes_left": d.minutes_left, "temp": d.temp, "hours": d.hours,
+             "filament": d.filament, "reasons": list(d.reasons),
+             "start": (watch.get(d.ams) or {}).get("state"), "why": (watch.get(d.ams) or {}).get("why")}
+            for d in getattr(service.state, "dryers", ())
+        ]
+        return {"trays": trays, "dryers": dryers}
 
     @mcp.tool(annotations=READ)
     async def camera_snapshot() -> Image:
@@ -1235,6 +1249,29 @@ def build_mcp(
         except ControlRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": "pause", **paused, "note": PAUSE_NOTE}
+
+    @mcp.tool(annotations=DESTRUCTIVE)
+    async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
+        """Start drying an AMS unit (ams 0 is the first). Runs the AMS heater: only when the owner asks.
+
+        Needs an idle printer and a unit that reports no reason against drying. Without temp the
+        lowest preset among the unit's loaded slots (safe for all of them), without hours 12. Sent
+        once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
+        """
+        try:
+            sent = service.start_drying(ams, temp=temp, hours=hours)
+        except DryRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
+
+    @mcp.tool(annotations=DESTRUCTIVE)
+    async def stop_drying(ams: int) -> dict[str, Any]:
+        """Stop drying an AMS unit. Sent once."""
+        try:
+            service.stop_drying(ams)
+        except DryRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": "stop", "ams": ams}
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def request_stop() -> dict[str, Any]:

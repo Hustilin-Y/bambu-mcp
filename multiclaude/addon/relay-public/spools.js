@@ -38,7 +38,8 @@ export function inventoryView(inv, { search = "", material = "" } = {}) {
     && (!words || String(r.id) === words || [r.brand, r.colorName, r.label, r.title].some((t) => t.toLowerCase().includes(words))));
   shown.sort((a, b) => (a.slotNumber == null) - (b.slotNumber == null) || (a.slotNumber ?? 0) - (b.slotNumber ?? 0) || b.id - a.id);
   const chips = [...new Set(rows.filter((r) => r.active).map((r) => r.label))].sort();
-  return { loading: false, rows: shown, chips, materials: inv.materials || [], defaults: inv.defaults || {}, all: Boolean(inv.all) };
+  const hidden = Math.max(0, (inv.total || 0) - inv.spools.length);  // the router left the oldest out to fit
+  return { loading: false, rows: shown, chips, materials: inv.materials || [], defaults: inv.defaults || {}, all: Boolean(inv.all), hidden };
 }
 
 /* Spools to put into a slot: free ones first, the material the printer reports there first among them,
@@ -65,7 +66,7 @@ export function slotView(slot, gcode, idleStates = IDLE) {
   if (slot.spoolId != null || slot.ask) actions.push("empty");
   if (slot.differs && idle && slot.spoolId != null) actions.push("send");
   const note = slot.differs && slot.spoolId != null
-    ? (idle ? "Принтер не знает, что здесь" : "На принтер отправлю, когда он освободится") : null;
+    ? (idle ? "Принтер не знает, что здесь" : "«Отправить на принтер» появится после печати") : null;
   return { question, note, actions };
 }
 
@@ -99,6 +100,37 @@ export function draftOf(s) {
   return { material: s.key || "", brand: s.brand || "", color_name: s.color_name || "", color_hex: s.color_hex || "#FFFFFF",
     price: s.price != null ? String(s.price) : "", net_g: s.net_g != null ? String(Math.round(s.net_g)) : "",
     remaining_g: s.remaining_g != null ? String(Math.round(s.remaining_g)) : "" };
+}
+
+/* ---- AMS drying (design 17.5) ----------------------------------------------------------------- */
+
+function hoursLeft(m) {
+  const total = Math.max(0, Math.round(Number(m) || 0));
+  return total >= 60 ? `${Math.floor(total / 60)}${NB}ч ${total % 60}${NB}мин` : `${total}${NB}мин`;
+}
+
+const DRY_WORDS = { checking: "Проверяет", drying: "Сушит", cooling: "Остывает", stopping: "Останавливает",
+  error: "Ошибка сушки", runaway: "Ошибка сушки: перегрев", off: "Не сушит", unknown: "Нет данных" };
+
+/* One AMS unit's dryer as the card shows it, and what it offers. */
+export function dryView(a, gcode, idleStates = IDLE) {
+  if (a.starting) return { word: "Запускаю сушку…", line: null, note: null, actions: [] };
+  const active = ["checking", "drying", "cooling", "stopping", "error", "runaway"].includes(a.status) || a.minutes_left > 0;
+  if (active) {
+    const line = [a.filament, a.temp ? `${a.temp}${NB}°C` : null, a.minutes_left > 0 ? `ещё ${hoursLeft(a.minutes_left)}` : null]
+      .filter(Boolean).join(" · ") || null;
+    return { word: DRY_WORDS[a.status] || "Сушит", line, note: null, actions: a.status === "stopping" ? [] : ["stop"] };
+  }
+  const base = { word: DRY_WORDS.off, line: null };
+  if (!idleStates.includes(gcode)) return { ...base, note: "Во время печати сушка недоступна", actions: [] };
+  if (a.why) return { ...base, note: a.why, actions: [] };
+  return { ...base, note: a.ignored || null, actions: ["open"] };
+}
+
+/* − / + on the panel: 5 °C or 1 h, within the printer's range. */
+export function stepDry(pick, key, by, range) {
+  const [low, high] = key === "temp" ? [range.temp_min, range.temp_max] : [1, range.hours_max];
+  return { ...pick, [key]: Math.min(high, Math.max(low, pick[key] + by)) };
 }
 
 /* ---- drawing ------------------------------------------------------------------------------------- */
@@ -143,6 +175,7 @@ export function spoolsUi(host) {
       searchInput,
       v.chips.length > 1 ? el("div", { className: "sp-chips" }, chip("Все", ""), ...v.chips.map((c) => chip(c, c))) : null,
       ...(rows.length ? rows : [el("p", { className: "sub" }, search || material ? "Ничего не нашлось." : "Катушек пока нет. Добавь первую.")]),
+      v.hidden ? el("p", { className: "sub" }, `Самые старые катушки не поместились: ${v.hidden}.`) : null,
       el("button", { className: "pt-link", onclick: () => host.ask("spools", v.all ? {} : { all: "1" }) },
         v.all ? "Скрыть убранные" : "Показать убранные ▸"),
     ];
@@ -256,7 +289,38 @@ export function spoolsUi(host) {
       el("span", { className: "sub" }, [r.brand, r.left, r.from].filter(Boolean).join(" · "))))));
   }
 
-  return { page, card, openCard, closeCard: () => { form = null; }, slotPanel };
+  /* A card per AMS unit under the slots (design 17.5). The panel's values live across redraws. */
+  const dryPicks = new Map();  // unit -> {temp, hours} while its panel is open
+  function dryCards(v) {
+    const range = v.dryRange;
+    if (!range || !v.ams.length) return [];
+    return v.ams.map((a) => {
+      const d = dryView(a, v.status.state, v.idleStates);
+      const unit = String(a.unit);
+      const pick = dryPicks.get(a.unit);
+      const off = Boolean(v.down);
+      const set = (key, by) => { dryPicks.set(a.unit, stepDry(dryPicks.get(a.unit), key, by, range)); host.draw(); };
+      const step = (label, key, by) => el("button", { className: "pt-button", disabled: off, onclick: () => set(key, by) }, label);
+      const panel = pick && d.actions.includes("open") ? el("div", { className: "sp-dry" },
+        el("div", {}, `${a.preset.type} · ${pick.temp}${NB}°C · ${pick.hours}${NB}ч`),
+        el("div", { className: "pt-row" }, step("−5 °C", "temp", -5), step("+5 °C", "temp", 5), step("−1 ч", "hours", -1), step("+1 ч", "hours", 1)),
+        el("div", { className: "pt-row" }, el("button", { className: "pt-button primary", disabled: off, onclick: async () => {
+          dryPicks.delete(a.unit);
+          await host.ask("dry", { unit, temp: String(pick.temp), hours: String(pick.hours) });
+        } }, "Начать сушку"), el("button", { className: "pt-button", onclick: () => { dryPicks.delete(a.unit); host.draw(); } }, "Отмена")))
+        : null;
+      return el("div", { className: "pt-card" },
+        el("div", { className: "pt-title" }, `Сушка AMS ${a.unit}`),
+        el("div", {}, d.word), d.line ? el("div", { className: "sub" }, d.line) : null,
+        d.note ? el("div", { className: "sub pt-reason" }, d.note) : null,
+        d.actions.includes("open") && !pick ? el("button", { className: "pt-button", disabled: off,
+          onclick: () => { dryPicks.set(a.unit, { temp: a.preset.temp, hours: a.preset.hours }); host.draw(); } }, "Сушка") : null,
+        d.actions.includes("stop") ? twice(`drystop:${unit}`, "Остановить", "Точно остановить?", () => host.ask("drystop", { unit })) : null,
+        panel);
+    });
+  }
+
+  return { page, card, openCard, closeCard: () => { form = null; }, slotPanel, dryCards };
 }
 
 export const SPOOL_CSS = `
@@ -283,6 +347,7 @@ export const SPOOL_CSS = `
 .sp-color { width: 52px; min-height: 44px; padding: 2px; flex: none; }
 .sp-armed { border-color: #e5484d; color: #e5484d; }
 .sp-question { font-weight: 600; margin: 6px 0; }
+.sp-dry { margin-top: 8px; border-top: 1px solid var(--separator); padding-top: 8px; }
 .sp-picker { margin-top: 6px; }
 .sp-number { font-size: 48px; font-weight: 700; text-align: center; }
 .sp-done { text-align: center; }

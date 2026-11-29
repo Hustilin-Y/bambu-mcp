@@ -39,6 +39,23 @@ class Tray:
     present: bool | None = None  # filament in the slot (tray_exist_bits), None when not reported
 
 
+DRY_STATUS = ("off", "checking", "drying", "cooling", "stopping", "error", "runaway")  # info bits 4..7
+DRY_MINUTES_MAX = 24 * 60 + 60  # above this dry_time is the printer's garbage (duration 0 while drying)
+
+
+@dataclass(frozen=True)
+class AmsDryer:
+    """One AMS unit's dryer as reported (design 2026-11-28, 17.2). None: not reported or unset."""
+
+    ams: int
+    status: str  # one of DRY_STATUS, or "unknown"
+    minutes_left: int | None
+    temp: int | None  # dry_setting.dry_temperature, degrees C
+    hours: int | None  # dry_setting.dry_duration
+    filament: str | None  # dry_setting.dry_filament
+    reasons: tuple[int, ...]  # dry_sf_reason: why the unit can't dry now
+
+
 @dataclass(frozen=True)
 class Hms:
     attr: int
@@ -64,6 +81,7 @@ class PrinterState:
     sdcard: bool | None = None  # USB storage present; None until a report says, or not a boolean
     bed_temp: float | None = None  # °C, bed_temper: when a finished print can come off the plate
     tray_now: int | None = None  # print.ams.tray_now: 0..15 the slot number - 1, 254 external, 255 none
+    dryers: tuple[AmsDryer, ...] = ()  # per AMS unit, for the drying controls
     drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
 
     @classmethod
@@ -170,6 +188,38 @@ def _parse_drying(ams_block: Any) -> tuple[int, ...] | None:
     return tuple(drying)
 
 
+def _parse_dryers(ams_block: Any) -> tuple[AmsDryer, ...] | None:
+    """Each unit's dryer from ``info``, ``dry_time``, ``dry_setting`` and ``dry_sf_reason``."""
+    units = ams_block.get("ams") if isinstance(ams_block, dict) else None
+    if not isinstance(units, list):
+        return None
+    out = []
+    for unit in units:
+        ams_id = _int(unit.get("id")) if isinstance(unit, dict) else None
+        if ams_id is None:
+            continue
+        try:
+            code = int(unit.get("info"), 16) >> 4 & 0xF
+            status = DRY_STATUS[code] if code < len(DRY_STATUS) else "unknown"
+        except (TypeError, ValueError):
+            status = "unknown"
+        left = _int(unit.get("dry_time"))
+        setting = unit.get("dry_setting") if isinstance(unit.get("dry_setting"), dict) else {}
+        temp, hours = _int(setting.get("dry_temperature")), _int(setting.get("dry_duration"))
+        filament = setting.get("dry_filament")
+        reasons = unit.get("dry_sf_reason")
+        out.append(AmsDryer(
+            ams=ams_id,
+            status=status,
+            minutes_left=left if left is not None and 0 <= left <= DRY_MINUTES_MAX else None,
+            temp=temp if temp is not None and temp > 0 else None,
+            hours=hours if hours is not None and hours > 0 else None,
+            filament=filament if isinstance(filament, str) and filament else None,
+            reasons=tuple(r for r in (_int(x) for x in reasons) if r is not None) if isinstance(reasons, list) else (),
+        ))
+    return tuple(out)
+
+
 def _parse_hms(raw: Any) -> tuple[Hms, ...] | None:
     if not isinstance(raw, list):
         return None
@@ -256,6 +306,9 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         changes["bed_temp"] = bed_temp
     ams_trays = _parse_trays(p.get("ams"))
     drying = _parse_drying(p.get("ams"))
+    dryers = _parse_dryers(p.get("ams"))
+    if dryers is not None:
+        changes["dryers"] = dryers
     if isinstance(p.get("ams"), dict) and "tray_now" in p["ams"]:
         changes["tray_now"] = _int(p["ams"]["tray_now"])
     if drying is not None:

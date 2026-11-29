@@ -578,6 +578,14 @@ Owner's request (2026-11-29): when a slot was empty and then gets filament, ask 
 
 The palette's colours, the exact JSON shapes, the sort inside groups, how the material filter chips wrap.
 
+### 16.11 Built (2026-11-29)
+
+- `materials.py` (table, `preset_suffix` from the profile), `spools.py` (`load_tray`, `SpoolRefused`, `RU`), `app_spools.py` (the five endpoints), store migration 15 (`slot_presence`, `place_spool`, `retire_spool`), `Service._track_presence`. MCP `load_spool` and `map_slot` answer the slot's question too.
+- The external holder never asks (no sensor) and counts as `differs` when a spool is mapped and the printer's type or colour differs. The snapshot's `printer` gains `idle_states` for the tab.
+- A put refuses a spool that sits in the slot feeding the print, not only a put into that slot. A busy printer saves the mapping and says «Отправить на принтер» will appear after the print: nothing is sent later on its own.
+- The router keeps the inventory compact (no per-spool currency) and, over budget, drops retired spools first, then the oldest numbers, never a spool in a slot. `total` tells the tab how many there are, and the page says how many old ones did not fit.
+- `spools.js` holds the page, the card and the slot panel. Confirm-once is a second press within 4 s. The new-spool form starts on the newest spool's material.
+
 ## 17. AMS drying
 
 Owner's words (2026-11-29): "Надо бы еще добавить возможность запускать сушку, функционал+multiapp", and to put it with the spool inventory. Start and stop drying of an AMS unit, as a service feature (MCP tools) and in the Print tab.
@@ -610,7 +618,7 @@ Anti-goals: a heater started without the owner's press or word, a command the pr
 - After the send, the service watches the reports for 30 s: a dry status of checking or drying, or `dry_time > 0`, means it started. Otherwise the answer is «Принтер не принял команду сушки» with the reason when one came, and nothing is sent again. [call]
 - `stop_drying(ams)`: sends the stop when the unit dries, cools or checks.
 - When a unit goes from drying or cooling to off on its own (not after our stop), one Telegram text «Сушка AMS N закончилась». A stop from us or from the printer's screen says nothing more. [call]
-- MCP tools `start_drying(ams, temp?, hours?)` and `stop_drying(ams)`, class change (not destructive), and the snapshot's `ams` list `{unit, status, minutes_left, temp, hours, filament, reasons, preset}` where `preset` is what a start would use now.
+- MCP tools `dry_ams(ams, temp?, hours?)` (no tool name holds "start", a guard test keeps print starts out of MCP) and `stop_drying(ams)`, class destructive like `pause_print` (a printer write), and the snapshot's `ams` list `{unit, status, minutes_left, temp, hours, filament, reasons, preset}` where `preset` is what a start would use now.
 
 ### 17.5 `/v1/`, router, tab
 
@@ -634,5 +642,12 @@ Anti-goals: a heater started without the owner's press or word, a command the pr
 - The default temperature is the lowest among the spools in the unit, so no spool in it softens.
 - A start is confirmed by the printer's next reports within 30 s, never resent.
 - The end text only for drying that ends by itself.
-- The MCP tools are class change, like `pause_print`: the assistant may start drying when the owner asks it to.
+- The MCP tools are destructive like `pause_print`: the assistant may start drying when the owner asks it to.
 - `ams_drying` stays unverified in the profile until AC7.7 passes.
+
+### 17.8 Built (2026-11-29)
+
+- `printer/link.py` `drying_setting`, `drying_stop`, `_is_drying` (the allowlist rebuilds the payload and compares it), `Link.dry`, `Link.dry_stop`. `printer/state.py` `AmsDryer` and `PrinterState.dryers`. The profile's `ams_drying` is optional, the P2S has `[45, 65, 24]` and lists it unverified.
+- `drying.py` (refusals, the printer's reasons in Russian), `materials.py` `DRY_PRESETS` and `dry_preset`, `Service.start_drying`, `stop_drying`, `drying_watch`, `_track_drying`, `app_drying.py` (endpoints and the snapshot's `ams`), router `dry` and `drystop`, the tab's drying card in `spools.js`.
+- The MCP tool is `dry_ams`, since a guard test forbids "start" in any tool name. It and `stop_drying` are destructive like `pause_print`. `ams_status` gains `dryers` with the last start's state, so the assistant can tell a dropped command.
+- The preset counts every loaded slot of the unit: the mapped spool, else the type the printer reports. Owner values are checked against the range first. A second start waits until the first is confirmed or 30 s pass. A start confirmed after the 30 s (or drying started from the printer's screen) clears the "not taken" note.

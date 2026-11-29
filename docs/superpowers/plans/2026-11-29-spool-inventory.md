@@ -270,7 +270,7 @@ Extra constraints for these tasks: the drying payload is not checked on the P2S.
 - `DryPreset(type: str, temp: int, hours: int, cooling: int)`, `DRY_PRESETS: dict[str, DryPreset]` (spec 17.2 values, cooling at least 45, PVA, PLA-CF, PETG-CF and PLA-S use their base type's), `dry_preset(spools: Iterable[Spool]) -> DryPreset` (lowest temperature, PLA without spools).
 - `Service.start_drying(ams: int, temp: int | None = None, hours: int | None = None) -> None` raises `DryRefused(code, reason)` (codes `busy`, `reason`, `already`, `no_unit`, `unsupported`, `range`), runs the 30 s watch as a task, `Service.drying_watch: dict[int, dict]` (`{"state": "starting" | "started" | "ignored", "why"}`) for the snapshot. `Service.stop_drying(ams: int) -> None`.
 - End text: in `_handle_report`, a unit going from `drying`/`cooling` to `off` with no stop of ours in the last 5 minutes queues «🌬 Сушка AMS N закончилась.» (dedupe per unit and minute).
-- MCP `start_drying(ams: int, temp: int | None = None, hours: int | None = None)` and `stop_drying(ams: int)`, annotations WRITE, English refusals.
+- MCP `dry_ams(ams: int, temp: int | None = None, hours: int | None = None)` (the guard test forbids "start" in a tool name) and `stop_drying(ams: int)`, annotations DESTRUCTIVE like `pause_print`, English refusals.
 
 - [ ] Tests first: `test_start_refused_while_printing`, `test_start_refused_with_printer_reason`, `test_start_refused_while_drying`, `test_preset_is_lowest_among_unit_spools` (PLA + PETG -> 45), `test_start_sends_once`, `test_no_status_in_30s_reports_ignored` (fake clock, nothing resent), `test_end_text_once_and_not_after_our_stop`, `test_mcp_tools_refuse_on_a1`. Run red, implement, `uv run pytest -q`.
 

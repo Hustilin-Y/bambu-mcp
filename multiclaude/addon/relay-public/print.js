@@ -68,7 +68,7 @@ export function view(state, now = Date.now() / 1000) {
     confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels,
       checklist: sheet.kind === "start" ? checklistOf(sheet, state.files, snap.currency?.symbol || "", now) : null } : null,
     slots: (snap.slots || []).map((s) => {
-      const out = s.present === false;  // the AMS feels nothing there (design 16.5a)
+      const out = s.present === false && s.slot !== "external";  // the AMS feels nothing there (16.5a), the holder has no sensor
       const type = out ? "" : s.spool?.material || s.tray_type || "";
       const left = s.spool && !out ? grams(s.spool.remaining_g) : "";
       const number = s.slot === "external" ? 0 : s.slot;
@@ -84,10 +84,12 @@ export function view(state, now = Date.now() / 1000) {
         chip: s.ask ? `❓ ${chip}` : chip,
         ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
         spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
-        inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(number),
+        inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
       };
     }),
     idleStates: printer.idle_states || IDLE,
+    ams: Array.isArray(snap.ams) ? snap.ams : [],
+    dryRange: printer.ams_drying || null,
     jobs: (snap.jobs || []).map((j) => ({
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
@@ -407,6 +409,7 @@ export function mount(root, api) {
     }
     parts.push(statusCard(v), ...v.notes.map((n) => el("p", { className: "pt-note" }, n)));
     parts.push(section("Слоты", v.slots.length ? slotStrip(v) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
+    parts.push(...spools.dryCards(v));
     const readyJobs = v.jobs.filter((j) => j.status === "sliced");
     const working = v.jobs.filter((j) => j.status !== "sliced");
     if (readyJobs.length) parts.push(section("Готово к печати", readyJobs.map((j) => jobRow(j, v))));

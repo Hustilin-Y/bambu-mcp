@@ -145,6 +145,8 @@ from bambu_mcp.slicer import (
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
+from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
+from bambu_mcp.materials import dry_preset
 
 log = logging.getLogger(__name__)
 
@@ -297,6 +299,10 @@ class Link(Protocol):
     ) -> None: ...
 
     def pause(self) -> None: ...
+
+    def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict: ...
+
+    def dry_stop(self, ams: int) -> dict: ...
 
     def stop_print(self) -> None: ...
 
@@ -520,6 +526,8 @@ class Service:
         self._link: Link | None = None  # while run() is running
         self._state_fresh = False  # a report with gcode_state arrived since the last CONNECTED
         self._presence_synced = False  # the store's slot presence was compared with a report this run
+        self._dry_watch: dict[int, dict[str, Any]] = {}  # AMS unit -> the last drying start (design 17.4)
+        self._dry_stopped: dict[int, float] = {}  # AMS unit -> when we sent a stop
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
         self._first_report = True  # the first state after start is checked against the journal
@@ -601,6 +609,112 @@ class Service:
 
     def request_full_report(self) -> None:
         self._running_link().request_full_report()
+
+    # -- AMS drying (design 2026-11-28, 17.4) --------------------------------
+
+    def _dryer(self, ams: int) -> Any:
+        return next((d for d in self._state.dryers if d.ams == ams), None)
+
+    def _dry_ready(self, ams: int) -> Any:
+        """The unit's dryer when a drying command may go out now, else DryRefused."""
+        if self._settings.profile.ams_drying is None:
+            raise DryRefused("unsupported", f"the {self._settings.profile.model_name} can't dry an AMS")
+        if self._link_status is not LinkStatus.CONNECTED:
+            raise DryRefused("offline", "the printer is not connected, nothing was sent")
+        if not self.state_fresh:
+            raise DryRefused("stale", "waiting for the printer's first report, nothing was sent")
+        dryer = self._dryer(ams)
+        if dryer is None:
+            raise DryRefused("no_unit", f"no AMS unit {ams} in the printer's last report, nothing was sent")
+        return dryer
+
+    def unit_spools(self, ams: int) -> list[Spool | str]:
+        """What sits in the unit's loaded slots: the active spool mapped there, else the type the
+        printer reports (an RFID spool not in the inventory). A slot with neither counts as nothing."""
+        out: list[Spool | str] = []
+        for tray in self._state.trays:
+            loaded = tray.present if tray.present is not None else bool(tray.tray_type)
+            if tray.ams == ams and loaded:
+                spool = self._store.slot_spool(tray.ams, tray.slot)
+                if spool is not None and spool.active:
+                    out.append(spool)
+                elif tray.tray_type:
+                    out.append(tray.tray_type)
+        return out
+
+    def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
+        """Start drying an AMS unit: idle printer, no reason from the unit, not drying already. Sent
+        once. The next reports show whether the printer took it (``drying_watch``)."""
+        dryer = self._dry_ready(ams)
+        rng = self._settings.profile.ams_drying
+        if (temp is not None and not (type(temp) is int and rng.temp_min <= temp <= rng.temp_max)) or (
+                hours is not None and not (type(hours) is int and 1 <= hours <= rng.hours_max)):
+            raise DryRefused("range", f"temp must be {rng.temp_min}..{rng.temp_max} C and hours 1..{rng.hours_max}")
+        if self._state.gcode_state not in self._settings.profile.idle_states:
+            raise DryRefused("busy", f"the printer is {self._state.gcode_state}: no drying during a print")
+        if dryer.status in ACTIVE or (dryer.minutes_left or 0) > 0:
+            raise DryRefused("already", f"AMS unit {ams} is {dryer.status} already: stop it first")
+        if (self._dry_watch.get(ams) or {}).get("state") == "starting" and not self._dry_late(ams):
+            raise DryRefused("already", f"AMS unit {ams}: the last start is not confirmed yet, wait {DRY_WATCH_S:.0f} s")
+        if dryer.reasons:
+            raise DryRefused("reason", f"the printer says AMS unit {ams} can't dry now: {list(dryer.reasons)}",
+                             reason_text(dryer.reasons))
+        preset = dry_preset(self.unit_spools(ams))
+        temp = min(max(preset.temp, rng.temp_min), rng.temp_max) if temp is None else temp
+        hours = preset.hours if hours is None else hours
+        try:
+            sent = self._running_link().dry(ams=ams, filament=preset.type, temp=temp, hours=hours,
+                                            cooling_temp=preset.cooling)
+        except PrinterNotConnected:
+            raise DryRefused("offline", "the printer link is not connected, nothing was sent") from None
+        except ValueError as exc:
+            raise DryRefused("range", f"refused before sending: {exc}") from None
+        self._dry_watch[ams] = {"state": "starting", "at": self._clock().timestamp(), "why": None,
+                                "temp": temp, "hours": hours, "filament": preset.type}
+        return {k: v for k, v in sent["print"].items() if k != "sequence_id"}
+
+    def stop_drying(self, ams: int) -> None:
+        dryer = self._dry_ready(ams)
+        if dryer.status not in ACTIVE and not (dryer.minutes_left or 0) > 0:
+            raise DryRefused("not_drying", f"AMS unit {ams} is not drying")
+        try:
+            self._running_link().dry_stop(ams)
+        except PrinterNotConnected:
+            raise DryRefused("offline", "the printer link is not connected, nothing was sent") from None
+        self._dry_stopped[ams] = self._clock().timestamp()
+        self._dry_watch.pop(ams, None)
+
+    def _dry_late(self, ams: int) -> bool:
+        watch = self._dry_watch.get(ams) or {}
+        return self._clock().timestamp() - watch.get("at", 0.0) > DRY_WATCH_S
+
+    def drying_watch(self) -> dict[int, dict[str, Any]]:
+        """Each unit's last start: starting, started, or ignored after DRY_WATCH_S with no sign."""
+        now = self._clock().timestamp()
+        for ams, watch in self._dry_watch.items():
+            if watch["state"] == "starting" and now - watch["at"] > DRY_WATCH_S:
+                dryer = self._dryer(ams)
+                why = TEXTS["refused"]
+                if dryer is not None and dryer.reasons:
+                    why += " " + reason_text(dryer.reasons)
+                watch.update(state="ignored", why=why)
+                log.warning("AMS unit %d: no drying status %.0f s after the start", ams, DRY_WATCH_S)
+        return {ams: dict(w) for ams, w in self._dry_watch.items()}
+
+    def _track_drying(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
+        """A start the reports confirm, and one Telegram text when drying ends by itself."""
+        before = {d.ams: d for d in prev.dryers}
+        now = at.timestamp()
+        for dryer in new.dryers:
+            watch = self._dry_watch.get(dryer.ams)
+            if watch and watch["state"] in ("starting", "ignored") and (dryer.status in ("checking", "drying")
+                                                          or (dryer.minutes_left or 0) > 0):
+                watch["state"] = "started"
+            old = before.get(dryer.ams)
+            if old is not None and old.status in ("drying", "cooling") and dryer.status == "off":
+                if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
+                    self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
+                                  f"dry-done|{dryer.ams}|{int(now // 60)}")
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -1176,6 +1290,7 @@ class Service:
         # Seen keys, journal rows and outbox messages of one report commit together.
         with self._store.transaction():
             self._track_presence(prev, new, at)
+            self._track_drying(prev, new, at)
             events = self._detector.feed(prev, new, at)
             if any(e.kind is EventKind.STARTED for e in events):
                 self._slot = None
