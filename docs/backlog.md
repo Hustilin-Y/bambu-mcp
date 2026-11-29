@@ -4,7 +4,7 @@ Open checks and deferred work, newest first. Each item names where its details l
 
 ## Owner checks, not done yet
 
-### Prints started elsewhere (feat/foreign-prints, not deployed)
+### Prints started elsewhere (PR #25, deployed 2026-11-29)
 
 Details: `docs/foreign-prints-check.md`.
 

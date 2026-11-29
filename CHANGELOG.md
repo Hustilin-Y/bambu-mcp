@@ -4,26 +4,26 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
-### Added
-- This changelog.
-- Prints started elsewhere: pause and stop buttons also for prints without a task id (the printer screen), and the Print tab can resume them.
-- Grams and cost for prints started from Bambu Studio or the printer screen, read from the print's file on the USB stick and deducted from the slot's spool. When they can't be known, the history says why (`grams_note`).
-- A Telegram message with a camera frame at 50% of a print, on by default (`halfway_message`, `halfway_min_left`), and a "📷 Снимок сейчас" button on the print's messages.
-
 ## 2026-11-29
+
+### Added
+- This changelog (#24).
+- Prints started elsewhere: pause and stop buttons also for prints without a task id (the printer screen), and the Print tab can resume them (#25).
+- Grams and cost for prints started from Bambu Studio or the printer screen, read from the print's file on the USB stick and deducted from the slot's spool. When they can't be known, the history says why (`grams_note`) (#25).
+- A Telegram message with a camera frame at 50% of a print, on by default (`halfway_message`, `halfway_min_left`), and a "📷 Снимок сейчас" button on the print's messages (#25).
+- A "✅ Вытащил" message when the head still holds a strand from the external spool and the job is on an AMS slot (the P2S cannot retract it). A switch from AMS to the external spool only warns (#26).
+- `docs/backlog.md`: open owner checks and deferred review findings (#22).
+- Spool inventory in the Print tab: numbered spools, search, colour palette, grams, retire and restore (#21).
+- AMS slot control from the tab: material, colour, putting a spool into a slot, a question when a spool is inserted (#21).
+- AMS 2 Pro drying: start and stop from the tab and as MCP tools, per-material presets, a text when it ends. Listed in `unverified` until checked live (#21).
+- Print tab UX rework in five steps: quick wins, a state-driven printer screen, a detail view with 3D on top, a start checklist with a fresh frame of the bed and the camera refreshing while printing, a models grid with pictures (#16, #17, #18, #19, #20).
 
 ### Changed
 - MCP cost fields are currency-neutral: `cost_filament`, `cost_power`, `cost_total` instead of `cost_*_uah` (#23).
 
 ### Fixed
 - Four deferred review minors in the add-in teardown, `install.sh` and the printer check (#23).
-
-### Added
-- `docs/backlog.md`: open owner checks and deferred review findings (#22).
-- Spool inventory in the Print tab: numbered spools, search, colour palette, grams, retire and restore (#21).
-- AMS slot control from the tab: material, colour, putting a spool into a slot, a question when a spool is inserted (#21).
-- AMS 2 Pro drying: start and stop from the tab and as MCP tools, per-material presets, a text when it ends. Listed in `unverified` until checked live (#21).
-- Print tab UX rework in five steps: quick wins, a state-driven printer screen, a detail view with 3D on top, a start checklist with a fresh frame of the bed and the camera refreshing while printing, a models grid with pictures (#16, #17, #18, #19, #20).
+- An AMS start right after printing from the external spool no longer prints with the strand still in the head (#26).
 
 ## 2026-11-28
 
