@@ -117,9 +117,56 @@ def test_pending_lists_sent_unexpired_confirmations(api_env):
     (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
     assert pending == {
         "message_id": "4242", "kind": "start", "text": "🖨 Печатать «bracket»?",
-        "labels": ["Стол чистый, печатать", "Отмена"], "expires_at": c.expires_at,
+        "labels": ["Стол чистый, печатать", "Отмена"], "expires_at": c.expires_at, "facts": None,
     }
     assert c.id not in json.dumps(build_snapshot(*api_env, now=NOW + 1))
+
+
+FACTS = {"job_id": 0, "name": "bracket", "plate": 1, "slot": 2, "material": "PETG", "color": "синий",
+         "color_hex": "#0000FF", "grams": 28.0, "spool_grams": 994, "minutes": 85, "cost": 30.99,
+         "plate_type": "Textured PEI Plate"}
+
+
+def _start(store, job_id, facts=True):
+    payload = {"file": "x.gcode.3mf", "plate": 1, **({"facts": {**FACTS, "job_id": job_id}} if facts else {})}
+    c = store.add_confirmation(None, "start", job_id=job_id, plate=1, gate_hash="h", payload_json=json.dumps(payload), now=NOW)
+    store.record_sent(f"confirm:{c.id}", "4242", "🖨 Печатать «bracket»?", NOW)
+    return c
+
+
+def test_pending_start_carries_the_checklist_facts(api_env):
+    store = api_env.store
+    job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    store.update_job(job_id, status="sliced", sliced_file="bracket-1-p1.gcode.3mf", result_json="{}")
+    _start(store, job_id)
+    (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
+    assert pending["facts"] == {**FACTS, "job_id": job_id, "on_server": False}
+    cache = api_env.settings.data_dir / "print-cache"
+    cache.mkdir(parents=True)
+    (cache / "bracket-1-p1.gcode.3mf").write_bytes(b"sliced")
+    assert build_snapshot(*api_env, now=NOW + 1)["pending"][0]["facts"]["on_server"] is True
+
+
+def test_pending_start_without_facts_gives_null(api_env):
+    store = api_env.store
+    job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    _start(store, job_id, facts=False)  # sent before the service kept them
+    c = store.add_confirmation(None, "start", job_id=job_id, plate=1, gate_hash="h", payload_json="not json", now=NOW)
+    store.record_sent(f"confirm:{c.id}", "4243", "🖨 Печатать?", NOW)
+    assert [p["facts"] for p in build_snapshot(*api_env, now=NOW + 1)["pending"]] == [None, None]
+
+
+def test_pending_stop_has_no_facts(api_env):
+    c = api_env.store.add_confirmation(None, "stop", job_id=None, plate=None, gate_hash=None, payload_json="{}", now=NOW)
+    api_env.store.record_sent(f"confirm:{c.id}", "77", "⏹ Остановить?", NOW)
+    (pending,) = build_snapshot(*api_env, now=NOW + 1)["pending"]
+    assert "facts" not in pending
+
+
+def test_snapshot_names_the_apps_prepare_in_flight(api_env):
+    assert build_snapshot(*api_env, now=NOW)["preparing"] is None
+    api_env.service.app_preparing = lambda: {"job_id": 7, "plate": 2}
+    assert build_snapshot(*api_env, now=NOW)["preparing"] == {"job_id": 7, "plate": 2}
 
 
 def test_pending_skips_unsent(api_env):

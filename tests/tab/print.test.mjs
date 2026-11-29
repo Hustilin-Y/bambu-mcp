@@ -53,7 +53,8 @@ test("a1 state shows one external slot", () => {
 test("start pending opens the sheet with its labels", () => {
   const pending = [{ message_id: "901", kind: "start", text: "🖨 Печатать?", labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5 }];
   const v = view(state("IDLE", { pending }));
-  assert.deepEqual(v.confirm, { message_id: "901", kind: "start", text: "🖨 Печатать?", labels: ["Стол чистый, печатать", "Отмена"] });
+  assert.deepEqual(v.confirm, { message_id: "901", kind: "start", text: "🖨 Печатать?", labels: ["Стол чистый, печатать", "Отмена"],
+    checklist: null });
 });
 
 test("the newest start or stop pending wins, control never opens the sheet", () => {
@@ -1113,4 +1114,173 @@ test("canvases let the page scroll, and a job without a preview gets a short not
   assert.equal(textNodes(root).filter((t) => t === "3D-превью для этого задания нет").length, 1);
   const note = find(root, (n) => n.children?.includes?.("3D-превью для этого задания нет"))[0];
   assert.ok(!/pt-canvas/.test(note.props.className || ""));
+});
+
+
+// -- step 4: the start checklist and feedback (design 15.6) -----------------------------------------
+
+const FACTS = { job_id: 7, name: "bracket", plate: 2, slot: 2, material: "PETG", color: "синий", color_hex: "#0000FF",
+  grams: 28, spool_grams: 994, minutes: 85, cost: 30.99, plate_type: "Textured PEI Plate", on_server: true };
+const plainText = (o) => JSON.parse(JSON.stringify(o).replace(/\u00a0/g, " "));
+const startPending = (facts = FACTS) => [{ message_id: "901", kind: "start", text: "🖨 Печатать «bracket»?\nслот 2",
+  labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5, facts }];
+
+test("a start's checklist reads from its facts", () => {
+  const s = { ...state("IDLE", { pending: startPending() }), files: [{ name: "confirm:901", key: "F".repeat(32), at: 1000 }] };
+  const c = plainText(view(s, 1012).confirm.checklist);
+  assert.equal(c.title, "Печать bracket, стол 2");
+  assert.equal(c.slot, "Слот 2 · PETG синий · нужно 28 г из 994 г");
+  assert.equal(c.numbers, "1 ч 25 мин · 30,99 грн · без ПК");
+  assert.equal(c.plate, "На столе: Textured PEI Plate");
+  assert.equal(c.color, "#0000FF");
+  assert.equal(c.low, false);
+  assert.deepEqual(c.frame, { key: "F".repeat(32), at: 1000 });
+  assert.equal(c.frameAge, "снимок 12 с назад");
+  assert.equal(plainText(view(s, 1000 + 125).confirm.checklist).frameAge, "снимок 2 мин назад");
+});
+
+test("a start without facts keeps the service's text, a short spool is flagged", () => {
+  assert.equal(view(state("IDLE", { pending: startPending(null) })).confirm.checklist, null);
+  const low = plainText(view(state("IDLE", { pending: startPending({ ...FACTS, grams: 1200, on_server: false, slot: "external" }) })).confirm.checklist);
+  assert.equal(low.low, true);
+  assert.equal(low.slot, "Внешняя катушка · PETG синий · нужно 1200 г из 994 г");
+  assert.match(low.numbers, /разбудит ПК$/);
+  assert.equal(low.frame, null);
+});
+
+test("the sheet draws the checklist: frame, lines, the first button primary, the service's text small", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...state("IDLE", { pending: startPending({ ...FACTS, grams: 2000 }) }), files: [{ name: "confirm:901", key: "F".repeat(32), at: 1 }] });
+  await new Promise((r) => setTimeout(r, 0));
+  const sheet = find(root, (n) => n.props?.className === "pt-sheet")[0];
+  const text = textNodes(sheet).join("\n");
+  assert.match(text, /Печать bracket, стол 2/);
+  assert.match(text, /нужно 2000\sг из 994\sг/);
+  assert.match(text, /снимок .* назад/u);
+  assert.ok(find(sheet, (n) => n.tag === "img").length, "the bed frame is drawn");
+  assert.ok(find(sheet, (n) => /pt-warn/.test(n.props?.className || "")).length, "the short spool is in the warning colour");
+  const small = find(sheet, (n) => /pt-service-text/.test(n.props?.className || ""));
+  assert.equal(small.length, 1);
+  const buttons = find(sheet, (n) => n.tag === "button" && (n.children || []).includes("Стол чистый, печатать"));
+  assert.match(buttons[0].props.className, /primary/);
+});
+
+test("a start whose frame has not come says so", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("IDLE", { pending: startPending() }));
+  const sheet = find(root, (n) => n.props?.className === "pt-sheet")[0];
+  assert.match(textNodes(sheet).join("\n"), /Снимаю стол…/);
+});
+
+function heldApi() {
+  const made = browserApi();
+  const held = [];
+  made.api.request = function (action, values) {
+    this.requests.push([action, values]);
+    return new Promise((resolve) => held.push(() => resolve({ text: "ok" })));
+  };
+  return { ...made, held };
+}
+
+const twoJobs = (extra = {}) => state("IDLE", {
+  jobs: [{ id: 7, name: "a", kind: "part", status: "sliced", on_server: false, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] },
+    { id: 8, name: "b", kind: "part", status: "new", plates: [] }],
+  ...extra,
+});
+const buttonsNamed = (root, label) => find(root, (n) => n.tag === "button" && textNodes(n).some((t) => t.includes(label)));
+
+test("a pressed Печать shows its own wait, the row says it is preparing, other starts wait too", async () => {
+  const { api, root, held } = heldApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](twoJobs());
+  const print = buttonsNamed(root, "🖨 Печать")[0];
+  print.props.onclick();
+  assert.equal(buttonsNamed(root, "⏳ Готовлю…").length, 2);  // the row and the hero press the same start
+  assert.ok(textNodes(root).some((t) => t === "Готовлю печать… (будит ПК)"));
+  for (const b of buttonsNamed(root, "🖨 Печат")) assert.equal(b.props.disabled, true);  // the hero's too
+  for (const b of buttonsNamed(root, "⏳ Готовлю…")) await b.props.onclick?.();
+  assert.equal(api.requests.filter(([a]) => a === "prepare").length, 1, "a second start-like press is never sent");
+  held.shift()();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(buttonsNamed(root, "⏳ Готовлю…").length, 0);
+});
+
+test("a confirm waits while a prepare runs, other buttons stay usable", async () => {
+  const { api, root } = heldApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](twoJobs({ pending: startPending() }));
+  buttonsNamed(root, "🖨 Печать")[0]?.props.onclick();
+  api.listeners[0](twoJobs({ pending: startPending() }));
+  const go = buttonsNamed(root, "Стол чистый, печатать")[0];
+  assert.equal(go.props.disabled, true);
+  await go.props.onclick();
+  assert.equal(api.requests.filter(([a]) => a === "confirm").length, 0);
+  const camera = buttonsNamed(root, "📷 Снимок")[0];
+  assert.equal(camera.props.disabled, false);
+});
+
+test("a tap on the camera frame asks a new one, not twice at once", async () => {
+  const { api, root } = heldApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...state("RUNNING"), files: [{ name: "camera", key: "C".repeat(32), at: 1 }] });
+  await new Promise((r) => setTimeout(r, 0));
+  const tap = find(root, (n) => /pt-frame-tap/.test(n.props?.className || ""))[0];
+  assert.ok(tap, "the frame is a button");
+  tap.props.onclick();
+  const again = find(root, (n) => /pt-frame-tap/.test(n.props?.className || ""))[0];
+  assert.equal(again.props.disabled, true);
+  await again.props.onclick();
+  assert.deepEqual(api.requests.filter(([a]) => a === "camera").length, 1);
+});
+
+test("the sheet shows the plate's thumbnail when the router has it", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...state("IDLE", { pending: startPending() }), thumbs: { "plate:7:2": { key: "T".repeat(32), at: Date.now() / 1000 } } });
+  await new Promise((r) => setTimeout(r, 0));
+  const sheet = find(root, (n) => n.props?.className === "pt-sheet")[0];
+  assert.equal(find(sheet, (n) => /pt-row-thumb/.test(n.props?.className || "")).length, 1);
+});
+
+
+test("the service's prepare in flight keeps the wait after the request answered", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](twoJobs({ preparing: { job_id: 7, plate: 1 } }));
+  assert.ok(buttonsNamed(root, "⏳ Готовлю…").length >= 1);
+  assert.ok(textNodes(root).some((t) => t === "Готовлю печать… (будит ПК)"));
+  for (const b of buttonsNamed(root, "⏳ Готовлю…")) {
+    assert.equal(b.props.disabled, true);
+    await b.props.onclick();
+  }
+  assert.equal(api.requests.filter(([a]) => a === "prepare").length, 0);
+});
+
+test("a start sheet's Отмена never waits for another start", async () => {
+  const { api, root } = heldApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](twoJobs({ pending: startPending(), preparing: { job_id: 7, plate: 1 } }));
+  assert.equal(buttonsNamed(root, "Стол чистый, печатать")[0].props.disabled, true);
+  assert.equal(buttonsNamed(root, "Отмена")[0].props.disabled, false);
+});
+
+test("a request that throws clears its wait and says so", async () => {
+  const { api, root } = browserApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.request = async () => { throw new Error("offline"); };
+  api.listeners[0](state("RUNNING"));
+  await buttonsNamed(root, "📷 Снимок")[0].props.onclick();
+  assert.equal(buttonsNamed(root, "📷 Снимок")[0].props.disabled, false);
+  assert.ok(api.toasts.length === 1);
 });

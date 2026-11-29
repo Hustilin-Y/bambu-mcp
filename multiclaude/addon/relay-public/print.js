@@ -22,6 +22,7 @@ export function setViewerHooks(hooks) {
 }
 
 const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
+const START_LIKE = ["prepare", "confirm"];  // never two at once: a start, a resume, a stop's press (design 15.6)
 const START_FROM = ["IDLE", "FINISH", "FAILED", "UNKNOWN"];  // the service's own (events._START_FROM)
 const CLAIMABLE = ["new", "sliced", "slice_failed"];  // a job that can be sliced or evaluated now
 const JOB_STATUSES = { new: "Новое", slicing: "Нарезается…", sliced: "Готово к печати", slice_failed: "Не нарезалось" };
@@ -62,7 +63,8 @@ export function view(state, now = Date.now() / 1000) {
     },
     buttons,
     resume: control && gcode === "PAUSE" ? { message_id: control.message_id, index: 0 } : null,
-    confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels } : null,
+    confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels,
+      checklist: sheet.kind === "start" ? checklistOf(sheet, state.files, snap.currency?.symbol || "", now) : null } : null,
     slots: (snap.slots || []).map((s) => {
       const type = s.spool?.material || s.tray_type || "";
       const left = s.spool ? grams(s.spool.remaining_g) : "";
@@ -100,7 +102,30 @@ export function view(state, now = Date.now() / 1000) {
     bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
     truncated: Boolean(snap.truncated),
     hero: heroOf(snap, state, buttons, now),
+    preparing: snap.preparing && typeof snap.preparing === "object" ? snap.preparing : null,  // the service's, up to 120 s
     ...pictures,
+  };
+}
+
+/* A start confirmation as a checklist (design 15.6): the bed's frame, the slot and what it needs, time, cost.
+ * null without the service's facts: the sheet then shows the service's own text. */
+function checklistOf(sheet, files, symbol, now) {
+  const f = sheet.facts;
+  if (!f || typeof f !== "object") return null;
+  const frameFile = (files || []).find((x) => x.name === `confirm:${sheet.message_id}`);
+  const age = frameFile ? Math.max(0, Math.round(now - frameFile.at)) : null;
+  const need = [`нужно ${grams(f.grams)}`, f.spool_grams != null ? `из ${grams(f.spool_grams)}` : ""].filter(Boolean).join(" ");
+  return {
+    title: `Печать ${f.name}, стол ${f.plate}`,
+    thumb: `plate:${f.job_id}:${f.plate}`,
+    slot: [f.slot === "external" ? "Внешняя катушка" : f.slot != null ? `Слот ${f.slot}` : "Слот не выбран",
+      [f.material, f.color].filter(Boolean).join(" "), need].filter(Boolean).join(" · "),
+    color: /^#[0-9a-fA-F]{6}$/.test(f.color_hex || "") ? f.color_hex : null,
+    low: f.spool_grams != null && Number(f.grams) > Number(f.spool_grams),
+    numbers: [minutes(f.minutes), money(f.cost, symbol), f.on_server ? "без ПК" : "разбудит ПК"].filter(Boolean).join(" · "),
+    plate: f.plate_type ? `На столе: ${f.plate_type}` : null,
+    frame: frameFile ? { key: frameFile.key, at: frameFile.at } : null,
+    frameAge: age == null ? null : age < 60 ? `снимок ${age}${NB}с назад` : `снимок ${Math.round(age / 60)}${NB}мин назад`,
   };
 }
 
@@ -215,6 +240,11 @@ export function grams(value) {
   return `${Math.round(Number(value))}${NB}г`;
 }
 
+/* An action's key: the action and its values, so two jobs' buttons wait apart. */
+function keyOf(action, values = {}) {
+  return [action, ...Object.keys(values).sort().map((k) => values[k])].join("|");
+}
+
 /* replaceChildren and append turn null into the text "null": only real children go in. */
 function put(node, ...children) {
   node.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
@@ -223,7 +253,7 @@ function put(node, ...children) {
 export function mount(root, api) {
   const { el } = api;
   let state = null;
-  let busy = false;
+  const running = new Set();  // keys of the actions sent and not answered yet (design 15.6)
   const loaded = new Map();  // key -> blob URL, or "expired"
   const loading = new Set();
   const body = el("div", {});
@@ -252,15 +282,52 @@ export function mount(root, api) {
   draw();
 
   async function ask(action, values = {}) {
-    if (busy) return;
-    busy = true;
+    if (waits(action, values)) return;
+    const key = keyOf(action, values);
+    running.add(key);
     draw();
-    const answer = await api.request(action, values);
-    busy = false;
+    let answer;
+    try {
+      answer = await api.request(action, values);
+    } catch (error) {
+      answer = { error: `Не отправилось: ${error?.message || error}` };
+    } finally {
+      running.delete(key);
+    }
     if (answer?.error) api.toast(answer.error);
     else if (answer?.text) api.toast(answer.text);
     draw();
     return answer;
+  }
+
+  /* A button waits only while its own action runs, and a start-like one also while any other start-like does:
+   * two starts are never sent at once. */
+  function waits(action, values = {}) {
+    if (running.has(keyOf(action, values))) return true;
+    if (!startLike(action, values)) return false;
+    return Boolean(view(state).preparing) || [...running].some((k) => START_LIKE.includes(k.split("|")[0]));
+  }
+
+  /* prepare, and a confirm press other than a sheet's Отмена (a cancel never waits) */
+  function startLike(action, values) {
+    return action === "prepare" || (action === "confirm" && !(values.index !== "0" && view(state).confirm?.message_id === values.message_id));
+  }
+
+  /* The service's prepare in flight (design 15.6): its button keeps its wait until the confirmation is out. */
+  function inFlight(jobId, plate) {
+    const p = view(state).preparing;
+    return Boolean(p) && String(p.job_id) === String(jobId) && (plate == null || String(p.plate) === String(plate));
+  }
+
+  /* A button for an action: disabled while it waits (or when off), its label a wait sign while it runs. */
+  function act(label, action, values = {}, { className = "pt-button", off = false } = {}) {
+    const mine = running.has(keyOf(action, values)) || (action === "prepare" && inFlight(values.job_id, values.plate));
+    return el("button", { className, disabled: off || waits(action, values), onclick: () => ask(action, values) },
+      mine ? (action === "prepare" ? "⏳ Готовлю…" : "⏳ …") : label);
+  }
+
+  function preparing(jobId) {
+    return inFlight(jobId) || [...running].some((k) => k.startsWith(`prepare|${jobId}|`));
   }
 
   function draw() {
@@ -302,7 +369,7 @@ export function mount(root, api) {
   }
 
   function finishDraw(v) {
-    drawSheet(v.confirm);
+    drawSheet(v.confirm, v);
     syncViewer(v);
     drawActions(v);
     refreshAfterBuilds(v);
@@ -370,7 +437,7 @@ export function mount(root, api) {
     const words = search.trim().toLowerCase();
     const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
     return section("Модели", [searchInput, ...(shown.length ? shown.map((m) =>
-      el("button", { className: "pt-model", disabled: busy, onclick: () => openDetail("model", m.id) }, m.name,
+      el("button", { className: "pt-model", onclick: () => openDetail("model", m.id) }, m.name,
         el("span", { className: "sub" }, ` ${m.badge}`)))
       : [el("p", { className: "sub" }, "Моделей нет.")])]);
   }
@@ -411,16 +478,14 @@ export function mount(root, api) {
       if (t.log_tail) parts.push(el("details", {}, el("summary", {}, "Подробнее"), el("pre", { className: "pt-log" }, t.log_tail)));
     }
     if (t?.state === "done" && t.job_id) parts.push(el("p", { className: "sub" }, `Задание j${t.job_id} создано, оно в списке заданий.`));
-    const running = t?.state === "running";
+    const building = t?.state === "running";
     if (m.next === "assistant") parts.push(el("p", { className: "sub" }, "Нет файла для печати. Собрать для печати можно через ассистента."));
     if (m.next === "build") {
       parts.push(el("p", { className: "sub" }, "Нет файла для печати."),
-        el("button", { className: "pt-button", disabled: busy || running || Boolean(v.down),
-          onclick: () => ask("build", { model: m.id }) }, "🛠 Собрать на ПК"));
+        act("🛠 Собрать на ПК", "build", { model: m.id }, { off: building || Boolean(v.down) }));
     }
     if (m.next === "job") {
-      parts.push(el("button", { className: "pt-button primary", disabled: busy || running || Boolean(v.down),
-        onclick: () => ask("job", { model: m.id }) }, "➕ Создать задание"));
+      parts.push(act("➕ Создать задание", "job", { model: m.id }, { className: "pt-button primary", off: building || Boolean(v.down) }));
     }
     put(actionsBox, ...parts);
   }
@@ -535,19 +600,19 @@ export function mount(root, api) {
   function statusCard(v) {
     const h = v.hero;
     const actions = {
-      pause: ["⏸ Пауза", () => ask("pause")],
-      resume: ["▶️ Продолжить", () => ask("confirm", { message_id: v.resume.message_id, index: String(v.resume.index) })],
+      pause: ["⏸ Пауза", "pause", {}],
+      resume: ["▶️ Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}],
     };
     const waiting = Boolean(v.confirm);
     const primary = [
-      ...h.actions.map((b) => el("button", { className: "pt-button primary", disabled: busy, onclick: actions[b][1] }, actions[b][0])),
-      h.print ? el("button", { className: "pt-button primary", disabled: busy || waiting,
-        onclick: () => ask("prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) }) },
-      `🖨 Печатать ${h.print.name}`) : null,
-      v.down ? null : el("button", { className: "pt-button", disabled: busy, onclick: () => ask("camera") }, "📷 Снимок"),
+      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary" })),
+      h.print ? act(`🖨 Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
+        { className: "pt-button primary", off: waiting }) : null,
+      v.down ? null : act("📷 Снимок", "camera"),
     ];
     return el("div", { className: `pt-card pt-hero pt-${h.tone}` },
-      v.camera ? picture(v.camera, "Снимок") : null,
+      v.camera ? el("button", { className: "pt-frame-tap", "aria-label": "Новый снимок", disabled: Boolean(v.down) || waits("camera"),
+        onclick: () => ask("camera") }, picture(v.camera, "Снимок")) : null,
       el("div", { className: "pt-hero-head" }, el("span", { className: "pt-dot" }), el("span", { className: "pt-word" }, h.word),
         h.progress != null ? el("span", { className: "pt-percent" }, `${h.progress}%`) : null),
       h.progress != null ? el("div", { className: "pt-bar" }, el("div", { className: "pt-bar-fill", style: `width:${Math.max(0, Math.min(100, h.progress))}%` })) : null,
@@ -555,7 +620,7 @@ export function mount(root, api) {
       h.detail ? el("div", { className: "sub" }, h.detail) : null,
       h.codes.length ? el("div", { className: "sub pt-codes" }, h.codes.join(", ")) : null,
       el("div", { className: "pt-row pt-hero-actions" }, ...primary,
-        h.stop ? el("button", { className: "pt-danger", disabled: busy, onclick: () => ask("stop") }, "Стоп…") : null));
+        h.stop ? act("Стоп…", "stop", {}, { className: "pt-danger" }) : null));
   }
 
   /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
@@ -587,7 +652,7 @@ export function mount(root, api) {
 
   /* Let go of pictures the state no longer names (api.file keeps them until then). */
   function forgetGone(v) {
-    const shown = new Set([v.camera?.key, ...Object.values(v.plates || {}).map((p) => p.key),
+    const shown = new Set([v.camera?.key, v.confirm?.checklist?.frame?.key, ...Object.values(v.plates || {}).map((p) => p.key),
       ...Object.values(v.thumbs || {}).map((t) => t.key),
       ...Object.values(v.modelFiles || {}).map((f) => f.key)].filter(Boolean));
     for (const key of [...loaded.keys()]) {
@@ -623,8 +688,8 @@ export function mount(root, api) {
       grams(sum("grams")), money(plates.every((p) => p.cost == null) ? null : sum("cost"), v.symbol)].filter(Boolean).join(" · ") : "";
     const printable = j.status === "sliced" && j.kind !== "kit" && plates.length;
     const primary = printable
-      ? el("button", { className: "pt-button primary", disabled: busy || Boolean(j.printBlocked),
-        onclick: () => ask("prepare", { job_id: String(j.id), plate: String(plates[0].index) }) }, "🖨 Печать")
+      ? act("🖨 Печать", "prepare", { job_id: String(j.id), plate: String(plates[0].index) },
+        { className: "pt-button primary", off: Boolean(j.printBlocked) })
       : el("button", { className: "pt-button primary", onclick: toggle }, "Открыть");
     return el("div", { className: "pt-card pt-job" },
       el("div", { className: "pt-job-head" },
@@ -634,7 +699,8 @@ export function mount(root, api) {
           el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
           numbers ? el("div", { className: "sub" }, numbers) : null),
         primary),
-      printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null);
+      preparing(j.id) ? el("div", { className: "sub pt-reason" }, j.onServer ? "Готовлю печать…" : "Готовлю печать… (будит ПК)")
+        : printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null);
   }
 
   function jobNode(j, v) {
@@ -642,11 +708,10 @@ export function mount(root, api) {
       el("span", { className: "sub" }, [`стол ${p.index}`, minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)]
         .filter(Boolean).join(" · ")),
       ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down
-        ? el("button", { className: "pt-button", disabled: busy || v.status.state !== "IDLE" && v.status.state !== "FINISH",
-          onclick: () => ask("prepare", { job_id: String(j.id), plate: String(p.index) }) }, "🖨 Печать")
+        ? act("🖨 Печать", "prepare", { job_id: String(j.id), plate: String(p.index) },
+          { off: v.status.state !== "IDLE" && v.status.state !== "FINISH" })
         : null,
-      p.picture ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-        onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Превью слайсера") : null,
+      p.picture ? act("🖼 Превью слайсера", "plate", { job_id: String(j.id), plate: String(p.index) }, { off: Boolean(v.down) }) : null,
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
     return [
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
@@ -666,7 +731,7 @@ export function mount(root, api) {
     const stored = { slot: j.slot == null ? "" : String(j.slot), goal: j.goal || "" };
     const touched = choices.get(j.id) || {};
     const pick = { ...stored, ...touched };
-    const off = busy || Boolean(v.down);
+    const off = Boolean(v.down);
     const select = (key, empty, options) => el("select", { className: "pt-select", disabled: off,
       onchange: (event) => { choices.set(j.id, { ...(choices.get(j.id) || {}), [key]: event.target.value }); draw(); } },
       el("option", { value: "", selected: pick[key] === "" }, empty),
@@ -676,12 +741,11 @@ export function mount(root, api) {
       select("goal", "Цель задания", v.goals.map((g) => ({ value: g.key, label: g.label })))));
     const values = { job_id: String(j.id), slot: touched.slot ?? "", goal: touched.goal ?? "" };
     parts.push(el("div", { className: "pt-row" },
-      el("button", { className: "pt-button", disabled: off, onclick: () => ask("slice", values) }, "✂️ Нарезать"),
-      j.canEvaluate ? el("button", { className: "pt-button", disabled: off, onclick: () => ask("evaluate", values) }, "🔬 Подобрать варианты") : null));
+      act("✂️ Нарезать", "slice", values, { off }),
+      j.canEvaluate ? act("🔬 Подобрать варианты", "evaluate", values, { off }) : null));
     for (const x of j.variants || []) {
       parts.push(el("div", { className: "pt-row" }, el("span", { className: "sub" }, variantLine(x, v.symbol)),
-        x.ok && !x.chosen ? el("button", { className: "pt-button", disabled: off,
-          onclick: () => ask("variant", { job_id: String(j.id), n: String(x.n) }) }, "Выбрать") : null));
+        x.ok && !x.chosen ? act("Выбрать", "variant", { job_id: String(j.id), n: String(x.n) }, { off }) : null));
     }
     return parts;
   }
@@ -692,14 +756,25 @@ export function mount(root, api) {
         .filter(Boolean).join(" · ")));
   }
 
-  function drawSheet(confirm) {
+  function drawSheet(confirm, v = null) {
     sheet.hidden = !confirm;
     if (!confirm) return put(sheet);
+    const c = confirm.checklist;
     put(sheet,
-      el("div", { className: "pt-confirm" }, confirm.text),
+      ...(c ? [
+        el("div", { className: "pt-job-head" }, v?.thumbs?.[c.thumb] ? picture(v.thumbs[c.thumb], "Стол", "pt-row-thumb") : null,
+          el("div", { className: "pt-title" }, c.title)),
+        c.frame ? picture(c.frame, "Стол") : el("p", { className: "sub" }, "Снимаю стол…"),
+        c.frameAge ? el("div", { className: "sub" }, c.frameAge) : null,
+        el("div", { className: `pt-slot${c.low ? " pt-warn" : ""}` },
+          el("span", { className: "pt-swatch", style: c.color ? `background:${c.color}` : "" }), el("span", {}, c.slot)),
+        el("div", {}, c.numbers),
+        c.plate ? el("div", { className: "sub" }, c.plate) : null,
+      ] : [el("div", { className: "pt-confirm" }, confirm.text)]),
       el("div", { className: "pt-row" }, ...confirm.labels.map((label, index) =>
-        el("button", { className: `pt-button${index === 0 ? " primary" : ""}`, disabled: busy,
-          onclick: () => ask("confirm", { message_id: confirm.message_id, index: String(index) }) }, label))));
+        act(label, "confirm", { message_id: confirm.message_id, index: String(index) },
+          { className: `pt-button${index === 0 ? " primary" : ""}` }))),
+      c ? el("div", { className: "sub pt-confirm pt-service-text" }, confirm.text) : null);
   }
 
   async function capabilities() {
@@ -785,7 +860,11 @@ function style(el) {
 .pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
+.pt-service-text { margin: 10px 0 0; font-size: 13px; }
+.pt-sheet .pt-picture img { max-height: 28vh; object-fit: cover; }
+.pt-sheet .pt-picture figcaption { display: none; }
 .pt-picture { margin: 8px 0 0; }
+.pt-frame-tap { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
 .pt-viewer { margin: 12px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
 .pt-segs { display: flex; gap: 4px; padding: 3px; margin: 4px 0 8px; border-radius: 12px; background: var(--card); }
 .pt-seg { flex: 1; min-height: 40px; border: 0; border-radius: 9px; background: transparent; color: var(--text); font: inherit; }
