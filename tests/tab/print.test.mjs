@@ -130,7 +130,7 @@ test("mount draws every state without throwing, and buttons send strings", async
   const buttons = find(root, (n) => n.tag === "button");
   const go = buttons.find((b) => b.children.includes("Стол чистый, печатать"));
   await go.props.onclick();
-  const resume = buttons.find((b) => b.children.includes("▶️ Продолжить"));
+  const resume = buttons.find((b) => b.children.includes("Продолжить"));
   await resume.props.onclick();
   assert.deepEqual(api.requests, [["confirm", { message_id: "901", index: "0" }], ["confirm", { message_id: "9", index: "0" }]]);
   for (const [, values] of api.requests) for (const v of Object.values(values)) assert.equal(typeof v, "string");
@@ -745,8 +745,8 @@ test("the hero card draws Stop as a separate red text button and the progress ba
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("RUNNING"));
-  const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп…"))[0];
-  assert.match(stop.props.className, /pt-danger/);
+  const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп"))[0];
+  assert.match(stop.props.className, /pt-stop/);
   assert.ok(find(root, (n) => n.props?.className === "pt-bar").length);
   await stop.props.onclick();
   assert.deepEqual(api.requests.at(-1), ["stop", {}]);
@@ -1736,4 +1736,18 @@ test("a sliced kit's detail: a row per plate with icon buttons, and the print ba
   assert.equal(bar.length, 1);
   await bar[0].props.onclick();
   assert.ok(api.requests.some(([a, v]) => a === "prepare" && v.job_id === "9" && v.plate === "1"));
+});
+
+test("a model opened from Модели shows its job the same way as the job itself", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 9, name: "lamp", kind: "kit", status: "sliced", model_id: SRV, slot: null, goal: null,
+    plates: [{ index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }] };
+  api.listeners[0](flowState({ jobs: [job] }));
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && /pt-cell/.test(n.props?.className || "") && textNodes(n).includes("lamp"))[0].props.onclick();
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-plate-row")).length, 2);
+  assert.equal(find(root, (n) => n.tag === "button" && textNodes(n).includes("Печатать стол 1")).length, 1);
 });

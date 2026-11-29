@@ -268,6 +268,9 @@ const ICONS = {
   support: "<path d='M4 20V10M10 20V4M16 20v-8M21 20H3'/>",
   infill: "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>",
   slice: "<circle cx='6' cy='6' r='3'/><circle cx='6' cy='18' r='3'/><path d='M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12'/>",
+  pause: "<rect x='6' y='5' width='4' height='14' rx='1'/><rect x='14' y='5' width='4' height='14' rx='1'/>",
+  play: "<path d='M7 5l12 7-12 7z'/>",
+  stop: "<rect x='6' y='6' width='12' height='12' rx='2'/>",
   spark: "<path d='M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6'/>",
 };
 const ICON_CSS = Object.entries(ICONS).map(([name, body]) => {
@@ -453,7 +456,13 @@ export function mount(root, api) {
   }
 
   // function declarations, so the first draw (run before this point in mount) can call them
-  function detailJob(v) { return detail?.kind === "job" ? v.jobs.find((j) => j.id === detail.id) : null; }
+  // The job a detail shows: the job itself, or for a model the newest job made from it, so a model
+  // opened from Модели looks the same as its job opened from the printer page.
+  function detailJob(v) {
+    if (detail?.kind === "job") return v.jobs.find((j) => j.id === detail.id) || null;
+    if (detail?.kind === "model") return v.jobs.filter((j) => j.model_id === detail.id).sort((a, b) => b.id - a.id)[0] || null;
+    return null;
+  }
   function switchKey(job) { return job ? `${job.status}:${job.toolpath}` : ""; }
 
   /* A sliced job's view: Модель · Траектории, or when its toolpaths come (spec 18.4). */
@@ -600,8 +609,8 @@ export function mount(root, api) {
 
   function detailBody(v) {
     if (detail.kind === "spool") return spools.card();
-    if (detail.kind !== "job") return [];  // a model's way to a print sits under its viewer (actionsBox)
-    const j = v.jobs.find((x) => x.id === detail.id);
+    const j = detailJob(v);
+    if (detail.kind !== "job" && !j) return [];  // a model with no job: its way to a print sits under its viewer (actionsBox)
     if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
     return [el("div", { className: "pt-card" },
       el("div", { className: "pt-title" }, j.name),
@@ -833,8 +842,8 @@ export function mount(root, api) {
         o.full ? el("button", { className: "pt-tool", onclick: () => fullScreen(false) }, "Свернуть")
           : el("button", { className: "pt-tool", "aria-label": "Во весь экран", onclick: () => fullScreen(true) }, "⤢")) : null);
     put(viewerBox,
-      detail?.kind === "model" ? el("div", { className: "pt-title" }, o.name) : null,
-      detail?.kind === "model" ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
+      detail?.kind === "model" && !job ? el("div", { className: "pt-title" }, o.name) : null,
+      detail?.kind === "model" && !job ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
       switcher,
       frame,
       o.error ? el("p", { className: "sub" }, o.error) : null,
@@ -869,12 +878,12 @@ export function mount(root, api) {
   function statusCard(v) {
     const h = v.hero;
     const actions = {
-      pause: ["⏸ Пауза", "pause", {}],
-      resume: ["▶️ Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}],
+      pause: ["Пауза", "pause", {}, "pause"],
+      resume: ["Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}, "play"],
     };
     const waiting = Boolean(v.confirm);
     const primary = [
-      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary" })),
+      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary", icon: actions[b][3] })),
       h.print ? act(`Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
         { className: "pt-button primary", off: waiting, icon: "print" }) : null,
       v.down ? null : act("Снимок", "camera", {}, { icon: "camera" }),
@@ -885,11 +894,16 @@ export function mount(root, api) {
       el("div", { className: "pt-hero-head" }, el("span", { className: "pt-dot" }), el("span", { className: "pt-word" }, h.word),
         h.progress != null ? el("span", { className: "pt-percent" }, `${h.progress}%`) : null),
       h.progress != null ? el("div", { className: "pt-bar" }, el("div", { className: "pt-bar-fill", style: `width:${Math.max(0, Math.min(100, h.progress))}%` })) : null,
-      h.line ? el("div", {}, h.line) : null,
+      h.line ? el("div", { className: "pt-hero-line" }, h.line) : null,
       h.detail ? el("div", { className: "sub" }, h.detail) : null,
       h.codes.length ? el("div", { className: "sub pt-codes" }, h.codes.join(", ")) : null,
-      el("div", { className: "pt-row pt-hero-actions" }, ...primary,
-        h.stop ? act("Стоп…", "stop", {}, { className: "pt-danger" }) : null));
+      heroActions([...primary, h.stop ? act("Стоп", "stop", {}, { className: "pt-button pt-stop", icon: "stop" }) : null]));
+  }
+
+  /* The status card's buttons: one row of equal width, however many there are (design: variant C). */
+  function heroActions(buttons) {
+    const shown = buttons.filter(Boolean);
+    return el("div", { className: "pt-hero-actions", style: `grid-template-columns: repeat(${Math.max(shown.length, 1)}, minmax(0, 1fr))` }, ...shown);
   }
 
   /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
@@ -934,8 +948,8 @@ export function mount(root, api) {
   /* Slots as a strip of chips (design 15.4): a tap shows that slot's full line under it. */
   function slotStrip(v) {
     const picked = v.slots.find((s) => s.key === slotPicked);
-    return [el("div", { className: "pt-strip" }, ...v.slots.map((s) => el("button", {
-      className: `pt-chip${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
+    return [el("div", { className: "pt-slot-grid" }, ...v.slots.map((s) => el("button", {
+      className: `pt-chip pt-slot-tile${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
       onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
     el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
     picked ? slotNode(picked) : null,
@@ -1001,7 +1015,7 @@ export function mount(root, api) {
     const shown = opened?.plate && j.plates.some((p) => p.index === opened.plate) ? opened.plate : j.plates[0].index;
     const p = j.plates.find((x) => x.index === shown);
     const values = { job_id: String(j.id), plate: String(shown) };
-    return el("div", { className: "pt-bar" },
+    return el("div", { className: "pt-actionbar" },
       p.picture ? act("", "plate", values, { className: "pt-icon-btn pt-bar-side", off: Boolean(v.down), icon: "image", aria: "Превью слайсера" }) : null,
       act(j.plates.length > 1 ? `Печатать стол ${shown}` : "Печатать", "prepare", values,
         { className: "pt-button primary pt-bar-main", off: busy || Boolean(j.printBlocked), icon: "print" }));
@@ -1131,7 +1145,12 @@ function style(el) {
 .pt-bar { height: 8px; border-radius: 4px; background: var(--separator); overflow: hidden; margin: 8px 0 6px; }
 .pt-bar-fill { height: 100%; border-radius: 4px; }
 .pt-codes { font-family: ui-monospace, monospace; font-size: 12px; }
-.pt-hero-actions { margin-top: 10px; }
+.pt-hero-actions { display: grid; gap: 8px; margin-top: 12px; }
+.pt-hero-actions > * { width: 100%; min-width: 0; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-hero-line { font-weight: 600; line-height: 1.35; margin-top: 2px; }
+.pt-stop { color: #e5484d; border-color: color-mix(in srgb, #e5484d 45%, transparent); }
+.pt-slot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.pt-slot-tile { width: 100%; min-width: 0; justify-content: flex-start; border-radius: 14px; overflow: hidden; white-space: nowrap; }
 .pt-danger { margin-left: auto; min-height: 44px; padding: 0 10px; border: 0; background: transparent; color: #e5484d; font: inherit; }
 .pt-danger:disabled { opacity: 0.45; }
 .pt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
@@ -1150,8 +1169,7 @@ function style(el) {
 .pt-icon-btn.primary { background: var(--accent); color: var(--accent-text); border: 0; }
 .pt-icon-btn:disabled { opacity: 0.45; }
 .pt-icon-btn .pt-icon { width: 20px; height: 20px; }
-.pt-bar { position: sticky; bottom: 0; z-index: 2; display: flex; gap: 10px; margin: 12px -12px -10px; padding: 12px;
-  background: var(--card); border-top: 1px solid var(--separator); }
+.pt-actionbar { display: flex; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--separator); }
 .pt-bar-main { flex: 1; min-height: 52px; border-radius: 14px; font-weight: 600; justify-content: center; }
 .pt-bar-side { width: 52px; height: 52px; border-radius: 14px; }
 .pt-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
