@@ -61,6 +61,10 @@ class AppClient:
         """The 3D catalog: {"models": [...]}."""
         return self._get("/v1/models")
 
+    def spools(self, all=False):
+        """The spool inventory: {"spools", "materials", "defaults"} (retired ones too with all)."""
+        return self._get("/v1/spools?all=1" if all else "/v1/spools")
+
     def capabilities(self):
         return self._get("/v1/capabilities")
 

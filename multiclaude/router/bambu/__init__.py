@@ -70,6 +70,8 @@ class _Person:
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
         self.models = None     # the 3D catalog as the tab last asked for it
+        self.spools = None     # the spool inventory as the tab last asked for it, plus "all"
+        self.page_list = None  # "models" or "spools": the state carries only the one asked last
         self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
         self.framing = False   # a camera frame is being fetched
         self.framed = {}       # message id of a start confirmation -> when its frame was last asked
@@ -136,6 +138,8 @@ def chat_tab_action(user, action, values):
             answer = _file(user, action, values)
         elif action == "models":
             answer = _models(user)
+        elif action in SPOOL_ACTIONS:
+            answer = _spool_action(user, action, values)
         elif action in FLOW:
             answer = _flow(user, action, values)
         elif action == "thumbs":
@@ -414,6 +418,7 @@ def _models(user):
     person = _people.setdefault(user.name, _Person())
     person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
     _drop_rebuilt_thumbs(person, person.models)
+    person.page_list = "models"
     _put_state(user, person)
     return {"text": f"Моделей: {len(person.models)}."}
 
@@ -435,7 +440,9 @@ def _state(person):
     fresh = time.time() - THUMB_STALE_S
     thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
     state["thumbs"] = thumbs
-    if person.models is not None:
+    if person.page_list == "spools" and person.spools is not None:
+        _fit_spools(state, person)
+    elif person.models is not None and person.page_list != "spools":
         # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
         models = list(person.models)
         state["models"] = models
@@ -449,6 +456,116 @@ def _state(person):
     while thumbs and _size(state) > client.STATE_MAX:  # the thumbnails give way last
         thumbs.pop(next(iter(thumbs)))
     return state
+
+
+def _fit_spools(state, person):
+    """The inventory into the state, retired spools giving way first, then the newest numbers last
+    in, until it fits beside the snapshot (design 16.6)."""
+    inv = dict(person.spools)
+    spools = list(inv.get("spools") or [])
+    inv["spools"] = spools
+    state["spools"] = inv
+    while _size(state) > client.STATE_MAX and any(not s.get("active") for s in spools):
+        spools.remove(next(s for s in reversed(spools) if not s.get("active")))
+    if _size(state) > client.STATE_MAX and state.get("snapshot"):
+        state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
+                     files=state["files"], thumbs=state["thumbs"], spools=inv)
+    while spools and _size(state) > client.STATE_MAX:
+        spools.pop()
+
+
+SPOOL_ACTIONS = ("spools", "spool", "slot", "slotsend")
+SPOOL_TEXT = ("brand", "material", "color_name", "color_hex")
+SPOOL_NUMBERS = ("price", "net_g", "remaining_g")
+
+
+def _spool_action(user, action, values):
+    """The Склад page and the slot strip (design 16.6): read the inventory, add or change a spool,
+    put a spool into a slot or empty it, send a slot to the printer. Writes re-read the inventory."""
+    person = _people.setdefault(user.name, _Person())
+    if action == "spools":
+        everything = values.get("all") in ("1", True)
+        return _read_spools(user, person, everything)
+    if action == "spool":
+        spool_id = None
+        if values.get("id") not in (None, ""):
+            spool_id = _number(values.get("id"))
+            if spool_id is None:
+                return {"error": "Не понял, какая катушка."}
+        body = {k: str(values[k]).strip() for k in SPOOL_TEXT if values.get(k) not in (None, "")}
+        for key in SPOOL_NUMBERS:
+            if values.get(key) in (None, ""):
+                continue
+            number = _float(values[key])
+            if number is None:
+                return {"error": "Не понял число: цена и граммы пишутся цифрами."}
+            body[key] = number
+        if values.get("active") not in (None, ""):
+            body["active"] = values["active"] in ("1", True)
+        status, answer = _service().post(f"/v1/spools/{spool_id}" if spool_id else "/v1/spools", body)
+        if status != 200:
+            return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+        number = answer.get("id", spool_id)
+        text = f"Катушка №{number} сохранена." if spool_id else f"Катушка №{number} добавлена. Напиши №{number} на катушке."
+        _refresh_spools(user, person)
+        return {"text": text}
+    slot = _number(values.get("slot"), minimum=0)
+    if slot is None:
+        return {"error": "Не понял, какой слот."}
+    name = "Внешняя катушка" if slot == 0 else f"Слот {slot}"
+    if action == "slotsend":
+        status, answer = _service().post(f"/v1/slots/{slot}/send")
+        if status != 200:
+            return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+        _refresh_spools(user, person)
+        return {"text": "Отправил на принтер."}
+    spool_id = None
+    if values.get("spool_id") not in (None, ""):
+        spool_id = _number(values.get("spool_id"))
+        if spool_id is None:
+            return {"error": "Не понял, какая катушка."}
+    status, answer = _service().post(f"/v1/slots/{slot}", {"spool_id": spool_id})
+    if status != 200:
+        return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+    _refresh_spools(user, person)
+    if spool_id is None:
+        return {"text": f"{name} пуст." if slot else "Внешняя катушка снята."}
+    if answer.get("sent"):
+        return {"text": f"{name}: №{spool_id}, отправил на принтер."}
+    return {"text": " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))}
+
+
+def _read_spools(user, person, everything):
+    listed = _service().spools(everything)
+    person.spools = {**(listed if isinstance(listed, dict) else {}), "all": everything}
+    person.page_list = "spools"
+    _put_state(user, person)
+    count = len(person.spools.get("spools") or [])
+    return {"text": f"Катушек: {count}."}
+
+
+def _refresh_spools(user, person):
+    """After a write: the inventory again when the page shows it. A failed read leaves the old one."""
+    if person.page_list != "spools":
+        return
+    try:
+        _read_spools(user, person, bool((person.spools or {}).get("all")))
+    except client.ServiceDown:
+        pass
+
+
+def _float(value):
+    """A non-negative number from the tab's text ("640,5" too), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        number = float(value)
+    else:
+        try:
+            number = float(str(value).strip().replace(",", ".").replace(" ", ""))
+        except ValueError:
+            return None
+    return number if number == number and 0 <= number < 1e9 else None
 
 
 def _size(state):

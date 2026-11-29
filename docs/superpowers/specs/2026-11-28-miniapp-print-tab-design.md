@@ -452,3 +452,187 @@ Anti-goals: a start or resume path other than the service's own buttons (6.3 unc
 ### 15.10 Left to the builder
 
 The exact colours per state (from the Telegram theme variables), the SVG drawings, the spin's easing, the skeleton's shape, and how the router batches thumbnail requests.
+
+## 16. Spool inventory and AMS control
+
+Owner's design, approved 2026-11-29. The owner has many spools and wants to keep track of them comfortably from the phone, and to tell the printer what sits in each slot without the assistant.
+
+### 16.1 Intent
+
+Goals: a page «Склад» with every spool, its number, colour, material and what is left. A card to edit a spool and a quick way to add a new one. From the slots strip, put a spool into a slot (or mark it empty), and when the printer is idle the printer learns the material and colour at once, so its screen and Bambu Studio show them.
+Non-goals: RFID or the printer's own remaining estimate, weighing hardware, editing presets or nozzle ranges by hand in the tab, slicing with presets slice-agent has not flattened.
+Anti-goals: a printer write while it prints, a write the owner did not press for, a write retried behind the owner's back, a free-form material string reaching `ams_filament_setting`.
+
+### 16.2 Checked against the code (2026-11-29)
+
+- `Spool` already holds brand, material, colour name and hex, preset, price, net and remaining grams, `active`, `tray_info_idx` and the nozzle range. No new column is needed.
+- `load_spool` (MCP) is `_tray_fields` + `_check_printer_ready` + `service.set_tray` (sent once) + `store.map_slot` + a full report request. `map_slot` alone writes only our store.
+- Slots 2 and 3 report `tray_type: null` on 2026-11-29 while our store maps spools to them: those spools are out drying, the slots are physically empty. Spool 3 is mapped to slot 3 and to the external spool at once.
+- The AMS reports which slots hold filament: `print.ams.tray_exist_bits`, a hex mask with bit `ams * 4 + slot` per slot (`"7"` in the P2S fixture `pushall_idle.json`, three slots loaded, the empty one reported as `{"id": "3", "state": 0}`). `printer/state.py` does not read it yet. What a freshly inserted spool without RFID reports before the owner sets it is not checked on the P2S.
+- `filament_preset` is what slice-agent slices with, and slice-agent accepts only the names in its own TOML (`filaments`, flattened by `slice-agent flatten`). On 2026-11-29 the PC lists Generic PLA, PETG, ABS and ASA `@BBL P2S`.
+- The Studio presets `Generic <X> @BBL P2S` carry these ids and ranges (Studio 02.08.02.61): PLA GFL99, PLA Silk GFL96, PLA High Speed GFL95, PLA-CF GFL98 (190 to 240 °C), PETG GFG99, PETG HF GFG96 (220 to 270), PETG-CF GFG98 (240 to 270), ABS GFB99, ASA GFB98 (240 to 280), PA GFN99 (240 to 280), PC GFC99 (260 to 290), TPU GFU99 (200 to 250), PVA GFS99 (190 to 240). The AMS type of a silk or high speed PLA is `PLA`.
+- Tab values travel as strings, at most 20 per action (`relay/src/chat.js`).
+
+### 16.3 Materials
+
+- A built-in table in `bambu_mcp/materials.py`: per entry a key (the Studio base name, "Generic PETG"), a label for the tab ("PETG", "PLA Silk"), the AMS type (within `TRAY_TYPES`), `tray_info_idx` and the nozzle range, the values of 16.2.
+- The stored preset is the base name plus the printer profile's own suffix, taken from the profile's `filaments` ("Generic PETG @BBL P2S" for the P2S, "@BBL A1" for the A1). No P2S name in code. [call]
+- The tab's list is the table plus every preset already on the owner's spools that the table lacks (with that spool's type, idx and range). Nothing else: the tab sends a key, the service looks it up, an unknown key is refused.
+- A spool whose preset slice-agent does not list can be stored and loaded into a slot, but slicing for it fails with slice-agent's "unknown filament". The service can't see the PC's list without waking it, so the tab doesn't guess: the check doc tells the owner how to add a preset to slice-agent. [call]
+
+### 16.4 bambu-service
+
+New `/v1/` endpoints:
+
+| Endpoint | Scope | Does |
+| --- | --- | --- |
+| `GET /v1/spools?all=1` | read | Active spools (all with `all=1`), each `{id, brand, material, key, label, color_name, color_hex, net_g, remaining_g, price, currency, active, slot}`, `slot` being the owner's slot number it sits in or null. Plus `materials` (16.3) and `defaults` per material key: brand, price and net grams of the newest spool of that material, retired ones included. |
+| `POST /v1/spools` | control | A new full spool `{brand, material (key), color_name, color_hex, price, net_g}`: remaining = net, the preset, idx and range from the material. Answers the spool. |
+| `POST /v1/spools/{id}` | control | Changes the given fields: brand, material (key), colour name and hex, price, net grams, remaining grams, `active`. A material change copies the new preset, idx and range. `active: false` also empties the spool's slots. |
+| `POST /v1/slots/{n}` | control | `{spool_id}` puts a spool into slot n (0 is the external spool), `{spool_id: null}` empties it. Then, when the printer is idle (16.5), sends the material and colour to it. Answers `{slot, spool_id, sent, why}`: `sent: false` with `why` when only our mapping changed. |
+| `POST /v1/slots/{n}/send` | control | Sends the mapped spool's material and colour to the printer (idle only). |
+
+- Putting a spool into a slot takes it out of any other slot: a physical spool sits in one place. The MCP `map_slot` keeps its current behaviour. [call]
+- While the printer prints, prepares or is paused, the slot it feeds from (`status.slot_in_use`) can't be changed: the print's grams are taken from the spool mapped there. Other slots can, mapping only. [call]
+- The printer write is `load_spool`'s path moved into one function both use (`spools.load_tray`): the spool's tray fields, the ready check, `set_tray` sent once, the mapping, a full report request. Refusals stay English for MCP and are Russian for the tab. Emptying a slot never writes to the printer. [call]
+- The snapshot's slot entries gain the spool's `id`, `present` (filament in the slot, from `tray_exist_bits`, null when not reported), `ask` (16.5a) and `differs: true` when filament is present and the printer's report for that slot does not match the mapped spool (type or colour differ, or no type). An empty slot never differs. Derived each time. [call]
+- Grams and price live only in our store. The printer gets type, colour, idx and range only.
+
+### 16.5 When the printer is written to
+
+Only on the owner's press in the tab, only when the printer is idle (the profile's `idle_states`, connected, report fresh, the AMS unit reported), and never retried. A put while printing saves the mapping, and the slot shows «Отправить на принтер» once the printer is idle and `differs` is true. A refused send answers why, and the mapping stays. The tab never sends on its own after a state change.
+
+### 16.5a Filament inserted: which spool is it
+
+Owner's request (2026-11-29): when a slot was empty and then gets filament, ask which spool is in it.
+
+- `Tray` gains `present`, read from `tray_exist_bits` (the external spool: its tray type, the holder has no sensor).
+- bambu-service keeps the last presence per slot in the store (new table `slot_presence`: ams, slot, present, ask_since), so an insertion while the service was down is caught at its next report. The first report ever only records. [call]
+- Empty to loaded: the slot gets a question (`ask_since` set). Loaded to empty: the question goes, and the mapping stays, so a spool out drying keeps its slot. [call]
+- The question is answered by any put or «Слот пуст» on that slot from the tab, or by `map_slot` / `load_spool` over MCP. It is not answered by time.
+- On a new question the service sends one Telegram text through the outbox, no buttons: «В слот 2 вставили филамент. Какая это катушка? Вкладка Печать, слоты.» A printer write stays a tab press (16.5). [call]
+- The tab: the chip shows «❓» and the slot opens with the question. When a spool is mapped there: «Это №2 PETG синий?» [Да, она] [Другая катушка]. «Да, она» is a put of the same spool (so it sends to the printer when idle and `differs`), «Другая катушка» opens the picker. Without a mapping, the picker opens with the material the printer now reports first.
+- An empty slot with a mapping shows «пусто · №2 вынута» so the owner sees where a drying spool belongs.
+
+### 16.6 Router `bambu`
+
+- Tab actions: `spools {all?}` reads the inventory into the state, `spool {id?, brand, material, color_name, color_hex, price, net_g, remaining_g, active}` creates (no id) or edits, `slot {slot, spool_id}` puts or empties (`spool_id` empty), `slotsend {slot}`. Each answers within 5 s, then the snapshot and the inventory are read again.
+- The state carries the inventory or the model catalog, whichever page asked last, not both, so the 64 KB budget holds with hundreds of spools. When it is still too big, retired spools go first, then the oldest. [call]
+
+### 16.7 The tab
+
+```
+[ Принтер | Модели | Склад ]
+Склад                                   [+ Новая катушка]
+  [поиск: №, бренд, цвет]   [Все] [PLA] [PETG] [ABS] …
+  ● №12 PETG синий · SUNLU        640 из 1000 г  ▓▓▓▓▓▓░░░  Слот 2
+  ● №7  PLA розовый шёлк · SUNLU  1000 из 1000 г ▓▓▓▓▓▓▓▓▓  на складе
+  Показать убранные ▸
+Катушка №12 (detail view, BackButton)
+  Цвет: [палитра 16 цветов] [свой ▢]  Название: [синий]
+  Материал: [PETG ▾]   Бренд: [SUNLU]
+  Осталось: [640] г  [Полная катушка]
+  Цена: [700] грн за [1000] г
+  [Сохранить]   [Убрать со склада]
+Слот 2 (tap a chip in the strip)
+  ● №12 PETG синий · 640 г      ⚠ принтер не знает, что здесь
+  [Поставить катушку]  [Слот пуст]  [Отправить на принтер]
+```
+
+- «Склад» is the third segment. The number «№12» is the spool's id, the one the owner writes on the spool. [call]
+- List: spools in slots first by slot, then the rest by number, newest first. Search over number, brand, colour name and material. Filter chips per material present.
+- Card: a palette of 16 common filament colours with Russian names (a tap sets the hex and the name, the name stays editable), plus a custom colour input. Material from the list only. Remaining: «Полная катушка» (remaining = net) and a number input. Price and net grams. «Убрать со склада» asks once («Убрать №12? Она уйдёт из слота 2»).
+- «Новая катушка»: material first, then brand, price and net prefilled from `defaults` of that material, then colour. After saving, the card shows the new number large: «Напиши №13 на катушке».
+- Retired spools: «Показать убранные» lists them with «Вернуть на склад».
+- Slot (15.4's strip): «Поставить катушку» opens a picker: spools in no slot first, among them the material the printer reports for that slot first, then spools from other slots marked «из слота 3». While printing the answer says the mapping is saved and «Отправить на принтер» appears once the printer is free. The slot in use while printing shows «Слот печатает сейчас» and no put.
+- The Склад page lives in its own module `spools.js` beside `print.js`, imported by it, so `print.js` stays well under PN4. [call]
+
+### 16.8 Acceptance criteria
+
+- **AC6.1** [auto] A spool is created only with a material key from the list. Its preset, idx and range come from the table or the owner's own spools, an unknown key gets 422.
+- **AC6.2** [auto] Putting a spool into a slot while the printer is idle sends one `ams_filament_setting` with the spool's type, colour, idx and range, and maps it. While printing it sends nothing and answers `sent: false` with the reason. No retry in either case.
+- **AC6.3** [auto] The slot in use during a print refuses a put. A spool put into a slot leaves its other slot. Retiring a spool empties its slots.
+- **AC6.4** [auto] The snapshot marks a slot `differs` when the printer's report for it does not match the mapped spool, and the tab offers «Отправить на принтер» only then and only while idle.
+- **AC6.5** [auto] `defaults` gives the newest spool's brand, price and net grams per material, retired spools included.
+- **AC6.6** [auto] The state stays under 64 KB with 300 spools and carries the inventory or the catalog, not both.
+- **AC6.7** [auto] `load_spool` (MCP) and the tab's put share one path, and its existing tests still pass.
+- **AC6.8** On the owner's phone: add a spool, write its number on it, put it into a slot while idle, and the printer's screen and Studio show the material and colour (owner check).
+- **AC6.9** [auto] `print.js` and `spools.js` stay within PN4.
+- **AC6.10** [auto] `tray_exist_bits` sets each tray's `present`. A slot going from empty to loaded (in one run or across a restart) gets a question and one Telegram text. Loaded to empty drops the question and keeps the mapping. A put, «Слот пуст», `map_slot` or `load_spool` on the slot answers it.
+- **AC6.11** The owner takes a drying spool out and puts it back: the tab asks «Это №N?», «Да, она» makes the printer show it again (owner check).
+
+### 16.9 Calls (the owner may override)
+
+- The spool's number is its id, no separate label field.
+- The preset suffix comes from the printer profile, so the A1 gets its own names.
+- A spool sits in one slot only (tab path), retiring it empties its slots.
+- The slot feeding the current print can't be changed until the print ends.
+- `differs` is derived from the printer's report each time, nothing stored.
+- The state carries the inventory or the catalog, whichever page was opened last.
+- The Склад page is its own module.
+- Presets outside slice-agent's list are allowed, slicing with them needs the owner's step on the PC.
+- Slot presence is kept in the store, so insertions while the service was down are asked too. Taking a spool out keeps its mapping.
+- A new question sends one Telegram text without buttons, the answer is given in the tab.
+
+### 16.10 Left to the builder
+
+The palette's colours, the exact JSON shapes, the sort inside groups, how the material filter chips wrap.
+
+## 17. AMS drying
+
+Owner's words (2026-11-29): "Надо бы еще добавить возможность запускать сушку, функционал+multiapp", and to put it with the spool inventory. Start and stop drying of an AMS unit, as a service feature (MCP tools) and in the Print tab.
+
+### 17.1 Intent
+
+Goals: start drying an AMS unit with a temperature and time fitting the spools in it, see the time left and the target, stop it, and get a Telegram text when it ends.
+Non-goals: drying by humidity (`mode` 2), the AMS HT, rotating trays, schedules.
+Anti-goals: a heater started without the owner's press or word, a command the printer drops silently and the tab reports as started, a drying start while a print runs.
+
+### 17.2 What exists and what is known (2026-11-29)
+
+- Detection only: `printer/state.py` `_parse_drying` reads `dry_time > 0` per unit, and the pre-flight refuses a print while a unit dries (the P2S ignores `project_file` then, a power limit). There is no drying command in `printer/link.py`, whose write allowlist (`_is_allowed`) lists reads, the tray setting, `project_file`, pause, resume and stop.
+- The command, from Bambu Studio (`DevDryer.cpp`) and ha-bambulab, not checked on this printer: `{"print": {"command": "ams_filament_drying", "sequence_id", "ams_id", "zone_id": 0, "mode": 1, "filament": "<type>", "temp", "duration" (whole hours 1..24), "humidity": 0, "rotate_tray": false, "cooling_temp", "close_power_conflict": false}}`. Stop: `mode` 0, `filament` "", `temp`, `duration` and `cooling_temp` 0, no `zone_id`.
+- Quirks: `cooling_temp` below 45 makes the printer ignore the command. `duration` 0 while drying garbles `dry_time`.
+- Report, per `print.ams.ams[i]`: `dry_time` (minutes left), `dry_setting {dry_filament, dry_temperature, dry_duration}` (-1 unset), `dry_sf_reason[]` (why it can't dry: 0 task occupied, 1 insufficient power, 2 AMS busy, 3 filament at the outlet, 4 initiating, 5 not in 2D mode, 6 already drying, 7 upgrading, 8 needs plugin power, 9 closing, 10 unload filament at the outlet), `info` hex with the dry status in bits 4..7 (0 off, 1 checking, 2 drying, 3 cooling, 4 stopping, 5 error, 6 heat out of control). Live on 2026-11-28: `dry_setting` all -1, `dry_sf_reason` [], `info` "10001003".
+- AMS 2 Pro range 45 to 65 °C. Studio's per-material presets for it (idle): PLA 45 °C, PETG 65, ABS 65, ASA 65, TPU 65, PA 65, PC 65, all 12 h. Its `cooling_temp`: PLA 45, PETG 55, ABS 75, ASA 85, TPU 40, PA 150, PC 90.
+- Whether the printer's LAN authorization lock (which refuses `project_file` from us) also refuses this command is unknown.
+
+### 17.3 Printer side
+
+- The profile gains `ams_drying = {temp_min, temp_max, hours_max}` (`[45, 65, 24]` for the P2S, listed in `unverified` until the live check of 17.7), absent for a printer that can't dry (the A1). [call]
+- `printer/link.py`: `drying_setting(ams, filament, temp, hours, cooling_temp, profile)` and `drying_stop(ams)` build the two payloads, checked: a reported unit id, `filament` in `TRAY_TYPES`, `temp` within the profile's range, `hours` 1..`hours_max`, `cooling_temp` raised to at least 45. `_is_allowed` admits exactly these shapes. `Link.dry(...)` and `Link.dry_stop(ams)` send once, never retried.
+- `printer/state.py`: per unit `AmsDryer(ams, status, minutes_left, temp, hours, filament, reasons)` from the fields of 17.2, `drying` kept as it is for the pre-flight.
+
+### 17.4 Service
+
+- Presets per AMS type in `materials.py` (`DRY_PRESETS`, the Studio values of 17.2, `cooling_temp` at least 45), for types without one (PVA, PLA-CF, PETG-CF) the base type's. [call]
+- `start_drying(ams, temp=None, hours=None)`: refused while the printer is not idle (the power limit of 17.2), while that unit reports a `dry_sf_reason`, or while it dries already (then «уже сушит, сначала останови»). Without a temperature: the lowest preset temperature among the active spools mapped to that unit's loaded slots (safe for all of them), PLA when none is known, 12 h. The `filament` sent is that preset's type. [call]
+- After the send, the service watches the reports for 30 s: a dry status of checking or drying, or `dry_time > 0`, means it started. Otherwise the answer is «Принтер не принял команду сушки» with the reason when one came, and nothing is sent again. [call]
+- `stop_drying(ams)`: sends the stop when the unit dries, cools or checks.
+- When a unit goes from drying or cooling to off on its own (not after our stop), one Telegram text «Сушка AMS N закончилась». A stop from us or from the printer's screen says nothing more. [call]
+- MCP tools `start_drying(ams, temp?, hours?)` and `stop_drying(ams)`, class change (not destructive), and the snapshot's `ams` list `{unit, status, minutes_left, temp, hours, filament, reasons, preset}` where `preset` is what a start would use now.
+
+### 17.5 `/v1/`, router, tab
+
+- `POST /v1/ams/{unit}/dry {temp?, hours?}` and `POST /v1/ams/{unit}/dry-stop` (control), Russian refusals. The start answers at once (202) and the 30 s watch shows in the snapshot (`ams[].starting`). Router actions `dry {unit, temp?, hours?}` and `drystop {unit}`.
+- The tab, Принтер page, under the slots: a card per AMS unit. Off: «Сушка» opens a small panel with the preset («PETG · 65 °C · 12 ч», from the spools in it), − / + for temperature (by 5 °C within the range) and hours, «Начать сушку». Drying: «Сушит · 65 °C · ещё 7 ч 40 мин» with «Остановить» (asks once). Cooling: «Остывает». A reason from the printer in plain Russian («Принтер печатает», «Не хватает мощности», «Филамент в выходе AMS: выгрузи его»). While printing the button is off with «Во время печати сушка недоступна».
+- The A1 profile (no `ams_drying`): no card.
+
+### 17.6 Acceptance criteria
+
+- **AC7.1** [auto] `drying_setting` builds the Studio payload, refuses a temperature out of the profile's range, hours out of 1..24, a type outside `TRAY_TYPES`, and raises `cooling_temp` to 45. `_is_allowed` admits it and the stop, and nothing else new.
+- **AC7.2** [auto] A start while printing, while the unit reports a reason, or while it dries sends nothing and says why. A start sends once.
+- **AC7.3** [auto] The preset is the lowest temperature among the unit's loaded spools. PLA and PETG together give 45 °C.
+- **AC7.4** [auto] No dry status within 30 s after a start: the answer says the printer did not take it, and nothing is resent.
+- **AC7.5** [auto] Drying to off on its own sends one Telegram text, a stop from us sends none.
+- **AC7.6** [auto] The A1 profile shows no drying card and the tools refuse.
+- **AC7.7** Live check, the owner present and only on the owner's word: start PLA 45 °C for 1 h from the tab, the printer's screen shows drying, `dry_time` counts down, stop from the tab, the printer stops. Until then the profile lists `ams_drying` as unverified (owner check).
+
+### 17.7 Calls (the owner may override)
+
+- No drying while a print runs: the printer already ignores a print start while drying (power), and drying during a print is left out.
+- The default temperature is the lowest among the spools in the unit, so no spool in it softens.
+- A start is confirmed by the printer's next reports within 30 s, never resent.
+- The end text only for drying that ends by itself.
+- The MCP tools are class change, like `pause_print`: the assistant may start drying when the owner asks it to.
+- `ams_drying` stays unverified in the profile until AC7.7 passes.

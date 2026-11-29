@@ -36,6 +36,7 @@ class Tray:
     tray_type: str | None
     color_rgba: str | None
     remain_pct: int | None
+    present: bool | None = None  # filament in the slot (tray_exist_bits), None when not reported
 
 
 @dataclass(frozen=True)
@@ -96,7 +97,7 @@ def _str(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-def _tray(ams: int, slot: int, raw: dict) -> Tray:
+def _tray(ams: int, slot: int, raw: dict, present: bool | None = None) -> Tray:
     remain = _int(raw.get("remain"))
     return Tray(
         ams=ams,
@@ -104,7 +105,17 @@ def _tray(ams: int, slot: int, raw: dict) -> Tray:
         tray_type=raw.get("tray_type") or None,
         color_rgba=raw.get("tray_color") or None,
         remain_pct=remain if remain is not None and remain >= 0 else None,
+        present=present,
     )
+
+
+def _exist_bits(ams_block: dict) -> int | None:
+    """``tray_exist_bits``: a hex mask, bit ``ams * 4 + slot`` set while the slot holds filament."""
+    raw = ams_block.get("tray_exist_bits")
+    try:
+        return int(raw, 16) if isinstance(raw, str) else None
+    except ValueError:
+        return None
 
 
 def _parse_external(p: dict) -> Tray | None:
@@ -121,7 +132,8 @@ def _parse_external(p: dict) -> Tray | None:
     color = raw.get("tray_color")
     if color is not None and not isinstance(color, str):
         return None
-    return _tray(EXTERNAL_AMS, EXTERNAL_TRAY, raw)
+    # the external holder has no sensor: a set type is the only sign of a spool there
+    return _tray(EXTERNAL_AMS, EXTERNAL_TRAY, raw, present=bool(tray_type))
 
 
 def _parse_trays(ams_block: Any) -> tuple[Tray, ...] | None:
@@ -129,6 +141,7 @@ def _parse_trays(ams_block: Any) -> tuple[Tray, ...] | None:
     if not isinstance(units, list):
         return None
     trays: list[Tray] = []
+    bits = _exist_bits(ams_block)
     for unit in units:
         if not isinstance(unit, dict):
             continue
@@ -137,7 +150,8 @@ def _parse_trays(ams_block: Any) -> tuple[Tray, ...] | None:
             slot = _int(raw.get("id")) if isinstance(raw, dict) else None
             if ams_id is None or slot is None:
                 continue
-            trays.append(_tray(ams_id, slot, raw))
+            present = None if bits is None or ams_id < 0 or slot < 0 else bool(bits >> (ams_id * 4 + slot) & 1)
+            trays.append(_tray(ams_id, slot, raw, present))
     return tuple(trays)
 
 

@@ -67,13 +67,12 @@ from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
     NOZZLE_TEMP_RANGE,
     TRAY_INFO_IDX_RE,
-    TRAY_TYPES,
     LinkStatus,
-    PrinterNotConnected,
 )
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, ordered_states
+from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
+from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff
 from slice_agent.runner import (
@@ -627,83 +626,19 @@ def _check_color_hex(color_hex: str | None) -> None:
         raise ToolError(f"color_hex must be #RRGGBB (6 hex digits), got {color_hex!r}")
 
 
-def _tray_color(color_hex: str) -> str | None:
-    """A spool's ``#RRGGBB`` as the AMS wants it: ``RRGGBBFF`` upper-case (always opaque)."""
-    return f"{color_hex[1:].upper()}FF" if _SPOOL_HEX_RE.fullmatch(color_hex) else None
-
-
 def _tray_fields(spool: Spool) -> dict[str, Any]:
     """``set_tray`` keyword arguments from a spool, or ``ToolError`` naming what is missing."""
-    if not spool.active:
-        raise ToolError(f"spool {spool.id} is inactive (retired): reactivate it with update_spool first")
-    missing = [
-        name
-        for name, value in (
-            ("material", spool.material),
-            ("color_hex", spool.color_hex),
-            ("tray_info_idx", spool.tray_info_idx),
-            ("nozzle_temp_min", spool.nozzle_temp_min),
-            ("nozzle_temp_max", spool.nozzle_temp_max),
-        )
-        if value is None or (isinstance(value, str) and not value.strip())
-    ]
-    if missing:
-        raise ToolError(
-            f"spool {spool.id} lacks {', '.join(missing)}: set them with update_spool "
-            "(tray_info_idx and the nozzle range are printed by `slice-agent flatten`)"
-        )
-    tray_type = spool.material.strip().upper()
-    if tray_type not in TRAY_TYPES:
-        raise ToolError(
-            f"spool {spool.id} material {spool.material!r} is not an AMS type: {', '.join(TRAY_TYPES)}"
-        )
-    color = _tray_color(spool.color_hex)
-    if color is None:  # a row written before the spool tools checked colours
-        raise ToolError(
-            f"spool {spool.id} color_hex {spool.color_hex!r} is not #RRGGBB: fix it with update_spool"
-        )
-    return {
-        "tray_info_idx": spool.tray_info_idx,
-        "tray_type": tray_type,
-        "color_rgba": color,
-        "nozzle_temp_min": spool.nozzle_temp_min,
-        "nozzle_temp_max": spool.nozzle_temp_max,
-    }
+    try:
+        return tray_fields(spool)
+    except SpoolRefused as exc:
+        raise ToolError(exc.reason) from None
 
 
 def _check_printer_ready(service: StatusSource, ams: int, slot: int, profile: PrinterProfile) -> None:
-    external = (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
-    if external and not profile.external_spool:
-        raise ToolError(f"the {profile.model_name} profile has no external spool")
-    if not external and not (0 <= ams < profile.ams_units and 0 <= slot < profile.ams_slots):
-        if not profile.has_ams:
-            raise ToolError(f"the {profile.model_name} has no AMS: use ams 255, slot 254 (the external spool)")
-        raise ToolError(
-            f"ams must be 0..{profile.ams_units - 1} and slot 0..{profile.ams_slots - 1}, "
-            "or ams 255, slot 254 for the external spool"
-        )
-    link = service.link_status
-    if link is not LinkStatus.CONNECTED:
-        raise ToolError(f"the printer is not connected (link {link.value}), nothing was sent")
-    if not service.state_fresh:
-        raise ToolError(
-            "waiting for the printer's first report since it connected, try again in a few seconds; "
-            "nothing was sent"
-        )
-    state = service.state
-    loadable = profile.idle_states
-    if state.gcode_state not in loadable:
-        raise ToolError(
-            f"the printer is {state.gcode_state}: load_spool works only when it is "
-            f"{', '.join(ordered_states(loadable))}, nothing was sent"
-        )
-    units = sorted({t.ams for t in state.trays if t.ams != EXTERNAL_AMS})
-    if external:
-        if not any(t.ams == EXTERNAL_AMS for t in state.trays):
-            raise ToolError("the printer's last report has no external spool, nothing was sent")
-    elif ams not in units:
-        found = ", ".join(map(str, units)) or "none"
-        raise ToolError(f"no AMS unit {ams} in the printer's last report (units: {found}), nothing was sent")
+    try:
+        check_ready(service, ams, slot, profile)
+    except SpoolRefused as exc:
+        raise ToolError(exc.reason) from None
 
 
 # -- app ---------------------------------------------------------------------------
@@ -901,7 +836,9 @@ def build_mcp(
             raise ToolError("ams and slot must not be negative")
         if spool_id is not None:
             _spool_by_id(store, spool_id)
-        store.map_slot(ams, slot, spool_id)
+        with store.transaction():
+            store.map_slot(ams, slot, spool_id)
+            store.answer_slot(ams, slot)
         spool = store.slot_spool(ams, slot)
         return {"ams": ams, "slot": slot, "spool": _spool(spool) if spool else None}
 
@@ -915,22 +852,12 @@ def build_mcp(
         Sent once: check the printer screen afterwards.
         """
         spool = _spool_by_id(store, spool_id)
-        fields = _tray_fields(spool)
-        # Synchronous from here on: no await between the checks and the send.
-        _check_printer_ready(service, ams, slot, profile)
         try:
-            sent = service.set_tray(ams=ams, slot=slot, **fields)["print"]
-        except PrinterNotConnected as exc:
-            raise ToolError(str(exc)) from None
-        except ValueError as exc:
-            raise ToolError(f"refused before sending: {exc}") from None
-        store.map_slot(ams, slot, spool_id)
-        try:
-            service.request_full_report()
-        except PrinterNotConnected:
-            log.warning("load_spool sent, but the follow-up full report could not be requested")
+            sent = load_tray(service, store, profile, spool, ams, slot, place=False)
+        except SpoolRefused as exc:
+            raise ToolError(exc.reason) from None
         return {
-            "sent": {k: v for k, v in sent.items() if k != "sequence_id"},
+            "sent": sent,
             "ams": ams,
             "slot": slot,
             "spool": _spool(_spool_by_id(store, spool_id)),

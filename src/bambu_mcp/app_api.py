@@ -95,6 +95,7 @@ def _printer(settings: Settings) -> dict[str, Any]:
         "camera": str(getattr(p.camera, "value", p.camera)),
         "storage": str(getattr(p.storage, "value", p.storage)),
         "stoppable_states": sorted(p.stoppable_states),
+        "idle_states": sorted(p.idle_states),
         "unverified": sorted(p.unverified),
     }
 
@@ -103,26 +104,40 @@ def _slots(state: Any, store: Store, settings: Settings) -> list[dict[str, Any]]
     """The trays the printer reported, numbered as the owner counts them. Without an AMS, the
     external spool, reported or not."""
     profile = settings.profile
+    questions = store.slot_questions()
     slots = []
     for tray in state.trays:
         external = (tray.ams, tray.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
         if not external and not profile.has_ams:
             continue
-        slots.append(_slot("external" if external else slot_number(tray.ams, tray.slot), tray, store.slot_spool(tray.ams, tray.slot)))
+        slots.append(_slot("external" if external else slot_number(tray.ams, tray.slot), tray,
+                           store.slot_spool(tray.ams, tray.slot), (tray.ams, tray.slot) in questions))
     if not profile.has_ams and not slots:
-        slots.append(_slot("external", None, store.slot_spool(EXTERNAL_AMS, EXTERNAL_TRAY)))
+        slots.append(_slot("external", None, store.slot_spool(EXTERNAL_AMS, EXTERNAL_TRAY), False))
     return slots
 
 
-def _slot(number: int | str, tray: Any, spool: Spool | None) -> dict[str, Any]:
+def _differs(tray: Any, spool: Spool | None) -> bool:
+    """Filament is in the slot and the printer's idea of it is not the mapped spool's (design 16.4)."""
+    if tray is None or spool is None or getattr(tray, "present", None) is not True:
+        return False
+    color = (spool.color_hex or "")[1:].upper()
+    return tray.tray_type != (spool.material or "").strip().upper() or (tray.color_rgba or "")[:6].upper() != color
+
+
+def _slot(number: int | str, tray: Any, spool: Spool | None, ask: bool) -> dict[str, Any]:
     return {
         "slot": number,
         "tray_type": tray.tray_type if tray else None,
         "color_rgba": tray.color_rgba if tray else None,
         "remain_pct": tray.remain_pct if tray else None,
+        "present": getattr(tray, "present", None) if tray else None,
+        "ask": ask,
+        "differs": _differs(tray, spool),
         "spool": None
         if spool is None
         else {
+            "id": spool.id,
             "material": spool.material,
             "color_name": spool.color_name,
             "color_hex": spool.color_hex,
@@ -430,7 +445,10 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "нет картинки стола, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    from bambu_mcp.app_spools import spool_routes
+
     return [
+        *spool_routes(service, store, settings),
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),

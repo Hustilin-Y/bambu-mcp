@@ -519,6 +519,7 @@ class Service:
         self._link_status = LinkStatus.DISCONNECTED
         self._link: Link | None = None  # while run() is running
         self._state_fresh = False  # a report with gcode_state arrived since the last CONNECTED
+        self._presence_synced = False  # the store's slot presence was compared with a report this run
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
         self._first_report = True  # the first state after start is checked against the journal
@@ -1174,6 +1175,7 @@ class Service:
                 self._job_seen = (identity, at)
         # Seen keys, journal rows and outbox messages of one report commit together.
         with self._store.transaction():
+            self._track_presence(prev, new, at)
             events = self._detector.feed(prev, new, at)
             if any(e.kind is EventKind.STARTED for e in events):
                 self._slot = None
@@ -1197,6 +1199,28 @@ class Service:
         watch = self._watch
         if watch is not None and new.task_id == watch.task_id and new.gcode_state in START_REPORTED:
             watch.event.set()
+
+    def _track_presence(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
+        """Keep each AMS slot's presence in the store. A slot that held nothing and now holds
+        filament asks which spool it is, with one Telegram text (design 16.5a). The external
+        holder has no sensor and never asks."""
+        before = {(t.ams, t.slot): t.present for t in prev.trays}
+        reported = False
+        for tray in new.trays:
+            if tray.present is None or tray.ams == EXTERNAL_AMS:
+                continue
+            reported = True
+            if self._presence_synced and before.get((tray.ams, tray.slot)) == tray.present:
+                continue
+            if self._store.record_presence(tray.ams, tray.slot, tray.present, at.timestamp()):
+                where = slot_number(tray.ams, tray.slot)
+                self._enqueue(
+                    "slot",
+                    f"🧵 В слот {where} вставили филамент. Какая это катушка? Вкладка Печать, слоты.",
+                    f"slot-inserted|{tray.ams}|{tray.slot}|{int(at.timestamp())}",
+                )
+        if reported:
+            self._presence_synced = True
 
     def _unseen_ends(self, new: PrinterState, at: datetime, ended: set[tuple]) -> list[Event]:
         """Close journal rows of prints whose end the service did not see.

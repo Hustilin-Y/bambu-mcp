@@ -215,7 +215,8 @@ async def test_lifecycle_notifies_once_each(harness):
     await harness.feed("running_mid", minutes=60)
     await harness.feed("finish", "finish", minutes=59)
 
-    sent = harness.notifier.sent
+    # the captures were taken apart: slot 4 got a spool between pushall_idle and running_layer0
+    sent = [m for m in harness.notifier.sent if "вставили филамент" not in m["text"]]
     assert len(sent) == 5, texts(harness.notifier)
     started, first_layer, finished, fit, which_spool = sent
 
@@ -238,14 +239,17 @@ async def test_lifecycle_notifies_once_each(harness):
     assert row.cost_power_uah == pytest.approx(row.kwh * 4.32)
     assert row.started_at.tzinfo is not None and row.ended_at.tzinfo is not None
 
-    assert harness.notifier.button_ids(3) == [
+    def ids(message):
+        return [b.id for line in message["buttons"] for b in line]
+
+    assert ids(fit) == [
         f"fit:{row.id}:ok",
         f"fit:{row.id}:tight",
         f"fit:{row.id}:loose",
         f"fit:{row.id}:failed",
     ]
     assert fit["dedupe"] and which_spool["dedupe"] and fit["dedupe"] != which_spool["dedupe"]
-    assert harness.notifier.button_ids(4) == [f"spool:{row.id}:none", f"spool:{row.id}:{spool}"]
+    assert ids(which_spool) == [f"spool:{row.id}:none", f"spool:{row.id}:{spool}"]
     assert which_spool["buttons"][0][0].text == "🚫 Не списывать"
     assert harness.store.spools()[0].remaining_g == 1000.0  # nothing deducted in phase 1
 
@@ -4060,3 +4064,61 @@ async def test_a_failing_checklist_never_blocks_the_start(harness, monkeypatch):
     monkeypatch.setattr(service, "_start_facts", boom)
     cid = (await service.prepare_print(job.id)).confirm_id
     assert json.loads(harness.store.confirmation(cid).payload_json)["facts"] is None
+
+
+# -- slot presence: filament inserted into an empty slot (design 2026-11-28, 16.5a) ------
+
+
+def _ams(bits: str) -> dict:
+    """An AMS report: unit 0 with four trays, ``tray_exist_bits`` as given."""
+    return {"print": {"ams": {"tray_exist_bits": bits, "ams": [
+        {"id": "0", "tray": [{"id": str(i), "tray_type": "PETG"} for i in range(4)]}]}}}
+
+
+async def test_first_report_only_records(harness):
+    await harness.start()
+    await harness.feed_report(_ams("7"))
+    assert harness.store.slot_questions() == {}
+    assert not any("вставили" in t for t in texts(harness.notifier))
+
+
+async def test_insertion_asks_and_sends_one_text(harness):
+    await harness.start()
+    await harness.feed_report(_ams("5"))  # slots 1 and 3 loaded, 2 and 4 empty
+    await harness.feed_report(_ams("7"))  # slot 2 loaded
+    assert list(harness.store.slot_questions()) == [(0, 1)]
+    inserted = [t for t in texts(harness.notifier) if "вставили" in t]
+    assert len(inserted) == 1 and "слот 2" in inserted[0]
+
+
+async def test_repeated_reports_send_once(harness):
+    await harness.start()
+    await harness.feed_report(_ams("5"))
+    for _ in range(3):
+        await harness.feed_report(_ams("7"))
+    assert len([t for t in texts(harness.notifier) if "вставили" in t]) == 1
+
+
+async def test_insertion_across_restart_is_asked(harness):
+    harness.store.record_presence(0, 1, False, 1.0)
+    await harness.start()
+    await harness.feed_report(_ams("2"))
+    assert list(harness.store.slot_questions()) == [(0, 1)]
+    assert len([t for t in texts(harness.notifier) if "вставили" in t]) == 1
+
+
+async def test_removal_keeps_mapping(harness):
+    spool = harness.store.add_spool("SUNLU", "PETG", "синий", "#1E4FC8", "Generic PETG @BBL P2S", 700, 1000)
+    harness.store.map_slot(0, 1, spool)
+    await harness.start()
+    await harness.feed_report(_ams("7"))
+    await harness.feed_report(_ams("5"))
+    assert harness.store.slot_spool(0, 1).id == spool
+    assert harness.store.slot_questions() == {}
+
+
+async def test_reports_without_exist_bits_change_nothing(harness):
+    await harness.start()
+    await harness.feed_report(_ams("5"))
+    await harness.feed_report({"print": {"ams": {"ams": [{"id": "0", "tray": [{"id": "1", "tray_type": "PLA"}]}]}}})
+    assert harness.store.slot_questions() == {}

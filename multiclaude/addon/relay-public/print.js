@@ -6,6 +6,8 @@
  * their own. Design: bambu-mcp docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md, 6.6.
  */
 
+import { IDLE, SPOOL_CSS, spoolsUi } from "./spools.js";
+
 const STATES = {
   IDLE: "Свободен", RUNNING: "Печатает", PAUSE: "На паузе", PREPARE: "Готовится", FINISH: "Готово",
   FAILED: "Ошибка", UNKNOWN: "Нет данных",
@@ -66,18 +68,26 @@ export function view(state, now = Date.now() / 1000) {
     confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels,
       checklist: sheet.kind === "start" ? checklistOf(sheet, state.files, snap.currency?.symbol || "", now) : null } : null,
     slots: (snap.slots || []).map((s) => {
-      const type = s.spool?.material || s.tray_type || "";
-      const left = s.spool ? grams(s.spool.remaining_g) : "";
+      const out = s.present === false;  // the AMS feels nothing there (design 16.5a)
+      const type = out ? "" : s.spool?.material || s.tray_type || "";
+      const left = s.spool && !out ? grams(s.spool.remaining_g) : "";
+      const number = s.slot === "external" ? 0 : s.slot;
+      const away = out && s.spool ? `пусто · №${s.spool.id} вынута` : null;
+      const chip = away || [s.slot === "external" && !type ? "Внешняя" : type || "пусто", left].filter(Boolean).join(" ");
       return {
         key: String(s.slot),
+        number,
         label: s.slot === "external" ? "Внешняя катушка" : `Слот ${s.slot}`,
-        color: colorOf(s),
-        material: [type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
+        color: out ? null : colorOf(s),
+        material: away || [type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
         grams: left,
-        chip: [s.slot === "external" && !type ? "Внешняя" : type || "пусто", left].filter(Boolean).join(" "),
-        inUse: (gcode === "RUNNING" || gcode === "PAUSE") && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
+        chip: s.ask ? `❓ ${chip}` : chip,
+        ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
+        spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
+        inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(number),
       };
     }),
+    idleStates: printer.idle_states || IDLE,
     jobs: (snap.jobs || []).map((j) => ({
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
@@ -283,6 +293,9 @@ export function mount(root, api) {
   let detail = null;  // {kind: "job" | "model", id}: a view of its own, 3D on top
   let allHistory = false;
   let slotPicked = null;
+  let picking = false;  // the slot's spool picker is open (design 16.7)
+  const spools = spoolsUi({ el, put, ask, draw: () => draw(),
+    state: () => state, get symbol() { return view(state).symbol || ""; }, open: (id) => openDetail("spool", id), back: () => closeDetail() });
   const thumbsAsked = new Set();
   const thumbsSeen = new Set();  // asked names the state has named since
   let search = "";
@@ -387,6 +400,11 @@ export function mount(root, api) {
       finishDraw(v);
       return;
     }
+    if (page === "spools") {
+      put(body, ...parts, section("Склад", spools.page()));
+      finishDraw(v);
+      return;
+    }
     parts.push(statusCard(v), ...v.notes.map((n) => el("p", { className: "pt-note" }, n)));
     parts.push(section("Слоты", v.slots.length ? slotStrip(v) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
     const readyJobs = v.jobs.filter((j) => j.status === "sliced");
@@ -424,7 +442,7 @@ export function mount(root, api) {
     }
     const seg = (id, label) => el("button", { className: `pt-seg${page === id ? " pt-seg-on" : ""}`, "aria-pressed": String(page === id),
       onclick: () => goTo(id) }, label);
-    put(nav, el("div", { className: "pt-segs" }, seg("printer", "Принтер"), seg("models", "Модели")));
+    put(nav, el("div", { className: "pt-segs" }, seg("printer", "Принтер"), seg("models", "Модели"), seg("spools", "Склад")));
   }
 
   async function goTo(id) {
@@ -432,6 +450,7 @@ export function mount(root, api) {
     page = id;
     draw();
     if (id === "models") await askModels();
+    if (id === "spools") await api.request("spools", {});  // the state carries the inventory or the catalog
   }
 
   /* A fresh catalog each visit, straight to the router (never dropped as busy). An error shows with a retry. */
@@ -455,7 +474,10 @@ export function mount(root, api) {
     detail = { kind, id };
     api.back?.(backPressed);
     const v = view(state);
-    if (kind === "job") {
+    if (kind === "spool") {
+      closeModel();
+      spools.openCard(id);
+    } else if (kind === "job") {
       const job = v.jobs.find((j) => j.id === id);
       if (job?.model_id) openModel(job.model_id, job.name);
       else { closeModel(); draw(); }
@@ -475,11 +497,13 @@ export function mount(root, api) {
   function closeDetail() {
     detail = null;
     api.back?.(null);
+    spools.closeCard();
     closeModel();
     draw();
   }
 
   function detailBody(v) {
+    if (detail.kind === "spool") return spools.card();
     if (detail.kind !== "job") return [];  // a model's way to a print sits under its viewer (actionsBox)
     const j = v.jobs.find((x) => x.id === detail.id);
     if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
@@ -672,10 +696,10 @@ export function mount(root, api) {
   }
 
   function drawViewer(note) {
-    viewerBox.hidden = !opened && !detail;
+    viewerBox.hidden = !opened && (!detail || detail.kind === "spool");
     if (!opened) {
       // a job without a model preview: say so where the 3D would be
-      return put(viewerBox, detail ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
+      return put(viewerBox, detail && detail.kind !== "spool" ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
     }
     const o = opened;
     const plates = o.plates.length > 1 ? el("div", { className: "pt-row" },
@@ -793,9 +817,10 @@ export function mount(root, api) {
     const picked = v.slots.find((s) => s.key === slotPicked);
     return [el("div", { className: "pt-strip" }, ...v.slots.map((s) => el("button", {
       className: `pt-chip${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
-      onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; draw(); } },
+      onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
     el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
-    picked ? slotNode(picked) : null];
+    picked ? slotNode(picked) : null,
+    ...(picked ? spools.slotPanel(picked, v, picking, (on) => { picking = on; draw(); }) : [])];
   }
 
   function slotNode(s) {
@@ -1041,5 +1066,5 @@ ${ICON_CSS}
 .pt-select { min-height: 44px; padding: 0 8px; border: 1px solid var(--separator); border-radius: 10px;
   background: var(--card); color: var(--text); font: inherit; max-width: 100%; }
 .pt-log { white-space: pre-wrap; font-size: 12px; overflow-wrap: anywhere; }
-`);
+${SPOOL_CSS}`);
 }
