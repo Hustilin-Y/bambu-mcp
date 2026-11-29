@@ -42,6 +42,8 @@ THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
 THUMB_STALE_S = THUMB_FRESH_S - 3600  # shown no longer than this: the page asks again before the relay drops it
 THUMB_RETRY_S = 3600  # a picture the service has not: asked again after this
 NO_FILES = "Файлы недоступны: relay не принял картинку."
+CAMERA_EVERY = 60  # seconds between frames while printing with the page open (design 15.6)
+CAMERA_STATES = ("RUNNING", "PAUSE")
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
 POSTS = {  # action -> (path, what the tab shows when the service took it)
@@ -68,6 +70,10 @@ class _Person:
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
         self.models = None     # the 3D catalog as the tab last asked for it
         self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
+        self.framing = False   # a camera frame is being fetched
+        self.framed = {}       # message id of a start confirmation -> when its frame was last asked
+        self.lock = threading.RLock()  # files and the state put on the page: one writer at a time
+        self.camera_tried = 0.0  # when the camera was last asked while printing
 
 
 def make_client():
@@ -188,10 +194,70 @@ def _file(user, action, values):
     if key is None:
         return {"error": NO_FILES}
     person = _people.setdefault(user.name, _Person())
-    person.files = [{"name": name, "key": key, "at": time.time()},
-                    *[f for f in person.files if f["name"] != name]][:FILES_KEPT]
-    _put_state(user, person)
+    with person.lock:
+        _keep_files(person, [name], key)
+        _put_state(user, person)
     return {"text": FILES[action]}
+
+
+def _keep_files(person, names, key):
+    now = time.time()
+    person.files = [*({"name": name, "key": key, "at": now} for name in names),
+                    *[f for f in person.files if f["name"] not in names]][:FILES_KEPT]
+
+
+def framing():
+    """Whether a camera frame is being fetched (for the tests)."""
+    return any(p.framing for p in _people.values())
+
+
+def _frames_due(person, snapshot, now):
+    """The names a camera frame is wanted for now: each new start confirmation once, and the camera
+    once a minute while printing or paused. Called only while the page is open."""
+    if not isinstance(snapshot, dict):
+        return []
+    starts = {str(p.get("message_id")) for p in snapshot.get("pending") or []
+              if isinstance(p, dict) and p.get("kind") == "start" and str(p.get("message_id") or "").isdigit()}
+    person.framed = {m: at for m, at in person.framed.items() if m in starts}  # gone confirmations are forgotten
+    kept = {f["name"] for f in person.files}
+    # a frame refused (camera busy) or pushed out by newer pictures is asked again, at most once a minute
+    names = [f"confirm:{m}" for m in sorted(starts)
+             if f"confirm:{m}" not in kept and now - person.framed.get(m, float("-inf")) >= CAMERA_EVERY]
+    for name in names:
+        person.framed[name.split(":", 1)[1]] = now
+    state = (snapshot.get("status") or {}).get("gcode_state") if isinstance(snapshot.get("status"), dict) else None
+    if state in CAMERA_STATES and now - person.camera_tried >= CAMERA_EVERY:
+        shown = next((f["at"] for f in person.files if f["name"] == "camera"), 0.0)
+        if now - shown >= CAMERA_EVERY:
+            names.append("camera")
+    if "camera" in names:
+        person.camera_tried = now
+    return names
+
+
+def _fetch_frame(user, person, names):
+    """One camera frame put once, its key under every wanted name. A busy camera is skipped quietly."""
+    fd, temp = tempfile.mkstemp(prefix="bambu-frame-")
+    os.close(fd)
+    try:
+        try:
+            content_type = _service().get_file("/v1/camera.jpg", temp)
+            key = _chat_module().put_file(user, ADDON, temp, content_type)
+        except client.FileRefused:
+            key = None
+        except Exception as e:  # noqa: BLE001 - a background frame: logged, tried at the next minute
+            key = None
+            _log(f"bambu: a camera frame failed: {e!r}")
+        if key:
+            with person.lock:
+                _keep_files(person, names, key)
+                _put_state(user, person)
+    finally:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        person.framing = False
 
 
 _thumbing = [0]  # thumbs fetches started and not finished
@@ -330,9 +396,10 @@ def _put_state(user, person):
     chat = _chat()
     if chat is None:
         return
-    state = _state(person)
-    if chat.feed_add(user, _event(state)):
-        person.state = state
+    with person.lock:
+        state = _state(person)
+        if chat.feed_add(user, _event(state)):
+            person.state = state
 
 
 def _state(person):
@@ -406,18 +473,25 @@ def _read(chat, user, person):
         person.down = type(e).__name__
         _log(f"bambu: reading the printer's snapshot failed: {e!r}")
     try:
-        state = _state(person)
-        same = person.state is not None and {**person.state, "updated": 0} == {**state, "updated": 0}
         now = time.time()
         every = client.POLL_ACTIVE if now < person.fast_until else client.poll_every(person.snapshot)
         again = 0.0 if person.dirty else now + every
         person.dirty = False
-        if not same:
-            if chat.feed_add(user, _event(state)):
-                person.state = state
-            else:
-                again = 0.0  # the page closed meanwhile: read again when it opens
+        with person.lock:  # built and put together: a frame put meanwhile is never overwritten by an older state
+            state = _state(person)
+            same = person.state is not None and {**person.state, "updated": 0} == {**state, "updated": 0}
+            if not same:
+                if chat.feed_add(user, _event(state)):
+                    person.state = state
+                else:
+                    again = 0.0  # the page closed meanwhile: read again when it opens
         person.due = again
+        if person.down is None and not person.framing and chat.is_open(user):
+            names = _frames_due(person, person.snapshot, now)
+            if names:
+                person.framing = True
+                threading.Thread(target=_fetch_frame, args=(user, person, names), name="bambu-tab-frame",
+                                 daemon=True).start()
     finally:
         person.reading = False
 

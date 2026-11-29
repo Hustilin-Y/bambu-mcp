@@ -119,6 +119,7 @@ from bambu_mcp.printgate import (
     print_file_info,
 )
 from bambu_mcp.proposal import (
+    EXTERNAL_SLOT_NUMBER,
     SlotChoice,
     SlotUnusable,
     UsableSlot,
@@ -546,6 +547,7 @@ class Service:
         self._watch: _StartWatch | None = None
         self.app_notes: collections.deque[dict[str, Any]] = collections.deque(maxlen=APP_NOTES_KEPT)
         self._app_preparing: asyncio.Task | None = None  # the Mini App's prepare, one at a time
+        self._app_preparing_for: dict[str, int] | None = None  # its job and plate, for the tab's wait
         self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
         self._models_wake = asyncio.Event()  # set: the models loop syncs now, not in 10 minutes
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
@@ -2383,6 +2385,11 @@ class Service:
             cost=cost,
             symbol=self._store.currency()[1],
         )
+        try:
+            facts = self._start_facts(target, info, cost, plate)
+        except Exception:
+            log.exception("job %d: the tab's checklist failed, sent without it", target.job.id)
+            facts = None
         with self._store.transaction():
             confirmation = self._store.add_confirmation(
                 None,
@@ -2390,7 +2397,10 @@ class Service:
                 job_id=target.job.id,
                 plate=plate,
                 gate_hash=self._gate(target, file_sha),
-                payload_json=json.dumps({"file": target.file, "plate": plate}),
+                payload_json=json.dumps(
+                    {"file": target.file, "plate": plate, "facts": facts},
+                    ensure_ascii=False,
+                ),
                 now=self._clock().timestamp(),
             )
             self._enqueue(
@@ -2538,6 +2548,31 @@ class Service:
             nozzle=_nozzle_text(result.get("nozzle")),
             plate_type=str(result.get("plate_type") or ""),
         )
+
+    def _start_facts(self, target: _PrintTarget, info: PrintFileInfo, cost: object, plate: int) -> dict[str, Any]:
+        """What the tab's start checklist shows, as the pre-flight saw it (design 15.6). No path, no serial."""
+        choice = self._label_choice(target)
+        spool = target.spool
+        slot = (
+            None if choice.ams is None or choice.slot is None
+            else "external" if slot_number(choice.ams, choice.slot) == EXTERNAL_SLOT_NUMBER
+            else slot_number(choice.ams, choice.slot)
+        )
+        total = getattr(getattr(cost, "total", None), "amount", None)
+        return {
+            "job_id": target.job.id,
+            "name": target.job.name,
+            "plate": plate,
+            "slot": slot,
+            "material": choice.tray_type or (spool.material if spool else None),
+            "color": spool.color_name if spool else choice.color_name,
+            "color_hex": spool.color_hex if spool else None,
+            "grams": round(info.grams, 1),
+            "spool_grams": round(spool.remaining_g) if spool else None,
+            "minutes": round(info.minutes),
+            "cost": round(total, 2) if isinstance(total, int | float) else None,
+            "plate_type": target.plate_type,
+        }
 
     def _label_choice(self, target: _PrintTarget) -> SlotChoice:
         """The slot as the confirmation names it: number, the tray's material, the spool's colour."""
@@ -2970,9 +3005,15 @@ class Service:
         if self._app_preparing is not None and not self._app_preparing.done():
             return False
         self._app_preparing = asyncio.create_task(self._prepare_for_app(job_id, plate), name=f"bambu-app-prepare-{job_id}")
+        self._app_preparing_for = {"job_id": job_id, "plate": plate}
         self._press_tasks.add(self._app_preparing)
         self._app_preparing.add_done_callback(self._press_tasks.discard)
         return True
+
+    def app_preparing(self) -> dict[str, int] | None:
+        """The job and plate of the Mini App's prepare while it runs (design 15.6), else None."""
+        task = self._app_preparing
+        return dict(self._app_preparing_for) if task is not None and not task.done() and self._app_preparing_for else None
 
     async def _prepare_for_app(self, job_id: int, plate: int) -> None:
         try:

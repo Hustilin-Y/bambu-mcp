@@ -55,6 +55,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "goals": [{"key": g.key, "label": g.label} for g in GOALS.values()],
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
         "pending": _pending(state, store, settings, now),
+        "preparing": preparing() if callable(preparing := getattr(service, "app_preparing", None)) else None,
         "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
         "currency": {"code": code, "symbol": symbol},
         "truncated": False,
@@ -213,15 +214,16 @@ def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[d
     for confirmation in store.pending_confirmations(now):
         sent = store.sent_message(f"confirm:{confirmation.id}")
         if sent is not None:
-            pending.append(
-                {
-                    "message_id": sent.message_id,
-                    "kind": confirmation.kind,
-                    "text": sent.text,
-                    "labels": _labels(confirmation),
-                    "expires_at": confirmation.expires_at,
-                }
-            )
+            entry = {
+                "message_id": sent.message_id,
+                "kind": confirmation.kind,
+                "text": sent.text,
+                "labels": _labels(confirmation),
+                "expires_at": confirmation.expires_at,
+            }
+            if confirmation.kind == "start":
+                entry["facts"] = _start_facts(confirmation, store, settings)
+            pending.append(entry)
     task_id = state.task_id or ""
     if task_id and state.gcode_state in settings.profile.stoppable_states:
         sent = store.sent_message(f"control:{task_id}")
@@ -237,6 +239,16 @@ def _pending(state: Any, store: Store, settings: Settings, now: float) -> list[d
                 }
             )
     return pending
+
+
+def _start_facts(confirmation: Confirmation, store: Store, settings: Settings) -> dict[str, Any] | None:
+    """The start checklist the service kept with the confirmation (design 15.6), and whether its
+    file is still on the server. None for a confirmation sent without them."""
+    facts = _loads(confirmation.payload_json).get("facts")
+    if not isinstance(facts, dict):
+        return None
+    job = store.job(confirmation.job_id) if confirmation.job_id is not None else None
+    return {**facts, "on_server": job is not None and sliced_on_server(settings, job)}
 
 
 def _labels(confirmation: Confirmation) -> list[str]:

@@ -4019,3 +4019,44 @@ async def test_an_old_confirmation_never_starts_a_newer_kept_slice(harness):
     await press(harness, f"start:{cid}:go")
     assert (await pressed_to_the_end(harness, cid)).startswith("refused:")
     assert harness.links[-1].projects == []
+
+
+# -- the tab's start checklist (design 15.6) ---------------------------------------------------
+
+
+async def test_prepare_keeps_the_checklist_facts_with_the_confirmation(harness):
+    service, job, _printer = await print_harness(harness)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    facts = json.loads(harness.store.confirmation(cid).payload_json)["facts"]
+    assert facts == {
+        "job_id": job.id, "name": job.name, "plate": 1, "slot": 1, "material": facts["material"],
+        "color": "белый", "color_hex": "#FFFFFF", "grams": 14.0, "spool_grams": 1000,
+        "minutes": 100, "cost": 9.57, "plate_type": "Textured PEI Plate",
+    }
+    assert facts["material"]
+
+
+async def test_a_kit_plate_keeps_its_own_numbers(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    cid = (await service.prepare_print(job.id, plate=2)).confirm_id
+    facts = json.loads(harness.store.confirmation(cid).payload_json)["facts"]
+    assert (facts["plate"], facts["grams"], facts["minutes"]) == (2, 5.0, 20)
+
+
+async def test_the_apps_prepare_in_flight_is_named_until_it_ends(harness):
+    service, job, printer = await print_harness(harness)
+    await running(harness, printer)  # busy: the pre-flight refuses, the prepare ends
+    assert service.app_preparing() is None
+    assert service.start_prepare(job.id, 1) is True
+    assert service.app_preparing() == {"job_id": job.id, "plate": 1}
+    await until(lambda: service.app_notes)
+    await until(lambda: service.app_preparing() is None)
+
+
+async def test_a_failing_checklist_never_blocks_the_start(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    def boom(*_args):
+        raise ValueError("odd spool")
+    monkeypatch.setattr(service, "_start_facts", boom)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    assert json.loads(harness.store.confirmation(cid).payload_json)["facts"] is None
