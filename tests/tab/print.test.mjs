@@ -94,7 +94,8 @@ test("jobs list their plates and notes show", () => {
 // A DOM stand-in: enough for mount() to draw, so runtime errors in drawing show here.
 function fakeApi() {
   const node = (tag, props = {}, ...children) => {
-    const n = { tag, props, children: [], hidden: props.hidden, append(...c) { this.children.push(...c.flat().filter(Boolean)); },
+    const n = { tag, props, children: [], hidden: props.hidden, remove() { this.removed = true; },
+      append(...c) { this.children.push(...c.flat().filter(Boolean)); },
       replaceChildren(...c) { this.children = c.flat().filter(Boolean); } };
     n.append(...children);
     return n;
@@ -150,10 +151,9 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
-  expandAll(root);
-  const buttons = find(root, (n) => n.tag === "button");
-  await buttons.find((b) => b.children.includes("📷 Снимок")).props.onclick();
-  await buttons.find((b) => b.children.includes("🖼 Превью слайсера")).props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("📷 Снимок"))[0].props.onclick();
+  expandAll(root);  // the job's detail holds its plate's preview button
+  await find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера"))[0].props.onclick();
   assert.deepEqual(api.requests.filter(([a]) => a !== "thumbs"), [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
 });
 
@@ -222,11 +222,12 @@ test("the models list asks for the catalog and a model, a job's 3D button asks f
   mount(root, api);
   const s = state("IDLE", { jobs: [{ id: 7, name: "bracket", status: "sliced", model_id: "j-7", plates: [] }] });
   api.listeners[0](s);
-  expandAll(root);
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   api.listeners[0]({ ...s, models: MODELS });
   await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D"))[0].props.onclick();
+  goBack(root);
+  find(root, (n) => n.tag === "button" && n.children.includes("Принтер") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();  // the job's detail: its 3D on top
   assert.deepEqual(api.requests, [["models", {}], ["model", { id: "p-00000000000000aa" }], ["model", { id: "j-7" }]]);
 });
 
@@ -246,7 +247,7 @@ test("an opened model is drawn by the viewer, with a plate switch for a kit", as
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -266,7 +267,7 @@ test("a preview that won't read says so", async () => {
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -275,8 +276,15 @@ test("a preview that won't read says so", async () => {
 
 // -- review fixes (phase 3) -------------------------------------------------------------
 
+/* Leave a detail view with the tab's own «‹ Назад» (no api.back in the fake). */
+function goBack(root) {
+  const back = find(root, (n) => n.tag === "button" && n.children.includes("‹ Назад"));
+  if (back.length) back[0].props.onclick();
+}
+
 async function openWith(api, root, mod, s, name) {
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  goBack(root);
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes(name))[0].props.onclick();
 }
 const ticks = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
@@ -341,7 +349,7 @@ test("the search field stays the same field while typing and polling", async () 
   mount(root, api);
   const s = { ...state("IDLE"), models: MODELS };
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   const before = find(root, (n) => n.tag === "input")[0];
   api.listeners[0]({ ...s, updated: 2 });
   assert.equal(find(root, (n) => n.tag === "input")[0], before);
@@ -400,11 +408,13 @@ test("an opened PC model offers a build, a printable one a job", async () => {
   setViewerHooks({ bytes: async () => new ArrayBuffer(0), module: async () => ({ parse() { throw new Error("x"); }, mount() {} }) });
   mount(root, api);
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("🛠 Собрать на ПК"))[0].props.onclick();
+  goBack(root);
   await find(root, (n) => n.tag === "button" && n.children.includes("clip"))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("➕ Создать задание"))[0].props.onclick();
+  goBack(root);
   await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
   assert.ok(find(root, (n) => n.children?.some?.((c) => typeof c === "string" && c.includes("через ассистента"))).length);
   assert.deepEqual(api.requests.filter(([a]) => a === "build" || a === "job"),
@@ -416,7 +426,7 @@ test("a running build shows its time, a failed one its reason, and a done one re
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
   api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "running", elapsed_s: 65 } } }));
   assert.ok(find(root, (n) => n.children?.includes?.("Сборка… 1:05")).length);
@@ -522,7 +532,7 @@ function browserApi() {
 
 const textNodes = (n, out = []) => {
   if (typeof n === "string") out.push(n);
-  else if (n && typeof n === "object") for (const c of n.children || []) textNodes(c, out);
+  else if (n && typeof n === "object" && !n.removed) for (const c of n.children || []) textNodes(c, out);
   return out;
 };
 
@@ -540,7 +550,7 @@ test("no state ever puts the text null on the page", async () => {
     assert.ok(!textNodes(root).includes("null"), `null in ${s?.snapshot?.status?.gcode_state || "loading"}`);
   }
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
   await ticks();
   assert.ok(!textNodes(root).includes("null"), "null in an opened model");
@@ -613,7 +623,7 @@ test("a kit opens on its first plate, and opening a model scrolls it into view",
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
   const box = find(root, (n) => n.props?.className === "pt-viewer")[0];
   assert.equal(box.scrolled, 1);
@@ -639,7 +649,7 @@ test("job statuses read in Russian and titles carry no job id", async () => {
   api.listeners[0](state("IDLE", { jobs }));
   const titles = find(root, (n) => n.props?.className === "pt-row-title").flatMap((n) => n.children.filter((c) => typeof c === "string"));
   assert.ok(titles.length && titles.every((t) => !/\(j\d+\)/.test(t)), titles.join("|"));
-  assert.ok(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("Модели")).length);
+  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || "")).length);
   assert.equal(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("3D")).length, 0);
 });
 
@@ -663,7 +673,7 @@ test("the slicer's plate picture is a small thumbnail, and a job without 3D says
   assert.ok(textNodes(thumb[0]).some((t) => t.startsWith("Превью слайсера")));
   assert.ok(textNodes(root).includes("3D-превью для этого задания нет"));
   assert.ok(textNodes(root).some((t) => t.includes("№7")));  // the number stays findable, small
-  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D")).length, 1);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D")).length, 0);  // the detail's viewer replaces it
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
   assert.match(css, /\.pt-thumb img\s*\{[^}]*width:\s*72px/);
 });
@@ -747,7 +757,7 @@ test("the hero card draws Stop as a separate red text button and the progress ba
 /* Open every job row (their full phase 4 controls), as the owner's «Открыть» does. */
 function expandAll(root) {
   for (let i = 0; i < 50; i++) {
-    const closed = find(root, (n) => n.tag === "button" && n.props?.["aria-expanded"] === "false");
+    const closed = find(root, (n) => n.tag === "button" && n.props?.className === "pt-row-title");
     if (!closed.length) return;
     closed[0].props.onclick();
   }
@@ -780,7 +790,7 @@ test("Открыть shows the job's full controls and hides them again", async 
   const open = find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0];
   open.props.onclick();
   assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length);
-  find(root, (n) => n.tag === "button" && n.children.includes("Свернуть"))[0].props.onclick();
+  goBack(root);
   assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
 });
 
@@ -911,4 +921,196 @@ test("a thumbnail that left the state (old, or the job re-sliced) is asked for a
   api.listeners[0](state("IDLE", { jobs }));  // the router dropped it
   const asked = api.requests.filter(([a]) => a === "thumbs").map(([, v]) => v.names);
   assert.deepEqual(asked, ["plate:7:1", "plate:7:1"]);
+});
+
+
+// -- UX step 3: views and the detail view (design 15.5) -----------------------------------------
+
+function viewerStub(log = []) {
+  return {
+    bytes: async (url) => new TextEncoder().encode(url).buffer,
+    module: async () => ({
+      parse: () => ({ plates: [1, 2], bbox: [0, 0, 0, 1, 1, 1], groups: [] }),
+      mount: (canvas, model, opts) => {
+        log.push(["mount", opts]);
+        return { setPlate: (n) => log.push(["plate", n]), destroy: () => log.push(["destroy"]), reset: () => log.push(["reset"]),
+          size: () => [120.4, 80, 15.2], setInline: (b) => log.push(["inline", b]) };
+      },
+    }),
+  };
+}
+
+function backApi() {
+  const made = fakeApi();
+  made.api.backs = [];
+  made.api.back = (handler) => made.api.backs.push(handler);
+  made.api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  return made;
+}
+
+test("a segmented control switches between the printer and the models", async () => {
+  const { api, root } = backApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState());
+  const models = find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0];
+  await models.props.onclick();
+  assert.ok(api.requests.some(([a]) => a === "models"));
+  assert.ok(find(root, (n) => n.tag === "input").length);  // the search
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
+  find(root, (n) => n.tag === "button" && n.children.includes("Принтер") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
+test("a job row opens the job's detail, with Back through the Telegram button", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [], slot: null, goal: null };
+  api.listeners[0](flowState({ jobs: [job] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  assert.equal(typeof api.backs.at(-1), "function");
+  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length);
+  assert.ok(api.requests.some(([a, v]) => a === "model" && v.id === "j-8"));  // its 3D on top
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
+  api.backs.at(-1)();
+  assert.equal(api.backs.at(-1), null);
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
+test("without api.back the detail view has its own Назад", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const backButton = find(root, (n) => n.tag === "button" && n.children.includes("‹ Назад"));
+  assert.equal(backButton.length, 1);
+  backButton[0].props.onclick();
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
+test("a job without a model preview says so where the 3D would be", async () => {
+  const { api, root } = backApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 7, name: "drawer", kind: "part", status: "new", plates: [], model_id: null }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const box = find(root, (n) => n.props?.className === "pt-viewer")[0];
+  assert.ok(textNodes(box).includes("3D-превью для этого задания нет"));
+  assert.ok(!api.requests.some(([a]) => a === "model"));
+});
+
+test("the detail's viewer shows the size, fades its hint on a touch, resets and goes full screen", async () => {
+  const { api, root } = backApi();
+  const log = [];
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub(log));
+  mount(root, api);
+  const s = flowState({}, MODELS);
+  api.listeners[0](s);
+  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  assert.ok(textNodes(root).includes("120 × 80 × 15 мм"));
+  const [, opts] = log.find(([what]) => what === "mount");
+  assert.equal(opts.inline, true);
+  assert.ok(textNodes(root).some((t) => t.startsWith("Крути пальцем")));
+  opts.onTouch();
+  assert.ok(!textNodes(root).some((t) => t.startsWith("Крути пальцем")));
+  find(root, (n) => n.tag === "button" && n.children.includes("⟲"))[0].props.onclick();
+  find(root, (n) => n.tag === "button" && n.children.includes("⤢"))[0].props.onclick();
+  assert.equal(find(root, (n) => /pt-full/.test(n.props?.className || "")).length, 1);
+  assert.deepEqual(log.filter(([w]) => w === "reset" || w === "inline").map(([w, v]) => v === undefined ? w : `${w}:${v}`),
+    ["reset", "inline:false"]);
+  find(root, (n) => n.tag === "button" && n.children.includes("Свернуть"))[0].props.onclick();
+  assert.deepEqual(log.at(-1), ["inline", true]);
+});
+
+
+// -- UX step 3: review fixes ----------------------------------------------------------------------
+
+test("a model opened while another request runs still loads", async () => {
+  const { api, root } = backApi();
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const requests = [];
+  api.request = async (action, values) => { requests.push([action, values]); if (action === "camera") await slow; return { text: "ok" }; };
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("📷 Снимок"))[0].props.onclick();  // busy now
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  await ticks();
+  assert.ok(requests.some(([a, v]) => a === "model" && v.id === "j-8"));
+  release();
+});
+
+test("Back before a failed model answer leaves nothing broken", async () => {
+  const { api, root } = backApi();
+  let answer;
+  api.request = (action) => (action === "model" ? new Promise((r) => { answer = r; }) : Promise.resolve({ text: "ok" }));
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  api.backs.at(-1)();  // back to the list
+  answer({ error: "нет модели" });
+  await ticks();
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
+test("Back in full screen leaves full screen first", async () => {
+  const { api, root } = backApi();
+  const log = [];
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub(log));
+  mount(root, api);
+  const s = flowState({}, MODELS);
+  api.listeners[0](s);
+  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  find(root, (n) => n.tag === "button" && n.children.includes("⤢"))[0].props.onclick();
+  api.backs.at(-1)();
+  assert.equal(find(root, (n) => /pt-full/.test(n.props?.className || "")).length, 0);
+  assert.ok(find(root, (n) => n.tag === "canvas").length);  // still in the detail
+});
+
+test("the first touch hides the hint without rebuilding the frame", async () => {
+  const { api, root } = backApi();
+  const log = [];
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub(log));
+  mount(root, api);
+  const s = flowState({}, MODELS);
+  api.listeners[0](s);
+  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await find(root, (n) => n.tag === "button" && n.children.includes("lamp"))[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
+  await ticks();
+  const frame = find(root, (n) => /pt-frame/.test(n.props?.className || ""))[0];
+  const hint = find(frame, (n) => n.props?.className === "pt-hint")[0];
+  hint.remove = () => { hint.removed = true; };
+  log.find(([w]) => w === "mount")[1].onTouch();
+  assert.equal(hint.removed, true);
+  assert.equal(find(root, (n) => /pt-frame/.test(n.props?.className || ""))[0], frame);  // the same frame node
+});
+
+test("canvases let the page scroll, and a job without a preview gets a short note, once", async () => {
+  const { api, root } = backApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const css = find(root, (n) => n.tag === "style")[0].children.join("");
+  assert.match(css, /\.pt-canvas\s*\{[^}]*touch-action:\s*pan-y/);
+  assert.match(css, /\.pt-frame\.pt-full\s*\{[^}]*safe/);  // full screen keeps clear of Telegram's controls
+  api.listeners[0](flowState({ jobs: [{ id: 7, name: "drawer", kind: "part", status: "new", plates: [], model_id: null }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  assert.equal(textNodes(root).filter((t) => t === "3D-превью для этого задания нет").length, 1);
+  const note = find(root, (n) => n.children?.includes?.("3D-превью для этого задания нет"))[0];
+  assert.ok(!/pt-canvas/.test(note.props.className || ""));
 });
