@@ -49,6 +49,9 @@ drop_all_line() {
   cat "$tmp" > "$ADDONS_INIT" && rm -f "$tmp"
 }
 
+# before --uninstall too: without jq is_on reads every add-in as off and teardown never runs
+command -v jq >/dev/null || { echo "error: needs jq (multiclaude installs it)" >&2; exit 1; }
+
 if [ "$action" = uninstall ]; then
   if is_on; then "$ROOT/bin/assistant" addon disable "$NAME"; fi
   drop_all_line
@@ -58,7 +61,6 @@ if [ "$action" = uninstall ]; then
   exit 0
 fi
 
-command -v jq >/dev/null || { echo "error: needs jq (multiclaude installs it)" >&2; exit 1; }
 if [ -z "$user" ]; then
   user=$(jq -r 'to_entries[] | select(.value.role == "owner") | .key' "$ROOT/users.json" 2>/dev/null | head -1)
   [ -n "$user" ] || { echo "error: no owner in $ROOT/users.json; pass --user NAME" >&2; exit 1; }

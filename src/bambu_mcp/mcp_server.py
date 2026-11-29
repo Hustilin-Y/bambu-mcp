@@ -332,10 +332,10 @@ def _print(row: PrintRow, tz: ZoneInfo) -> dict[str, Any]:
         "spool_id": row.spool_id,
         "grams": row.grams,
         "kwh": None if row.kwh is None else round(row.kwh, 3),
-        "cost_filament_uah": _money(row.cost_filament_uah),
-        "cost_power_uah": _money(row.cost_power_uah),
+        "cost_filament": _money(row.cost_filament_uah),
+        "cost_power": _money(row.cost_power_uah),
         "cost_amort": _money(row.cost_amort),
-        "cost_total_uah": _money(sum(costs)) if costs else None,
+        "cost_total": _money(sum(costs)) if costs else None,
         "currency": row.currency,
         "fit": row.fit,
     }
@@ -503,10 +503,10 @@ def _job_plates(result: dict) -> list[dict[str, Any]]:
                 "index": plate.get("index"),
                 "minutes": plate.get("minutes"),
                 "grams": round(sum(grams.values()), 2) if isinstance(grams, dict) else None,
-                "cost_filament_uah": _money(cost.get("filament_uah")),
-                "cost_power_uah": _money(cost.get("power_uah")),
+                "cost_filament": _money(cost.get("filament_uah")),
+                "cost_power": _money(cost.get("power_uah")),
                 "cost_amort": _money(cost.get("amort")),
-                "cost_total_uah": _money(cost.get("total_uah")),
+                "cost_total": _money(cost.get("total_uah")),
                 "currency": cost.get("currency"),
             }
         )
@@ -726,7 +726,7 @@ def build_mcp(
     async def print_history(part: str | None = None, limit: int = 20) -> dict[str, Any]:
         """Print journal, newest first; `part` matches a substring of the job name.
 
-        Costs are in the row's `currency` (the `_uah` names predate currencies).
+        Costs (`cost_filament`, `cost_power`, `cost_amort`, `cost_total`) are in the row's `currency`.
         """
         limit = max(1, min(limit, HISTORY_MAX))
         return {"prints": [_print(r, tz) for r in store.history(part, limit)]}
