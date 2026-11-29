@@ -1,0 +1,239 @@
+"""The tab's spool and slot endpoints, and the snapshot's slot extras (design 2026-11-28, 16.4, 16.5a)."""
+
+import json
+from dataclasses import replace
+
+import pytest
+from starlette.testclient import TestClient
+
+from bambu_mcp.app_api import build_snapshot
+from bambu_mcp.mcp_server import build_app
+from bambu_mcp.printer.link import tray_setting
+from bambu_mcp.printer.state import Tray
+from test_app_api import ACCESS_CODE, APP, APP_TOKEN, BASE_URL, HOST, NOW, SECRETS, SERIAL, EndpointService, _env
+
+PETG = {"brand": "SUNLU", "material": "Generic PETG", "color_name": "синий", "color_hex": "#1E4FC8",
+        "price": 700, "net_g": 1000}
+
+
+class SpoolService(EndpointService):
+    def __init__(self, state, profile):
+        super().__init__(state)
+        self.state_fresh = True
+        self.profile = profile
+        self.trays_sent = []
+        self.full_reports = 0
+
+    def set_tray(self, **fields):
+        self.trays_sent.append(fields)
+        return tray_setting(**fields, profile=self.profile)
+
+    def request_full_report(self):
+        self.full_reports += 1
+
+
+@pytest.fixture
+def api(tmp_path):
+    env = _env(tmp_path, trays=(Tray(0, 0, "PLA", "FF0000FF", 80, True), Tray(0, 1, None, None, None, False),
+                                Tray(0, 2, "PETG", "1E4FC8FF", None, True), Tray(0, 3, None, None, None, True)))
+    service = SpoolService(env.service.state, env.settings.profile)
+
+    async def camera():
+        return None
+
+    app = build_app(service, env.store, SECRETS, env.settings, camera=camera)
+    with TestClient(app, base_url=BASE_URL) as client:
+        client.service, client.store, client.settings = service, env.store, env.settings
+        yield client
+    env.store.close()
+
+
+def idle(api):
+    api.service.state = replace(api.service.state, gcode_state="IDLE")
+
+
+def create(api, **changes):
+    r = api.post("/v1/spools", headers=APP, json={**PETG, **changes})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_create_spool_from_material_key(api):
+    spool = create(api)
+    stored = api.store.spools()[0]
+    assert (stored.filament_preset, stored.tray_info_idx, stored.nozzle_temp_min, stored.nozzle_temp_max) == (
+        "Generic PETG @BBL P2S", "GFG99", 220, 270)
+    assert stored.material == "PETG" and stored.remaining_g == 1000
+    assert spool["id"] == stored.id and spool["key"] == "Generic PETG" and spool["label"] == "PETG"
+
+
+def test_unknown_material_422(api):
+    r = api.post("/v1/spools", headers=APP, json={**PETG, "material": "PETG free text"})
+    assert r.status_code == 422 and r.json()["error"] == "такого материала нет"
+
+
+@pytest.mark.parametrize("bad", [{"brand": ""}, {"color_hex": "blue"}, {"price": -1}, {"net_g": 0},
+                                 {"net_g": 20000}, {"color_name": "x" * 41}])
+def test_create_refuses_odd_fields(api, bad):
+    assert api.post("/v1/spools", headers=APP, json={**PETG, **bad}).status_code == 422
+
+
+def test_edit_spool_fields_and_material(api):
+    spool = create(api)
+    r = api.post(f"/v1/spools/{spool['id']}", headers=APP, json={"remaining_g": 640, "material": "Generic PLA Silk"})
+    assert r.status_code == 200, r.text
+    stored = api.store.spools()[0]
+    assert stored.remaining_g == 640 and stored.material == "PLA" and stored.tray_info_idx == "GFL96"
+    assert api.post(f"/v1/spools/{spool['id']}", headers=APP, json={"remaining_g": 1200}).status_code == 422
+    assert api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1}).status_code == 404
+
+
+def test_spools_list_with_materials_and_defaults(api):
+    old = create(api, brand="Elegoo", price=780)
+    create(api, brand="SUNLU", price=700)
+    create(api, material="Generic PLA", brand="Kingroon", price=500, net_g=1000)
+    api.post(f"/v1/spools/{old['id']}", headers=APP, json={"active": False})
+    newest = create(api, brand="555", price=600)
+    api.post(f"/v1/spools/{newest['id']}", headers=APP, json={"active": False})
+    body = api.get("/v1/spools", headers=APP).json()
+    assert [s["brand"] for s in body["spools"]] == ["SUNLU", "Kingroon"]
+    assert body["defaults"]["Generic PETG"] == {"brand": "555", "price": 600, "net_g": 1000}
+    assert {"key": "Generic PETG", "label": "PETG", "type": "PETG"} in body["materials"]
+    every = api.get("/v1/spools?all=1", headers=APP).json()["spools"]
+    assert len(every) == 4
+
+
+def test_spools_no_secrets(api):
+    create(api)
+    blob = json.dumps(api.get("/v1/spools", headers=APP).json(), ensure_ascii=False)
+    for secret in (SERIAL, HOST, ACCESS_CODE, APP_TOKEN, str(api.settings.data_dir)):
+        assert secret not in blob
+
+
+def test_put_while_idle_sends_once(api):
+    idle(api)
+    spool = create(api)
+    r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
+    assert r.json() == {"slot": 2, "spool_id": spool["id"], "sent": True, "why": None}
+    assert api.service.trays_sent == [dict(ams=0, slot=1, tray_info_idx="GFG99", tray_type="PETG",
+                                           color_rgba="1E4FC8FF", nozzle_temp_min=220, nozzle_temp_max=270)]
+    assert api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_put_while_printing_maps_only(api):
+    spool = create(api)
+    r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 200
+    assert r.json()["sent"] is False and "занят" in r.json()["why"]
+    assert api.service.trays_sent == [] and api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_put_into_slot_in_use_refused(api):
+    api.service.state = replace(api.service.state, tray_now=1)  # slot 2 feeds the print
+    spool = create(api)
+    r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 409 and r.json()["error"] == "слот печатает сейчас"
+    assert api.post("/v1/slots/2", headers=APP, json={"spool_id": None}).status_code == 409
+
+
+def test_retire_spool_in_use_refused(api):
+    api.service.state = replace(api.service.state, tray_now=1)
+    spool = create(api)
+    api.store.map_slot(0, 1, spool["id"])
+    r = api.post(f"/v1/spools/{spool['id']}", headers=APP, json={"active": False})
+    assert r.status_code == 409 and r.json()["error"] == "катушка печатает сейчас"
+
+
+def test_retire_empties_slots(api):
+    spool = create(api)
+    api.store.map_slot(0, 3, spool["id"])
+    api.post(f"/v1/spools/{spool['id']}", headers=APP, json={"active": False})
+    assert api.store.slot_spool(0, 3) is None
+
+
+def test_put_moves_spool_from_other_slot(api):
+    idle(api)
+    spool = create(api)
+    api.store.map_slot(255, 254, spool["id"])
+    api.post("/v1/slots/1", headers=APP, json={"spool_id": spool["id"]})
+    assert api.store.spool_slots(spool["id"]) == [(0, 0)]
+
+
+def test_put_retired_spool_refused(api):
+    spool = create(api)
+    api.post(f"/v1/spools/{spool['id']}", headers=APP, json={"active": False})
+    assert api.post("/v1/slots/1", headers=APP, json={"spool_id": spool["id"]}).status_code == 422
+
+
+def test_empty_slot_answers_question(api):
+    api.store.record_presence(0, 3, False, 1.0)
+    api.store.record_presence(0, 3, True, 2.0)
+    r = api.post("/v1/slots/4", headers=APP, json={"spool_id": None})
+    assert r.json() == {"slot": 4, "spool_id": None, "sent": False, "why": None}
+    assert api.store.slot_questions() == {}
+
+
+@pytest.mark.parametrize("slot", [17, 99])
+def test_bad_slot_number(api, slot):
+    assert api.post(f"/v1/slots/{slot}", headers=APP, json={"spool_id": None}).status_code == 422
+
+
+def test_send_refused_when_busy(api):
+    spool = create(api)
+    api.store.map_slot(0, 0, spool["id"])
+    r = api.post("/v1/slots/1/send", headers=APP)
+    assert r.status_code == 409 and "занят" in r.json()["error"]
+    assert api.post("/v1/slots/4/send", headers=APP).status_code == 404
+
+
+def test_send_when_idle(api):
+    idle(api)
+    spool = create(api)
+    api.store.map_slot(0, 0, spool["id"])
+    assert api.post("/v1/slots/1/send", headers=APP).json() == {"sent": True}
+    assert len(api.service.trays_sent) == 1
+
+
+def test_snapshot_slot_differs_and_ask(api):
+    spool = create(api)
+    for ams_slot in ((0, 0), (0, 1), (0, 2)):
+        api.store.map_slot(*ams_slot, spool["id"])
+    api.store.record_presence(0, 3, False, 1.0)
+    api.store.record_presence(0, 3, True, 2.0)
+    slots = {s["slot"]: s for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"]}
+    assert slots[1]["differs"] is True  # PLA red reported, PETG blue mapped
+    assert slots[2]["differs"] is False and slots[2]["present"] is False  # empty never differs
+    assert slots[3]["differs"] is False  # matches
+    assert slots[4]["ask"] is True and slots[1]["ask"] is False
+    assert slots[1]["spool"]["id"] == spool["id"]
+
+
+def test_snapshot_names_the_idle_states(api):
+    assert build_snapshot(api.service, api.store, api.settings, NOW)["printer"]["idle_states"] == ["FAILED", "FINISH", "IDLE"]
+
+
+def test_put_cannot_take_the_spool_feeding_the_print(api):
+    api.service.state = replace(api.service.state, tray_now=1)  # slot 2 feeds the print
+    spool = create(api)
+    api.store.map_slot(0, 1, spool["id"])
+    r = api.post("/v1/slots/3", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 409 and r.json()["error"] == "катушка сейчас в печати, слот 2"
+    assert api.store.spool_slots(spool["id"]) == [(0, 1)]
+
+
+def test_busy_text_does_not_promise_an_automatic_send(api):
+    spool = create(api)
+    why = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["why"]
+    assert "отправлю" not in why and "Отправить на принтер" in why
+    api.store.map_slot(0, 0, spool["id"])
+    error = api.post("/v1/slots/1/send", headers=APP).json()["error"]
+    assert "отправлю" not in error
+
+
+def test_external_mapping_without_type_differs(tmp_path):
+    env = _env(tmp_path, printer="a1", trays=(Tray(255, 254, None, None, None, False),))
+    spool = env.store.add_spool("SUNLU", "PLA", "белый", "#FFFFFF", "Generic PLA @BBL A1", 500, 1000)
+    env.store.map_slot(255, 254, spool)
+    [slot] = build_snapshot(env.service, env.store, env.settings, NOW)["slots"]
+    assert slot["slot"] == "external" and slot["differs"] is True
+    env.store.close()

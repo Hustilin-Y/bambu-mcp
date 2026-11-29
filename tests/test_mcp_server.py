@@ -73,8 +73,10 @@ TOOL_NAMES = {
     "prepare_print",
     "pause_print",
     "request_stop",
+    "dry_ams",
+    "stop_drying",
 }
-DESTRUCTIVE_TOOLS = {"prepare_print", "pause_print", "request_stop", "load_spool"}
+DESTRUCTIVE_TOOLS = {"prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying"}
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
     "ams_status",
@@ -1421,7 +1423,7 @@ def test_reset_settings_tool(jh):
 
 def test_printer_status_names_profile(h):
     status = h.call("printer_status")
-    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": []}
+    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": ["ams_drying"]}
 
 
 def test_instructions_name_the_model(h):
