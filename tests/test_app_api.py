@@ -572,3 +572,27 @@ def test_snapshot_stays_under_its_cap_with_many_variants(tmp_path, monkeypatch):
     assert len(json.dumps(snapshot, ensure_ascii=False).encode()) <= 6000
     assert snapshot["jobs"]  # variants go before jobs
     env.store.close()
+
+
+# -- UX step 2: the hero's facts (design 15.4) -----------------------------------------------
+
+from bambu_mcp.printer.state import Hms  # noqa: E402
+
+
+@pytest.mark.parametrize("tray, slot", [(3, 4), (0, 1), (254, "external"), (255, None), (None, None), (40, None)])
+def test_snapshot_names_the_slot_in_use(tmp_path, tray, slot):
+    env = _env(tmp_path, tray_now=tray, plate=2)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert status["slot_in_use"] == slot and status["plate"] == 2
+    env.store.close()
+
+
+def test_snapshot_hms_carries_the_service_text(tmp_path):
+    env = _env(tmp_path, hms=(Hms(0x03000100, 0x00010007),))
+    env.service.hms_text = lambda code: f"text for {code}"
+    (entry,) = build_snapshot(*env, now=NOW)["status"]["hms"]
+    assert entry["text"] == f"text for {entry['code']}"
+    del env.service.hms_text
+    (entry,) = build_snapshot(*env, now=NOW)["status"]["hms"]
+    assert entry["text"] is None
+    env.store.close()

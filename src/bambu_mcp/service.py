@@ -795,6 +795,10 @@ class Service:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._models_wake.wait(), models_module.SYNC_EVERY_S)
 
+    def hms_text(self, code: str) -> str | None:
+        """The HMS table's (English) text for a code like 0300_0100_0001_0007, None when it has none."""
+        return self._hms_texts.text(code)
+
     def sync_models_soon(self) -> None:
         self._models_wake.set()
 

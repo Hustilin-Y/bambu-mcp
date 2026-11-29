@@ -62,6 +62,7 @@ class PrinterState:
     plate: int | None = None  # plate of the print's file: plate_idx, plate_id or gcode_file
     sdcard: bool | None = None  # USB storage present; None until a report says, or not a boolean
     bed_temp: float | None = None  # °C, bed_temper: when a finished print can come off the plate
+    tray_now: int | None = None  # print.ams.tray_now: 0..15 the slot number - 1, 254 external, 255 none
     drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
 
     @classmethod
@@ -241,6 +242,8 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         changes["bed_temp"] = bed_temp
     ams_trays = _parse_trays(p.get("ams"))
     drying = _parse_drying(p.get("ams"))
+    if isinstance(p.get("ams"), dict) and "tray_now" in p["ams"]:
+        changes["tray_now"] = _int(p["ams"]["tray_now"])
     if drying is not None:
         changes["drying"] = drying
     external = _parse_external(p)

@@ -398,6 +398,8 @@ Anti-goals: a start or resume path other than the service's own buttons (6.3 unc
 - bambu-service gains what the hero needs in the snapshot's `status`: the slot in use (from the report's `tray_now`, as a slot number), the plate of our own print, and per HMS line the table's text when the service has one (the HMS table is English: the hero says «Ошибка принтера» in Russian and shows that text and the code under it). [call]
 - Job row thumbnails: the plate 1 PNG only for a sliced job whose plate has a picture, fetched lazily for rows on screen like the model thumbnails of 15.7. Other rows show a neutral placeholder. [call]
 
+- Built (2026-11-29): `PrinterState.tray_now` and `service.hms_text(code)` feed the snapshot's `status.slot_in_use`, `status.plate` and `hms[].text`. The router's `thumbs {names}` fetches plate pictures in a background thread into a `thumbs` map (60 kept, a failed one not asked again for an hour, cut last). `view(state, now).hero` drives the card. Rows ask thumbnails for all ready jobs in chunks of 12 (the snapshot has at most 20 jobs), not through an IntersectionObserver. Until step 3 the row's name or «Открыть» opens its phase 4 controls under it.
+
 ### 15.5 Step 3: detail view with 3D on top (mockup B, F1, F7, F8)
 
 - Inside the tab, two views under a segmented control, **Принтер** and **Модели**, and a detail view for a job or a model that replaces them. The Telegram BackButton closes the detail view.

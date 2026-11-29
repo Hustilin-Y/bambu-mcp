@@ -235,3 +235,15 @@ def test_drying_cleared_when_it_stops_and_kept_without_an_ams_block():
     state = apply(PrinterState.empty(), {"print": {"ams": {"ams": [{"id": "0", "dry_time": 30}]}}})
     assert apply(state, {"print": {"mc_percent": 5}}).drying == (0,)
     assert apply(state, {"print": {"ams": {"ams": [{"id": "0", "dry_time": 0}]}}}).drying == ()
+
+
+@pytest.mark.parametrize("raw, expected", [("3", 3), (0, 0), (254, 254), (255, 255), ("x", None)])
+def test_tray_now_is_kept(raw, expected):
+    state = apply(PrinterState.empty(), {"print": {"ams": {"tray_now": raw}}})
+    assert state.tray_now == expected
+
+
+def test_a_report_without_ams_keeps_tray_now():
+    state = apply(PrinterState.empty(), {"print": {"ams": {"tray_now": "2"}}})
+    state = apply(state, {"print": {"mc_percent": 5}})
+    assert state.tray_now == 2

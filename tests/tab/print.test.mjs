@@ -150,10 +150,11 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
+  expandAll(root);
   const buttons = find(root, (n) => n.tag === "button");
   await buttons.find((b) => b.children.includes("📷 Снимок")).props.onclick();
   await buttons.find((b) => b.children.includes("🖼 Превью слайсера")).props.onclick();
-  assert.deepEqual(api.requests, [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
+  assert.deepEqual(api.requests.filter(([a]) => a !== "thumbs"), [["camera", {}], ["plate", { job_id: "7", plate: "1" }]]);
 });
 
 test("a picture shows from api.file, an expired one says so", async () => {
@@ -179,6 +180,7 @@ test("the plate button shows only where the service kept a picture", async () =>
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [
     { index: 1, minutes: 5, grams: 1, cost: 2, picture: true }, { index: 2, minutes: 5, grams: 1, cost: 2, picture: false }] }] }));
+    expandAll(root);
   assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🖼 Превью слайсера")).length, 1);
 });
 
@@ -220,6 +222,7 @@ test("the models list asks for the catalog and a model, a job's 3D button asks f
   mount(root, api);
   const s = state("IDLE", { jobs: [{ id: 7, name: "bracket", status: "sliced", model_id: "j-7", plates: [] }] });
   api.listeners[0](s);
+  expandAll(root);
   await find(root, (n) => n.tag === "button" && n.children.includes("🧊 Модели"))[0].props.onclick();
   api.listeners[0]({ ...s, models: MODELS });
   await find(root, (n) => n.tag === "button" && n.children.includes("hook"))[0].props.onclick();
@@ -436,6 +439,7 @@ test("a job sends its slot and goal with slice and evaluate, and a variant is ch
     variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }, { n: 2, ok: true, minutes: 52, grams: 15, cost: 7, chosen: false },
       { n: 3, ok: false, minutes: null, grams: null, cost: null, chosen: false }], on_server: false }];
   api.listeners[0](flowState({ jobs }));
+  expandAll(root);
   const [slotSelect, goalSelect] = find(root, (n) => n.tag === "select");
   slotSelect.props.onchange({ target: { value: "0" } });
   goalSelect.props.onchange({ target: { value: "speed" } });
@@ -459,6 +463,7 @@ test("a slicing job shows its progress and offers nothing, a sliced one says whe
   const slicing = { id: 4, name: "hook", kind: "part", status: "slicing", plates: [], slot: null, goal: null,
     progress: { done: 3, total: 6, variants: [] }, variants: null, on_server: false };
   api.listeners[0](flowState({ jobs: [slicing] }));
+  expandAll(root);
   assert.ok(find(root, (n) => n.children?.includes?.("Варианты 3/6")).length);
   assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
   const sliced = { ...slicing, status: "sliced", progress: null, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] };
@@ -483,6 +488,7 @@ test("slicing after an evaluation keeps its winner: the stored goal is not sent 
   const jobs = [{ id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: "speed", progress: null,
     variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }], on_server: false }];
   api.listeners[0](flowState({ jobs }));
+  expandAll(root);
   await find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать"))[0].props.onclick();
   const [, goalSelect] = find(root, (n) => n.tag === "select");
   goalSelect.props.onchange({ target: { value: "balanced" } });
@@ -585,6 +591,7 @@ test("a slot names its spool's colour", async () => {
   mount(root, api);
   api.listeners[0](state("IDLE", { slots: [{ slot: 2, tray_type: "PETG", color_rgba: "0000FFFF",
     spool: { material: "PETG", color_name: "синий", color_hex: "#0000FF", remaining_g: 994.4 } }] }));
+  find(root, (n) => n.tag === "button" && /pt-chip/.test(n.props?.className || ""))[0].props.onclick();
   const text = textNodes(root).join(" ");
   assert.ok(text.includes("Слот 2: PETG синий"), text);
   assert.ok(text.includes("Слот 2: PETG синий · 994 г"), text);
@@ -630,7 +637,7 @@ test("job statuses read in Russian and titles carry no job id", async () => {
   const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs }));
-  const titles = find(root, (n) => n.props?.className === "pt-title").flatMap((n) => n.children.filter((c) => typeof c === "string"));
+  const titles = find(root, (n) => n.props?.className === "pt-row-title").flatMap((n) => n.children.filter((c) => typeof c === "string"));
   assert.ok(titles.length && titles.every((t) => !/\(j\d+\)/.test(t)), titles.join("|"));
   assert.ok(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("Модели")).length);
   assert.equal(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("3D")).length, 0);
@@ -647,6 +654,7 @@ test("the slicer's plate picture is a small thumbnail, and a job without 3D says
   ];
   const s = state("IDLE", { jobs });
   api.listeners[0]({ ...s, files: [{ name: "plate:7:1", key: "kp", at: 1 }] });
+  expandAll(root);
   await ticks();
   api.listeners[0]({ ...s, files: [{ name: "plate:7:1", key: "kp", at: 1 }] });
   const thumb = find(root, (n) => n.tag === "figure");
@@ -658,4 +666,249 @@ test("the slicer's plate picture is a small thumbnail, and a job without 3D says
   assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("🧊 3D")).length, 1);
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
   assert.match(css, /\.pt-thumb img\s*\{[^}]*width:\s*72px/);
+});
+
+
+// -- UX step 2: the hero card (design 15.4) -----------------------------------------------------
+
+const NOW = 1764320400;  // a fixed clock for "до HH:MM"
+const ready = { id: 7, name: "drawer", kind: "part", status: "sliced", plates: [{ index: 1, minutes: 85, grams: 28, cost: 31 }] };
+
+test("printing: progress, time left and the end time, Pause first and Stop apart", () => {
+  const s = state("RUNNING", { status: { gcode_state: "RUNNING", percent: 42, job_name: "drawer-base", layer: 13, total_layers: 31,
+    remaining_min: 72, hms: [], plate: 1 } });
+  const h = view(s, NOW).hero;
+  assert.equal(h.tone, "run");
+  assert.equal(h.word, "Печатает");
+  assert.equal(h.progress, 42);
+  assert.match(h.line, /^ещё 1\u00a0ч 12\u00a0мин, до \d\d:\d\d$/);
+  assert.equal(h.detail, "drawer-base · стол 1 · слой 13/31");
+  assert.deepEqual(h.actions, ["pause"]);
+  assert.equal(h.stop, true);
+});
+
+test("finished: no percent or layer, a word to take the part off", () => {
+  const h = view(state("FINISH"), NOW).hero;
+  assert.equal(h.tone, "done");
+  assert.equal(h.word, "Готово");
+  assert.equal(h.progress, null);
+  assert.equal(h.line, "сними деталь со стола");
+  assert.ok(!/слой|%/.test(h.detail || ""));
+});
+
+test("paused: why, and Продолжить through the service's button", () => {
+  const s = state("PAUSE", { pending: [control(["▶️ Продолжить", "Остановить…"])],
+    status: { gcode_state: "PAUSE", percent: 50, hms: [{ code: "0300_0100_0001_0007", severity: "serious", text: "Filament runout" }] } });
+  const h = view(s, NOW).hero;
+  assert.equal(h.tone, "pause");
+  assert.equal(h.word, "На паузе");
+  assert.equal(h.line, "Filament runout");
+  assert.deepEqual(h.actions, ["resume"]);
+});
+
+test("an error: plain words, the code small", () => {
+  const s = state("FAILED", { status: { gcode_state: "FAILED", hms: [{ code: "0300_0100_0001_0007", severity: "fatal", text: null }] } });
+  const h = view(s, NOW).hero;
+  assert.equal(h.tone, "error");
+  assert.equal(h.word, "Ошибка принтера");
+  assert.equal(h.line, "принтер сообщил об ошибке");
+  assert.deepEqual(h.codes, ["0300_0100_0001_0007"]);
+});
+
+test("idle: the first ready job is the primary action", () => {
+  const h = view(state("IDLE", { jobs: [{ id: 3, name: "new one", status: "new", plates: [] }, ready] }), NOW).hero;
+  assert.equal(h.tone, "idle");
+  assert.equal(h.word, "Свободен");
+  assert.deepEqual(h.print, { job_id: 7, plate: 1, name: "drawer" });
+});
+
+test("service down: says so with the age of what it shows", () => {
+  const s = { ...state("RUNNING"), down: "ConnectionRefusedError", updated: NOW - 300 };
+  const h = view(s, NOW).hero;
+  assert.equal(h.tone, "down");
+  assert.match(h.word, /нет связи/i);
+});
+
+test("the hero card draws Stop as a separate red text button and the progress bar", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("RUNNING"));
+  const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп…"))[0];
+  assert.match(stop.props.className, /pt-danger/);
+  assert.ok(find(root, (n) => n.props?.className === "pt-bar").length);
+  await stop.props.onclick();
+  assert.deepEqual(api.requests.at(-1), ["stop", {}]);
+});
+
+
+// -- UX step 2: job groups and slim rows (design 15.4) ------------------------------------------
+
+/* Open every job row (their full phase 4 controls), as the owner's «Открыть» does. */
+function expandAll(root) {
+  for (let i = 0; i < 50; i++) {
+    const closed = find(root, (n) => n.tag === "button" && n.props?.["aria-expanded"] === "false");
+    if (!closed.length) return;
+    closed[0].props.onclick();
+  }
+}
+
+const sliced = (id, extra = {}) => ({ id, name: `p${id}`, kind: "part", status: "sliced", model_id: null,
+  plates: [{ index: 1, minutes: 85, grams: 28.2, cost: 30.987, picture: true }], ...extra });
+
+test("jobs fall into ready and in-work groups, each row with one primary button", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = [sliced(7), { id: 8, name: "hook", kind: "part", status: "new", plates: [] },
+    sliced(9, { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] })];
+  api.listeners[0](state("IDLE", { jobs }));
+  const heads = find(root, (n) => n.props?.className === "pt-head").map((n) => n.children[0]);
+  assert.ok(heads.indexOf("Готово к печати") >= 0 && heads.indexOf("Готово к печати") < heads.indexOf("В работе"), heads.join("|"));
+  const rows = find(root, (n) => n.props?.className === "pt-card pt-job");
+  const primaries = rows.map((r) => find(r, (n) => n.tag === "button" && /primary/.test(n.props.className || "")).map((b) => b.children[0]));
+  assert.deepEqual(primaries, [["🖨 Печать"], ["Открыть"], ["Открыть"]]);  // a kit's plates are inside
+  assert.ok(textNodes(rows[0]).some((t) => t.includes("1\u00a0ч 25\u00a0мин · 28\u00a0г · 30,99")));
+  assert.equal(find(root, (n) => n.tag === "select").length, 0);  // the slicing form is not on the main screen
+});
+
+test("Открыть shows the job's full controls and hides them again", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [], slot: null, goal: null }] }));
+  const open = find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0];
+  open.props.onclick();
+  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length);
+  find(root, (n) => n.tag === "button" && n.children.includes("Свернуть"))[0].props.onclick();
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("✂️ Нарезать")).length, 0);
+});
+
+test("a disabled Печать says why", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const running = state("RUNNING", { jobs: [sliced(7)], status: { gcode_state: "RUNNING", remaining_min: 30, percent: 10, hms: [] } });
+  assert.match(view(running, NOW).jobs[0].printBlocked, /^Принтер занят до \d\d:\d\d$/);
+  const waiting = state("IDLE", { jobs: [sliced(7)], pending: [{ message_id: "1", kind: "start", text: "t", labels: ["a"] }] });
+  assert.equal(view(waiting, NOW).jobs[0].printBlocked, "Подтверждение уже ждёт");
+  assert.equal(view({ ...state("IDLE", { jobs: [sliced(7)] }), down: "x" }, NOW).jobs[0].printBlocked, "Сервис не отвечает");
+  assert.equal(view(state("IDLE", { jobs: [sliced(7)] }), NOW).jobs[0].printBlocked, null);
+});
+
+test("history shows the last three, all of them on a tap", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const history = Array.from({ length: 5 }, (_, i) => ({ name: `h${i}`, outcome: "finished", grams: 1, cost: 1 }));
+  api.listeners[0](state("IDLE", { history }));
+  assert.equal(find(root, (n) => n.props?.className === "pt-hist").length, 3);
+  find(root, (n) => n.tag === "button" && n.children.includes("Вся история ▸"))[0].props.onclick();
+  assert.equal(find(root, (n) => n.props?.className === "pt-hist").length, 5);
+});
+
+test("rows ask for their thumbnails once, at most 12 at a time, and show them", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = Array.from({ length: 15 }, (_, i) => sliced(i + 1));
+  api.listeners[0](state("IDLE", { jobs }));
+  api.listeners[0](state("IDLE", { jobs }));
+  const asks = api.requests.filter(([a]) => a === "thumbs");
+  assert.equal(asks[0][1].names.split(",").length, 12);
+  assert.equal(asks[0][1].names.split(",")[0], "plate:1:1");
+  const asked = asks.flatMap(([, v]) => v.names.split(","));
+  assert.equal(new Set(asked).size, asked.length);  // never twice
+  assert.ok(asks.every(([, v]) => v.names.split(",").length <= 12));
+  assert.equal(asked.length, 15);
+  api.listeners[0]({ ...state("IDLE", { jobs }), thumbs: { "plate:1:1": { key: "t1", at: 1 } } });
+  await ticks();
+  api.listeners[0]({ ...state("IDLE", { jobs }), thumbs: { "plate:1:1": { key: "t1", at: 1 } } });
+  const first = find(root, (n) => n.props?.className === "pt-card pt-job")[0];
+  assert.equal(find(first, (n) => n.tag === "img" && n.props.src === "blob:t1").length, 1);
+});
+
+
+// -- UX step 2: the slots strip (design 15.4) ----------------------------------------------------
+
+const STRIP = [
+  { slot: 1, tray_type: "PETG", color_rgba: "FFFFFFFF", spool: { material: "PETG", color_name: "белый", color_hex: "#FFFFFF", remaining_g: 994 } },
+  { slot: 2, tray_type: "PLA", color_rgba: "0000FFFF", spool: { material: "PLA", color_name: "синий", color_hex: "#0000FF", remaining_g: 120 } },
+  { slot: "external", tray_type: null, color_rgba: null, spool: null },
+];
+
+test("slots are chips with material and grams, the one in use marked while printing", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const printing = view(state("RUNNING", { slots: STRIP, status: { gcode_state: "RUNNING", slot_in_use: 2, hms: [] } }), NOW);
+  assert.deepEqual(printing.slots.map((s) => [s.chip, s.inUse]), [["PETG 994 г", false], ["PLA 120 г", true], ["Внешняя", false]]);
+  const idle = view(state("IDLE", { slots: STRIP, status: { gcode_state: "IDLE", slot_in_use: 2, hms: [] } }), NOW);
+  assert.ok(idle.slots.every((s) => !s.inUse));
+});
+
+test("the strip draws chips, the in-use one with a mark, a tap shows the slot's full line", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0](state("RUNNING", { slots: STRIP, status: { gcode_state: "RUNNING", slot_in_use: 2, percent: 1, hms: [] } }));
+  const chips = find(root, (n) => n.tag === "button" && /pt-chip/.test(n.props?.className || ""));
+  assert.equal(chips.length, 3);
+  assert.match(chips[1].props.className, /pt-in-use/);
+  assert.ok(find(chips[1], (n) => n.children?.includes?.("▶")).length);
+  chips[0].props.onclick();
+  assert.ok(textNodes(root).join(" ").includes("Слот 1: PETG белый · 994 г"));
+});
+
+
+// -- UX step 2: review fixes ----------------------------------------------------------------------
+
+test("after a stop or a failure without a grave HMS the tab still lets the owner print", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const failed = view(state("FAILED", { jobs: [sliced(7)], status: { gcode_state: "FAILED", hms: [] } }), NOW);
+  assert.equal(failed.hero.word, "Печать прервана");
+  assert.notEqual(failed.hero.tone, "error");
+  assert.equal(failed.jobs[0].printBlocked, null);
+  const unknown = view(state("UNKNOWN", { jobs: [sliced(7)] }), NOW);
+  assert.equal(unknown.jobs[0].printBlocked, null);  // the service allows a start from UNKNOWN too
+  const grave = view(state("FAILED", { status: { gcode_state: "FAILED", hms: [{ code: "1", severity: "fatal", text: "x" }] } }), NOW);
+  assert.equal(grave.hero.tone, "error");
+});
+
+test("paused: a row says the printer is paused, and without the service's button where to resume", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const v = view(state("PAUSE", { jobs: [sliced(7)], status: { gcode_state: "PAUSE", remaining_min: 30, hms: [] } }), NOW);
+  assert.equal(v.jobs[0].printBlocked, "Принтер на паузе");
+  assert.match(v.hero.line, /продолжить можно на принтере/);
+});
+
+test("with the service down a ready row keeps its Печать, greyed with the reason", async () => {
+  const { api, root } = fakeApi();
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...state("IDLE", { jobs: [sliced(7)] }), down: "x" });
+  const button = find(root, (n) => n.tag === "button" && n.children.includes("🖨 Печать"))[0];
+  assert.equal(button.props.disabled, true);
+  assert.ok(textNodes(root).includes("Сервис не отвечает"));
+});
+
+test("a row's thumbnail keeps its place while it loads", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(() => new Promise(() => {}), { release() {} });  // never comes
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  api.listeners[0]({ ...state("IDLE", { jobs: [sliced(7)] }), thumbs: { "plate:7:1": { key: "t", at: 1 } } });
+  const row = find(root, (n) => n.props?.className === "pt-card pt-job")[0];
+  assert.equal(find(row, (n) => n.props?.className === "pt-row-thumb pt-placeholder").length, 1);
+  assert.ok(!textNodes(row).includes("Загружаю картинку…"));
+});
+
+test("a thumbnail that left the state (old, or the job re-sliced) is asked for again", async () => {
+  const { api, root } = fakeApi();
+  api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
+  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
+  mount(root, api);
+  const jobs = [sliced(7)];
+  api.listeners[0](state("IDLE", { jobs }));
+  api.listeners[0]({ ...state("IDLE", { jobs }), thumbs: { "plate:7:1": { key: "t", at: 1 } } });
+  api.listeners[0](state("IDLE", { jobs }));  // the router dropped it
+  const asked = api.requests.filter(([a]) => a === "thumbs").map(([, v]) => v.names);
+  assert.deepEqual(asked, ["plate:7:1", "plate:7:1"]);
 });
