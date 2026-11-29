@@ -23,6 +23,7 @@ export function setViewerHooks(hooks) {
 
 const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
 const CLAIMABLE = ["new", "sliced", "slice_failed"];  // a job that can be sliced or evaluated now
+const JOB_STATUSES = { new: "Новое", slicing: "Нарезается…", sliced: "Готово к печати", slice_failed: "Не нарезалось" };
 
 /* What the tab shows for a state, without the DOM: the tests check this. */
 export function view(state) {
@@ -64,11 +65,12 @@ export function view(state) {
     slots: (snap.slots || []).map((s) => ({
       label: s.slot === "external" ? "Внешняя катушка" : `Слот ${s.slot}`,
       color: colorOf(s),
-      material: s.spool?.material || s.tray_type || "пусто",
-      grams: s.spool ? `${s.spool.remaining_g} г` : "",
+      material: [s.spool?.material || s.tray_type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
+      grams: s.spool ? grams(s.spool.remaining_g) : "",
     })),
     jobs: (snap.jobs || []).map((j) => ({
-      id: j.id, name: j.name, status: j.status, plates: j.plates || [], model_id: j.model_id || null,
+      id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
+      plates: j.plates || [], model_id: j.model_id || null,
       slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
       onServer: Boolean(j.on_server), canSlice: CLAIMABLE.includes(j.status),
       canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit",
@@ -123,8 +125,8 @@ function elapsed(seconds) {
 
 function variantLine(x, symbol) {
   if (!x.ok) return `${x.n}. не нарезался`;
-  return [`${x.n}.`, minutes(Math.round(x.minutes)), x.grams != null ? `${Math.round(x.grams)} г` : "",
-    x.cost != null ? `${x.cost} ${symbol}` : "", x.chosen ? "✓" : ""].filter(Boolean).join(" · ");
+  return [`${x.n}.`, minutes(x.minutes), grams(x.grams), money(x.cost, symbol), x.chosen ? "✓" : ""]
+    .filter(Boolean).join(" · ");
 }
 
 function clock(seconds) {
@@ -136,9 +138,30 @@ function colorOf(slot) {
   return hex && /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : null;
 }
 
-function minutes(m) {
-  if (m == null) return "";
-  return m >= 60 ? `${Math.floor(m / 60)} ч ${m % 60} мин` : `${m} мин`;
+const NB = " ";  // between a number and its unit
+const MONEY = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const KOPECKS = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export function minutes(m) {
+  if (m == null || !Number.isFinite(Number(m))) return "";
+  const total = Math.round(Number(m));
+  return total >= 60 ? `${Math.floor(total / 60)}${NB}ч ${total % 60}${NB}мин` : `${total}${NB}мин`;
+}
+
+export function money(value, symbol) {
+  if (value == null || !Number.isFinite(Number(value))) return "";
+  const n = Number(value);
+  return `${(Number.isInteger(n) ? MONEY : KOPECKS).format(n)}${symbol ? NB + symbol : ""}`;
+}
+
+export function grams(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "";
+  return `${Math.round(Number(value))}${NB}г`;
+}
+
+/* replaceChildren and append turn null into the text "null": only real children go in. */
+function put(node, ...children) {
+  node.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
 }
 
 export function mount(root, api) {
@@ -153,7 +176,7 @@ export function mount(root, api) {
   const choices = new Map();  // job id -> {slot, goal} the owner picked in the tab
   const refreshed = new Set();  // finished builds the catalog was asked again for
   const sheet = el("div", { className: "pt-sheet", hidden: true });
-  root.append(style(el), body, viewerBox, sheet);
+  root.append(style(el), el("div", { className: "pt-root" }, body, viewerBox, sheet));
   let modelsOpen = false;
   let search = "";
   let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error}
@@ -184,7 +207,7 @@ export function mount(root, api) {
     const parts = [];
     if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
     if (v.loading) {
-      body.replaceChildren(...parts, el("p", { className: "sub" }, "Загружаю…"));
+      put(body, ...parts, el("p", { className: "sub" }, "Загружаю…"));
       drawSheet(null);
       return;
     }
@@ -195,7 +218,7 @@ export function mount(root, api) {
     if (v.truncated) parts.push(el("p", { className: "sub" }, "Старые задания не поместились."));
     parts.push(modelsSection(v));
     parts.push(el("button", { className: "pt-button", onclick: capabilities }, "Что умеет система ▸"));
-    body.replaceChildren(...parts);
+    put(body, ...parts);
     drawSheet(v.confirm);
     syncViewer(v);
     drawActions(v);
@@ -216,7 +239,7 @@ export function mount(root, api) {
   /* Under an opened model: build it on the PC, make a job, or say who builds it. */
   function drawActions(v) {
     const m = opened && (v.models || []).find((x) => x.id === opened.id);
-    if (!m || !m.next) return actionsBox.replaceChildren();
+    if (!m || !m.next) return put(actionsBox);
     const t = m.task;
     const parts = [];
     if (t?.state === "running") parts.push(el("p", { className: "sub" }, t.kind === "build" ? `Сборка… ${elapsed(t.elapsed_s)}` : "Создаю задание…"));
@@ -236,16 +259,16 @@ export function mount(root, api) {
       parts.push(el("button", { className: "pt-button primary", disabled: busy || running || Boolean(v.down),
         onclick: () => ask("job", { model: m.id }) }, "➕ Создать задание"));
     }
-    actionsBox.replaceChildren(...parts);
+    put(actionsBox, ...parts);
   }
 
   function modelsSection(v) {
     const open = el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
       onclick: async () => { modelsOpen = true; await ask("models"); } }, "🧊 Модели");
-    if (!modelsOpen || !v.models) return section("3D", [open]);
+    if (!modelsOpen || !v.models) return section("Модели", [open]);
     const words = search.trim().toLowerCase();
     const shown = v.models.filter((m) => !words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words));
-    return section("3D", [open, searchInput, ...(shown.length ? shown.map((m) =>
+    return section("Модели", [open, searchInput, ...(shown.length ? shown.map((m) =>
       el("button", { className: "pt-model", disabled: busy, onclick: () => openModel(m.id, m.name, m.has_png) }, m.name,
         el("span", { className: "sub" }, ` ${m.badge}`)))
       : [el("p", { className: "sub" }, "Моделей нет.")])]);
@@ -258,7 +281,8 @@ export function mount(root, api) {
     const stale = view(state).modelFiles?.[id]?.key || null;
     opened = { id, name, hasPng, stale, key: null, handle: null, plates: [], plate: 0, error: null };
     drawActions(view(state));
-    drawViewer();
+    drawViewer("Загружаю модель…");
+    viewerBox.scrollIntoView?.({ behavior: "smooth", block: "start" });
     const answer = await ask("model", { id });
     if (answer?.error) {
       opened.error = answer.error;
@@ -284,8 +308,9 @@ export function mount(root, api) {
         if (opened !== mine) return;
         mine.handle?.destroy?.();
         mine.plates = model.plates || [];
+        mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
         mine.error = null;
-        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], onLost: () => {
+        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: mine.plate, onLost: () => {
           if (opened !== mine) return;
           mine.error = "Телефон выгрузил 3D, открой модель снова.";
           drawViewer();
@@ -301,17 +326,19 @@ export function mount(root, api) {
 
   function drawViewer(note) {
     viewerBox.hidden = !opened;
-    if (!opened) return viewerBox.replaceChildren();
+    if (!opened) return put(viewerBox);
     const plates = opened.plates.length > 1 ? el("div", { className: "pt-row" },
       ...[0, ...opened.plates].map((n) => el("button", { className: `pt-button${opened.plate === n ? " primary" : ""}`,
         onclick: () => { opened.plate = n; opened.handle?.setPlate(n); drawViewer(); } }, n ? `Стол ${n}` : "Все столы"))) : null;
-    viewerBox.replaceChildren(
+    put(viewerBox,
       el("div", { className: "pt-row" }, el("div", { className: "pt-title" }, opened.name),
         el("button", { className: "pt-button", onclick: closeModel }, "Закрыть")),
       actionsBox,
       opened.error ? el("p", { className: "sub" }, opened.error) : null,
       opened.error && opened.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: opened.id }) }, "Показать картинку") : null,
-      !opened.error && note ? el("p", { className: "sub" }, note) : null,
+      !opened.error && note && opened.canvas ? el("p", { className: "sub" }, note) : null,
+      // until the canvas comes, a frame its size holds the place (and the scroll lands on it)
+      !opened.error && !opened.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || "Загружаю модель…") : null,
       opened.canvas && !opened.error ? opened.canvas : null,
       plates,
       opened.error && state?.files ? pngOf(view(state)) : null);
@@ -350,7 +377,7 @@ export function mount(root, api) {
   }
 
   /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
-  function picture(file, label) {
+  function picture(file, label, className = "pt-picture") {
     const time = new Date(file.at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
     const url = loaded.get(file.key);
     if (url === "expired") return el("p", { className: "sub" }, "Картинка устарела, обнови.");
@@ -364,7 +391,7 @@ export function mount(root, api) {
       }
       return el("p", { className: "sub" }, "Загружаю картинку…");
     }
-    return el("figure", { className: "pt-picture" }, el("img", { src: url, alt: label }),
+    return el("figure", { className }, el("img", { src: url, alt: label }),
       el("figcaption", { className: "sub" }, `${label}, ${time}`));
   }
 
@@ -382,22 +409,23 @@ export function mount(root, api) {
   function slotNode(s) {
     return el("div", { className: "pt-slot" },
       el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }),
-      el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, ` ${s.grams}`) : null);
+      el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null);
   }
 
   function jobNode(j, v) {
     const plates = j.plates.map((p) => el("div", { className: "pt-row" },
-      el("span", { className: "sub" }, [`стол ${p.index}`, minutes(p.minutes), p.grams != null ? `${p.grams} г` : "",
-        p.cost != null ? `${p.cost} ${v.symbol}` : ""].filter(Boolean).join(" · ")),
+      el("span", { className: "sub" }, [`стол ${p.index}`, minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)]
+        .filter(Boolean).join(" · ")),
       ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down
         ? el("button", { className: "pt-button", disabled: busy || v.status.state !== "IDLE" && v.status.state !== "FINISH",
           onclick: () => ask("prepare", { job_id: String(j.id), plate: String(p.index) }) }, "🖨 Печать")
         : null,
       p.picture ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
-        onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Стол") : null,
-      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], `Стол ${p.index}`) : null));
-    return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, `${j.name} (j${j.id})`),
-      el("div", { className: "sub" }, j.status),
+        onclick: () => ask("plate", { job_id: String(j.id), plate: String(p.index) }) }, "🖼 Превью слайсера") : null,
+      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null));
+    return el("div", { className: "pt-card" }, el("div", { className: "pt-title" }, j.name),
+      el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
+      j.model_id ? null : el("div", { className: "sub" }, "3D-превью для этого задания нет"),
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
       j.model_id ? el("button", { className: "pt-button", disabled: busy || Boolean(v.down),
         onclick: () => openModel(j.model_id, j.name) }, "🧊 3D") : null, ...plates, ...flowOf(j, v));
@@ -438,14 +466,14 @@ export function mount(root, api) {
 
   function historyNode(h, v) {
     return el("div", { className: "pt-hist" }, el("span", {}, h.name),
-      el("span", { className: "sub" }, [h.outcome, h.grams != null ? `${Math.round(h.grams)} г` : "",
-        h.cost != null ? `${h.cost} ${v.symbol}` : ""].filter(Boolean).join(" · ")));
+      el("span", { className: "sub" }, [h.outcome, grams(h.grams), money(h.cost, v.symbol)]
+        .filter(Boolean).join(" · ")));
   }
 
   function drawSheet(confirm) {
     sheet.hidden = !confirm;
-    if (!confirm) return sheet.replaceChildren();
-    sheet.replaceChildren(
+    if (!confirm) return put(sheet);
+    put(sheet,
       el("div", { className: "pt-confirm" }, confirm.text),
       el("div", { className: "pt-row" }, ...confirm.labels.map((label, index) =>
         el("button", { className: `pt-button${index === 0 ? " primary" : ""}`, disabled: busy,
@@ -464,7 +492,7 @@ export function mount(root, api) {
     const groups = { read: "Смотреть", change: "Менять", destructive: "Опасное (нужно подтверждение)" };
     const p = caps.printer || {};
     sheet.hidden = false;
-    sheet.replaceChildren(
+    put(sheet,
       el("div", { className: "pt-title" }, "Что умеет система"),
       el("p", { className: "sub" }, [p.model, p.ams_units ? `AMS: ${p.ams_units} × ${p.ams_slots}` : "без AMS, внешняя катушка",
         `камера ${p.camera}`, `носитель ${p.storage}`].filter(Boolean).join(" · ")),
@@ -490,26 +518,33 @@ function style(el) {
 .pt-title { font-weight: 600; overflow-wrap: anywhere; }
 .pt-warn { color: var(--warn); }
 .pt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
-.pt-button { min-height: 40px; padding: 0 14px; border: 1px solid var(--separator); border-radius: 10px;
+.addon-tab:has(> .pt-root) { background: var(--bg); }
+.pt-root { background: var(--bg); min-height: 100%; }
+.pt-button { min-height: 44px; padding: 0 14px; border: 1px solid var(--separator); border-radius: 10px;
   background: transparent; color: var(--text); }
 .pt-button.primary { background: var(--accent); color: var(--accent-text); border: 0; }
 .pt-button:disabled { opacity: 0.45; }
 .pt-section { margin: 12px 0; }
 .pt-head { font-weight: 600; margin-bottom: 4px; }
 .pt-slot, .pt-hist { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; flex-wrap: wrap; }
-.pt-swatch { width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--separator); display: inline-block; }
+.pt-swatch { width: 20px; height: 20px; border-radius: 6px; box-shadow: 0 0 0 1px var(--separator); display: inline-block;
+  flex: none; align-self: center; }
 .pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
 .pt-picture { margin: 8px 0 0; }
 .pt-viewer { margin: 12px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
-.pt-canvas { width: 100%; height: 60vh; display: block; border-radius: 10px; background: var(--chat-bg, var(--bg)); touch-action: none; }
-.pt-search { width: 100%; min-height: 40px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
+.pt-canvas { width: 100%; height: 60vh; display: block; border-radius: 10px; border: 1px solid var(--separator);
+  background: var(--bg); touch-action: none; box-sizing: border-box; }
+.pt-loading { display: flex; align-items: center; justify-content: center; color: var(--hint); }
+.pt-search { width: 100%; min-height: 44px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
   border-radius: 10px; background: var(--card); color: var(--text); font: inherit; }
-.pt-model { display: block; width: 100%; text-align: left; min-height: 40px; margin: 4px 0; padding: 6px 10px;
+.pt-model { display: block; width: 100%; text-align: left; min-height: 44px; margin: 4px 0; padding: 6px 10px;
   border: 1px solid var(--separator); border-radius: 10px; background: transparent; color: var(--text); }
 .pt-picture img { width: 100%; border-radius: 10px; display: block; }
-.pt-select { min-height: 40px; padding: 0 8px; border: 1px solid var(--separator); border-radius: 10px;
+.pt-thumb { margin: 6px 0 0; display: flex; gap: 8px; align-items: center; }
+.pt-thumb img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; box-shadow: 0 0 0 1px var(--separator); }
+.pt-select { min-height: 44px; padding: 0 8px; border: 1px solid var(--separator); border-radius: 10px;
   background: var(--card); color: var(--text); font: inherit; max-width: 100%; }
 .pt-log { white-space: pre-wrap; font-size: 12px; overflow-wrap: anywhere; }
 `);

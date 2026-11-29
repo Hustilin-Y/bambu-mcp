@@ -101,6 +101,16 @@ function flat(groups, plate) {
 }
 
 /* --- matrices (column-major, as WebGL takes them) --- */
+const FOV = 0.8;  // the vertical field of view, radians
+const FIT_MARGIN = 1.15;
+
+/* How far the camera stands so that a sphere of radius fits both the canvas's height (fov) and its
+ * width (the horizontal field at that aspect), with a little margin. */
+export function fitDistance(radius, aspect, fov = FOV) {
+  const half = Math.min(fov / 2, Math.atan(Math.tan(fov / 2) * Math.max(aspect, 0.01)));
+  return (radius / Math.sin(half)) * FIT_MARGIN;
+}
+
 function perspective(fov, aspect, near, far) {
   const f = 1 / Math.tan(fov / 2);
   const r = 1 / (near - far);
@@ -128,7 +138,7 @@ const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uni
 void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.35 + 0.65 * d, lit), 1.0); }`;
 
 /* Draw model on canvas: {setPlate(n), destroy()}. bed: [x, y] mm, drawn as an outline under the model. */
-export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
+export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0 } = {}) {
   const gl = canvas.getContext("webgl", { antialias: true });
   if (!gl) throw new Error("WebGL is off");
   const program = gl.createProgram();
@@ -156,9 +166,11 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
     centre = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
     radius = Math.max(Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2, 1);
     floor = z0;
-    home = { yaw: -0.7, pitch: 0.6, distance: radius * 2.6, pan: [0, 0, 0] };
+    home = { yaw: -0.7, pitch: 0.6, distance: null, pan: [0, 0, 0] };  // null: fitted to the canvas at each draw
     view = { ...home, pan: [...home.pan] };
   }
+  /* The distance now: the owner's zoom, else the fit to the canvas. */
+  const current = () => view.distance ?? view.fitted ?? fitDistance(radius, 1);
   let mesh = null;
   let outline = null;
   let frame = 0;
@@ -193,15 +205,19 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
     if (lost) return;
     const width = Math.round(canvas.clientWidth * (window.devicePixelRatio || 1));
     const height = Math.round(canvas.clientHeight * (window.devicePixelRatio || 1));
+    if (!width || !height) return;  // hidden (another tab): no fit from a 0 x 0 canvas, the resize draws again
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    if (view.distance == null) view.fitted = fitDistance(radius, aspect);
+    const distance = view.distance ?? view.fitted;
     const target = [centre[0] + view.pan[0], centre[1] + view.pan[1], centre[2] + view.pan[2]];
-    const eye = [target[0] + view.distance * Math.cos(view.pitch) * Math.cos(view.yaw),
-      target[1] + view.distance * Math.cos(view.pitch) * Math.sin(view.yaw), target[2] + view.distance * Math.sin(view.pitch)];
-    const matrix = multiply(perspective(0.8, canvas.width / Math.max(canvas.height, 1), radius / 50, radius * 50),
+    const eye = [target[0] + distance * Math.cos(view.pitch) * Math.cos(view.yaw),
+      target[1] + distance * Math.cos(view.pitch) * Math.sin(view.yaw), target[2] + distance * Math.sin(view.pitch)];
+    const matrix = multiply(perspective(FOV, aspect, radius / 50, radius * 50),
       lookAt(eye, target, [0, 0, 1]));
     gl.uniformMatrix4fv(loc.m, false, new Float32Array(matrix));
     gl.uniform3fv(loc.light, new Float32Array(norm(sub(eye, target))));
@@ -250,8 +266,8 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
       last = { x: event.clientX, y: event.clientY };
     } else if (pointers.size === 2 && last?.spread) {
       const now = { spread: spread(), middle: middle() };
-      view.distance = Math.max(radius * 0.3, Math.min(radius * 20, view.distance * (last.spread / Math.max(now.spread, 1))));
-      const scale = view.distance / Math.max(canvas.clientHeight, 1);
+      view.distance = Math.max(radius * 0.3, Math.min(radius * 20, current() * (last.spread / Math.max(now.spread, 1))));
+      const scale = current() / Math.max(canvas.clientHeight, 1);
       const right = [-Math.sin(view.yaw), Math.cos(view.yaw), 0];
       const dx = (now.middle.x - last.middle.x) * scale;
       const dy = (now.middle.y - last.middle.y) * scale;
@@ -267,7 +283,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
   }
   function wheel(event) {
     event.preventDefault();
-    view.distance = Math.max(radius * 0.3, Math.min(radius * 20, view.distance * (event.deltaY > 0 ? 1.1 : 0.9)));
+    view.distance = Math.max(radius * 0.3, Math.min(radius * 20, current() * (event.deltaY > 0 ? 1.1 : 0.9)));
     redraw();
   }
   function reset() {
@@ -285,7 +301,10 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
   const listeners = [["pointerdown", down], ["pointermove", move], ["pointerup", up], ["pointercancel", up], ["wheel", wheel]];
   for (const [name, fn] of listeners) canvas.addEventListener(name, fn, { passive: name !== "wheel" });
   window.addEventListener("resize", redraw);
-  upload(0);
+  // A canvas shown again (back from another tab) changes size without a window resize.
+  const sized = typeof ResizeObserver === "function" ? new ResizeObserver(() => redraw()) : null;
+  sized?.observe(canvas);
+  upload(first);
 
   return {
     setPlate(plate) { upload(plate); },
@@ -293,6 +312,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost } = {}) {
       for (const [name, fn] of listeners) canvas.removeEventListener(name, fn);
       canvas.removeEventListener("webglcontextlost", contextLost);
       window.removeEventListener("resize", redraw);
+      sized?.disconnect();
       if (frame) cancelAnimationFrame(frame);
       gl.getExtension("WEBGL_lose_context")?.loseContext();
     },
