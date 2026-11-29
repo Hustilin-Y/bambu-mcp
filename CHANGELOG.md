@@ -6,6 +6,9 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ### Added
 - This changelog.
+- Prints started elsewhere: pause and stop buttons also for prints without a task id (the printer screen), and the Print tab can resume them.
+- Grams and cost for prints started from Bambu Studio or the printer screen, read from the print's file on the USB stick and deducted from the slot's spool. When they can't be known, the history says why (`grams_note`).
+- A Telegram message with a camera frame at 50% of a print, on by default (`halfway_message`, `halfway_min_left`), and a "📷 Снимок сейчас" button on the print's messages.
 
 ## 2026-11-29
 
