@@ -600,8 +600,8 @@ def test_set_tariff_then_history_cost(h):
     (row,) = h.call("print_history", part="brack")["prints"]
     # 60 min at 200 W + 0.05 kWh heat-up = 0.25 kWh at 4.80
     assert row["kwh"] == 0.25
-    assert row["cost_power_uah"] == 1.20
-    assert row["cost_total_uah"] == 1.20
+    assert row["cost_power"] == 1.20
+    assert row["cost_total"] == 1.20
     assert row["outcome"] == "finished"
     assert row["duration_min"] == 60
     assert row["ended_at"] == "2027-01-02T11:00:00+02:00"
@@ -664,7 +664,7 @@ def test_print_history_shows_amortization_and_currency(h):
     h.store.set_print_fields(print_id, cost_amort=8.0)
     (row,) = h.call("print_history")["prints"]
     assert (row["cost_amort"], row["currency"]) == (8.0, "UAH")
-    assert row["cost_total_uah"] == round(row["cost_power_uah"] + 8.0, 2)
+    assert row["cost_total"] == round(row["cost_power"] + 8.0, 2)
 
 
 def test_update_print_deducts_and_moves_grams(h):
@@ -677,8 +677,8 @@ def test_update_print_deducts_and_moves_grams(h):
 
     row = h.call("update_print", print_id=print_id, grams=14.2, spool_id=a["id"], fit="tight")
     assert (row["grams"], row["spool_id"], row["fit"]) == (14.2, a["id"], "tight")
-    assert row["cost_filament_uah"] == 8.52
-    assert row["cost_total_uah"] == round(8.52 + row["cost_power_uah"], 2)
+    assert row["cost_filament"] == 8.52
+    assert row["cost_total"] == round(8.52 + row["cost_power"], 2)
     remaining = {s["id"]: s["remaining_g"] for s in h.call("spools")["spools"]}
     assert remaining == {a["id"]: 985.8, b["id"]: 1000}
 
@@ -687,7 +687,7 @@ def test_update_print_deducts_and_moves_grams(h):
     remaining = {s["id"]: s["remaining_g"] for s in h.call("spools")["spools"]}
     assert remaining == {a["id"]: 1000, b["id"]: 980}
     row = h.call("print_history")["prints"][0]
-    assert row["cost_filament_uah"] == 10.0
+    assert row["cost_filament"] == 10.0
     assert row["fit"] == "tight"
 
     bad = h.call_raw("update_print", print_id=print_id, fit="perfect")
@@ -725,11 +725,11 @@ def test_telegram_spool_press_then_correction_refunds_debited_spool(h):
 
     row = h.call("update_print", print_id=print_id, grams=20)
     assert _remaining(h) == {a: 1000, b: 980}
-    assert (row["spool_id"], row["cost_filament_uah"]) == (b, 10.0)
+    assert (row["spool_id"], row["cost_filament"]) == (b, 10.0)
 
     assert _press(journal, print_id, "none") == "Катушка: не списывать"
     assert _remaining(h) == {a: 1000, b: 1000}
-    assert h.call("print_history")["prints"][0]["cost_filament_uah"] is None
+    assert h.call("print_history")["prints"][0]["cost_filament"] is None
 
 
 def test_correction_after_floored_deduction_refunds_only_removed_grams(h):
@@ -1070,8 +1070,8 @@ def test_job_status_has_no_paths_outside_names(jh):
     }
     (plate,) = status["plates"]
     assert (plate["index"], plate["minutes"], plate["grams"]) == (1, 100.0, 14.0)
-    assert plate["cost_filament_uah"] == 7.7
-    assert plate["cost_total_uah"] == round(plate["cost_filament_uah"] + plate["cost_power_uah"], 2)
+    assert plate["cost_filament"] == 7.7
+    assert plate["cost_total"] == round(plate["cost_filament"] + plate["cost_power"], 2)
 
     data_dir = str(jh.settings.data_dir)
     settings_values = set(_strings(status["settings"]))

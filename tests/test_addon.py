@@ -197,6 +197,44 @@ def test_teardown_keeps_data(e):
     assert "NOTIFY_TOKEN=" in e.env_file.read_text()
 
 
+def test_teardown_keeps_the_token_when_the_revoke_fails(e):
+    assert e.setup().returncode == 0
+    token = next(line for line in e.env_file.read_text().splitlines() if line.startswith("NOTIFY_TOKEN="))
+    failing = ASSISTANT + 'if [ "$1 $2" = "service revoke" ]; then exit 1; fi\n'
+    e._exe(e.root / "bin" / "assistant", failing)
+    result = e.teardown()
+    assert result.returncode == 0, result.stderr
+    assert token in e.env_file.read_text() and "could not revoke" in result.stderr
+    assert e.setup(stdin="").returncode == 0  # enabled again: the live key is reused, no second one
+    assert e.env_file.read_text().count("NOTIFY_TOKEN=") == 1
+    assert not [c for c in e.calls("assistant") if c.startswith("assistant service key")][1:]
+
+
+def test_teardown_removes_the_claude_json_backup(e):
+    assert e.setup().returncode == 0
+    backup = e.home / ".claude.json.bak-bambu"
+    assert backup.exists()
+    assert e.teardown().returncode == 0
+    assert not backup.exists()
+
+
+def test_uninstall_without_jq_stops_before_removing_anything(tmp_path):
+    env = Env(tmp_path)
+    assert env.install().returncode == 0
+    env.set_addons(("service-notify", "bambu"))
+    nojq = tmp_path / "nojq"
+    nojq.mkdir()
+    for d in ("/usr/bin", "/bin"):
+        for exe in Path(d).iterdir():
+            if exe.name != "jq" and not (nojq / exe.name).exists():
+                (nojq / exe.name).symlink_to(exe)
+    environ = env.env() | {"PATH": f"{env.stubs}:{nojq}"}
+    result = subprocess.run(["bash", str(INSTALL), "--root", str(env.root), "--uninstall"],
+                            capture_output=True, text=True, env=environ, timeout=60)
+    assert result.returncode != 0 and "needs jq" in result.stderr
+    assert (env.root / "addons" / "bambu" / "teardown").is_file()
+
+
 def test_addon_has_no_owner_values():
     import importlib.util
 

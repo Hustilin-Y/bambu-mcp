@@ -105,6 +105,13 @@ def test_failures_are_reported_and_exit_1(tmp_path):
     assert SERIAL not in report
 
 
+def test_ams_list_without_units_does_not_crash(tmp_path):
+    report = _pushall()
+    report["print"]["ams"] = {"ams": ["not a unit", None]}
+    _run(tmp_path, FakeProbe(pushall=report))
+    assert "OK AMS: 2 units" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
 def test_mqtt_failure_skips_report_checks(tmp_path):
     assert _run(tmp_path, FakeProbe(fail={"mqtt": ConnectionError("no route")})) == 1
     report = (tmp_path / "report.md").read_text(encoding="utf-8")
