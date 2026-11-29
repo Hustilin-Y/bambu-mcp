@@ -85,6 +85,9 @@ def incoming_dir(settings: Settings) -> Path:
     return path
 
 
+TOOLPATH_FILE = "toolpath.bin"  # the slice's toolpaths for the Mini App (spec 18.4)
+
+
 def job_dir(settings: Settings, job_id: int) -> Path:
     return jobs_root(settings) / str(int(job_id))
 

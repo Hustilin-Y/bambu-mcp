@@ -36,7 +36,7 @@ def make_cfg(tmp_path: Path) -> AgentConfig:
     )
 
 
-def write_sliced(path: Path, plates=(1,), nozzle="0.4", version="02.08.02.61") -> Path:
+def write_sliced(path: Path, plates=(1,), nozzle="0.4", version="02.08.02.61", gcode="G1 X0\n") -> Path:
     info = ['<?xml version="1.0" encoding="UTF-8"?>', "<config>", "<header>",
             f'<header_item key="X-BBL-Client-Version" value="{version}"/>', "</header>"]
     for i in plates:
@@ -50,7 +50,7 @@ def write_sliced(path: Path, plates=(1,), nozzle="0.4", version="02.08.02.61") -
         z.writestr("Metadata/slice_info.config", "\n".join(info))
         z.writestr("Metadata/project_settings.config", json.dumps(settings))
         for i in plates:
-            z.writestr(f"Metadata/plate_{i}.gcode", "G1 X0\n")
+            z.writestr(f"Metadata/plate_{i}.gcode", gcode)
             z.writestr(f"Metadata/plate_{i}.png", PNG + bytes([i]))
     return path
 
@@ -58,8 +58,9 @@ def write_sliced(path: Path, plates=(1,), nozzle="0.4", version="02.08.02.61") -
 class FakeSlicer:
     """slice_isolated stand-in: records the call, checks the upload, writes a synthetic output."""
 
-    def __init__(self, run=None, plates=(1,), nozzle="0.4", produce=True, gate=None):
+    def __init__(self, run=None, plates=(1,), nozzle="0.4", produce=True, gate=None, gcode="G1 X0\n"):
         run = run or SliceRun(0, "success")
+        self.gcode = gcode
         self.run, self.plates, self.nozzle, self.produce, self.gate = run, plates, nozzle, produce, gate
         self.calls = []
         self.started = threading.Event()
@@ -71,7 +72,7 @@ class FakeSlicer:
             assert self.gate.wait(10)
         if self.run.return_code != 0 or not self.produce:
             return self.run, None
-        final = write_sliced(cfg.sliced_dir / f"{out_name}.gcode.3mf", self.plates, self.nozzle)
+        final = write_sliced(cfg.sliced_dir / f"{out_name}.gcode.3mf", self.plates, self.nozzle, gcode=self.gcode)
         return self.run, final
 
 
@@ -150,6 +151,7 @@ def test_slice_happy_path_names_output(tmp_path):
         "plates": [{"index": 1, "minutes": 10.0, "grams": {"1": 1.5}}],
         "slicer_version": "02.08.02.61",
         "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),  # recorded at slicing, checked at print
+        "toolpath": "example-bracket-7-p1.toolpath.bin",  # built when the server asks for it
     }
     (call,) = slicer.calls
     assert call["out_name"] == "example-bracket-7-p1"
@@ -499,3 +501,95 @@ def test_name_capped_at_60(tmp_path):
     r = client.post("/slice", files=files(job(name="n" * 61)), headers=AUTH)
     assert r.status_code == 422 and "60" in r.json()["detail"]
     assert client.post("/slice", files=files(job(name="n" * 60)), headers=AUTH).status_code == 200
+
+
+LAYERED = "G90\nM83\nG1 X10 Y10\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X20 Y10 E1\n"
+
+
+def test_slice_names_the_toolpaths_and_get_builds_them(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    r = client.post("/slice", files=files(), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert r.json()["toolpath"] == "example-bracket-7-p1.toolpath.bin"
+    path = cfg.sliced_dir / "example-bracket-7-p1.toolpath.bin"
+    assert not path.exists()  # built when asked: a slice or a variant never waits for it
+    r = client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH)
+    assert r.status_code == 200 and r.content[:4] == b"CWTP"
+    assert path.read_bytes() == r.content
+    assert client.get("/toolpaths/example-bracket-7-p1.toolpath.bin").status_code == 401
+
+
+def test_toolpaths_older_than_the_sliced_file_are_built_again(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    client.post("/slice", files=files(), headers=AUTH)
+    path = cfg.sliced_dir / "example-bracket-7-p1.toolpath.bin"
+    path.write_bytes(b"CWTPold")
+    os.utime(path, (1, 1))
+    r = client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH)
+    assert r.status_code == 200 and r.content != b"CWTPold" and r.content[:4] == b"CWTP"
+
+
+def test_toolpaths_without_a_sliced_file_or_lines_are_404(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path)  # the fake gcode has no layers
+    client.post("/slice", files=files(), headers=AUTH)
+    assert client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH).status_code == 404
+    assert client.get("/toolpaths/other-1-p1.toolpath.bin", headers=AUTH).status_code == 404
+
+
+def test_a_failing_toolpath_writer_answers_404(tmp_path, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise MemoryError("big")
+
+    monkeypatch.setattr(app_mod, "build_toolpaths", boom)
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
+    assert client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH).status_code == 404
+    assert not (cfg.sliced_dir / "example-bracket-7-p1.toolpath.bin").exists()
+    assert "toolpath" in caplog.text
+
+
+async def test_toolpaths_are_not_built_while_a_slice_runs(tmp_path):
+    gate = threading.Event()
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    write_sliced(cfg.sliced_dir / "example-bracket-7-p1.gcode.3mf", gcode=LAYERED)
+    slicer.gate = gate
+    worker = threading.Thread(target=lambda: client.post("/slice", files=files(), headers=AUTH))
+    worker.start()
+    assert slicer.started.wait(10)
+    r = client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH)
+    gate.set()
+    worker.join(10)
+    assert r.status_code == 409
+
+
+def test_reslice_never_keeps_an_old_toolpath(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    client.post("/slice", files=files(), headers=AUTH)
+    assert client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH).status_code == 200
+    client.post("/slice", files=files(), headers=AUTH)
+    assert not (cfg.sliced_dir / "example-bracket-7-p1.toolpath.bin").exists()
+    slicer.nozzle = "0.6"  # the check fails: neither file stays
+    client.get("/toolpaths/example-bracket-7-p1.toolpath.bin", headers=AUTH)
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 500
+    assert not any(p.is_file() for p in cfg.sliced_dir.iterdir())
+
+
+def test_a_locked_old_toolpath_never_fails_the_slice(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path, slicer=FakeSlicer(gcode=LAYERED))
+    (cfg.sliced_dir / "example-bracket-7-p1.toolpath.bin").mkdir(parents=True)  # unlink raises, as a held file on Windows
+    r = client.post("/slice", files=files(), headers=AUTH)
+    assert r.status_code == 200, r.text
+
+
+def test_toolpath_route_refuses_odd_names(tmp_path):
+    cfg, slicer, pc, client = harness(tmp_path)
+    cfg.sliced_dir.mkdir(parents=True)
+    (tmp_path / "secret-1-p1.toolpath.bin").write_bytes(b"secret")
+    (cfg.sliced_dir / "a-1-p1.gcode.3mf").write_bytes(b"sliced")
+    for name in (
+        "..%2Fsecret-1-p1.toolpath.bin", "%2E%2E%5Csecret-1-p1.toolpath.bin", "a-1-p1.gcode.3mf",
+        "a-1-p1.toolpath", "a-1-p2.toolpath.bin", "a-1-p1.toolpath.bin%00", "missing-1-p1.toolpath.bin",
+    ):
+        r = client.get(f"/toolpaths/{name}", headers=AUTH)
+        assert r.status_code == 404, name
+        assert b"secret" not in r.content and b"sliced" not in r.content

@@ -229,6 +229,7 @@ async def test_slice_client_against_the_agent(tmp_path):
             plates=({"index": 1, "minutes": 10.0, "grams": {"1": 1.5}},),  # keyed by filament id
             slicer_version="02.08.02.61",
             sha256=hashlib.sha256(sliced).hexdigest(),
+            toolpath="lamp-arm-7-p1.toolpath.bin",  # named always, built when fetched
         )
         assert await client.fetch_png(outcome.file, 1) == PNG + b"\x01"
         assert await client.fetch_png(outcome.file, 2) is None
@@ -717,3 +718,50 @@ async def test_slice_client_build_busy(tmp_path):
     with pytest.raises(FetchError) as caught:
         await client.start_build("a" * 16)
     assert caught.value.text == "на ПК уже идёт сборка"
+
+
+# -- toolpaths (spec 18.4) ----------------------------------------------------------------
+
+
+async def test_slice_answer_names_the_toolpath():
+    body = {**OK_BODY, "toolpath": "lamp-arm-7-p1.toolpath.bin"}
+    outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.toolpath == "lamp-arm-7-p1.toolpath.bin"
+
+
+@pytest.mark.parametrize("value", [None, "missing", "../x.toolpath.bin", "other-1-p1.toolpath.bin", 5])
+async def test_slice_answer_without_a_usable_toolpath(value):
+    body = dict(OK_BODY) if value == "missing" else {**OK_BODY, "toolpath": value}
+    outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.toolpath is None
+
+
+async def test_fetch_toolpath_streams_and_caps(tmp_path):
+    agent = Agent(httpx.Response(200, content=b"CWTP" + b"x" * 96))
+    dest = tmp_path / "toolpath.bin"
+    await agent.client().fetch_toolpath("lamp-arm-7-p1.toolpath.bin", dest)
+    assert dest.read_bytes() == b"CWTP" + b"x" * 96
+    req = agent.requests[0]
+    assert str(req.url) == f"{AGENT}/toolpaths/lamp-arm-7-p1.toolpath.bin"
+    assert req.extensions["timeout"]["read"] >= 180  # the PC builds the file on this request
+    assert req.headers["authorization"] == f"Bearer {TOKEN}"
+    over = tmp_path / "over.bin"
+    with pytest.raises(FetchError, match="over"):
+        await Agent(httpx.Response(200, content=b"x" * 100)).client().fetch_toolpath(
+            "lamp-arm-7-p1.toolpath.bin", over, max_bytes=99
+        )
+    assert sorted(p.name for p in tmp_path.iterdir()) == [dest.name]
+
+
+@pytest.mark.parametrize("name", ["../x.toolpath.bin", "lamp-arm-7-p1.gcode.3mf", "a/b.toolpath.bin", ""])
+async def test_fetch_toolpath_refuses_odd_names_without_a_request(tmp_path, name):
+    agent = Agent(httpx.Response(200, content=b"x"))
+    with pytest.raises(FetchError):
+        await agent.client().fetch_toolpath(name, tmp_path / "t.bin")
+    assert agent.requests == []
+
+
+async def test_fetch_toolpath_failure_leaves_nothing(tmp_path):
+    with pytest.raises(FetchError):
+        await Agent(httpx.Response(404)).client().fetch_toolpath("lamp-arm-7-p1.toolpath.bin", tmp_path / "t.bin")
+    assert list(tmp_path.iterdir()) == []

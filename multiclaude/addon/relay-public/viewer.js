@@ -159,7 +159,8 @@ void main() { vn = n; vc = c; gl_Position = m * vec4(p, 1.0); }`;
 const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uniform vec3 light; uniform float lit;
 void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.3 + 0.7 * d, lit), 1.0); }`;
 
-/* Draw model on canvas: {setPlate(n), destroy()}. bed: [x, y] mm, drawn as an outline under the model. */
+/* Draw model on canvas: {setPlate(n), setLines(lines), destroy()}. bed: [x, y] mm, drawn as an outline under
+ * the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn unlit after the model. */
 export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0, inline: startInline = true, spin = true, onTouch } = {}) {
   let inline = startInline;
   const gl = canvas.getContext("webgl", { antialias: true });
@@ -182,10 +183,14 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   let home = { yaw: -0.7, pitch: 0.6, distance: 3, pan: [0, 0, 0] };
   let view = { ...home, pan: [...home.pan] };
   let lost = false;
+  let extra = null;  // the line layer: {p, c, count, bounds}
+
+  /* The bounds of what is shown: the model's, or the line layer's when the model is empty. */
+  const shown = (plate) => (!model.groups.length && extra ? extra.bounds : boundsOf(model.groups, plate));
 
   /* The camera and the bed outline around what is shown (one plate of a kit, or all). */
   function fit(plate) {
-    const [x0, y0, z0, x1, y1, z1] = boundsOf(model.groups, plate);
+    const [x0, y0, z0, x1, y1, z1] = shown(plate);
     centre = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
     radius = Math.max(Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2, 1);
     floor = z0;
@@ -259,15 +264,16 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     attribute(loc.n, buffers.n);
     attribute(loc.c, buffers.c);
     gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
-    if (outline) {
-      gl.uniform1f(loc.lit, 0);
-      attribute(loc.p, outline.p);
-      attribute(loc.c, outline.c);
-      if (loc.n >= 0) {
-        gl.disableVertexAttribArray(loc.n);
-        gl.vertexAttrib3f(loc.n, 0, 0, 1);  // a disabled normal of (0,0,0) normalizes to NaN on some GPUs
-      }
-      gl.drawArrays(gl.LINES, 0, outline.count);
+    gl.uniform1f(loc.lit, 0);
+    if (loc.n >= 0) {
+      gl.disableVertexAttribArray(loc.n);
+      gl.vertexAttrib3f(loc.n, 0, 0, 1);  // a disabled normal of (0,0,0) normalizes to NaN on some GPUs
+    }
+    for (const layer of [outline, extra]) {
+      if (!layer) continue;
+      attribute(loc.p, layer.p);
+      attribute(loc.c, layer.c);
+      gl.drawArrays(gl.LINES, 0, layer.count);
     }
   }
 
@@ -379,7 +385,22 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     reset() { spinning = null; reset(); },
     /* Inline: the page scrolls past the canvas. Full screen: every gesture is the model's. */
     setInline(value) { inline = Boolean(value); canvas.style.touchAction = inline ? "pan-y" : "none"; },
-    size() { return sizeOf(model.groups, shownPlate); },
+    size() { const [x0, y0, z0, x1, y1, z1] = shown(shownPlate); return [x1 - x0, y1 - y0, z1 - z0]; },
+    /* A new layer keeps the camera, new bounds (another plate) fit it again. */
+    setLines(next) {
+      const before = extra?.bounds.join();
+      if (extra) { gl.deleteBuffer(extra.p); gl.deleteBuffer(extra.c); }
+      extra = null;
+      if (next) {
+        extra = { p: gl.createBuffer(), c: gl.createBuffer(), count: next.count, bounds: next.bounds };
+        for (const [key, data] of [["p", next.pos], ["c", next.col]]) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, extra[key]);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        }
+      }
+      if (!model.groups.length && extra && extra.bounds.join() !== before) { spinning = null; upload(shownPlate); }
+      else redraw();
+    },
     destroy() {
       spinning = null;
       for (const [name, fn] of listeners) canvas.removeEventListener(name, fn);

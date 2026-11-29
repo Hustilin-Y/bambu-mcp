@@ -1,0 +1,119 @@
+/*
+ * The Print tab's toolpaths: reads the CWTP file slice-agent writes at slicing (bambu-mcp
+ * src/slice_agent/toolpath.py, version 1) and builds line geometry for viewer.js's setLines.
+ * Lazy: loaded only when the owner opens Траектории. Served publicly: no data in here, the file
+ * comes through api.file. Design: bambu-mcp docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md,
+ * section 18.4.
+ */
+
+const MAGIC = "CWTP";
+const VERSION = 1;
+
+export const FEATURES = ["outer_wall", "inner_wall", "top_surface", "bottom_surface", "sparse_infill",
+  "internal_solid_infill", "support", "other"];
+
+export const FEATURE_LABELS = {
+  outer_wall: "Внешние стенки", inner_wall: "Внутренние стенки", top_surface: "Верх", bottom_surface: "Низ",
+  sparse_infill: "Заполнение", internal_solid_infill: "Сплошное заполнение", support: "Поддержки", other: "Прочее",
+};
+
+/* Close to the slicer's own legend, so the picture reads the same as on the PC. */
+const COLOURS = {
+  outer_wall: [1, 0.49, 0.22], inner_wall: [1, 0.9, 0.3], top_surface: [0.95, 0.3, 0.3],
+  bottom_surface: [0.4, 0.7, 1], sparse_infill: [0.69, 0.19, 0.16], internal_solid_infill: [0.6, 0.33, 0.8],
+  support: [0.24, 0.8, 0.43], other: [0.6, 0.6, 0.62],
+};
+const DIM = 0.55;  // layers other than the current one
+
+/* {simplified, plates: [{index, layers: [{z, counts[8]}], segments: Uint16Array (x0 y0 x1 y1, 0.01 mm)}]};
+ * throws on a bad file. */
+export function parse(buffer) {
+  const view = new DataView(buffer);
+  if (buffer.byteLength < 10 || String.fromCharCode(...new Uint8Array(buffer, 0, 4)) !== MAGIC) {
+    throw new Error("not a toolpath file");
+  }
+  const version = view.getUint16(4, true);
+  if (version !== VERSION) throw new Error(`toolpath version ${version}, expected ${VERSION}`);
+  const simplified = Boolean(view.getUint16(6, true) & 1);
+  const count = view.getUint16(8, true);
+  const plates = [];
+  let o = 10;
+  const need = (n) => { if (o + n > buffer.byteLength) throw new Error("toolpath cut short"); };
+  for (let p = 0; p < count; p++) {
+    need(6);
+    const index = view.getUint16(o, true);
+    const n = view.getUint32(o + 2, true);
+    o += 6;
+    need(n * 36);
+    const layers = [];
+    let total = 0;
+    for (let l = 0; l < n; l++) {
+      const counts = FEATURES.map((_, f) => view.getUint32(o + 4 + 4 * f, true));
+      layers.push({ z: view.getFloat32(o, true), counts });
+      total += counts.reduce((a, b) => a + b, 0);
+      o += 36;
+    }
+    plates.push({ index, layers, total });
+  }
+  const segments = plates.reduce((n, p) => n + p.total, 0);
+  if (o + segments * 8 !== buffer.byteLength) throw new Error("toolpath counts do not match its size");
+  for (const plate of plates) {
+    const words = new Uint16Array(plate.total * 4);
+    for (let i = 0; i < words.length; i++) words[i] = view.getUint16(o + 2 * i, true);
+    o += plate.total * 8;
+    plate.segments = words;
+    delete plate.total;
+  }
+  return { simplified, plates };
+}
+
+/* [x0, y0, z0, x1, y1, z1] in mm of the whole plate, kept on the plate once worked out. */
+function boundsOf(plate) {
+  if (plate.bounds) return plate.bounds;
+  const s = plate.segments;
+  const lo = [Infinity, Infinity];
+  const hi = [-Infinity, -Infinity];
+  for (let i = 0; i < s.length; i++) {
+    const k = i % 2;
+    if (s[i] < lo[k]) lo[k] = s[i];
+    if (s[i] > hi[k]) hi[k] = s[i];
+  }
+  const zs = plate.layers.map((l) => l.z);
+  plate.bounds = lo[0] === Infinity ? [0, 0, 0, 1, 1, 1]
+    : [lo[0] / 100, lo[1] / 100, Math.min(...zs), hi[0] / 100, hi[1] / 100, Math.max(...zs)];
+  return plate.bounds;
+}
+
+/* Line pairs for viewer.setLines: {pos, col (rgb per vertex), count (vertices), bounds}.
+ * upTo: the current layer (default the last), drawn at full colour, the others dimmer. above: draw the
+ * layers over it too. hidden: features left out. */
+export function lines(plate, { upTo, above = false, hidden = new Set() } = {}) {
+  const top = plate.layers.length - 1;
+  const current = upTo == null ? top : Math.max(0, Math.min(top, upTo));
+  const last = above || upTo == null ? top : current;
+  let n = 0;
+  for (let l = 0; l <= last; l++) {
+    plate.layers[l].counts.forEach((c, f) => { if (!hidden.has(FEATURES[f])) n += c; });
+  }
+  const pos = new Float32Array(n * 6);
+  const col = new Float32Array(n * 6);
+  const s = plate.segments;
+  let seg = 0;
+  let o = 0;
+  for (let l = 0; l <= last; l++) {
+    const { z, counts } = plate.layers[l];
+    const k = l === current ? 1 : DIM;
+    counts.forEach((c, f) => {
+      const name = FEATURES[f];
+      if (hidden.has(name)) { seg += c; return; }
+      const [r, g, b] = COLOURS[name];
+      for (let i = 0; i < c; i++, seg++) {
+        const w = seg * 4;
+        pos.set([s[w] / 100, s[w + 1] / 100, z, s[w + 2] / 100, s[w + 3] / 100, z], o);
+        col.set([r * k, g * k, b * k, r * k, g * k, b * k], o);
+        o += 6;
+      }
+    });
+  }
+  return { pos, col, count: n * 2, bounds: boundsOf(plate) };
+}

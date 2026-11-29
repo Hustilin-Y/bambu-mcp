@@ -50,6 +50,10 @@ FILE_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
 MAX_FILE_BYTES = 50 * 2**20
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _SLICED_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}" + re.escape(OUT_SUFFIX))
+TOOLPATH_SUFFIX = ".toolpath.bin"
+_TOOLPATH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}" + re.escape(TOOLPATH_SUFFIX))
+TOOLPATH_MAX = 5 * 2**20  # the agent writes at most 4 MB (slice_agent.toolpath.MAX_BYTES)
+TOOLPATH_TIMEOUT = httpx.Timeout(connect=10.0, read=200.0, write=10.0, pool=10.0)  # the PC builds it on request
 # A path left in an agent detail: a drive letter, or two or more separated segments.
 # Placeholders such as <sliced> are not segments, so they survive.
 _SEP = r"[\\/]"
@@ -214,6 +218,8 @@ class SliceOutcome:
 
     ``sha256``: of the sliced file, None from an agent older than phase 3 (such a job is
     sliced again before it is printed).
+    ``toolpath``: the name of the file's toolpaths on the PC (spec 18.4), None when the agent
+    wrote none (an older agent, nothing to draw, or it failed).
     ``busy``: another slice runs on the PC. ``failed``: the agent refused or the slice
     failed, ``detail`` says why. ``unreachable``: no answer (``detail`` is the error type).
     """
@@ -224,6 +230,7 @@ class SliceOutcome:
     slicer_version: str | None = None
     detail: str = ""
     sha256: str | None = None
+    toolpath: str | None = None
 
 
 def _cap(text: str) -> str:
@@ -346,12 +353,15 @@ class SliceClient:
             log.warning("slice-agent answered 200 with a malformed sha256")
             return SliceOutcome("failed", detail=UNEXPECTED)
         version = body.get("slicer_version")
+        toolpath = body.get("toolpath")
+        expected = job.out_file[: -len(OUT_SUFFIX)] + TOOLPATH_SUFFIX
         return SliceOutcome(
             "ok",
             file=job.out_file,
             plates=plates,
             slicer_version=version if isinstance(version, str) else None,
             sha256=sha256,
+            toolpath=expected if toolpath == expected else None,
         )
 
     async def fetch_png(self, name: str, plate: int) -> bytes | None:
@@ -477,6 +487,32 @@ class SliceClient:
                         f.write(chunk)
         except httpx.HTTPError as exc:
             raise FetchError(f"a model could not be fetched ({type(exc).__name__})", "ПК не отдал модель: нет связи") from None
+
+    async def fetch_toolpath(self, name: str, dest: Path, max_bytes: int = TOOLPATH_MAX) -> None:
+        """Stream the toolpath file ``name`` to ``dest`` through a temporary file. ``FetchError``
+        on an odd name, past ``max_bytes`` or on any failure, and then nothing is left."""
+        if not _TOOLPATH_RE.fullmatch(name):
+            raise FetchError("not a toolpath file name", "ПК не отдал траектории")
+        tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.part")
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/toolpaths/{name}", headers=_bearer(self._token), timeout=TOOLPATH_TIMEOUT
+            ) as resp:
+                if resp.status_code != 200:
+                    raise FetchError(f"slice-agent answered HTTP {resp.status_code} for the toolpaths", "ПК не отдал траектории")
+                size = 0
+                with tmp.open("wb") as f:
+                    async for chunk in resp.aiter_bytes():
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise FetchError(f"the toolpaths are over {max_bytes} bytes", _TOO_LARGE_TEXT)
+                        f.write(chunk)
+            os.replace(tmp, dest)
+        except (httpx.HTTPError, OSError) as exc:
+            raise FetchError(f"the toolpaths could not be fetched ({type(exc).__name__})", "ПК не отдал траектории") from None
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
     async def fetch_file(self, name: str, dest: Path, max_bytes: int = MAX_FILE_BYTES) -> str:
         """Stream the sliced file ``name`` to ``dest`` and return its sha256 (lower-case hex).

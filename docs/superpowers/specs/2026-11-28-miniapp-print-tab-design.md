@@ -1,6 +1,6 @@
 # Print tab in the multiclaude Mini App: design
 
-Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Section 15 (UX rework) approved 2026-11-29 after its own builder check. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
+Status: approved by the owner, 2026-11-28 (draft 2, after a builder check). Section 14 (phase 4) approved 2026-11-28 after its own builder check. Section 15 (UX rework) approved 2026-11-29 after its own builder check. Section 18 (phase 5) approved 2026-11-29. Builds on the bambu-mcp design (`2026-11-22-bambu-mcp-design.md`), the portable add-in design (`2026-11-27-portable-addon-design.md`), the chat Mini App (`multiclaude/docs/chat-miniapp/SPEC.md`) and its add-in extension points (`multiclaude-local-gpu/docs/ORCHESTRA-MINIAPP.md` sections 3, 12, 13.7). Input: the PM review `.superpowers/miniapp/pm-review-2026-11-28.md` and the owner's answers there.
 
 ## 1. Intent
 
@@ -651,3 +651,125 @@ Anti-goals: a heater started without the owner's press or word, a command the pr
 - `drying.py` (refusals, the printer's reasons in Russian), `materials.py` `DRY_PRESETS` and `dry_preset`, `Service.start_drying`, `stop_drying`, `drying_watch`, `_track_drying`, `app_drying.py` (endpoints and the snapshot's `ams`), router `dry` and `drystop`, the tab's drying card in `spools.js`.
 - The MCP tool is `dry_ams`, since a guard test forbids "start" in any tool name. It and `stop_drying` are destructive like `pause_print`. `ams_status` gains `dryers` with the last start's state, so the assistant can tell a dropped command.
 - The preset counts every loaded slot of the unit: the mapped spool, else the type the printer reports. Owner values are checked against the range first. A second start waits until the first is confirmed or 30 s pass. A start confirmed after the 30 s (or drying started from the printer's screen) clears the "not taken" note.
+
+## 18. Phase 5: toolpaths, live camera, timelapse
+
+Status: approved by the owner, 2026-11-29 ("Утверждаю"). This is the PM review's phase 5 (`.superpowers/miniapp/pm-review-2026-11-28.md`, "MVP and phases"). The owner chose to do all three. The live camera is a frame every 2 s (owner, 2026-11-29: "Кадра раз в 2 секунды хватит").
+
+### 18.1 Intent
+
+- **Toolpaths.** The owner sees on the phone what the printer will lay down, layer by layer, before pressing Печать: walls, infill, supports, not only the shape.
+- **Live camera.** While a print runs, the owner can watch it in the tab instead of asking for single frames.
+- **Timelapse.** After a print, a short video of it arrives without a trip to the printer for the USB stick.
+
+### 18.2 Constraints
+
+- The server has about 3 GB RAM, and `bambu-service` has `MemoryMax` 200M. The server never parses G-code, since a plate's G-code can be tens of MB.
+- The relay takes a file up to 8 MB (`client.FILE_MAX`) and keeps it a day. R2 writes count. The tab state stays under 64 KB.
+- `print.js` stays under 60 KB gzip and `viewer.js` under 20 KB gzip (AC5.11). A new module may be lazy-loaded.
+- The RTSPS URL holds the access code. It stays inside `camera.py`, as today.
+- Other sessions edit `service.py`, `app_api.py` and `print.js` at the same time. Each part lands as its own PR, rebased on the newest main.
+- Every PR adds a `CHANGELOG.md` entry under "## [Unreleased]" and keeps `docs/backlog.md` current (owner rule, 2026-11-29).
+
+### 18.3 Approaches considered
+
+- **Toolpaths.**
+  - (a) Chosen: the PC writes a compact toolpath file at slicing, as cad-workshop writes `preview.bin` at build.
+  - (b) Rejected: the server parses the G-code from the kept sliced file. It costs RAM and CPU and breaks the 200M cap.
+  - (c) Rejected: the phone parses the G-code. That means tens of MB over the relay, above its 8 MB cap.
+- **Live camera.**
+  - (a) Chosen: frames every 2 s from one open stream, as small JPEGs through the existing file channel.
+  - (b) Rejected: HLS or MJPEG video through the relay. It means continuous traffic through a free Cloudflare worker and a 1080p decode on the server's old CPU.
+- **Timelapse.**
+  - (a) Chosen: the printer records to its USB stick, and the service fetches the video over FTPS and sends it to Telegram.
+  - (b) Rejected: showing it in the tab. Videos exceed the relay's 8 MB, so the tab only says where the video went.
+
+### 18.4 Part A: toolpaths in 3D
+
+- **The file.** slice-agent writes `<out>.toolpath.bin` next to each `.gcode.3mf` right after a successful slice, from every `Metadata/plate_<n>.gcode` in it.
+  - It reads line by line and never holds a whole plate.
+  - The format is `CWTP`, version 1, little-endian. It has a header (the plates, then per plate its layer count and the z of each layer), then per layer the segments grouped by feature.
+  - The features are outer wall, inner wall, infill, solid infill, top and bottom, support, bridge and other.
+  - Points are uint16 in 0.01 mm over the bed. Segments are end pairs, which the viewer draws as `gl.LINES`.
+  - Travel moves are left out. [call]
+- **The budget.** A file is at most 4 MB, so it passes the relay with room to spare. [call]
+  - Over the budget, short segments merge into longer ones first (collinear within 0.05 mm, shorter than 0.4 mm). If that is not enough, infill is drawn on every other layer only.
+  - The header says when a file was thinned, and the tab shows "упрощено".
+- **The service.** It fetches the toolpath file with the sliced file in `_keep_sliced` and keeps it as `jobs/<id>/toolpath.bin`.
+  - A missing file is not an error: it means an older slice or an older agent.
+  - `GET /v1/jobs/<id>/toolpath.bin` serves it, and the snapshot's job says `toolpath: true`.
+- **The router.** It gets a file action `toolpath {job_id}`, like `model`.
+- **The tab.**
+  - A sliced job's view gets a switch "Модель · Траектории" above the viewer.
+  - Траектории draws the plate's layers in feature colours, with a layer slider ("слой 13 из 31, 2,6 мм") and "все слои / до этого слоя". The current layer is drawn brighter.
+  - Chips turn supports and infill on and off.
+  - The CWTP reader and the line drawing live in a new lazy module `toolpath.js` (budget 15 KB gzip). It uses the viewer's camera and gestures. [call]
+  - A job sliced before this feature says "Траектории появятся после новой нарезки".
+
+**Built (part A, 2026-11-29).** Plan `docs/superpowers/plans/2026-11-29-toolpaths.md`, owner check `docs/miniapp-toolpaths-check.md`.
+- The writer is `src/slice_agent/toolpath.py`. The format's per-layer counts follow `output.FEATURES` (8 features: outer and inner wall, top and bottom surface, sparse and solid infill, support, other), so bridges count as "other". Moves before the first layer marker (start G-code, the purge line) are not drawn. Points off the bed are clamped to 0..655.35 mm.
+- Thinning loops until the file fits: merge collinear neighbours and drop short segments, then sparse infill on every other layer, then every other layer, again as needed. Over 8 million segments or a plate over the G-code cap, no file is written.
+- The agent names `toolpath: <name>` in every slice answer but builds the file only on `GET /toolpaths/{name}` (again when the sliced file is newer, 409 while a slice runs, given up after 150 s). So a slice and an evaluation's variants never wait for it. The stale file is removed before each slice. The service removes `jobs/<id>/toolpath.bin` at the start of each slice and fetches the new one before the job turns sliced (read timeout 200 s). The snapshot's job carries `toolpath` as a version (the file's mtime in ms, null without a sliced file), and the tab drops paths it loaded under another version.
+- The tab: «Заполнение» hides sparse and solid infill together. A re-slice while Траектории is open goes back to the model. In Траектории the plate buttons have no "Все столы", layers are per plate.
+- Measured on the PC's real slices: a kit of 6 plates (11.5 MB of G-code) gives 3.8 MB in 7.5 s, peak memory 4 MB. The slider rebuilds the lines at most once a frame.
+
+### 18.5 Part B: live camera
+
+- **The service.** `camera.py` gains a live reader: one RTSPS session in a worker thread.
+  - It decodes keyframes only (`skip_frame = "NONKEY"`) and keeps the newest frame as a JPEG scaled to 640 px wide.
+  - It starts on the first `GET /v1/camera.jpg?live=1` and stops 20 s after the last such request. [call] At most one live reader exists.
+  - A single snapshot (without `live`) still works as today. It is served from the live frame when that frame is under 3 s old.
+  - While live, memory grows by about 40 MB.
+- **The router.** It gets a tab action `live {on}`.
+  - While live is on and the page is open, it puts a frame every 2 s as the file `live` (one key, overwritten).
+  - Live goes off on `live {on: false}`, when the page closes, and 5 min after the last `live {on: true}`. The tab sends `live {on: true}` again on any touch. [call]
+  - A refused or failed frame is skipped quietly, as in step 4.
+- **The tab.**
+  - The hero's frame gets a «Смотреть» button and a red dot "в эфире" with the frame's age.
+  - While live, the frame swaps in place without a flicker: the old image stays until the new one loads.
+  - Leaving the tab or the page turns live off.
+- **The cost.** About 30 relay files a minute while live, each about 40 KB, which is about 70 MB an hour. Unattended, live runs at most 5 minutes.
+
+### 18.6 Part C: timelapse
+
+- **C0, a live check first**, with the owner: one print with `timelapse = true` in `project_file`. It notes:
+  - where the P2S writes the video on the USB stick (a folder like `/timelapse/`);
+  - its format (mp4 or avi) and its size per hour of print;
+  - when it appears after FINISH.
+- **The switch.** The job's view gets a switch «Таймлапс». It is off by default and is stored with the job. [call] For jobs without a choice, the profile's `print_flags.timelapse` stays the default.
+- **After FINISH** of a print the service started with timelapse on:
+  - The service waits up to 3 min for a new video file on the stick and fetches it over FTPS into `data_dir/timelapse/`.
+  - It sends the video to Telegram as a video message through service-notify. If the file is above Telegram's bot limit (50 MB), it sends a text with the size instead.
+  - The local copy is deleted after sending. The stick keeps its own copy.
+- **The tab.** That print's history row shows "таймлапс в Telegram" or the reason it was not sent.
+- Prints started elsewhere are out of scope: their timelapse setting is the printer's.
+
+### 18.7 Order and PRs
+
+1. Part A, toolpaths: slice-agent, the service fetch, `toolpath.js`, the router file action.
+2. Part B, the live camera.
+3. Part C, the timelapse, after C0 passes.
+
+Each part gets its own plan and PR and ships alone.
+
+### 18.8 Acceptance
+
+- **AC8.1** [auto] slice-agent writes a CWTP file for every plate of a sliced file. The reader in `toolpath.js` reads it back with the same layers, z values and segment counts per feature.
+- **AC8.2** [auto] A toolpath file of a large plate stays under 4 MB, and the thinned flag is set when the file was thinned. slice-agent's peak memory stays bounded because it streams.
+- **AC8.3** (owner check) On the phone, a sliced job shows its toolpaths with the layer slider and the supports and infill toggles. Gestures work as in the model view.
+- **AC8.4** [auto] Live camera:
+  - at most one reader runs;
+  - frames come every 2 s, only while live is on and the page is open;
+  - live goes off 5 min after the last touch and when the page closes;
+  - no frame is put when the camera refuses.
+- **AC8.5** (owner check plus `systemctl status`) On the phone, the live frame renews about every 2 s without a flicker, and `bambu-service` stays under its memory cap during 5 minutes of live.
+- **AC8.6** [auto] Timelapse: after a FINISH with the switch on, exactly one video message arrives (or the size text above 50 MB), and the local copy is gone after sending.
+- **AC8.7** (owner check) C0 passed, and the timelapse arrives in Telegram after a real print.
+
+### 18.9 Calls (the owner may override)
+
+- Travel moves are not drawn.
+- A toolpath file is at most 4 MB and is thinned beyond that.
+- The toolpaths live in a separate lazy module, `toolpath.js`.
+- The live reader stops 20 s after the last request. Live in the tab goes off 5 min after the last touch.
+- The timelapse switch is per job and off by default. The video goes to Telegram, not to the tab.

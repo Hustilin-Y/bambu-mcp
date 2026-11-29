@@ -1,6 +1,7 @@
 """The Mini App tab's API (/v1/): snapshot, capabilities, endpoints. Spec 2026-11-28 sections 6.1 and 6.5."""
 
 import json
+import os
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
@@ -436,6 +437,38 @@ def test_snapshot_says_whether_the_sliced_file_is_on_the_server(tmp_path):
     assert jobs == {kept: True, gone: False}
     env.store.close()
 
+
+
+# -- toolpaths (spec 18.4) ------------------------------------------------------------------
+
+
+def test_toolpath_route(app_client):
+    folder = job_dir(app_client.settings, 7)
+    folder.mkdir(parents=True)
+    (folder / "toolpath.bin").write_bytes(b"CWTPdata")
+    r = app_client.get("/v1/jobs/7/toolpath.bin", headers=APP)
+    assert r.status_code == 200 and r.content == b"CWTPdata"
+    assert r.headers["content-type"] == "application/octet-stream" and r.headers["cache-control"] == "no-store"
+    missing = app_client.get("/v1/jobs/8/toolpath.bin", headers=APP)
+    assert missing.status_code == 404 and missing.json()["error"] == "траекторий нет, нарежь заново"
+    assert str(app_client.settings.data_dir) not in missing.text
+    assert app_client.get("/v1/jobs/0/toolpath.bin", headers=APP).status_code == 404
+    assert app_client.get("/v1/jobs/7/toolpath.bin", headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}).status_code == 403
+
+
+def test_snapshot_says_whether_a_job_has_toolpaths(tmp_path):
+    env = _env(tmp_path)
+    drawn = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    old = env.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    for job_id, name in ((drawn, "bracket-1-p1.gcode.3mf"), (old, "hook-2-p1.gcode.3mf")):
+        env.store.update_job(job_id, status="sliced", sliced_file=name, result_json="{}")
+    folder = job_dir(env.settings, drawn)
+    folder.mkdir(parents=True)
+    (folder / "toolpath.bin").write_bytes(b"CWTP")
+    os.utime(folder / "toolpath.bin", (1_700_000_000.25, 1_700_000_000.25))
+    jobs = {j["id"]: j["toolpath"] for j in build_snapshot(*env, now=NOW)["jobs"]}
+    assert jobs == {drawn: 1_700_000_000_250, old: None}  # a version: a new file is a new number
+    env.store.close()
 
 # -- from a model to a print (phase 4, section 14) ----------------------------------------------
 

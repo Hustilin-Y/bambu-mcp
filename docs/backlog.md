@@ -4,6 +4,13 @@ Open checks and deferred work, newest first. Each item names where its details l
 
 ## Owner checks, not done yet
 
+### Toolpaths in 3D (PR #28, not deployed yet)
+
+Details: `docs/miniapp-toolpaths-check.md`.
+
+- [ ] Deploy: slice-agent restart on the PC, then the service, `install.sh`, a `bambu-service` restart while not printing, `relay deploy`.
+- [ ] AC8.3: the checks in `docs/miniapp-toolpaths-check.md` on the phone, including how smooth the slider is on a big plate.
+
 ### Prints started elsewhere (PR #25, deployed 2026-11-29)
 
 Details: `docs/foreign-prints-check.md`.
@@ -35,6 +42,16 @@ Details: `docs/miniapp-spool-inventory-check.md`, section "AMS drying", D1 to D6
 - [ ] After D1 to D4 pass: take `ams_drying` out of `unverified` in `src/bambu_profiles/p2s.toml` (and the three tests that pin it).
 
 Seen live on 2026-11-29 (read only): a drying started from the printer's screen (PLA, 45 °C, 12 h) is read correctly by `ams_status`: status, minutes left, target and the "already drying" reason.
+
+## Deferred from the PR #28 review
+
+- After thinning, "слой N из M" counts only the kept layers (the z is right).
+- A kit plate skipped for a G-code over the cap silently shows the first plate, and a file that is never written keeps "Траектории появятся после новой нарезки".
+- The last thinning step may keep only layer 0 of a plate and usually drops the top layer.
+- In Траектории, a lost WebGL context still says "открой модель снова".
+- `/v1/jobs/<id>/toolpath.bin` does not check `sliced_file` (the snapshot flag already hides it).
+- `G91` does not make E relative in the toolpath reader (Bambu Studio always emits `M83`).
+- If the slider is still slow on a phone: build the line buffers once per plate and filters, cut the layer range in the draw call.
 
 ## Deferred from the PR #21 reviews
 

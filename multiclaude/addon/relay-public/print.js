@@ -18,6 +18,7 @@ const SOURCES = { server: "сервер", pc: "с ПК", job: "задание" }
 let viewerHooks = {
   bytes: (url) => fetch(url).then((r) => r.arrayBuffer()),
   module: () => import("./viewer.js"),
+  toolpath: () => import("./toolpath.js"),  // lazy: only when the owner opens Траектории (spec 18.4)
 };
 export function setViewerHooks(hooks) {
   viewerHooks = { ...viewerHooks, ...hooks };
@@ -94,7 +95,7 @@ export function view(state, now = Date.now() / 1000) {
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
       slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
-      onServer: Boolean(j.on_server), canSlice: CLAIMABLE.includes(j.status),
+      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, canSlice: CLAIMABLE.includes(j.status),
       canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit", kind: j.kind || "part",
       printBlocked: down ? "Сервис не отвечает" : pending.some((p) => p.kind === "start") ? "Подтверждение уже ждёт"
         : START_FROM.includes(gcode) ? null
@@ -196,6 +197,7 @@ function picturesOf(files) {
   for (const f of files || []) {
     if (f.name.startsWith("model:")) modelFiles[f.name.slice(6)] = { key: f.key, at: f.at };
     if (f.name.startsWith("modelpng:")) modelFiles[`png:${f.name.slice(9)}`] = { key: f.key, at: f.at };
+    if (f.name.startsWith("toolpath:")) modelFiles[`tp:${f.name.slice(9)}`] = { key: f.key, at: f.at };
   }
   return { camera: camera ? { key: camera.key, at: camera.at } : null, plates, modelFiles };
 }
@@ -435,7 +437,87 @@ export function mount(root, api) {
     drawActions(v);
     refreshAfterBuilds(v);
     askThumbs(v);
-    if (opened?.error || (detail && !opened)) drawViewer();  // its picture may have come
+    const job = detailJob(v);
+    if (opened?.mode === "paths" && !(job?.toolpath && job.status === "sliced" && job.toolpath === opened.version)) {  // sliced again: the old paths go
+      if (job?.model_id) openModel(job.model_id, job.name); else closeModel();
+    } else if (opened?.error || (detail && !opened) || switchKey(job) !== shownSwitch) drawViewer();  // its picture may have come
+  }
+
+  const detailJob = (v) => (detail?.kind === "job" ? v.jobs.find((j) => j.id === detail.id) : null);
+  const switchKey = (job) => (job ? `${job.status}:${job.toolpath}` : "");
+  let shownSwitch = "";
+
+  /* A sliced job's view: Модель · Траектории, or when its toolpaths come (spec 18.4). */
+  function pathsSwitch() {
+    const job = detailJob(view(state));
+    shownSwitch = switchKey(job);
+    if (job?.status !== "sliced") return null;
+    if (!job.toolpath) return el("p", { className: "sub" }, "Траектории появятся после новой нарезки");
+    const on = opened?.mode === "paths";
+    const seg = (label, paths, go) => el("button", { className: `pt-seg${on === paths ? " pt-seg-on" : ""}`,
+      "aria-pressed": String(on === paths), onclick: () => (on === paths ? null : go()) }, label);
+    return el("div", { className: "pt-segs" },
+      job.model_id ? seg("Модель", false, () => openModel(job.model_id, job.name)) : null,
+      seg("Траектории", true, () => openPaths(job)));
+  }
+
+  async function openPaths(job) {
+    const plate = opened?.plate || job.plates[0]?.index || 1;  // a kit: the plate the owner looks at
+    opened?.handle?.destroy?.();
+    if (opened?.key) api.file?.release?.(opened.key);
+    const id = `tp:${job.id}`;
+    opened = { id, job, version: job.toolpath, name: job.name, mode: "paths", stale: view(state).modelFiles?.[id]?.key || null, key: null, handle: null,
+      plates: [], plate, upTo: null, above: false, hidden: new Set(), error: null };
+    drawViewer("Загружаю траектории…");
+    const mine = opened;
+    const answer = await api.request("toolpath", { job_id: String(job.id) });
+    if (opened !== mine) return;
+    if (answer?.error) {
+      mine.error = answer.error;
+      drawViewer();
+    }
+  }
+
+  const nextFrame = (fn) => (globalThis.requestAnimationFrame || ((f) => setTimeout(f, 0)))(fn);
+
+  function drawLines(o) {
+    const plate = o.file.plates.find((p) => p.index === o.plate);
+    if (!plate) return;
+    if (o.upTo == null) o.upTo = plate.layers.length - 1;
+    o.handle?.setLines?.(o.tp.lines(plate, { upTo: o.upTo, above: o.above, hidden: o.hidden }));
+    o.size = o.handle?.size?.() || o.size;
+  }
+
+  function layerText(o) {
+    const layers = o.file.plates.find((p) => p.index === o.plate)?.layers || [];
+    const z = layers[o.upTo]?.z ?? 0;
+    return `слой ${o.upTo + 1} из ${layers.length} · ${String(Math.round(z * 100) / 100).replace(".", ",")}${NB}мм`;
+  }
+
+  /* Under the toolpaths: the layer slider, all layers or up to it, supports and infill, a thinned file. */
+  function pathsTools(o) {
+    if (!o.file || o.error || o.upTo == null) return null;
+    const label = el("div", { className: "sub" }, layerText(o));
+    const layers = o.file.plates.find((p) => p.index === o.plate)?.layers.length || 1;
+    const flip = (names) => {
+      for (const n of names) if (o.hidden.has(n)) o.hidden.delete(n); else o.hidden.add(n);
+      drawLines(o);
+      drawViewer();
+    };
+    const chip = (text, on, go) => el("button", { className: `pt-filter${on ? " pt-filter-on" : ""}`, "aria-pressed": String(on), onclick: go }, text);
+    return el("div", {},
+      el("input", { type: "range", className: "pt-range", min: "0", max: String(layers - 1), value: String(o.upTo), "aria-label": "Слой",
+        oninput: (event) => {
+          o.upTo = Number(event.target.value);
+          put(label, layerText(o));
+          if (!o.frame) o.frame = nextFrame(() => { o.frame = 0; if (opened === o) drawLines(o); });  // one rebuild per frame
+        } }),
+      label,
+      el("div", { className: "pt-strip" },
+        chip("Все слои", o.above, () => { o.above = !o.above; drawLines(o); drawViewer(); }),
+        chip("Поддержки", !o.hidden.has("support"), () => flip(["support"])),
+        chip("Заполнение", !o.hidden.has("sparse_infill"), () => flip(["sparse_infill", "internal_solid_infill"]))),
+      o.file.simplified ? el("div", { className: "sub" }, "упрощено") : null);
   }
 
   /* Under the tab bar: Принтер | Модели, or the way back from a detail. */
@@ -672,17 +754,25 @@ export function mount(root, api) {
     opened.canvas = canvas;
     drawViewer("Загружаю модель…");
     const mine = opened;
+    const paths = mine.mode === "paths";
     (async () => {
       try {
         const url = await api.file(file.key);
-        const [buffer, viewer] = await Promise.all([viewerHooks.bytes(url), viewerHooks.module()]);
-        const model = viewer.parse(buffer);
+        const [buffer, viewer, tp] = await Promise.all([viewerHooks.bytes(url), viewerHooks.module(), paths ? viewerHooks.toolpath() : null]);
+        const model = paths ? { groups: [], plates: [] } : viewer.parse(buffer);
+        const read = paths ? tp.parse(buffer) : null;
         if (opened !== mine) return;
         mine.handle?.destroy?.();
-        mine.plates = model.plates || [];
-        mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
+        if (paths) {
+          Object.assign(mine, { tp, file: read, plates: read.plates.map((p) => p.index) });
+          if (!mine.plates.includes(mine.plate)) mine.plate = mine.plates[0];
+          if (mine.plate == null) throw new Error("empty");
+        } else {
+          mine.plates = model.plates || [];
+          mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
+        }
         mine.error = null;
-        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: mine.plate, inline: !mine.full,
+        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: paths ? 0 : mine.plate, inline: !mine.full,
           onTouch: () => { mine.touched = true; mine.hint?.remove?.(); },  // no redraw mid-touch
           onLost: () => {
             if (opened !== mine) return;
@@ -690,10 +780,12 @@ export function mount(root, api) {
             drawViewer();
           } });
         mine.size = mine.handle.size?.() || null;
+        if (paths) drawLines(mine);
         drawViewer();
       } catch (error) {
         if (opened !== mine) return;
-        mine.error = error?.message === "expired" ? "Модель устарела, открой её снова." : "Не удалось прочитать модель.";
+        mine.error = error?.message === "expired" ? (paths ? "Траектории устарели, открой их снова." : "Модель устарела, открой её снова.")
+          : paths ? "Не удалось прочитать траектории." : "Не удалось прочитать модель.";
         drawViewer();
       }
     })();
@@ -701,18 +793,25 @@ export function mount(root, api) {
 
   function drawViewer(note) {
     viewerBox.hidden = !opened && (!detail || detail.kind === "spool");
+    const switcher = pathsSwitch();
     if (!opened) {
       // a job without a model preview: say so where the 3D would be
-      return put(viewerBox, detail && detail.kind !== "spool" ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
+      return put(viewerBox, switcher, detail && detail.kind !== "spool" ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
     }
     const o = opened;
+    const paths = o.mode === "paths";
+    const pick = (n) => {
+      o.plate = n;
+      if (paths) { o.upTo = null; drawLines(o); } else { o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; }
+      drawViewer();
+    };
     const plates = o.plates.length > 1 ? el("div", { className: "pt-row" },
-      ...[0, ...o.plates].map((n) => el("button", { className: `pt-button${o.plate === n ? " primary" : ""}`,
-        onclick: () => { o.plate = n; o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; drawViewer(); } }, n ? `Стол ${n}` : "Все столы"))) : null;
+      ...(paths ? o.plates : [0, ...o.plates]).map((n) => el("button", { className: `pt-button${o.plate === n ? " primary" : ""}`,
+        onclick: () => pick(n) }, n ? `Стол ${n}` : "Все столы"))) : null;
     const size = o.size ? o.size.map((x) => Math.round(x)).join(`${NB}×${NB}`) + `${NB}мм` : null;
     const ready = o.canvas && !o.error && o.handle;
     const frame = el("div", { className: `pt-frame${o.full ? " pt-full" : ""}` },
-      !o.error && !o.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || "Загружаю модель…") : null,
+      !o.error && !o.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || (paths ? "Загружаю траектории…" : "Загружаю модель…")) : null,
       o.canvas && !o.error ? o.canvas : null,
       ready && !o.touched ? (o.hint = el("div", { className: "pt-hint" }, "Крути пальцем · щипок: зум · двойной тап: сброс")) : null,
       ready ? el("div", { className: "pt-tools" },
@@ -722,9 +821,11 @@ export function mount(root, api) {
     put(viewerBox,
       detail?.kind === "model" ? el("div", { className: "pt-title" }, o.name) : null,
       detail?.kind === "model" ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
+      switcher,
       frame,
       o.error ? el("p", { className: "sub" }, o.error) : null,
-      o.error ? el("button", { className: "pt-button", onclick: () => openModel(o.id, o.name, o.hasPng) }, "Повторить") : null,
+      o.error ? el("button", { className: "pt-button", onclick: () => (paths ? openPaths(o.job) : openModel(o.id, o.name, o.hasPng)) }, "Повторить") : null,
+      paths ? pathsTools(o) : null,
       o.error && o.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: o.id }) }, "Показать картинку") : null,
       plates,
       size ? el("div", { className: "sub" }, size) : null,
@@ -1052,6 +1153,7 @@ ${ICON_CSS}
 .pt-filters { margin: 0 0 8px; }
 .pt-filter { min-height: 44px; padding: 0 16px; border-radius: 22px; border: 1px solid var(--separator); background: transparent;
   color: var(--text); font: inherit; }
+.pt-range { width: 100%; min-height: 44px; accent-color: var(--accent); }
 .pt-filter-on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
 .pt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .pt-cell { display: flex; flex-direction: column; gap: 4px; min-height: 44px; padding: 6px; border: 0; border-radius: 12px;

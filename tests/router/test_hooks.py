@@ -722,3 +722,24 @@ def test_a_missing_model_picture_is_asked_again_after_a_rebuild(mc):
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})
     _thumbs_done(mc)
     assert f"model:{M2}" in states(mc)[-1]["thumbs"]
+
+
+# -- toolpaths (spec 18.4) ----------------------------------------------------------------
+
+
+def test_toolpath_puts_the_file_under_its_name(mc):
+    mc.chat.open = {"alice"}
+    mc.client.files["/v1/jobs/7/toolpath.bin"] = (b"CWTP", "application/octet-stream")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"job_id": "7"}) == {"text": "Траектории готовы."}
+    assert mc.client.gets[-1] == "/v1/jobs/7/toolpath.bin"
+    assert mc.put["calls"][-1] == ("alice", "bambu", b"CWTP", "application/octet-stream")
+    assert states(mc)[-1]["files"][0]["name"] == "toolpath:7"
+
+
+def test_toolpath_refusals(mc):
+    mc.chat.open = {"alice"}
+    for bad in ("", "x", "-1", "0"):
+        assert "error" in mc.bambu.chat_tab_action(OWNER, "toolpath", {"job_id": bad})
+    mc.client.files["/v1/jobs/8/toolpath.bin"] = bambu_client.FileRefused(404, "траекторий нет, нарежь заново")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"job_id": "8"}) == {"error": "траекторий нет, нарежь заново"}
+    assert mc.put["calls"] == []

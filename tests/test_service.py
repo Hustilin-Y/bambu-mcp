@@ -4511,3 +4511,88 @@ async def test_foreign_print_whose_start_was_missed_reads_its_file_at_the_end(ha
     await until(lambda: harness.store.print_by_id(row.id).grams is not None)
     assert harness.store.print_by_id(row.id).grams == pytest.approx(20.0)
     assert len(fetcher.calls) == 2
+# -- toolpaths (spec 18.4) ------------------------------------------------------------------
+
+
+class ToolpathSlicer(PrintSlicer):
+    def __init__(self, data: bytes, toolpath: bytes | Exception | None = b"CWTPfresh") -> None:
+        super().__init__(data)
+        self.toolpath = toolpath
+        self.toolpath_fetches: list[tuple[str, Path]] = []
+        self.on_fetch = None
+
+    async def fetch_toolpath(self, name, dest, max_bytes=5 * 2**20):
+        self.toolpath_fetches.append((name, dest))
+        if self.on_fetch is not None:
+            self.on_fetch()
+        if isinstance(self.toolpath, Exception):
+            raise self.toolpath
+        dest.write_bytes(self.toolpath)
+
+
+def _toolpath_service(tmp_path, toolpath=b"CWTPfresh", name="lamp-arm-1-p1.toolpath.bin"):
+    data = sliced_bytes(PART_PLATES)
+    slicer = ToolpathSlicer(data, toolpath)
+    slicer.outcomes = [replace(ok(), sha256=sha(data), toolpath=name)]
+    service, store, _ = job_service(tmp_path, slicer)
+    add_spool(store)
+    return service, store, slicer
+
+
+async def test_slice_fetches_the_toolpaths_with_the_job(tmp_path):
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert job.status == "sliced"
+    path = job_dir(service._settings, job.id) / "toolpath.bin"
+    assert path.read_bytes() == b"CWTPfresh"
+    assert slicer.toolpath_fetches == [("lamp-arm-1-p1.toolpath.bin", path)]
+    store.close()
+
+
+async def test_a_reslice_without_toolpaths_removes_the_old_file(tmp_path):
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path, name=None)
+    job = add_job(store, service._settings)
+    old = job_dir(service._settings, job.id) / "toolpath.bin"
+    old.write_bytes(b"CWTPold")
+    job = await service.slice_job(job.id)
+    assert job.status == "sliced"
+    assert not old.exists() and slicer.toolpath_fetches == []
+    store.close()
+
+
+async def test_a_failed_toolpath_fetch_keeps_the_slice(tmp_path):
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path, toolpath=FetchError("gone", "ПК не отдал траектории"))
+    job = add_job(store, service._settings)
+    old = job_dir(service._settings, job.id) / "toolpath.bin"
+    old.write_bytes(b"CWTPold")
+    job = await service.slice_job(job.id)
+    assert job.status == "sliced"
+    assert not old.exists()
+    store.close()
+
+
+async def test_a_failed_slice_removes_the_old_toolpaths(tmp_path):
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path)
+    slicer.outcomes = [SliceOutcome("failed", detail="object outside the plate")]
+    job = add_job(store, service._settings)
+    old = job_dir(service._settings, job.id) / "toolpath.bin"
+    old.write_bytes(b"CWTPold")
+    await service.slice_job(job.id)
+    assert not old.exists()
+    store.close()
+
+
+
+async def test_toolpaths_are_fetched_before_the_job_is_sliced(tmp_path):
+    """A re-slice claimed right after FINISH must never meet this slice's fetch still running."""
+    service, store, slicer = _toolpath_service(tmp_path)
+    job = add_job(store, service._settings)
+    seen = []
+    slicer.on_fetch = lambda: seen.append(store.job(job.id).status)
+    job = await service.slice_job(job.id)
+    assert seen == ["slicing"] and job.status == "sliced"
+    store.close()

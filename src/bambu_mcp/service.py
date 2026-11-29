@@ -335,6 +335,8 @@ class Slicer(Protocol):
 
     async def fetch_file(self, name: str, dest: Path) -> str: ...
 
+    async def fetch_toolpath(self, name: str, dest: Path) -> None: ...
+
 
 class Waker(Protocol):
     """``slicer.GatewayWaker``."""
@@ -1910,10 +1912,27 @@ class Service:
 
     async def _slice(self, job: Job, plan: SlicePlan) -> None:
         slicer = self._require_slicer()
+        toolpath = jobs_module.job_dir(self._settings, job.id) / jobs_module.TOOLPATH_FILE
+        toolpath.unlink(missing_ok=True)  # an older slice's toolpaths never pass for this one
         data = await self._ready_to_slice(job, plan)
         outcome = await self._slice_once(job, plan, slicer, data)
+        # Before the job turns sliced: a re-slice claimed after that never meets this fetch still running.
+        await self._keep_toolpath(slicer, job.id, outcome, toolpath)
         await self._finish(job, plan, outcome)
         await self._keep_sliced(slicer, job.id, outcome)
+
+    async def _keep_toolpath(self, slicer: Slicer, job_id: int, outcome: SliceOutcome, dest: Path) -> None:
+        """Fetch the slice's toolpaths for the Mini App (spec 18.4). Never raises: without
+        them the tab says they come with a new slice."""
+        if not outcome.toolpath:
+            dest.unlink(missing_ok=True)
+            return
+        try:
+            await slicer.fetch_toolpath(outcome.toolpath, dest)
+        except Exception as exc:  # noqa: BLE001 - a preview, the slice is done
+            log.warning("job %d: toolpaths not kept: %s", job_id, type(exc).__name__)
+            return
+        log.info("job %d: toolpaths kept", job_id)
 
     async def _keep_sliced(self, slicer: Slicer, job_id: int, outcome: SliceOutcome) -> None:
         """Fetch the freshly sliced file into the print cache while the PC is awake, so a start
