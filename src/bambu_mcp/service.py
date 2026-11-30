@@ -2105,6 +2105,8 @@ class Service:
             filament=plan.filament,
             plate_type=plan.plate_type,
             overrides=plan.settings,
+            filaments=plan.presets,
+            colors=plan.colors,
         )
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
@@ -2120,6 +2122,8 @@ class Service:
             raise _SliceFailed(f"slice-agent did not answer ({outcome.detail})", "слайсер на ПК не ответил")
         if outcome.status != "ok" or not outcome.file:
             detail = outcome.detail or "slice failed"
+            if plan.presets and re.search(r"unknown job field: (?:colors|filaments)", detail):
+                raise _SliceFailed(detail, OLD_AGENT_TEXT)
             raise _SliceFailed(detail, md_literal(detail))
         return outcome
 
@@ -4338,8 +4342,20 @@ def _last_color(history: list[Job], name: str) -> str | None:
     return None
 
 
+OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
+
+
 def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
     """(English error, Russian reason) when there is no filament preset to slice with."""
+    if plan.choices:
+        for index, choice in sorted(plan.choices.items()):
+            spool = plan.spools_by_filament.get(index)
+            if choice.ams is None or spool is None or not (spool.filament_preset or "").strip():
+                return (
+                    f"filament {index} has no slot with a filament preset",
+                    f"для цвета {index} нет слота с катушкой и пресетом филамента",
+                )
+        return None
     if plan.filament is not None:
         return None
     choice = plan.choice

@@ -64,7 +64,7 @@ ZIP_MAGIC = b"PK\x03\x04"
 _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
-_KNOWN = {*_REQUIRED, "overrides"}
+_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors"}
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
 TOOLPATH_SUFFIX = ".toolpath.bin"
@@ -99,6 +99,8 @@ class Job:
     filament: str
     plate_type: str
     overrides: Overrides
+    filaments: tuple[str, ...] = ()  # a multi-filament slice: a preset per declared filament
+    colors: tuple[str, ...] = ()
 
     @property
     def out_name(self) -> str:
@@ -154,11 +156,23 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     raw_overrides = data.get("overrides", {})
     if not isinstance(raw_overrides, dict):
         raise BadRequest("overrides must be a JSON object")
+    filaments = data.get("filaments", [])
+    colors = data.get("colors", [])
+    if not isinstance(filaments, list) or not all(isinstance(f, str) for f in filaments):
+        raise BadRequest("filaments must be a list of preset names")
+    if not isinstance(colors, list) or not all(isinstance(c, str) for c in colors):
+        raise BadRequest("colors must be a list of #RRGGBB")
     try:
         overrides = Overrides.parse(raw_overrides, names["nozzle"], cfg.profile)
-        job = Job(job_id, name, kit, tuple(plates), overrides=overrides, **names)
+        job = Job(
+            job_id, name, kit, tuple(plates), overrides=overrides,
+            filaments=tuple(filaments), colors=tuple(colors), **names,
+        )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
-        build_command(cfg, input_3mf=Path("upload.3mf"), out_name=job.out_name, kit=kit, overrides=overrides, **names)
+        build_command(
+            cfg, input_3mf=Path("upload.3mf"), out_name=job.out_name, kit=kit, overrides=overrides,
+            filaments=job.filaments, colors=job.colors, **names,
+        )
     except ValueError as e:
         raise BadRequest(_detail(str(e))) from None
     return job
@@ -483,6 +497,7 @@ class SliceAgent:
             plate_type=job.plate_type,
             kit=job.kit,
             overrides=job.overrides,
+            **({"filaments": job.filaments, "colors": job.colors} if len(job.filaments) > 1 else {}),
         )
         if final is None:
             if run.error_string and run.error_string.lower() != "success":
