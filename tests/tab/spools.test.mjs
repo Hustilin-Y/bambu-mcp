@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { changedValues, draftOf, dryView, fullSpool, inventoryView, newSpoolDraft, pickerView, slotView, stepDry, PALETTE }
+import { changedValues, draftOf, dryView, fullSpool, inventoryView, newSpoolDraft, pickerView, slotView, stepDry, weighView, PALETTE }
   from "../../multiclaude/addon/relay-public/spools.js";
 import { mount, view } from "../../multiclaude/addon/relay-public/print.js";
 
@@ -456,4 +456,26 @@ test("typing in a spool card's field survives a poll redraw", async () => {
   } finally {
     delete globalThis.document;
   }
+});
+
+test("weighView shows the remaining grams and the drift note", () => {
+  const withTare = spool(3, { tare_g: 250, tare_source: "measured" });
+  assert.deepEqual(weighView(withTare, { warn: false, note: "" }), { line: "Осталось 640 г", warn: false, disabled: false });
+  const drift = weighView(withTare, { warn: true, note: "Вес на весах на 60 г меньше, чем в учёте (700 г)." });
+  assert.equal(drift.warn, true);
+  assert.ok(drift.line.startsWith("Осталось 640 г"));
+  assert.ok(drift.line.includes("Вес на весах на 60 г меньше"));
+});
+
+test("weighView without a tare disables the field", () => {
+  const v = weighView(spool(4, { tare_g: null }), null);
+  assert.equal(v.disabled, true);
+  assert.equal(v.line, "Нет тары: укажи линейку или взвесь пустую катушку");
+  assert.equal(weighView(spool(5), null).disabled, true);
+});
+
+test("weighView before any weighing shows the tare", () => {
+  const v = weighView(spool(6, { tare_g: 250, tare_source: "catalogue" }), null);
+  assert.equal(v.disabled, false);
+  assert.equal(v.line, "");
 });

@@ -8,19 +8,25 @@ Russian for the tab.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from bambu_mcp.catalogue import Catalogue
+from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Settings
 from bambu_mcp.materials import Material, material_key, material_of, materials, preset_name
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
+from bambu_mcp.spool_lines import effective_tare
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
+from bambu_mcp.weighing import WeighRefused, weigh
+from bambu_mcp.weighing import RU as WEIGH_RU
 
 TEXT_MAX = 40
 NET_MIN = 1.0
@@ -39,17 +45,20 @@ def slot_in_use(state: Any, settings: Settings) -> int | None:
 
 
 def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
-                listed: list[Material]) -> dict[str, Any]:
+                listed: list[Material], catalogue: Catalogue | None = None) -> dict[str, Any]:
     key = material_key(spool, settings.profile)
     label = next((m.label for m in listed if m.key == key), spool.material)
     numbers = sorted(slot_number(a, s) for a, s in slots)
     places = sorted(numbers, key=lambda n: (n == 0, n))  # every place it is in, the external one last
+    tare = effective_tare(spool, catalogue) if catalogue is not None else (
+        (spool.tare_g, spool.tare_source or "measured") if spool.tare_g is not None else None)
     return {
         "id": spool.id, "brand": spool.brand, "material": spool.material, "key": key, "label": label,
         "color_name": spool.color_name, "color_hex": spool.color_hex, "net_g": spool.net_g,
         "remaining_g": round(spool.remaining_g, 1), "price": round(spool.price_uah, 2),
         "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
-        "slots": places,
+        "slots": places, "line_id": spool.line_id,
+        "tare_g": tare[0] if tare else None, "tare_source": tare[1] if tare else None,
     }
 
 
@@ -57,6 +66,7 @@ def inventory(store: Store, settings: Settings, everything: bool) -> dict[str, A
     every = store.spools(active_only=False)
     listed = materials(settings.profile, every)
     mappings = store.all_slot_mappings()
+    catalogue = catalogue_for(store)
     shown = [s for s in every if everything or s.active]
     defaults: dict[str, dict[str, Any]] = {}
     for s in every:  # by id: the newest spool of a material wins, retired ones included
@@ -64,7 +74,7 @@ def inventory(store: Store, settings: Settings, everything: bool) -> dict[str, A
         if key is not None:
             defaults[key] = {"brand": s.brand, "price": round(s.price_uah, 2), "net_g": s.net_g}
     return {
-        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed) for s in shown],
+        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed, catalogue) for s in shown],
         "materials": [{"key": m.key, "label": m.label, "type": m.tray_type} for m in listed],
         "defaults": defaults,
     }
@@ -160,7 +170,8 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
     def entry(spool_id: int) -> dict[str, Any]:
         every = store.spools(active_only=False)
         spool = next(s for s in every if s.id == spool_id)
-        return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every))
+        return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every),
+                           catalogue_for(store))
 
     async def list_spools(request: Request) -> Response:
         return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1"))
@@ -205,6 +216,20 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             if retire:
                 store.retire_spool(spool_id)
         return JSONResponse(entry(spool_id))
+
+    async def weigh_spool(request: Request) -> Response:
+        spool_id = request.path_params["spool_id"]
+        body = await _body(request)
+        gross = _number(body.get("gross_g"), float("-inf"), float("inf")) if body is not None else None
+        if gross is None:
+            return _refused(400, "вес: число в граммах")
+        try:
+            result = weigh(store, catalogue_for(store), settings, spool_id, gross, datetime.now(UTC))
+        except KeyError:
+            return _refused(404, "нет такой катушки")
+        except WeighRefused as exc:
+            return _refused(409, WEIGH_RU.get(exc.code, exc.reason))
+        return JSONResponse({"spool": entry(spool_id), "warn": result.warn, "note": result.note_ru})
 
     def position(number: int) -> tuple[int, int] | None:
         try:
@@ -272,6 +297,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         Route("/v1/spools", list_spools, methods=["GET"]),
         Route("/v1/spools", add, methods=["POST"]),
         Route("/v1/spools/{spool_id:int}", edit, methods=["POST"]),
+        Route("/v1/spools/{spool_id:int}/weigh", weigh_spool, methods=["POST"]),
         Route("/v1/slots/{slot:int}", put, methods=["POST"]),
         Route("/v1/slots/{slot:int}/send", send, methods=["POST"]),
     ]
