@@ -23,6 +23,7 @@ from bambu_mcp.proposal import (
     hint_overrides,
     job_material,
     slot_number,
+    slot_words,
 )
 from bambu_mcp.store.db import DEFAULT_CURRENCY
 from bambu_mcp.store.models import Job, Spool, Tariff
@@ -349,6 +350,45 @@ def slot_buttons(
             f"{u.spool.material} {u.spool.color_name}"[:_BUTTON_TEXT_MAX],
         )
         for u in shown
+    ]
+    return [buttons[i : i + _SLOTS_PER_ROW] for i in range(0, len(buttons), _SLOTS_PER_ROW)]
+
+
+def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]) -> list[str]:
+    """One line per used filament of a multi-colour job: its file colour and the slot it prints from."""
+    lines = []
+    for index in sorted(choices):
+        c = choices[index]
+        head = f"🎨 Цвет {index} ({md_literal(colours.get(index, '?'))}):"
+        if c.ams is None or c.slot is None:
+            lines.append(f"{head} нет слота")
+        else:
+            where = slot_words(slot_number(c.ams, c.slot))["nom"]
+            spool = " ".join(md_literal(x) for x in (c.tray_type, c.color_name) if x)
+            left = f" (\\~{c.remaining_g:.0f} г)" if c.remaining_g is not None else ""
+            lines.append(f"{head} {where} {spool}{left}".rstrip())
+        if c.warning:
+            lines.append(c.warning)
+    return lines
+
+
+def filament_pick_buttons(job_id: int, indexes: Sequence[int]) -> list[list[Button]]:
+    """«Цвет N: сменить слот» per used filament: ``job:<id>:fpick:<n>``, two per row."""
+    buttons = [Button(f"job:{job_id}:fpick:{i}", f"🎨 Цвет {i}: сменить слот") for i in indexes]
+    return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+
+
+def filament_slot_buttons(job_id: int, index: int, usable: Sequence[UsableSlot], chosen: int | None) -> list[list[Button]]:
+    """The slot rows for one filament: ``job:<id>:fslot:<n>:<slot>``, the ``chosen`` one marked."""
+    buttons = [
+        Button(
+            f"job:{job_id}:fslot:{index}:{u.number}",
+            f"{CHOSEN_MARK if u.number == chosen else ''}{keycap(u.number)} {u.spool.material} {u.spool.color_name}"[
+                :_BUTTON_TEXT_MAX
+            ],
+        )
+        for u in usable
+        if u.number != EXTERNAL_SLOT_NUMBER
     ]
     return [buttons[i : i + _SLOTS_PER_ROW] for i in range(0, len(buttons), _SLOTS_PER_ROW)]
 

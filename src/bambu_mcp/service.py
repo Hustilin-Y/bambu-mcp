@@ -24,7 +24,7 @@ import shutil
 import signal
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -63,7 +63,15 @@ from bambu_mcp.foreign import Plan, file_picker, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
-from bambu_mcp.manifest import GOAL_KEYS, Manifest, ManifestError, parse_manifest, verify_file
+from bambu_mcp.manifest import (
+    GOAL_KEYS,
+    Manifest,
+    ManifestError,
+    is_multi,
+    parse_manifest,
+    used_filaments,
+    verify_file,
+)
 from bambu_mcp.messages import (
     EVALUATING_TEXT,
     MAX_BUTTONS,
@@ -73,6 +81,9 @@ from bambu_mcp.messages import (
     unload_buttons,
     eval_buttons,
     fit_question,
+    filament_lines,
+    filament_pick_buttons,
+    filament_slot_buttons,
     goal_buttons,
     job_name,
     md_literal,
@@ -113,7 +124,7 @@ from bambu_mcp.printer.link import (
     PrinterLink,
     PrinterNotConnected,
 )
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, apply
+from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
 from bambu_mcp.printgate import (
     ControlRefused,
     PrintFileError,
@@ -126,6 +137,7 @@ from bambu_mcp.printgate import (
 )
 from bambu_mcp.proposal import (
     EXTERNAL_SLOT_NUMBER,
+    MAX_SLOT_NUMBER,
     SlotChoice,
     SlotUnusable,
     UsableSlot,
@@ -133,10 +145,14 @@ from bambu_mcp.proposal import (
     job_material,
     last_settings,
     pick_slot,
+    pick_slots,
     predict_cost,
     resolve_settings,
     slot_number,
     slot_position,
+    slot_words,
+    slots_from_json,
+    slots_to_json,
     usable_slots,
 )
 from bambu_mcp.redact import install_redaction
@@ -370,6 +386,12 @@ class SlicePlan:
     usable: tuple[UsableSlot, ...] = ()  # slots the owner may choose instead
     # (primary, secondary, source, reason) from evaluation.job_goal: its base point is in ``settings``
     goal: tuple[str, str | None, str, str | None] = ("balanced", None, "fallback", None)
+    # A multi-filament job (manifest.is_multi): a slot per used filament, keyed by filament index;
+    # one preset and colour per declared filament, in index order. Empty for one filament.
+    choices: Mapping[int, SlotChoice] = field(default_factory=dict)
+    presets: tuple[str, ...] = ()
+    colors: tuple[str, ...] = ()
+    spools_by_filament: Mapping[int, Spool | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1370,6 +1392,12 @@ class Service:
             if _goal_press(press.button_id) is not None:
                 await self._on_goal_press(press)
                 return
+            if _fpick_press(press.button_id) is not None:
+                await self._on_fpick_press(press)
+                return
+            if _fslot_press(press.button_id) is not None:
+                await self._on_fslot_press(press)
+                return
             if _eval_press(press.button_id) is not None:
                 await self._on_eval_press(press)
                 return
@@ -1649,7 +1677,9 @@ class Service:
 
     # -- jobs: proposal and slicing ----------------------------------------------
 
-    async def propose(self, job_id: int, slot: int | None = None, goal: object = None) -> str:
+    async def propose(
+        self, job_id: int, slot: int | None = None, goal: object = None, slots: Mapping[int, int] | None = None
+    ) -> str:
         """Queue the job's proposal with the slice, change, slot and goal buttons. Returns its text.
 
         ``slot`` (1..16) is the owner's AMS slot: stored with the job, it replaces the one
@@ -1660,10 +1690,10 @@ class Service:
         """
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
-        if (slot is not None or owner_goal is not None) and job.status == "slicing":
+        if (slot is not None or slots or owner_goal is not None) and job.status == "slicing":
             raise JobBusy(job.id)  # the slot or goal of a running slice never changes under it
-        plan = self._plan(job, None, DEFAULT_NAMED_SET, slot, owner_goal)
-        chosen = _chosen_fields(slot, owner_goal)
+        plan = self._plan(job, None, DEFAULT_NAMED_SET, slot, owner_goal, slots=slots)
+        chosen = _chosen_fields(slot, owner_goal, _merged_slots(job, slots))
         if chosen:
             job = replace(job, **chosen)
         text, buttons = self._proposal(job, plan)
@@ -1681,6 +1711,7 @@ class Service:
         named_set: str = DEFAULT_NAMED_SET,
         slot: int | None = None,
         goal: object = None,
+        slots: Mapping[int, int] | None = None,
     ) -> Job:
         """Wake the PC, slice the job, store the result and queue the summary (or the failure).
 
@@ -1693,7 +1724,7 @@ class Service:
         ``SlotUnusable``) or ``JobBusy`` before anything changes. Every later failure ends
         the job ``slice_failed`` and tells the owner.
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
         await self._slice_claimed(job, plan)
         return self._job(job.id)
 
@@ -1705,16 +1736,18 @@ class Service:
         named_set: str = DEFAULT_NAMED_SET,
         slot: int | None = None,
         goal: object = None,
+        slots: Mapping[int, int] | None = None,
     ) -> SliceStart:
         """``slice_job`` in the background: the job is claimed before this returns.
 
         The slot warning is returned at once, so a caller that skipped the proposal sees it.
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
         task = asyncio.create_task(self._slice_claimed(job, plan), name=f"bambu-slice-{job.id}")
         self._slice_tasks.add(task)
         task.add_done_callback(self._slice_tasks.discard)
-        return SliceStart(job, plan.choice.warning)
+        warnings = [c.warning for c in plan.choices.values() if c.warning] if plan.choices else []
+        return SliceStart(job, "\n".join(warnings) if warnings else plan.choice.warning)
 
     def _job(self, job_id: int) -> Job:
         job = self._store.job(job_id)
@@ -1729,11 +1762,12 @@ class Service:
         named_set: str,
         slot: int | None = None,
         goal: object = None,
+        slots: Mapping[int, int] | None = None,
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
-        plan = self._plan(job, explicit, named_set, slot, owner_goal)
-        chosen = _chosen_fields(slot, owner_goal)
+        plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
+        chosen = _chosen_fields(slot, owner_goal, _merged_slots(job, slots))
         if explicit:
             # The owner's words stay their own layer (ruling R2): an evaluation keeps them fixed.
             chosen["explicit_json"] = json.dumps({**_explicit(job), **explicit})
@@ -1761,6 +1795,7 @@ class Service:
         *,
         use_variant: bool = True,
         base_goal: str | None = None,
+        slots: Mapping[int, int] | None = None,
     ) -> SlicePlan:
         """``slot`` (1..16) wins over the job's stored slot, which wins over the material match.
 
@@ -1809,6 +1844,15 @@ class Service:
             spool = self._store.slot_spool(tray.ams, tray.slot)
             if spool is not None:
                 spools[(tray.ams, tray.slot)] = spool
+        multi = is_multi(manifest)
+        if multi and slot is not None:
+            raise ValueError("this job uses several filaments: pass slots={filament: slot}")
+        if not multi and slots:
+            raise ValueError("this job uses one filament: pass slot, not slots")
+        if multi:
+            return self._multi_plan(
+                job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now
+            )
         number = slot if slot is not None else job.slot
         forced = slot_position(number, self._settings.profile.max_slot_number) if number is not None else None
         choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced)
@@ -1829,6 +1873,67 @@ class Service:
             filament=(spool.filament_preset or None) if spool else None,
             usable=tuple(usable_slots(trays, spools)),
             goal=goal_now,
+        )
+
+    def _multi_plan(
+        self,
+        job: Job,
+        manifest: Manifest,
+        settings: dict[str, object],
+        trays: Sequence[Tray],
+        spools: Mapping[tuple[int, int], Spool],
+        slots: Mapping[int, int] | None,
+        nozzle: str,
+        named_set: str,
+        goal_now: tuple[str, str | None, str, str | None],
+    ) -> SlicePlan:
+        """The plan of a multi-filament job: a slot per used filament (the owner's, stored or
+        given, else picked by material and colour), a preset and colour per declared filament."""
+        max_slot = self._settings.profile.max_slot_number
+        wanted_slots = _merged_slots(job, slots) or {}
+        filaments = used_filaments(manifest)
+        known = {f.index for f in filaments}
+        unknown = sorted(set(wanted_slots) - known)
+        if unknown:
+            raise ValueError(f"the job has no filament {unknown[0]} (it uses {sorted(known)})")
+        forced = {i: slot_position(n, max_slot) for i, n in wanted_slots.items()}
+        choices = pick_slots(trays, spools, filaments, forced)
+        by_filament = {
+            i: spools.get((c.ams, c.slot)) if c.ams is not None else None for i, c in choices.items()
+        }
+        first = filaments[0]
+        first_spool = by_filament.get(first.index)
+        declared = manifest.source.get("declared_filaments")
+        if not isinstance(declared, int) or isinstance(declared, bool) or declared < max(known):
+            declared = max(known)
+        fallback_preset = (first_spool.filament_preset or "") if first_spool else ""
+        presets, colors = [], []
+        colour_of = {f.index: f.color for f in filaments}
+        for i in range(1, declared + 1):
+            spool = by_filament.get(i)
+            presets.append((spool.filament_preset or "") if spool else fallback_preset)
+            colors.append(
+                (spool.color_hex or colour_of.get(i, first.color)).upper()
+                if spool else colour_of.get(i, first.color)
+            )
+        choice = choices[first.index]
+        return SlicePlan(
+            manifest=manifest,
+            settings=settings,
+            choice=choice,
+            spool=first_spool,
+            material=self._canonical(first_spool.material if first_spool else first.material),
+            color=choice.color_name,
+            plate_type=str(settings.get("curr_bed_type") or self._default_plate_type()),
+            nozzle=nozzle,
+            named_set=named_set,
+            filament=(first_spool.filament_preset or None) if first_spool else None,
+            usable=tuple(usable_slots(trays, spools)),
+            goal=goal_now,
+            choices=choices,
+            presets=tuple(presets),
+            colors=tuple(colors),
+            spools_by_filament=by_filament,
         )
 
     def _predict(
@@ -2175,6 +2280,57 @@ class Service:
         if not await self._notifier.edit(press.message_id, text, buttons):
             log.warning("job %d: editing the proposal failed, sending it again", job.id)
             self._enqueue("job_proposal", text, _job_key(job.id, "proposal"), buttons=buttons)
+
+    async def _on_fpick_press(self, press: Press) -> None:
+        """``job:<id>:fpick:<n>``: send the slot rows for filament ``n`` of a multi-colour job."""
+        parsed = _fpick_press(press.button_id)
+        assert parsed is not None
+        job_id, index = parsed
+        job = self._store.job(job_id)
+        if job is None:
+            log.warning("filament press for unknown job %d ignored", job_id)
+            return
+        try:
+            plan = self._plan(job, None, DEFAULT_NAMED_SET)
+        except ValueError as exc:
+            log.warning("job %d: filament press refused: %s", job.id, exc)
+            return
+        choice = plan.choices.get(index)
+        if choice is None:
+            return
+        chosen = slot_number(choice.ams, choice.slot) if choice.ams is not None and choice.slot is not None else None
+        colour = next((f.color for f in used_filaments(plan.manifest) if f.index == index), "?")
+        text = f"🎨 Цвет {index} ({md_literal(colour)}) для «{job_name(job.name)}»: из какого слота печатать?"
+        buttons = filament_slot_buttons(job.id, index, plan.usable, chosen)
+        self._enqueue("job_slot", text, _job_key(job.id, f"fpick:{index}"), buttons=buttons)
+
+    async def _on_fslot_press(self, press: Press) -> None:
+        """``job:<id>:fslot:<n>:<slot>``: store the slot of filament ``n`` and send the proposal again."""
+        parsed = _fslot_press(press.button_id)
+        assert parsed is not None
+        job_id, index, number = parsed
+        job = self._store.job(job_id)
+        if job is None:
+            log.warning("filament slot press for unknown job %d ignored", job_id)
+            return
+        if job.status == "slicing":
+            await self._notifier.edit(press.message_id, self._busy_text(job))
+            return
+        try:
+            plan = self._plan(job, None, DEFAULT_NAMED_SET, slots={index: number})
+        except SlotUnusable:
+            self._enqueue("job_slot", SLOT_UNUSABLE_TEXT.format(n=number), _job_key(job.id, "slot"))
+            return
+        except ValueError as exc:
+            log.warning("job %d: filament slot press refused: %s", job.id, exc)
+            return
+        merged = _merged_slots(job, {index: number}) or {}
+        if not self._store.transition_job(job.id, CLAIMABLE, slots_json=slots_to_json(merged)):
+            await self._notifier.edit(press.message_id, self._busy_text(job))
+            return
+        await self._notifier.edit(press.message_id, f"✅ Цвет {index}: {slot_words(number)['nom']}")
+        text, buttons = self._proposal(self._job(job.id), plan)
+        self._enqueue("job_proposal", text, _job_key(job.id, "proposal"), buttons=buttons)
 
     async def _on_goal_press(self, press: Press) -> None:
         """``job:<id>:goal:<key>``: store the owner's goal and edit the proposal in place.
@@ -3886,6 +4042,30 @@ def _slot_press(button_id: str) -> tuple[int, int] | None:
     return job_id, number
 
 
+def _fpick_press(button_id: str) -> tuple[int, int] | None:
+    """(job id, filament index) of a ``job:<id>:fpick:<n>`` button."""
+    parts = button_id.split(":")
+    if len(parts) != 4 or parts[0] != "job" or parts[2] != "fpick":
+        return None
+    if not all(p.isascii() and p.isdigit() for p in (parts[1], parts[3])):
+        return None
+    index = int(parts[3])
+    return (int(parts[1]), index) if 1 <= index <= 16 else None
+
+
+def _fslot_press(button_id: str) -> tuple[int, int, int] | None:
+    """(job id, filament index, slot) of a ``job:<id>:fslot:<n>:<slot>`` button (AMS slots only)."""
+    parts = button_id.split(":")
+    if len(parts) != 5 or parts[0] != "job" or parts[2] != "fslot":
+        return None
+    if not all(p.isascii() and p.isdigit() for p in (parts[1], parts[3], parts[4])):
+        return None
+    index, number = int(parts[3]), int(parts[4])
+    if not 1 <= index <= 16 or not 1 <= number <= MAX_SLOT_NUMBER:
+        return None
+    return int(parts[1]), index, number
+
+
 def _goal_press(button_id: str) -> tuple[int, str] | None:
     """(job id, goal key) of a ``job:<id>:goal:<key>`` button, None for any other button."""
     parts = button_id.split(":")
@@ -3944,10 +4124,20 @@ def _progress_entry(entry: dict[str, Any]) -> dict[str, Any]:
             "grams": entry.get("grams") if ok else None, "cost": entry.get("cost") if ok else None}
 
 
-def _chosen_fields(slot: int | None, goal: tuple[str, str | None] | None) -> dict[str, Any]:
-    """Job fields for the owner's slot and goal: a new goal drops the chosen variant and the
+def _merged_slots(job: Job, slots: Mapping[int, int] | None) -> dict[int, int] | None:
+    """The job's stored slots with the owner's new ones over them; None when neither has any."""
+    merged = {**slots_from_json(job.slots_json), **(slots or {})}
+    return merged or None
+
+
+def _chosen_fields(
+    slot: int | None, goal: tuple[str, str | None] | None, slots: Mapping[int, int] | None = None
+) -> dict[str, Any]:
+    """Job fields for the owner's slot(s) and goal: a new goal drops the chosen variant and the
     evaluation (its variants were scored for the old goal)."""
     chosen: dict[str, Any] = {"slot": slot} if slot is not None else {}
+    if slots:
+        chosen["slots_json"] = slots_to_json(slots)
     if goal is not None:
         chosen.update(goal_json=goal_record(*goal), variant_json=None, variants_json=None)
     return chosen
@@ -4051,6 +4241,9 @@ def _proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
         stale_minutes=stale, explicit=explicit,
     )
+    if plan.choices:
+        colours = {f.index: f.color for f in used_filaments(plan.manifest)}
+        text = "\n".join([text, *filament_lines(plan.choices, colours)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4075,6 +4268,10 @@ def _proposal(
     elif reset and fixed + sum(len(r) for r in goals) + len(plan.usable) > MAX_BUTTONS:
         goals = _without_one_goal(goals, plan.goal[0])  # the reset button takes a goal's place
     room = MAX_BUTTONS - fixed - sum(len(r) for r in goals)
+    if plan.choices:
+        picks = filament_pick_buttons(job.id, sorted(plan.choices))
+        rows = [head, *picks, *goals, *evaluate, *variants, *reset]
+        return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
 

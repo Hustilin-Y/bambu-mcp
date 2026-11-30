@@ -1610,3 +1610,13 @@ def test_create_job_from_3mf_inside_the_root(tmp_path):
                                      {"index": 3, "material": "PLA", "color": "#792B36"}]}
     assert "это не 3MF" in bad
     assert "absolute" in relative
+
+
+def test_propose_job_takes_slots_for_a_multi_colour_job(jh):
+    job_id = jh.add_job(filaments=[{"index": 1, "material": "PETG", "color": "#FFFFFF"},
+                                   {"index": 3, "material": "PETG", "color": "#000000"}])
+    single = jh.add_job()
+    assert "slots=" in jh.error("propose_job", job_id=job_id, slot=1)
+    assert "one filament" in jh.error("propose_job", job_id=single, slots={"1": 1})
+    assert "filament index" in jh.error("propose_job", job_id=job_id, slots={"x": 1})
+    assert "slots=" in jh.error("slice_job", job_id=job_id, slot=1)

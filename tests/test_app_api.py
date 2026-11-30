@@ -719,3 +719,19 @@ def test_snapshot_hms_carries_the_service_text(tmp_path):
     (entry,) = build_snapshot(*env, now=NOW)["status"]["hms"]
     assert entry["text"] is None
     env.store.close()
+
+
+def test_snapshot_lists_the_filaments_of_a_multi_colour_job(tmp_path):
+    env = _env(tmp_path)
+    manifest = {"filaments": [{"index": 1, "material": "PLA", "color": "#FFFFFF"},
+                              {"index": 3, "material": "PLA", "color": "#792B36"}]}
+    multi = env.store.add_job("paw", "part", json.dumps(manifest), "a" * 64, T0)
+    env.store.update_job(multi, slots_json='{"3": 4}')
+    single = env.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    jobs = {j["id"]: j for j in build_snapshot(*env, now=NOW)["jobs"]}
+    assert jobs[multi]["filaments"] == [
+        {"index": 1, "material": "PLA", "color": "#FFFFFF", "slot": None},
+        {"index": 3, "material": "PLA", "color": "#792B36", "slot": 4},
+    ]
+    assert "filaments" not in jobs[single]
+    env.store.close()

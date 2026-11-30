@@ -226,7 +226,27 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
             "toolpath_failed": bool(job.sliced_file) and toolpath is None and (folder / TOOLPATH_FAILED).is_file(),
             "goal": _loads(job.goal_json).get("primary"),
             "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
-            "variants": _variants_shown(job)}
+            "variants": _variants_shown(job), **_filaments_shown(job)}
+
+
+def _filaments_shown(job: Job) -> dict[str, Any]:
+    """``{"filaments": [...]}`` for a multi-colour job (read-only: index, material, colour and the
+    owner's slot, None when it is picked by material), ``{}`` for a single-colour one."""
+    manifest = _loads(job.manifest_json)
+    raw = manifest.get("filaments")
+    if not isinstance(raw, list) or len(raw) < 2:
+        return {}
+    chosen = _loads(job.slots_json)
+    shown = []
+    for f in raw:
+        if not isinstance(f, dict) or type(f.get("index")) is not int:
+            return {}
+        slot = chosen.get(str(f["index"]))
+        shown.append({
+            "index": f["index"], "material": f.get("material"), "color": f.get("color"),
+            "slot": slot if type(slot) is int else None,
+        })
+    return {"filaments": shown}
 
 
 def _history(row: PrintRow) -> dict[str, Any]:
