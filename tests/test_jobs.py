@@ -437,3 +437,56 @@ def test_path_intake_keeps_the_model_preview(store, settings, tmp_path):
     other = _write_job(root / "nopreview" / "out")
     job2 = create_job_from_path(store, settings, other, root)
     assert not (job_dir(settings, job2.id) / "preview.bin").exists()
+
+
+# -- ready 3MF ------------------------------------------------------------------------
+
+from bambu_mcp.jobs import create_job_from_3mf  # noqa: E402
+from bambu_mcp.manifest import is_multi  # noqa: E402
+from test_readymade import build_3mf  # noqa: E402
+
+
+def test_ready_3mf_becomes_a_job(store, settings, tmp_path):
+    root = tmp_path / "prints"
+    root.mkdir()
+    data = build_3mf(paint={0: "4"})
+    (root / "Чукі.3mf").write_bytes(data)
+    job = create_job_from_3mf(store, settings, root / "Чукі.3mf", root)
+    m = load_job_manifest(settings, job)
+    assert job.name == "Chuki" and job.kind == "part"
+    assert is_multi(m) and [f.index for f in m.filaments] == [1, 3]
+    stored = read_job_file(settings, job)
+    assert hashlib.sha256(stored).hexdigest() == job.file_sha256 == m.file_sha256
+    assert m.source["original_sha256"] == hashlib.sha256(data).hexdigest()
+    assert m.source["original_name"] == "Чукі.3mf"
+    assert stored != data  # the cleaned copy
+
+
+def test_ready_3mf_name_given(store, settings, tmp_path):
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "a.3mf").write_bytes(build_3mf())
+    assert create_job_from_3mf(store, settings, root / "a.3mf", root, name="Лапка Ася").name == "Lapka Asia"
+
+
+def test_ready_3mf_outside_root_refused(store, settings, tmp_path):
+    root = tmp_path / "prints"
+    root.mkdir()
+    outside = tmp_path / "x.3mf"
+    outside.write_bytes(build_3mf())
+    (root / "link.3mf").symlink_to(outside)
+    for path in (outside, root / "link.3mf"):
+        with pytest.raises(JobError, match="outside"):
+            create_job_from_3mf(store, settings, path, root)
+    assert store.jobs(10) == []
+
+
+def test_ready_3mf_refusal_is_russian(store, settings, tmp_path):
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "bad.3mf").write_bytes(b"not a zip")
+    with pytest.raises(JobError) as e:
+        create_job_from_3mf(store, settings, root / "bad.3mf", root)
+    assert "это не 3MF" in str(e.value)
+    assert str(tmp_path) not in str(e.value)
+    assert store.jobs(10) == []

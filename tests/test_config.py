@@ -246,3 +246,20 @@ def test_halfway_settings(tmp_path):
         toml.write_text(bad)
         with pytest.raises(ValueError):
             Settings.load(toml)
+
+
+def test_ready_3mf_root(tmp_path):
+    toml = tmp_path / "config.toml"
+    assert Settings.load(toml if toml.exists() else _empty(tmp_path)).ready_3mf_root is None
+    root = (tmp_path / "prints").as_posix()
+    toml.write_text(f'ready_3mf_root = "{root}"\n')
+    assert Settings.load(toml).ready_3mf_root == Path(root)
+    toml.write_text('ready_3mf_root = "prints"\n')
+    with pytest.raises(ValueError, match="ready_3mf_root must be an absolute path"):
+        Settings.load(toml)
+
+
+def _empty(tmp_path):
+    path = tmp_path / "empty.toml"
+    path.write_text("")
+    return path
