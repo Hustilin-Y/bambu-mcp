@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,11 +26,12 @@ from bambu_mcp.store.models import (
     SentRef,
     Spool,
     Tariff,
+    Weighing,
 )
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 18
+_SCHEMA_VERSION = 19
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -155,6 +156,31 @@ _MIGRATIONS = {
     "    deducted_spool_id INTEGER REFERENCES spools(id),\n"
     "    PRIMARY KEY (print_id, filament_index)\n"
     ");",
+    # A spool's catalogue line, kind, tare and purchase; each weighing (gross, tare, what the
+    # book said, the drift); the owner's local layer over the built-in catalogue (JSON per line).
+    19: "ALTER TABLE spools ADD COLUMN line_id TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN spool_kind TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN tare_g REAL;\n"
+    "ALTER TABLE spools ADD COLUMN tare_source TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN batch TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN seller TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN bought_on TEXT;\n"
+    "CREATE TABLE weighings (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    spool_id INTEGER NOT NULL REFERENCES spools(id),\n"
+    "    at TEXT NOT NULL,\n"
+    "    gross_g REAL NOT NULL,\n"
+    "    tare_g REAL NOT NULL,\n"
+    "    remaining_g REAL NOT NULL,\n"
+    "    book_g REAL NOT NULL,\n"
+    "    drift_g REAL NOT NULL\n"
+    ");\n"
+    "CREATE INDEX weighings_spool ON weighings (spool_id, at);\n"
+    "CREATE TABLE catalogue_local (\n"
+    "    line_id TEXT PRIMARY KEY,\n"
+    "    data_json TEXT NOT NULL,\n"
+    "    updated_at TEXT NOT NULL\n"
+    ");",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -175,6 +201,13 @@ _SPOOL_FIELDS = frozenset(
         "tray_info_idx",
         "nozzle_temp_min",
         "nozzle_temp_max",
+        "line_id",
+        "spool_kind",
+        "tare_g",
+        "tare_source",
+        "batch",
+        "seller",
+        "bought_on",
     }
 )
 _PRINT_FIELDS = frozenset(
@@ -222,6 +255,26 @@ def _spool(row: sqlite3.Row) -> Spool:
         nozzle_temp_min=row["nozzle_temp_min"],
         nozzle_temp_max=row["nozzle_temp_max"],
         currency=row["currency"],
+        line_id=row["line_id"],
+        spool_kind=row["spool_kind"],
+        tare_g=row["tare_g"],
+        tare_source=row["tare_source"],
+        batch=row["batch"],
+        seller=row["seller"],
+        bought_on=row["bought_on"],
+    )
+
+
+def _weighing(row: sqlite3.Row) -> Weighing:
+    return Weighing(
+        id=row["id"],
+        spool_id=row["spool_id"],
+        at=datetime.fromisoformat(row["at"]),
+        gross_g=row["gross_g"],
+        tare_g=row["tare_g"],
+        remaining_g=row["remaining_g"],
+        book_g=row["book_g"],
+        drift_g=row["drift_g"],
     )
 
 
@@ -510,6 +563,46 @@ class Store:
 
     def set_spool_weight(self, id: int, remaining_g: float) -> None:
         self.update_spool(id, remaining_g=remaining_g)
+
+    # -- weighings and the local catalogue layer --------------------------
+
+    def add_weighing(
+        self, spool_id: int, at: datetime, gross_g: float, tare_g: float, remaining_g: float, book_g: float
+    ) -> Weighing:
+        """Record a weighing and set the spool's remaining grams to it; drift is weighed minus booked."""
+        drift = remaining_g - book_g
+        with self._tx() as conn:
+            cur = conn.execute("UPDATE spools SET remaining_g = ? WHERE id = ?", (remaining_g, spool_id))
+            if cur.rowcount == 0:
+                raise KeyError(f"no spool {spool_id}")
+            cur = conn.execute(
+                "INSERT INTO weighings (spool_id, at, gross_g, tare_g, remaining_g, book_g, drift_g)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (spool_id, at.isoformat(), gross_g, tare_g, remaining_g, book_g, drift),
+            )
+            return Weighing(int(cur.lastrowid), spool_id, at, gross_g, tare_g, remaining_g, book_g, drift)
+
+    def weighings(self, spool_id: int, limit: int = 20) -> list[Weighing]:
+        """The spool's weighings, newest first."""
+        rows = self._conn().execute(
+            "SELECT * FROM weighings WHERE spool_id = ? ORDER BY at DESC, id DESC LIMIT ?", (spool_id, limit)
+        )
+        return [_weighing(r) for r in rows]
+
+    def local_lines(self) -> dict[str, dict]:
+        """The owner's local catalogue entries: line id -> the keys they set."""
+        rows = self._conn().execute("SELECT line_id, data_json FROM catalogue_local ORDER BY line_id")
+        return {r["line_id"]: json.loads(r["data_json"]) for r in rows}
+
+    def put_local_line(self, line_id: str, data: dict) -> None:
+        """Set a line's local entry, replacing the previous one. Validated when merged, not here."""
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO catalogue_local (line_id, data_json, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(line_id) DO UPDATE SET data_json = excluded.data_json,"
+                " updated_at = excluded.updated_at",
+                (line_id, json.dumps(data, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+            )
 
     # -- AMS slots -------------------------------------------------------
 

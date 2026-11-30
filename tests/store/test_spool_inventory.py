@@ -95,10 +95,10 @@ def test_migration_15_on_existing_db(tmp_path):
     s = Store(tmp_path / "old.db")
     s.migrate()
     conn = s._conn()
-    conn.executescript("BEGIN; DROP TABLE slot_presence; ALTER TABLE prints DROP COLUMN plan_g; ALTER TABLE prints DROP COLUMN plan_note; ALTER TABLE prints DROP COLUMN end_percent; ALTER TABLE outbox DROP COLUMN keep_buttons; ALTER TABLE jobs DROP COLUMN slots_json; DROP TABLE print_spools; PRAGMA user_version = 14; COMMIT;")
+    conn.executescript("BEGIN; DROP TABLE weighings; DROP TABLE catalogue_local; ALTER TABLE spools DROP COLUMN line_id; ALTER TABLE spools DROP COLUMN spool_kind; ALTER TABLE spools DROP COLUMN tare_g; ALTER TABLE spools DROP COLUMN tare_source; ALTER TABLE spools DROP COLUMN batch; ALTER TABLE spools DROP COLUMN seller; ALTER TABLE spools DROP COLUMN bought_on; DROP TABLE slot_presence; ALTER TABLE prints DROP COLUMN plan_g; ALTER TABLE prints DROP COLUMN plan_note; ALTER TABLE prints DROP COLUMN end_percent; ALTER TABLE outbox DROP COLUMN keep_buttons; ALTER TABLE jobs DROP COLUMN slots_json; DROP TABLE print_spools; PRAGMA user_version = 14; COMMIT;")
     spool = _spool(s)
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
     assert s.spools()[0].id == spool
     assert 15 in _MIGRATIONS
     s.close()

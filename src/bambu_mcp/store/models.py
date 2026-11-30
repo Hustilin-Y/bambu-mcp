@@ -24,10 +24,32 @@ class Spool:
     nozzle_temp_min: int | None = None  # nozzle_temperature_range_low
     nozzle_temp_max: int | None = None  # nozzle_temperature_range_high
     currency: str = "UAH"  # ISO code of price_uah (the name predates currencies)
+    # Catalogue line, spool kind (plastic, cardboard, refill), empty-spool tare and where it came from.
+    line_id: str | None = None
+    spool_kind: str | None = None
+    tare_g: float | None = None
+    tare_source: str | None = None
+    batch: str | None = None
+    seller: str | None = None
+    bought_on: str | None = None  # ISO date
 
     @property
     def price_per_kg_uah(self) -> float:
         return self.price_uah / self.net_g * 1000
+
+
+@dataclass(frozen=True)
+class Weighing:
+    """One weighing of a spool: what the scale said, and how far it was from the book."""
+
+    id: int
+    spool_id: int
+    at: datetime
+    gross_g: float
+    tare_g: float
+    remaining_g: float
+    book_g: float
+    drift_g: float  # remaining_g - book_g
 
 
 @dataclass(frozen=True)
