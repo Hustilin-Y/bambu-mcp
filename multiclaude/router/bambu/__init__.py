@@ -494,7 +494,7 @@ def _fit_spools(state, person):
         pass
 
 
-SPOOL_ACTIONS = ("spools", "spool", "slot", "slotsend")
+SPOOL_ACTIONS = ("spools", "spool", "weigh", "slot", "slotsend")
 
 
 def _dry(action, values):
@@ -553,6 +553,20 @@ def _spool_action(user, action, values):
         text = f"Катушка №{number} сохранена." if spool_id else f"Катушка №{number} добавлена. Напиши №{number} на катушке."
         _refresh_spools(user, person)
         return {"text": text}
+    if action == "weigh":
+        spool_id = _number(values.get("id"))
+        gross = _float(values.get("gross_g"))
+        if spool_id is None:
+            return {"error": "Не понял, какая катушка."}
+        if gross is None:
+            return {"error": "Не понял вес: пиши граммы цифрами."}
+        status, answer = _service().post(f"/v1/spools/{spool_id}/weigh", {"gross_g": gross})
+        if status != 200:
+            return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+        _refresh_spools(user, person)
+        return {"text": f"Катушка №{spool_id} взвешена.",
+                "weigh": {"spool": answer.get("spool") or {}, "warn": bool(answer.get("warn")),
+                          "note": str(answer.get("note") or "")}}
     slot = _number(values.get("slot"), minimum=0)
     if slot is None:
         return {"error": "Не понял, какой слот."}

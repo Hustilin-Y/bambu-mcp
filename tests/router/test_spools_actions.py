@@ -106,7 +106,7 @@ def test_state_carries_inventory_or_catalog(mc):
 
 def test_non_owner_refused_spool_actions(mc):
     serve(mc)
-    for action in ("spools", "spool", "slot", "slotsend"):
+    for action in ("spools", "spool", "weigh", "slot", "slotsend"):
         assert mc.bambu.chat_tab_action(MEMBER, action, {}) == {"error": "Только для владельца."}
     assert mc.client.posts == []
 
@@ -145,3 +145,22 @@ def test_poll_fast_while_drying_starts():
     assert bambu_client.poll_every(snap) == bambu_client.POLL_ACTIVE
     snap["ams"][0]["starting"] = False
     assert bambu_client.poll_every(snap) == bambu_client.POLL_IDLE
+
+
+def test_weigh_posts_gross_and_returns_the_result(mc):
+    serve(mc)
+    entry = {"id": 4, "remaining_g": 640.0, "tare_g": 250.0}
+    mc.client.answers["/v1/spools/4/weigh"] = (200, {"spool": entry, "warn": True, "note": "Вес меньше."})
+    answer = mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "890,5"})
+    assert mc.client.posts[-1] == ("/v1/spools/4/weigh", {"gross_g": 890.5})
+    assert answer["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
+
+
+def test_weigh_refusals(mc):
+    serve(mc)
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "x", "gross_g": "800"})
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "много"})
+    assert mc.client.posts == []
+    mc.client.answers["/v1/spools/4/weigh"] = (409, {"error": "Вес на весах меньше тары катушки."})
+    assert mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "100"}) == {
+        "error": "Вес на весах меньше тары катушки."}
