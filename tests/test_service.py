@@ -4713,3 +4713,39 @@ async def test_fpick_and_fslot_presses_change_one_colour(harness):
     await until(lambda: harness.store.job(job.id).slots_json is not None)
     assert json.loads(harness.store.job(job.id).slots_json) == {"3": 1}
     await until(lambda: len(harness.notifier.sent) >= 2 or harness.notifier.edits)
+
+
+async def test_multi_slice_sends_a_preset_and_colour_per_declared_filament(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = service._slicer.requests
+    assert req.filaments == (PRESET, PRESET, BLUE_PRESET, PRESET)
+    assert req.colors == ("#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF")
+    assert req.filament == PRESET
+    store.close()
+
+
+async def test_single_slice_sends_no_filament_list(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = service._slicer.requests
+    assert req.filaments == () and req.colors == ()
+    store.close()
+
+
+async def test_an_old_agent_is_named_when_it_refuses_the_filament_list(tmp_path):
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: colors"))
+    service, store, notifier = job_service(tmp_path, slicer=old)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any("обнови slice-agent на ПК" in m["text"] for m in notifier.sent)
+    store.close()

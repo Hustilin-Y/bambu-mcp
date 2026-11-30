@@ -188,6 +188,9 @@ class SliceRequest:
     filament: str
     plate_type: str
     overrides: Mapping[str, object] = field(default_factory=dict)
+    # A multi-filament slice: a preset and a colour per declared filament, in index order.
+    filaments: tuple[str, ...] = ()
+    colors: tuple[str, ...] = ()
 
     @property
     def out_file(self) -> str:
@@ -206,6 +209,11 @@ class SliceRequest:
                 "filament": self.filament,
                 "plate_type": self.plate_type,
                 "overrides": dict(self.overrides),
+                **(
+                    {"filaments": list(self.filaments), "colors": list(self.colors)}
+                    if len(self.filaments) > 1
+                    else {}
+                ),
             }
         ).encode("utf-8")
 

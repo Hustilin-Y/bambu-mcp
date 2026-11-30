@@ -9,7 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,6 +132,57 @@ def nozzle_process_set(cfg: AgentConfig, process_set: str, nozzle: str) -> str:
     return own if own in cfg.process_sets else process_set
 
 
+MAX_FILAMENTS = 16
+MULTI_PROCESS = "process-multi.json"
+_COLOUR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+# A multi-filament slice: a prime tower always, and supports print with the current filament so
+# they never pull one that has no slot.
+MULTI_PROCESS_KEYS = {"enable_prime_tower": "1", "support_filament": "0", "support_interface_filament": "0"}
+
+
+def check_filaments(cfg: AgentConfig, filaments: Sequence[str], colors: Sequence[str]) -> None:
+    """A multi-filament list: 2..16 known presets and as many #RRGGBB colours. ``ValueError``."""
+    if not 1 < len(filaments) <= MAX_FILAMENTS:
+        raise ValueError(f"filaments must list 2..{MAX_FILAMENTS} presets")
+    if len(colors) != len(filaments):
+        raise ValueError("colors must have one colour per filament")
+    for name in filaments:
+        if name not in cfg.filaments:
+            raise ValueError(f"unknown filament: {name!r}")
+    for colour in colors:
+        if not isinstance(colour, str) or not _COLOUR_RE.fullmatch(colour):
+            raise ValueError("colors must be #RRGGBB")
+
+
+def multi_files(out_dir: Path, count: int) -> tuple[list[Path], Path]:
+    """Where a multi-filament slice's preset copies live in its work dir: one per filament, the process."""
+    return [out_dir / f"filament-{i}.json" for i in range(1, count + 1)], out_dir / MULTI_PROCESS
+
+
+def write_multi_profiles(
+    cfg: AgentConfig,
+    *,
+    nozzle: str,
+    process_set: str,
+    filaments: Sequence[str],
+    colors: Sequence[str],
+    out_dir: Path,
+) -> None:
+    """Copies of the flattened presets for one multi-filament slice: each filament with its slot's
+    colour (Studio computes the flush volumes from them), the process with MULTI_PROCESS_KEYS."""
+    check_filaments(cfg, filaments, colors)
+    prof = cfg.profiles_dir
+    paths, process_path = multi_files(out_dir, len(filaments))
+    for path, name, colour in zip(paths, filaments, colors, strict=True):
+        data = json.loads((prof / f"filament-{_slug(name)}.json").read_text(encoding="utf-8"))
+        data["filament_colour"] = [colour.upper()]
+        path.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    process = nozzle_process_set(cfg, process_set, nozzle)
+    data = json.loads((prof / f"process-{process}.json").read_text(encoding="utf-8"))
+    data.update(MULTI_PROCESS_KEYS)
+    process_path.write_text(json.dumps(data, indent=4), encoding="utf-8")
+
+
 def build_command(
     cfg: AgentConfig,
     *,
@@ -144,8 +195,14 @@ def build_command(
     kit: bool,
     overrides: Overrides,
     out_dir: Path | None = None,
+    filaments: Sequence[str] = (),
+    colors: Sequence[str] = (),
 ) -> list[str]:
-    """argv for the Studio CLI. Names are checked against the config before they reach a path."""
+    """argv for the Studio CLI. Names are checked against the config before they reach a path.
+
+    ``filaments`` (2..16, one per declared filament, with ``colors``) slice with the copies
+    ``write_multi_profiles`` puts in ``out_dir``; one filament or none is today's command.
+    """
     check_out_name(out_name)
     if nozzle not in cfg.machine:
         raise ValueError(f"unknown nozzle: {nozzle!r}")
@@ -158,14 +215,20 @@ def build_command(
         raise ValueError(f"unknown plate_type: {plate_type!r}")
     process = nozzle_process_set(cfg, process_set, nozzle)
     prof = cfg.profiles_dir
+    process_file = prof / f"process-{process}.json"
+    filament_files = str(prof / f"filament-{_slug(filament)}.json")
+    if len(filaments) > 1:
+        check_filaments(cfg, filaments, colors)
+        paths, process_file = multi_files(out_dir or cfg.sliced_dir / f".work-{out_name}", len(filaments))
+        filament_files = ";".join(str(p) for p in paths)
     return [
         str(cfg.studio_exe),
         "--slice", "0",
         "--arrange", "0" if kit else "1",
         "--orient", "0",
         "--curr-bed-type", plate_type,
-        "--load-settings", f"{prof / f'machine-{nozzle}.json'};{prof / f'process-{process}.json'}",
-        "--load-filaments", str(prof / f"filament-{_slug(filament)}.json"),
+        "--load-settings", f"{prof / f'machine-{nozzle}.json'};{process_file}",
+        "--load-filaments", filament_files,
         *overrides.args(),
         "--export-3mf", f"{out_name}{OUT_SUFFIX}",  # the CLI adds no extension
         "--outputdir", str(out_dir or cfg.sliced_dir),
@@ -287,6 +350,15 @@ def slice_isolated(
         if work.exists():
             shutil.rmtree(work)  # a leftover from a crashed run; failure propagates (OSError)
         work.mkdir(parents=True)
+        if len(build_kwargs.get("filaments") or ()) > 1:
+            write_multi_profiles(
+                cfg,
+                nozzle=build_kwargs["nozzle"],
+                process_set=build_kwargs["process_set"],
+                filaments=build_kwargs["filaments"],
+                colors=build_kwargs.get("colors") or (),
+                out_dir=work,
+            )
         run = run_slice(cmd, work, timeout_s, popen, killer)
         produced = work / f"{out_name}{OUT_SUFFIX}"
         if run.return_code != 0 or not produced.is_file():

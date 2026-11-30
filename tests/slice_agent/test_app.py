@@ -593,3 +593,29 @@ def test_toolpath_route_refuses_odd_names(tmp_path):
         r = client.get(f"/toolpaths/{name}", headers=AUTH)
         assert r.status_code == 404, name
         assert b"secret" not in r.content and b"sliced" not in r.content
+
+
+def test_slice_with_several_filaments(tmp_path):
+    cfg, slicer, _pc, client = harness(tmp_path)
+    four = ["Generic PETG @BBL P2S"] * 4
+    colours = ["#FFFFFF", "#FFFFFF", "#792B36", "#FFFFFF"]
+    r = client.post("/slice", files=files(job(filaments=four, colors=colours)), headers=AUTH)
+    assert r.status_code == 200, r.text
+    (call,) = slicer.calls
+    assert call["filaments"] == tuple(four) and call["colors"] == tuple(colours)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"filaments": ["Generic PETG @BBL P2S", "Other"], "colors": ["#FFFFFF", "#000000"]},
+        {"filaments": ["Generic PETG @BBL P2S"] * 2},
+        {"filaments": "Generic PETG @BBL P2S", "colors": ["#FFFFFF"]},
+        {"filaments": ["Generic PETG @BBL P2S"] * 2, "colors": ["#FFFFFF", "nope"]},
+    ],
+)
+def test_bad_filament_lists_422(tmp_path, changes):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    r = client.post("/slice", files=files(job(**changes)), headers=AUTH)
+    assert r.status_code == 422, r.text
+    assert slicer.calls == []

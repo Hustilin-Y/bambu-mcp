@@ -414,3 +414,63 @@ def test_overrides_layer_from_profile():
         Overrides.parse({"layer_height": 0.2}, "0.4", custom)
     with pytest.raises(ValueError, match="curr_bed_type"):
         Overrides.parse({"curr_bed_type": "Textured PEI Plate"}, "0.4", custom)
+
+
+# -- several filaments -------------------------------------------------------------------
+
+PETG = "Generic PETG @BBL P2S"
+PLA = "Generic PLA @BBL P2S"
+
+
+def multi_cfg(tmp_path):
+    return replace(make_cfg(tmp_path), filaments=[PETG, PLA])
+
+
+def test_build_command_multi_filaments_use_the_work_copies(tmp_path):
+    cfg = multi_cfg(tmp_path)
+    work = tmp_path / "work"
+    argv = cmd(cfg, filaments=[PLA, PLA, PETG, PLA], colors=["#FFFFFF", "#FFFFFF", "#792B36", "#FFFFFF"], out_dir=work)
+    assert argv[argv.index("--load-filaments") + 1] == ";".join(str(work / f"filament-{i}.json") for i in range(1, 5))
+    assert argv[argv.index("--load-settings") + 1] == f"{cfg.profiles_dir / 'machine-0.4.json'};{work / 'process-multi.json'}"
+
+
+def test_build_command_one_filament_in_the_list_is_the_single_command(tmp_path):
+    cfg = multi_cfg(tmp_path)
+    assert cmd(cfg, filaments=[PETG], colors=["#FFFFFF"]) == cmd(cfg)
+
+
+@pytest.mark.parametrize(
+    "filaments, colors",
+    [
+        ([PLA, "Other"], ["#FFFFFF", "#000000"]),
+        ([PLA, PLA], ["#FFFFFF"]),
+        ([PLA, PLA], ["#FFFFFF", "red"]),
+        ([PLA] * 17, ["#FFFFFF"] * 17),
+    ],
+)
+def test_build_command_refuses_bad_filament_lists(tmp_path, filaments, colors):
+    with pytest.raises(ValueError):
+        cmd(multi_cfg(tmp_path), filaments=filaments, colors=colors, out_dir=tmp_path / "w")
+
+
+def test_write_multi_profiles(tmp_path):
+    cfg = multi_cfg(tmp_path)
+    cfg.profiles_dir.mkdir(parents=True)
+    (cfg.profiles_dir / "filament-generic-pla-bbl-p2s.json").write_text(
+        json.dumps({"name": PLA, "filament_colour": ["#000000"], "filament_type": ["PLA"]}))
+    (cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json").write_text(
+        json.dumps({"name": PETG, "filament_colour": ["#000000"], "filament_type": ["PETG"]}))
+    (cfg.profiles_dir / "process-standard.json").write_text(
+        json.dumps({"name": "P", "enable_prime_tower": "0", "wall_loops": "2"}))
+    work = tmp_path / "work"
+    work.mkdir()
+    runner.write_multi_profiles(cfg, nozzle="0.4", process_set="standard",
+                                filaments=[PLA, PETG], colors=["#FFFFFF", "#792B36"], out_dir=work)
+    one = json.loads((work / "filament-1.json").read_text())
+    two = json.loads((work / "filament-2.json").read_text())
+    assert one["filament_colour"] == ["#FFFFFF"] and one["filament_type"] == ["PLA"]
+    assert two["filament_colour"] == ["#792B36"] and two["filament_type"] == ["PETG"]
+    process = json.loads((work / "process-multi.json").read_text())
+    assert process["enable_prime_tower"] == "1"
+    assert process["support_filament"] == "0" and process["support_interface_filament"] == "0"
+    assert process["wall_loops"] == "2"

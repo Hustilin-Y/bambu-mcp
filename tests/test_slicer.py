@@ -765,3 +765,29 @@ async def test_fetch_toolpath_failure_leaves_nothing(tmp_path):
     with pytest.raises(FetchError):
         await Agent(httpx.Response(404)).client().fetch_toolpath("lamp-arm-7-p1.toolpath.bin", tmp_path / "t.bin")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_slice_request_json_single_has_no_filament_list():
+    body = json.loads(request().to_json())
+    assert "filaments" not in body and "colors" not in body
+    assert body["filament"] == "Generic PETG @BBL P2S"
+
+
+def test_slice_request_json_multi():
+    four = ("Generic PETG @BBL P2S",) * 4
+    colours = ("#FFFFFF", "#FFFFFF", "#792B36", "#FFFFFF")
+    body = json.loads(request(filaments=four, colors=colours).to_json())
+    assert body["filaments"] == list(four) and body["colors"] == list(colours)
+    assert body["filament"] == "Generic PETG @BBL P2S"  # an older agent refuses the list by name
+
+
+async def test_multi_slice_reaches_the_agent(tmp_path):
+    studio = FakeStudio()
+    cfg = make_cfg(tmp_path)
+    app = create_app(cfg, slicer=studio, pc_agent=no_pc_agent())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        two = ("Generic PETG @BBL P2S",) * 2
+        outcome = await client.slice(request(filaments=two, colors=("#FFFFFF", "#000000")), UPLOAD)
+    assert outcome.status == "ok"
+    assert studio.calls[0]["filaments"] == two

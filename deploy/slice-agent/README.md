@@ -135,6 +135,10 @@ Waking: bambu-service sends `POST /wake` to orchestra-gateway, then polls slice-
 
 One slice at a time: a second request gets 409 `busy`, and the service retries once. The Studio CLI gets 300 s, then the agent kills its process tree.
 
+Several colours: a multi-colour job sends one filament preset and one colour per filament the 3MF declares (`filaments`, `colors`). The agent writes copies of those presets into the slice's work dir with the slot's colour as `filament_colour` (Studio computes the flush volumes from them), and a copy of the process with `enable_prime_tower` on and `support_filament` / `support_interface_filament` 0, then passes them to `--load-filaments` joined by `;`. Every preset named must be in `filaments` of `slice-agent.toml` and flattened. An agent older than this refuses the request with "unknown job field", and bambu-service tells the owner to update it.
+
+Update to a new version: `git pull` in the repo root, then the restart below. Nothing to flatten unless the filament list changed.
+
 Output: `<name>-<job id>-p1.gcode.3mf` for a part, `<name>-<job id>-kit.gcode.3mf` for a kit (one file with all plates). Open it in Bambu Studio and print from there. Do **not** rename it: the service matches the print to the job by this name (Studio sends it as the print's subtask name, without `.gcode.3mf`). A re-slice overwrites the file of the same name.
 
 Restart (picks up a new token, config or code):
