@@ -992,7 +992,6 @@ export function mount(root, api) {
    * slicer picture under its row once asked for, then the job's own settings (design: variant B rows). */
   function jobNode(j, v) {
     const canPrint = ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down;
-    const busy = v.status.state !== "IDLE" && v.status.state !== "FINISH";
     const rows = j.plates.map((p) => [el("div", { className: "pt-plate-row" },
       el("div", { className: "pt-plate-num" }, String(p.index)),
       el("div", { className: "pt-plate-text" },
@@ -1001,25 +1000,26 @@ export function mount(root, api) {
       p.picture ? act("", "plate", { job_id: String(j.id), plate: String(p.index) },
         { className: "pt-icon-btn", off: Boolean(v.down), icon: "image", aria: `Превью слайсера, стол ${p.index}` }) : null,
       canPrint ? act("", "prepare", { job_id: String(j.id), plate: String(p.index) },
-        { className: "pt-icon-btn primary", off: busy || Boolean(j.printBlocked), icon: "print", aria: `Печатать стол ${p.index}` }) : null),
+        { className: "pt-icon-btn primary", off: Boolean(j.printBlocked), icon: "print", aria: `Печатать стол ${p.index}` }) : null),
       v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null]);
     return [
       j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
       rows.length ? el("div", { className: "pt-plates" }, ...rows.flat()) : null,
       ...flowOf(j, v),
-      canPrint && j.plates.length ? printBar(j, v, busy) : null];
+      canPrint && j.plates.length ? printBar(j, v) : null];
   }
 
   /* The job's main action, pinned to the bottom of the screen (design: variant C): print the plate the
-   * viewer shows, else the first; the slicer picture of that plate beside it. */
-  function printBar(j, v, busy) {
+   * viewer shows, else the first; the slicer picture of that plate beside it. Whether the printer may
+   * start is printBlocked's, from the service's own start states (FAILED after a cancel included). */
+  function printBar(j, v) {
     const shown = opened?.plate && j.plates.some((p) => p.index === opened.plate) ? opened.plate : j.plates[0].index;
     const p = j.plates.find((x) => x.index === shown);
     const values = { job_id: String(j.id), plate: String(shown) };
     return el("div", { className: "pt-actionbar" },
       p.picture ? act("", "plate", values, { className: "pt-icon-btn pt-bar-side", off: Boolean(v.down), icon: "image", aria: "Превью слайсера" }) : null,
       act(j.plates.length > 1 ? `Печатать стол ${shown}` : "Печатать", "prepare", values,
-        { className: "pt-button primary pt-bar-main", off: busy || Boolean(j.printBlocked), icon: "print" }));
+        { className: "pt-button primary pt-bar-main", off: Boolean(j.printBlocked), icon: "print" }));
   }
 
   /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
