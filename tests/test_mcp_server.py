@@ -62,6 +62,7 @@ TOOL_NAMES = {
     "set_country",
     "update_print",
     "create_job",
+    "create_job_from_3mf",
     "propose_job",
     "slice_job",
     "evaluate_job",
@@ -932,9 +933,10 @@ class CountingWaker:
 class JobHarness(Harness):
     """The MCP app on a real ``Service`` (fake slicer and waker, no printer link)."""
 
-    def __init__(self, tmp_path, *, jobs_root: Path | None = None) -> None:
+    def __init__(self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None) -> None:
         self.settings = Settings(
-            data_dir=tmp_path, power_w={"PLA": 200.0, "PETG": 230.0}, jobs_root_allowed=jobs_root
+            data_dir=tmp_path, power_w={"PLA": 200.0, "PETG": 230.0}, jobs_root_allowed=jobs_root,
+            ready_3mf_root=ready_root,
         )
         self.store = Store(tmp_path / "bambu.db")
         self.store.migrate()
@@ -1580,3 +1582,31 @@ def test_app_token_only_reaches_v1(tmp_path, caplog):
 def test_no_tool_resumes(h):
     names = {t["name"] for t in h.rpc("tools/list")["tools"]}
     assert not any("resume" in name for name in names)
+
+
+def test_create_job_from_3mf_off_without_root(jh):
+    text = jh.error("create_job_from_3mf", path=str(jh.settings.data_dir / "x.3mf"))
+    assert "ready_3mf_root" in text
+    assert jh.store.jobs(10) == []
+
+
+def test_create_job_from_3mf_inside_the_root(tmp_path):
+    from test_readymade import build_3mf
+
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "paw.3mf").write_bytes(build_3mf(paint={0: "4"}))
+    (root / "bad.3mf").write_bytes(b"nope")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", ready_root=root)
+    with harness.client:
+        created = harness.call("create_job_from_3mf", path=str(root / "paw.3mf"))
+        bad = harness.error("create_job_from_3mf", path=str(root / "bad.3mf"))
+        relative = harness.error("create_job_from_3mf", path="paw.3mf")
+    jobs = harness.store.jobs(10)
+    harness.store.close()
+    assert created == {"job_id": jobs[0].id, "name": "paw", "kind": "part", "status": "new",
+                       "filaments": [{"index": 1, "material": "PLA", "color": "#FFFFFF"},
+                                     {"index": 3, "material": "PLA", "color": "#792B36"}]}
+    assert "это не 3MF" in bad
+    assert "absolute" in relative

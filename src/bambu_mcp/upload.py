@@ -10,6 +10,7 @@ On any error: one English line on stderr and exit status 1.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -20,11 +21,12 @@ from typing import NoReturn
 import httpx
 
 from bambu_mcp.config import Settings
-from bambu_mcp.jobs import MAX_FILE_BYTES
+from bambu_mcp.jobs import MAX_FILE_BYTES, JobError, ready_job_parts
 from bambu_mcp.manifest import (
     MAX_MANIFEST_BYTES,
     ManifestError,
     load_manifest,
+    parse_manifest,
     verify_file,
 )
 
@@ -60,7 +62,12 @@ def _parser() -> argparse.ArgumentParser:
     up = sub.add_parser(
         "upload", help="send a print manifest and its 3MF to the service", allow_abbrev=False
     )
-    up.add_argument("manifest", type=Path, help="the <name>.print.json written by CAD Workshop")
+    what = up.add_mutually_exclusive_group(required=True)
+    what.add_argument("manifest", type=Path, nargs="?", help="the <name>.print.json written by CAD Workshop")
+    what.add_argument(
+        "--3mf", dest="ready", type=Path, help="a ready 3MF (MakerWorld etc.): cleaned and described here"
+    )
+    up.add_argument("--name", help="job name for --3mf (default: the file name)")
     up.add_argument("--url", help="service base URL, e.g. http://192.0.2.10:8765")
     up.add_argument(
         "--token-env",
@@ -68,6 +75,12 @@ def _parser() -> argparse.ArgumentParser:
         help=f"environment variable holding the bearer token (default {DEFAULT_TOKEN_ENV})",
     )
     return parser
+
+
+def _ready_reason(exc: JobError) -> str:
+    """The English cause of a refused ready 3MF (the CLI speaks English), from its Russian text."""
+    cause = exc.__cause__ or exc.__context__
+    return f"the 3MF cannot become a job: {cause}" if cause is not None else f"the 3MF cannot become a job: {exc}"
 
 
 def _configured_url() -> str | None:
@@ -124,16 +137,25 @@ def _upload(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> 
         raise CliError("--url is required (no service_url in the config named by BAMBU_CONFIG)")
     _check_url(url)
 
-    try:
-        manifest = load_manifest(args.manifest)
-    except ManifestError as exc:
-        raise CliError(str(exc)) from None
-    manifest_bytes = _read(args.manifest, MAX_MANIFEST_BYTES)
-    file_bytes = _read(args.manifest.parent / manifest.file, MAX_FILE_BYTES)
-    try:
-        verify_file(manifest, file_bytes)
-    except ManifestError as exc:
-        raise CliError(str(exc)) from None
+    if args.ready is not None:
+        try:
+            manifest_bytes, file_bytes = ready_job_parts(
+                _read(args.ready, MAX_FILE_BYTES), args.ready.name, args.name
+            )
+        except JobError as exc:
+            raise CliError(_ready_reason(exc)) from None
+        manifest = parse_manifest(json.loads(manifest_bytes))
+    else:
+        try:
+            manifest = load_manifest(args.manifest)
+        except ManifestError as exc:
+            raise CliError(str(exc)) from None
+        manifest_bytes = _read(args.manifest, MAX_MANIFEST_BYTES)
+        file_bytes = _read(args.manifest.parent / manifest.file, MAX_FILE_BYTES)
+        try:
+            verify_file(manifest, file_bytes)
+        except ManifestError as exc:
+            raise CliError(str(exc)) from None
 
     files = {
         "manifest": ("manifest.json", manifest_bytes, "application/json"),

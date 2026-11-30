@@ -45,10 +45,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
-from bambu_profiles import PrinterProfile, load_profile
 from bambu_mcp.cost import tariff_reminder_enabled
-from bambu_mcp.foreign import note_text
+from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
+from bambu_mcp.foreign import note_text
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
     EvaluationFailed,
@@ -61,9 +61,17 @@ from bambu_mcp.jobs import (
     create_job_from_path,
     incoming_dir,
 )
+from bambu_mcp.jobs import (
+    create_job_from_3mf as create_job_from_3mf_file,
+)
 from bambu_mcp.journal import FIT_VALUES, rebook_grams
+from bambu_mcp.manifest import (
+    INFILL_PATTERNS,
+    MAX_MANIFEST_BYTES,
+    ManifestError,
+    parse_manifest,
+)
 from bambu_mcp.messages import render_variants
-from bambu_mcp.manifest import INFILL_PATTERNS, MAX_MANIFEST_BYTES, ManifestError, parse_manifest
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
     NOZZLE_TEMP_RANGE,
@@ -73,10 +81,10 @@ from bambu_mcp.printer.link import (
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
-from bambu_mcp.drying import DryRefused
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff
+from bambu_profiles import PrinterProfile, load_profile
 from slice_agent.runner import (
     BRIM_TYPES,
     DENSITY_RANGE,
@@ -1013,6 +1021,32 @@ def build_mcp(
         if job is None:
             raise ToolError(f"job {job_id} not found")
         return job
+
+    @mcp.tool(annotations=WRITE)
+    async def create_job_from_3mf(path: str, name: str | None = None) -> dict[str, Any]:
+        """Create a print job from a ready 3MF (MakerWorld, Printables), by its absolute path on the
+        service machine, inside the configured ready_3mf_root.
+
+        The author's print settings are dropped (the job prints with our sets and goals); the
+        geometry, which part uses which filament, and the colour paint are kept. `filaments` lists
+        the filaments the model uses: a multi-colour job gets a slot per filament. `name` is the
+        job name (default: the file name).
+        """
+        root = settings.ready_3mf_root
+        if root is None:
+            raise ToolError("ready 3MF intake is off: set ready_3mf_root in config.toml")
+        file = Path(path)
+        if not file.is_absolute():
+            raise ToolError("path must be an absolute path")
+        try:
+            job = create_job_from_3mf_file(store, settings, file, root, name)
+        except JobError as exc:
+            raise ToolError(str(exc)) from None
+        manifest = parse_manifest(json.loads(job.manifest_json))
+        return {
+            "job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status,
+            "filaments": [{"index": f.index, "material": f.material, "color": f.color} for f in manifest.filaments],
+        }
 
     @mcp.tool(annotations=WRITE)
     async def create_job(manifest_path: str) -> dict[str, Any]:

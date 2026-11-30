@@ -12,6 +12,8 @@ Error messages (``JobError``) are shown to clients: they never contain server pa
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -31,6 +33,14 @@ from bambu_mcp.manifest import (
     ManifestError,
     load_manifest,
     verify_file,
+)
+from bambu_mcp.readymade import (
+    DENSITY,
+    ReadyError,
+    ascii_name,
+    clean_3mf,
+    manifest_for,
+    read_3mf,
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job
@@ -364,3 +374,39 @@ class JobUpload:
         if self.path is not None:
             with contextlib.suppress(OSError):  # stale entries are cleared at the next intake
                 self.path.unlink(missing_ok=True)
+
+
+def ready_job_parts(data: bytes, original_name: str, name: str | None = None) -> tuple[bytes, bytes]:
+    """(manifest bytes, cleaned 3MF) for a ready 3MF. ``JobError`` with the Russian reason."""
+    try:
+        info = read_3mf(data)
+        clean = clean_3mf(data)
+    except ReadyError as exc:
+        raise JobError(exc.text) from None
+    title = name or Path(original_name).stem
+    file = f"{ascii_name(title)}.3mf"
+    manifest = manifest_for(
+        info,
+        title,
+        file,
+        hashlib.sha256(clean).hexdigest(),
+        hashlib.sha256(data).hexdigest(),
+        original_name,
+        DENSITY,
+    )
+    return json.dumps(manifest, ensure_ascii=False).encode("utf-8"), clean
+
+
+def create_job_from_3mf(
+    store: Store, settings: Settings, path: Path, allowed_root: Path, name: str | None = None
+) -> Job:
+    """A job from a ready 3MF (MakerWorld and the like) inside ``allowed_root``: the file is
+    cleaned of its author's process settings and gets a manifest built from its contents."""
+    try:
+        root = Path(allowed_root).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise JobError("the ready 3MF root does not exist") from None
+    file_path = _inside(root / Path(path), root, "3MF")
+    data = _read_capped(file_path, MAX_FILE_BYTES, "3MF")
+    manifest_bytes, clean = ready_job_parts(data, Path(path).name, name)
+    return _create(store, settings, manifest_bytes, lambda _m: clean)

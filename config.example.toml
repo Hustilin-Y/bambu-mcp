@@ -35,6 +35,8 @@ tls_mode = "ca"
 # manifest and its 3MF must resolve inside it (links included). Unset: path intake
 # is off and jobs arrive only through POST /jobs (`bambu-mcp upload`).
 # jobs_root_allowed = "/srv/cad-workshop/out"
+# Ready 3MF files (MakerWorld etc.) for create_job_from_3mf: off unless set; absolute path.
+# ready_3mf_root = "/srv/prints"
 
 # orchestra-gateway, used to wake the PC (key in .env as GATEWAY_KEY).
 # gateway_url = "http://<gateway host>:<port>"

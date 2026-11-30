@@ -14,7 +14,7 @@ A Python service that monitors and drives a Bambu Lab 3D printer over its local 
 | Kind | Tools |
 | --- | --- |
 | Read | `printer_status`, `ams_status`, `camera_snapshot`, `print_history`, `spools`, `plates`, `jobs`, `job_status` |
-| Write (service data) | `add_spool`, `update_spool`, `set_spool_weight`, `map_slot`, `add_plate`, `set_default_plate`, `set_tariff`, `set_currency`, `set_country`, `set_amortization`, `update_print`, `create_job`, `propose_job`, `slice_job`, `evaluate_job`, `choose_variant`, `reset_settings` |
+| Write (service data) | `add_spool`, `update_spool`, `set_spool_weight`, `map_slot`, `add_plate`, `set_default_plate`, `set_tariff`, `set_currency`, `set_country`, `set_amortization`, `update_print`, `create_job`, `create_job_from_3mf`, `propose_job`, `slice_job`, `evaluate_job`, `choose_variant`, `reset_settings` |
 | Printer writes | `load_spool` (AMS slot or external spool setting), `prepare_print` (sends the start confirmation, starts nothing), `upload_to_printer` (copies a checked, sliced job to the printer's storage, starts nothing: for cloud mode), `pause_print` (only while `RUNNING`), `request_stop` (sends the stop confirmation, stops nothing) |
 
 There is no `start_print` tool and no resume tool: resume is the owner's Resume button only. The Mini App's `/v1/` API (an `APP_TOKEN_*` token, never valid on `/mcp`) reads a snapshot and capabilities and can pause, ask to stop, prepare and send a snapshot. See [deploy/README.md](deploy/README.md), step 8, for what phase 3 needs and what is never exposed.

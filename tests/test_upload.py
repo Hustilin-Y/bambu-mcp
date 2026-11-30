@@ -202,3 +202,32 @@ def test_upload_cli_bad_response_body(manifest, capsys):
     code = upload.main(["upload", str(manifest), "--url", "http://h:1"], transport=rec.transport)
     assert code == 1
     _one_line(capsys.readouterr().err)
+
+
+def test_upload_cli_ready_3mf(tmp_path, capsys):
+    from test_readymade import build_3mf
+
+    from bambu_mcp.manifest import parse_manifest
+
+    path = tmp_path / "Чукі.3mf"
+    path.write_bytes(build_3mf(paint={0: "4"}))
+    rec = Recorder()
+    code = upload.main(["upload", "--3mf", str(path), "--url", "http://192.0.2.10:8765"], transport=rec.transport)
+    out = capsys.readouterr()
+    assert code == 0 and out.out == "42\n", out.err
+    (req,) = rec.requests
+    assert str(req.url) == "http://192.0.2.10:8765/jobs"
+    body = req.content
+    start = body.index(b"{", body.index(b'name="manifest"'))
+    end = body.index(b"\r\n--", start)
+    m = parse_manifest(json.loads(body[start:end]))
+    assert m.name == "Chuki" and [f.index for f in m.filaments] == [1, 3]
+    assert b'filename="Chuki.3mf"' in body
+
+
+def test_upload_cli_ready_3mf_refused(tmp_path, capsys):
+    path = tmp_path / "x.3mf"
+    path.write_bytes(b"nope")
+    code = upload.main(["upload", "--3mf", str(path), "--url", "http://192.0.2.10:8765"], transport=Recorder().transport)
+    assert code == 1
+    assert "not a zip" in _one_line(capsys.readouterr().err)

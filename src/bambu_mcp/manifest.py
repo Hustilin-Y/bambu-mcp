@@ -10,7 +10,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -74,6 +74,16 @@ HINT_VALIDATORS = {
 
 
 @dataclass(frozen=True)
+class FilamentInfo:
+    """A filament the model uses: its number in the 3MF (1-based), material and colour (#RRGGBB)."""
+
+    index: int
+    material: str
+    color: str
+    name: str | None = None
+
+
+@dataclass(frozen=True)
 class PlateInfo:
     index: int
     objects: tuple[dict, ...]
@@ -81,6 +91,7 @@ class PlateInfo:
     hints: dict
     estimate_g: float
     hint_conflicts: tuple[str, ...] = ()  # hint keys the kit plate's parts disagree on
+    filaments: tuple[int, ...] = ()  # indexes of the manifest filaments this plate uses
 
 
 @dataclass(frozen=True)
@@ -98,6 +109,63 @@ class Manifest:
     hints: dict
     estimate_g: float
     source: dict = field(default_factory=dict)
+    filaments: tuple[FilamentInfo, ...] = ()  # empty: a single-filament job, as before
+
+
+MAX_FILAMENTS = 16
+_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def _filaments(value: object) -> tuple[FilamentInfo, ...]:
+    if not isinstance(value, list) or not value:
+        raise ManifestError("manifest filaments must be a non-empty list")
+    if len(value) > MAX_FILAMENTS:
+        raise ManifestError(f"manifest has too many filaments (max {MAX_FILAMENTS})")
+    out: list[FilamentInfo] = []
+    for pos, raw in enumerate(value):
+        where = f"filaments[{pos}]"
+        data = _obj(raw, where)
+        index = _need(data, "index", where)
+        if not _is_int(index) or not 1 <= index <= MAX_FILAMENTS:
+            raise ManifestError(f"{where}: index must be an integer 1..{MAX_FILAMENTS}")
+        material = _need(data, "material", where)
+        if not isinstance(material, str) or not material.strip():
+            raise ManifestError(f"{where}: material must be a non-empty string")
+        color = _need(data, "color", where)
+        if not isinstance(color, str) or not _COLOR_RE.fullmatch(color):
+            raise ManifestError(f"{where}: color must be #RRGGBB")
+        name = data.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 100):
+            raise ManifestError(f"{where}: name must be a string of at most 100 characters")
+        out.append(FilamentInfo(index, material.strip(), color.upper(), name))
+    indexes = [f.index for f in out]
+    if len(set(indexes)) != len(indexes):
+        raise ManifestError("manifest filaments have duplicate indexes")
+    return tuple(out)
+
+
+def _plate_filaments(value: object, where: str, known: tuple[int, ...]) -> tuple[int, ...]:
+    if not isinstance(value, list) or not value or not all(_is_int(i) for i in value):
+        raise ManifestError(f"{where}: filaments must be a non-empty list of filament indexes")
+    unknown = [i for i in value if i not in known]
+    if unknown:
+        raise ManifestError(f"{where}: filaments {unknown} are not in the manifest filaments")
+    return tuple(dict.fromkeys(value))
+
+
+def used_filaments(m: Manifest, plate: int | None = None) -> tuple[FilamentInfo, ...]:
+    """The manifest's filaments, or those plate ``plate`` uses."""
+    if plate is None:
+        return m.filaments
+    found = next((p for p in m.plates if p.index == plate), None)
+    if found is None:
+        return ()
+    return tuple(f for f in m.filaments if f.index in found.filaments)
+
+
+def is_multi(m: Manifest, plate: int | None = None) -> bool:
+    """More than one filament used (on the plate, when given)."""
+    return len(used_filaments(m, plate)) > 1
 
 
 def _need(data: Mapping, key: str, where: str = "manifest") -> Any:
@@ -244,7 +312,18 @@ def parse_manifest(data: object) -> Manifest:
     grams = _estimate(root, "manifest")
     if grams is None and kind == "part":
         raise ManifestError("manifest: missing required field 'estimate'")
+    filaments = _filaments(root["filaments"]) if root.get("filaments") is not None else ()
+    known = tuple(f.index for f in filaments)
     plates = [_plate(p, i, checks, hints, grams, kind == "part") for i, p in enumerate(raw_plates)]
+    plates = [
+        replace(
+            p,
+            filaments=_plate_filaments(raw["filaments"], f"plates[{i}]", known)
+            if isinstance(raw, dict) and raw.get("filaments") is not None
+            else known,
+        )
+        for i, (p, raw) in enumerate(zip(plates, raw_plates))
+    ]
     if grams is None:
         grams = round(sum(p.estimate_g for p in plates), 3)
     indexes = [p.index for p in plates]
@@ -258,6 +337,7 @@ def parse_manifest(data: object) -> Manifest:
         schema=SCHEMA, kind=kind, name=name, file=file, file_sha256=sha.lower(),
         print_ready=True, material=material, nozzle_mm=float(nozzle),
         plates=tuple(plates), checks=checks, hints=hints, estimate_g=grams, source=dict(source),
+        filaments=filaments,
     )
 
 

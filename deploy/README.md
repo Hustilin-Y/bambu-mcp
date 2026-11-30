@@ -143,6 +143,7 @@ Phase 2 takes print jobs from CAD Workshop, slices them on the PC through slice-
 
 Two ways, both owner only (the `CLIENT_TOKEN_<NAME>` tokens of step 2). The service copies the manifest and its 3MF into `data_dir/jobs/<job id>/`.
 
+- MCP `create_job_from_3mf(path)` takes a ready 3MF (MakerWorld and the like) on workshop itself, inside `ready_3mf_root` (absolute; off when unset). The file is cleaned of its author's print settings and gets a manifest built from its contents. From another machine: `bambu-mcp upload --3mf FILE`.
 - MCP `create_job(manifest_path)` reads a manifest on workshop itself. Off by default. Turn it on with `jobs_root_allowed`, an absolute path (a relative one fails the start). On workshop set it to the cad-workshop folder that holds the print-ready output, so multiclaude's `create_job` works. The manifest and its 3MF must both resolve inside it, links included, and the service user must be able to read them.
 
   ```toml

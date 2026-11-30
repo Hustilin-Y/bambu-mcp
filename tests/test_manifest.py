@@ -190,3 +190,63 @@ def test_manifest_accepts_goal_hints_and_rejects_unknown_goal(tmp_path):
     for bad in ("x" * 201, 5):
         with pytest.raises(ManifestError, match="hint 'goal_reason' must be"):
             parse_manifest(_part(hints={"goal_reason": bad}))
+
+
+# -- filaments (multi-colour) -------------------------------------------------------
+
+from bambu_mcp.manifest import FilamentInfo, is_multi, parse_manifest, used_filaments  # noqa: E402
+
+_TWO = [{"index": 1, "material": "PLA", "color": "#ffffff"}, {"index": 3, "material": "PLA", "color": "#792b36"}]
+
+
+def _fixture(name: str = "part.print.json") -> dict:
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def test_filaments_absent_is_single():
+    m = load_manifest(FIX / "part.print.json")
+    assert m.filaments == ()
+    assert is_multi(m) is False
+    assert m.plates[0].filaments == ()
+
+
+def test_filaments_parsed():
+    m = parse_manifest(_fixture() | {"filaments": _TWO})
+    assert m.filaments[0] == FilamentInfo(1, "PLA", "#FFFFFF", None)
+    assert m.filaments[1] == FilamentInfo(3, "PLA", "#792B36", None)
+    assert is_multi(m) is True
+    assert m.plates[0].filaments == (1, 3)  # a plate without its own list uses them all
+    assert used_filaments(m, 1) == m.filaments
+
+
+def test_plate_filaments():
+    raw = _fixture("kit.print.json")
+    raw["filaments"] = _TWO
+    raw["plates"][0]["filaments"] = [1]
+    raw["plates"][1]["filaments"] = [1, 3]
+    m = parse_manifest(raw)
+    assert is_multi(m, 1) is False
+    assert is_multi(m, 2) is True
+    assert used_filaments(m, 1) == (FilamentInfo(1, "PLA", "#FFFFFF", None),)
+
+
+@pytest.mark.parametrize(
+    "filaments, plate_list",
+    [
+        ([_TWO[0], _TWO[0]], None),  # duplicate index
+        ([{"index": 0, "material": "PLA", "color": "#FFFFFF"}], None),
+        ([{"index": 17, "material": "PLA", "color": "#FFFFFF"}], None),
+        ([{"index": i, "material": "PLA", "color": "#FFFFFF"} for i in range(1, 18)], None),
+        ([{"index": 1, "material": "PLA", "color": "red"}], None),
+        ([{"index": 1, "material": " ", "color": "#FFFFFF"}], None),
+        ([{"index": 1, "material": "PLA", "color": "#FFFFFF", "name": 5}], None),
+        ("PLA", None),
+        (_TWO, [2]),  # a plate naming an index the root does not list
+    ],
+)
+def test_filaments_rejected(filaments, plate_list):
+    raw = _fixture() | {"filaments": filaments}
+    if plate_list is not None:
+        raw["plates"][0]["filaments"] = plate_list
+    with pytest.raises(ManifestError):
+        parse_manifest(raw)
