@@ -124,6 +124,8 @@ class Settings:
     power_w: dict[str, float] = field(default_factory=lambda: {"PLA": 200.0})
     heatup_kwh: float = 0.05
     plate_cool_c: float = PLATE_COOL_C
+    drift_warn_g: float = 15.0  # a weighing off the book by more than this (or drift_warn_pct) warns
+    drift_warn_pct: float = 5.0
     timezone: str = "Europe/Kyiv"
     jobs_root_allowed: Path | None = None  # None: create_job from a path is off
     models_root: Path | None = None  # the 3D catalog's cad-workshop folder, None: jobs_root_allowed
@@ -214,6 +216,8 @@ class Settings:
             power_w=power_w,
             heatup_kwh=float(raw.get("heatup_kwh", profile.heatup_kwh)),
             plate_cool_c=float(raw.get("plate_cool_c", defaults.plate_cool_c)),
+            drift_warn_g=float(raw.get("drift_warn_g", defaults.drift_warn_g)),
+            drift_warn_pct=float(raw.get("drift_warn_pct", defaults.drift_warn_pct)),
             timezone=raw.get("timezone", defaults.timezone),
             timezone_explicit="timezone" in raw,
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,
