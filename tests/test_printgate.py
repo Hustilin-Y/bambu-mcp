@@ -253,7 +253,8 @@ def test_kit_plate_picks_its_md5_and_grams(tmp_path: Path):
     two = print_file_info(path, 2)
     assert two == PrintFileInfo(md5=MD5[2], grams=pytest.approx(18.0), minutes=pytest.approx(60.0),
                                 filament_types=("PLA",), filament_count=2,
-                                printer_model="Bambu Lab P2S", bed_xy=(256, 256))
+                                printer_model="Bambu Lab P2S", bed_xy=(256, 256),
+                                filaments=(FilamentUse(1, "PLA", 17.5), FilamentUse(2, "PLA", 0.5)))
     one = print_file_info(path, 1)
     assert one.md5 == MD5[1] and one.grams == pytest.approx(3.1) and one.minutes == pytest.approx(10.0)
     assert one.filament_count == 1
@@ -593,3 +594,80 @@ def test_ams_feed_then_external_spool_only_warns():
     assert not any("AMS" in line for line in result.blocking)
     assert result.warnings[0] == AMS_TO_EXTERNAL_TEXT
     assert not any("AMS" in line for line in _check(last_feed=None, slot_choice=EXTERNAL_CHOICE).warnings)
+
+
+# -- several filaments ------------------------------------------------------------------
+
+from bambu_mcp.printgate import FilamentUse  # noqa: E402
+from bambu_mcp.printer.state import Tray  # noqa: E402
+from bambu_profiles import load_profile  # noqa: E402
+
+P2S = load_profile("p2s")
+PAW_PLATES = ((1, 1200, (("1", "PLA", "9.0"), ("3", "PLA", "4.0"))),)
+WHITE_TRAY = Tray(0, 2, "PLA", "A08754FF", None)
+RED_TRAY = Tray(0, 3, "PLA", "D32F2FFF", None)
+
+
+def _pla(id, **kw):
+    return _spool(id=id, material="PLA", filament_preset="Generic PLA @BBL P2S", **kw)
+
+
+def _multi(**changes) -> Preflight:
+    info = PrintFileInfo(md5=MD5[1], grams=13.0, minutes=20.0, filament_types=("PLA",), filament_count=2,
+                         filaments=(FilamentUse(1, "PLA", 9.0), FilamentUse(3, "PLA", 4.0)))
+    choices = {1: SlotChoice(0, 2, 11, None, tray_type="PLA"), 3: SlotChoice(0, 3, 12, None, tray_type="PLA")}
+    spools = {1: _pla(11, color_name="древесный"), 3: _pla(12, color_name="ruby red")}
+    args = dict(
+        state=_state(trays=(WHITE_TRAY, RED_TRAY)), job=_job(), plate=1,
+        slot_choice=choices[1], spool=spools[1], info=info,
+        expected_sha256=SHA, file_sha256=SHA, nozzle="0.4", fresh=True, profile=P2S,
+        choices=choices, spools_by_filament=spools,
+    )
+    args.update(changes)
+    return preflight(**args)
+
+
+def test_print_file_info_lists_each_filament(tmp_path: Path):
+    info = print_file_info(sliced_file(tmp_path / "paw-1-p1.gcode.3mf", PAW_PLATES), 1)
+    assert info.filaments == (FilamentUse(1, "PLA", 9.0), FilamentUse(3, "PLA", 4.0))
+    assert info.filament_count == 2
+
+
+def test_multi_all_good_warns_it_is_unverified():
+    result = _multi()
+    assert result.blocking == []
+    assert any("Многоцветная печать ещё не проверена" in w for w in result.warnings)
+
+
+def test_multi_wrong_material_in_one_slot_names_the_colour():
+    petg = Tray(0, 3, "PETG", "D32F2FFF", None)
+    result = _multi(state=_state(trays=(WHITE_TRAY, petg)))
+    assert len(result.blocking) == 1 and result.blocking[0].startswith("Цвет 3: ")
+
+
+def test_multi_one_spool_for_two_colours_sums_the_grams():
+    one = _pla(11, remaining_g=12.0)
+    choices = {1: SlotChoice(0, 2, 11, None, tray_type="PLA"), 3: SlotChoice(0, 2, 11, None, tray_type="PLA")}
+    result = _multi(choices=choices, spools_by_filament={1: one, 3: one}, slot_choice=choices[1], spool=one)
+    assert any("осталось 12 г" in line for line in result.blocking), result.blocking
+
+
+def test_multi_external_spool_blocks():
+    ext = SlotChoice(255, 254, 13, None, tray_type="PLA")
+    choices = {1: SlotChoice(0, 2, 11, None, tray_type="PLA"), 3: ext}
+    result = _multi(choices=choices, spools_by_filament={1: _pla(11), 3: _pla(13)})
+    assert any("только из слотов AMS" in line for line in result.blocking)
+
+
+def test_multi_mixed_into_one_slot_still_refused_without_choices():
+    info = PrintFileInfo(md5=MD5[1], grams=13.0, minutes=20.0, filament_types=("PETG",), filament_count=2)
+    assert any("несколько филаментов" in line for line in _check(info=info).blocking)
+
+
+def test_gate_hash_slots():
+    single = gate_hash(**_BASE)
+    assert gate_hash(**_BASE, slots=None) == single
+    paw = gate_hash(**_BASE, slots={1: 3, 3: 4})
+    assert paw != single
+    assert gate_hash(**_BASE, slots={1: 3, 3: 2}) != paw
+    assert gate_hash(**_BASE, slots={3: 4, 1: 3}) == paw

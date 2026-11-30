@@ -904,8 +904,10 @@ def render_start_confirmation(
     warnings: Sequence[str],
     cost: CostBreakdown | CurrencyMismatch | None = None,
     symbol: str = DEFAULT_SYMBOL,
+    filaments: Sequence[str] = (),
 ) -> str:
     """The question the start button answers. ``plate`` None for a part (always plate 1).
+    ``filaments``: a multi-colour start's «Цвет N → слот» lines (``filament_lines``).
 
     ``cost``: the plate's predicted cost, priced as if the print started now.
     """
@@ -913,6 +915,7 @@ def render_start_confirmation(
     lines = [
         f"🖨 Печатать «{job_name(name)}»{where}?",
         f"{_slot_text(slot_choice)}, {_about(_duration(round(minutes)))}, {_grams(grams)}",
+        *filaments,
         *(render_cost(cost, symbol, start_now=True) if cost is not None else ()),
         f"На столе должна лежать {md_literal(plate_type)}",
         *(f"⚠️ {w}" for w in warnings),

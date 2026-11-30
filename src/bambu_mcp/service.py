@@ -451,6 +451,11 @@ class _PrintTarget:
     spool: Spool | None  # mapped to the slot now
     nozzle: str  # "0.4"
     plate_type: str
+    # A multi-colour slice: the slot of each used filament as sliced, its spool now, and how
+    # many filaments the file declares (the start maps each). Empty for one filament.
+    choices: Mapping[int, SlotChoice] = field(default_factory=dict)
+    spools_by_filament: Mapping[int, Spool | None] = field(default_factory=dict)
+    declared: int = 0
 
 
 @dataclass(frozen=True)
@@ -2177,6 +2182,7 @@ class Service:
                 "color": plan.color,
                 "warning": choice.warning,
             },
+            **_slots_record(plan),
             "material": plan.material,
             "plate_type": plan.plate_type,
             "nozzle": plan.nozzle,
@@ -2919,6 +2925,7 @@ class Service:
             warnings=checked.warnings,
             cost=cost,
             symbol=self._store.currency()[1],
+            filaments=self._filament_lines(target),
         )
         try:
             facts = self._start_facts(target, info, cost, plate)
@@ -3014,6 +3021,8 @@ class Service:
             fresh=self.state_fresh,
             profile=self._settings.profile,
             last_feed=self.last_feed,
+            choices=dict(target.choices) or None,
+            spools_by_filament=dict(target.spools_by_filament) or None,
         )
         if check.blocking:
             if manual_unload_needed(self.last_feed, target.choice):
@@ -3076,6 +3085,7 @@ class Service:
             remaining_g=spool.remaining_g if spool else None,
         )
         expected = result.get("file_sha256")
+        choices, by_filament, declared = self._sliced_slots(result)
         return _PrintTarget(
             job=job,
             plate=plate,
@@ -3085,7 +3095,48 @@ class Service:
             spool=spool,
             nozzle=_nozzle_text(result.get("nozzle")),
             plate_type=str(result.get("plate_type") or ""),
+            choices=choices,
+            spools_by_filament=by_filament,
+            declared=declared,
         )
+
+    def _filament_lines(self, target: _PrintTarget) -> list[str]:
+        """«🎨 Цвет N (#hex): слот M …» per used filament of a multi-colour start, [] otherwise."""
+        if not target.choices:
+            return []
+        try:
+            manifest = parse_manifest(json.loads(target.job.manifest_json))
+        except (ValueError, ManifestError):
+            return []
+        colours = {f.index: f.color for f in used_filaments(manifest)}
+        return filament_lines(target.choices, colours)
+
+    def _sliced_slots(
+        self, result: Mapping[str, Any]
+    ) -> tuple[dict[int, SlotChoice], dict[int, Spool | None], int]:
+        """The multi-colour mapping recorded at slicing (``_slots_record``), with each slot's spool now."""
+        raw = result.get("slots")
+        declared = result.get("declared")
+        if not isinstance(raw, dict) or not raw or type(declared) is not int:
+            return {}, {}, 0
+        choices: dict[int, SlotChoice] = {}
+        spools: dict[int, Spool | None] = {}
+        for key, entry in raw.items():
+            if not (isinstance(key, str) and key.isdigit() and isinstance(entry, dict)):
+                continue
+            ams, number = entry.get("ams"), entry.get("slot")
+            if type(ams) is not int or type(number) is not int:
+                ams = number = None
+            spool = self._store.slot_spool(ams, number) if ams is not None and number is not None else None
+            index = int(key)
+            spools[index] = spool
+            choices[index] = SlotChoice(
+                ams, number, spool.id if spool else None, None,
+                tray_type=entry.get("tray_type") if isinstance(entry.get("tray_type"), str) else None,
+                color_name=spool.color_name if spool else None,
+                remaining_g=spool.remaining_g if spool else None,
+            )
+        return choices, spools, declared
 
     def _start_facts(self, target: _PrintTarget, info: PrintFileInfo, cost: object, plate: int) -> dict[str, Any]:
         """What the tab's start checklist shows, as the pre-flight saw it (design 15.6). No path, no serial."""
@@ -3129,6 +3180,7 @@ class Service:
             serial=str(self._secrets.serial),
             nozzle=target.nozzle,
             plate_type=target.plate_type,
+            slots=_target_slots(target),
         )
 
     def _ftps_problem(self) -> PrintRefused | None:
@@ -3450,6 +3502,7 @@ class Service:
                 task_id=task_id,
                 ams=target.choice.ams,
                 slot=target.choice.slot,
+                **({"feeds": _target_feeds(target)} if target.choices else {}),
             )
         except PrinterNotConnected:
             self._watch = None
@@ -3483,6 +3536,8 @@ class Service:
             fresh=self.state_fresh,
             profile=self._settings.profile,
             last_feed=self.last_feed,
+            choices=dict(target.choices) or None,
+            spools_by_filament=dict(target.spools_by_filament) or None,
         )
         if check.blocking:
             if manual_unload_needed(self.last_feed, target.choice):
@@ -4126,6 +4181,38 @@ def _progress_entry(entry: dict[str, Any]) -> dict[str, Any]:
     ok = entry.get("status") == "ok"
     return {"n": entry["n"], "ok": ok, "minutes": entry.get("minutes") if ok else None,
             "grams": entry.get("grams") if ok else None, "cost": entry.get("cost") if ok else None}
+
+
+def _slots_record(plan: SlicePlan) -> dict[str, Any]:
+    """The slice result's ``slots`` and ``declared`` for a multi-colour slice, ``{}`` for one filament."""
+    if not plan.choices:
+        return {}
+    return {
+        "slots": {
+            str(i): {"ams": c.ams, "slot": c.slot, "spool_id": c.spool_id, "tray_type": c.tray_type}
+            for i, c in sorted(plan.choices.items())
+        },
+        "declared": len(plan.presets),
+    }
+
+
+def _target_slots(target: _PrintTarget) -> dict[int, int] | None:
+    """{filament index: owner's slot number} a multi-colour confirmation is bound to."""
+    if not target.choices:
+        return None
+    return {
+        i: slot_number(c.ams, c.slot) if c.ams is not None and c.slot is not None else -1
+        for i, c in target.choices.items()
+    }
+
+
+def _target_feeds(target: _PrintTarget) -> list[tuple[int, int] | None]:
+    """(ams, slot) per declared filament for ``project_file``; None for an unused one."""
+    out: list[tuple[int, int] | None] = []
+    for i in range(1, target.declared + 1):
+        c = target.choices.get(i)
+        out.append((c.ams, c.slot) if c is not None and c.ams is not None and c.slot is not None else None)
+    return out
 
 
 def _merged_slots(job: Job, slots: Mapping[int, int] | None) -> dict[int, int] | None:

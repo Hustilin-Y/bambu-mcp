@@ -44,7 +44,7 @@ def test_p2s_matches_current_constants():
     }
     assert p.idle_states == frozenset({"IDLE", "FINISH", "FAILED"})
     assert p.stoppable_states == frozenset({"PREPARE", "RUNNING", "PAUSE"})
-    assert p.unverified == frozenset({"ams_drying"})  # until the live drying check (design 17.6, AC7.7)
+    assert p.unverified == frozenset({"ams_drying", "multi_filament"})  # until the live checks (drying: design 17.6, AC7.7; multi-colour: the first paw print)
 
 
 def test_a1_profile():
@@ -84,7 +84,7 @@ def _p2s_text():
     [
         (lambda t: 'bogus = 1\n' + t, "unknown"),
         (lambda t: t.replace('PLA = 200.0', 'PETG = 220.0'), "PLA"),
-        (lambda t: t.replace('unverified = ["ams_drying"]', 'unverified = ["nope"]'), "nope"),
+        (lambda t: t.replace("unverified = [\"ams_drying\", \"multi_filament\"]", "unverified = [\"nope\"]"), "nope"),
         (lambda t: t.replace('layer_inspect = true', 'layer_inspect = true\nextra_flag = 1'), "print_flags"),
         (lambda t: t.replace('camera = "rtsps_322"', 'camera = "hdmi"'), "camera"),
         (lambda t: t.replace('ams_units = 4', 'ams_units = "4"'), "ams_units"),

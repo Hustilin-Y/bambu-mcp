@@ -72,8 +72,12 @@ def gate_hash(
     serial: str,
     nozzle: str,
     plate_type: str,
+    slots: dict[int, int] | None = None,
 ) -> str:
     """sha256 hex of a canonical JSON of everything a start confirmation is bound to.
+
+    ``slots`` {filament index: slot} binds a multi-colour start to its whole mapping; without it
+    the hash is exactly the single-slot one.
 
     The press recomputes it from the current state: any difference means the owner
     confirmed something else, and the start is refused.
@@ -87,6 +91,7 @@ def gate_hash(
             "plate_type": plate_type,
             "serial": serial,
             "slot": slot,
+            **({"slots": {str(k): v for k, v in sorted(slots.items())}} if slots else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -103,6 +108,15 @@ class PrintFileError(Exception):
 
 
 @dataclass(frozen=True)
+class FilamentUse:
+    """One filament of a sliced plate: its index in the file, material and grams."""
+
+    index: int
+    material: str
+    grams: float
+
+
+@dataclass(frozen=True)
 class PrintFileInfo:
     """One plate of a sliced file: what ``project_file`` sends and pre-flight checks."""
 
@@ -114,6 +128,7 @@ class PrintFileInfo:
     # What the file was sliced for; None only for an info built by hand (the check is skipped).
     printer_model: str | None = None
     bed_xy: tuple[int, int] | None = None
+    filaments: tuple[FilamentUse, ...] = ()  # each filament the plate uses
 
 
 def _plate_md5(path: Path, plate: int) -> str:
@@ -148,6 +163,13 @@ def print_file_info(path: Path, plate: int) -> PrintFileInfo:
     if plate in result.gcode_missing:
         raise PrintFileError(f"sliced file has no Metadata/plate_{plate}.gcode")
     types = tuple(dict.fromkeys(t for t in found.filament_types if t))
+    uses = []
+    for pos, (fid, grams) in enumerate(found.grams_by_filament.items()):
+        material = found.filament_types[pos] if pos < len(found.filament_types) else ""
+        try:
+            uses.append(FilamentUse(int(fid), material, grams))
+        except ValueError:
+            raise PrintFileError(f"sliced file has a filament id {fid!r}") from None
     return PrintFileInfo(
         md5=_plate_md5(path, plate),
         grams=sum(found.grams_by_filament.values()),
@@ -156,6 +178,7 @@ def print_file_info(path: Path, plate: int) -> PrintFileInfo:
         filament_count=len(found.grams_by_filament),
         printer_model=result.printer_model,
         bed_xy=result.bed_xy,
+        filaments=tuple(uses),
     )
 
 
@@ -315,6 +338,8 @@ def preflight(
     fresh: bool,
     profile: PrinterProfile | None = None,
     last_feed: tuple[int, int] | None = None,
+    choices: dict[int, SlotChoice] | None = None,
+    spools_by_filament: dict[int, Spool | None] | None = None,
 ) -> Preflight:
     """The hard stops and warnings of a start, in the Global Constraints' order.
 
@@ -352,17 +377,19 @@ def preflight(
         nozzle_line = _nozzle_line(state, nozzle)
         if nozzle_line:
             blocking.append(nozzle_line)
-    slot_lines = _slot_lines(state, fresh, slot_choice, spool, info)
-    blocking += slot_lines
-    if manual_unload_needed(last_feed, slot_choice):
-        blocking.append(EXTERNAL_IN_HEAD_TEXT)
-    if spool is not None and slot_choice.ams is not None:
-        need = info.grams * SPOOL_MARGIN
-        if spool.remaining_g < need:
-            blocking.append(
-                f"На катушке осталось {math.floor(spool.remaining_g)} г, а нужно {math.ceil(need)} г "
-                f"(пластина {plate}: {info.grams:.0f} г и запас 15%)"
-            )
+    if choices:
+        blocking += _multi_lines(state, fresh, plate, choices, spools_by_filament or {}, info)
+    else:
+        blocking += _slot_lines(state, fresh, slot_choice, spool, info)
+        if manual_unload_needed(last_feed, slot_choice):
+            blocking.append(EXTERNAL_IN_HEAD_TEXT)
+        if spool is not None and slot_choice.ams is not None:
+            need = info.grams * SPOOL_MARGIN
+            if spool.remaining_g < need:
+                blocking.append(
+                    f"На катушке осталось {math.floor(spool.remaining_g)} г, а нужно {math.ceil(need)} г "
+                    f"(пластина {plate}: {info.grams:.0f} г и запас 15%)"
+                )
     file_line = _file_line(expected_sha256, file_sha256)
     if file_line:
         blocking.append(file_line)
@@ -376,7 +403,63 @@ def preflight(
         blocking.append(
             f"Файл нарезан под стол {info.bed_xy[0]}x{info.bed_xy[1]}, а у принтера {profile.bed_area}: нарежь заново"
         )
+    if choices:
+        warnings = []
+        if MULTI_UNVERIFIED in profile.unverified:
+            warnings.append(MULTI_UNVERIFIED_TEXT)
+        return Preflight(blocking=blocking, warnings=warnings)
     warnings = _warnings(state, fresh, job, plate, slot_choice, spool)
     if _ams_to_external(last_feed, slot_choice):
         warnings.insert(0, AMS_TO_EXTERNAL_TEXT)
     return Preflight(blocking=blocking, warnings=warnings)
+
+
+MULTI_UNVERIFIED = "multi_filament"
+MULTI_UNVERIFIED_TEXT = (
+    "Многоцветная печать ещё не проверена на этом принтере: смотри за первыми слоями"
+)
+MULTI_EXTERNAL_TEXT = "Многоцветная печать идёт только из слотов AMS, не с внешней катушки"
+
+
+def _multi_lines(
+    state: PrinterState,
+    fresh: bool,
+    plate: int,
+    choices: dict[int, SlotChoice],
+    spools: dict[int, Spool | None],
+    info: PrintFileInfo,
+) -> list[str]:
+    """Per used filament: its slot as a one-filament start would check it, prefixed «Цвет N: »;
+    then the grams of each spool summed over the filaments it feeds."""
+    out: list[str] = []
+    by_index = {f.index: f for f in info.filaments}
+    if any((c.ams, c.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY) for c in choices.values()):
+        out.append(MULTI_EXTERNAL_TEXT)
+    for index, choice in sorted(choices.items()):
+        use = by_index.get(index)
+        one = PrintFileInfo(
+            md5=info.md5, grams=use.grams if use else 0.0, minutes=info.minutes,
+            filament_types=(use.material,) if use and use.material else info.filament_types[:1],
+            filament_count=1,
+        )
+        out += [f"Цвет {index}: {line}" for line in _slot_lines(state, fresh, choice, spools.get(index), one)]
+    unknown = sorted(set(by_index) - set(choices))
+    for index in unknown:
+        out.append(f"Цвет {index}: в файле есть, а слота для него нет, нарежь заново")
+    need: dict[int, float] = {}
+    left: dict[int, Spool] = {}
+    for index, choice in choices.items():
+        spool = spools.get(index)
+        if spool is None or choice.ams is None:
+            continue
+        need[spool.id] = need.get(spool.id, 0.0) + (by_index[index].grams if index in by_index else 0.0)
+        left[spool.id] = spool
+    for spool_id, grams in sorted(need.items()):
+        spool = left[spool_id]
+        want = grams * SPOOL_MARGIN
+        if spool.remaining_g < want:
+            out.append(
+                f"На катушке {md_literal(spool.color_name)} осталось {math.floor(spool.remaining_g)} г, "
+                f"а нужно {math.ceil(want)} г (пластина {plate}: {grams:.0f} г и запас 15%)"
+            )
+    return out

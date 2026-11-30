@@ -2732,8 +2732,8 @@ async def connect_printer(harness, printer: dict) -> PrintLink:
     return link
 
 
-async def print_harness(harness, *, kit: bool = False, watch_s: float = 2.0):
-    data = sliced_bytes(KIT_PLATES if kit else PART_PLATES)
+async def print_harness(harness, *, kit: bool = False, watch_s: float = 2.0, plates=None):
+    data = sliced_bytes(plates or (KIT_PLATES if kit else PART_PLATES))
     tmp = harness.settings.data_dir
     harness.events = []
     harness.slicer, harness.waker = PrintSlicer(data), FakeWaker()
@@ -4748,4 +4748,65 @@ async def test_an_old_agent_is_named_when_it_refuses_the_filament_list(tmp_path)
     await drain(service)
     assert store.job(job.id).status == "slice_failed"
     assert any("обнови slice-agent на ПК" in m["text"] for m in notifier.sent)
+    store.close()
+
+
+MULTI_PLATES = ((1, 6000, (("1", "PETG", "9.0"), ("3", "PETG", "5.0"))),)
+
+
+def multi_sliced(harness, blue: int):
+    job = add_multi_job(harness.store, harness.settings)
+    name = f"{slug(job.name)}-{job.id}-p1.gcode.3mf"
+    body = {
+        "plates": [{"index": 1, "minutes": 100.0, "grams": {"1": 9.0, "3": 5.0}}],
+        "slot": {"ams": 0, "slot": 0, "spool_id": harness.spool, "tray_type": "PETG", "color": "белый", "warning": None},
+        "slots": {
+            "1": {"ams": 0, "slot": 0, "spool_id": harness.spool, "tray_type": "PETG"},
+            "3": {"ams": 0, "slot": 1, "spool_id": blue, "tray_type": "PETG"},
+        },
+        "declared": 4,
+        "material": "PETG", "plate_type": "Textured PEI Plate", "nozzle": "0.4", "file_sha256": sha(harness.data),
+    }
+    harness.store.update_job(job.id, status="sliced", sliced_file=name, result_json=json.dumps(body, ensure_ascii=False))
+    return harness.store.job(job.id)
+
+
+async def test_multi_prepare_binds_the_mapping_and_the_start_maps_each_filament(harness):
+    service, _single, _printer = await print_harness(harness, plates=MULTI_PLATES)
+    blue = add_blue_spool(harness.store)
+    job = multi_sliced(harness, blue)
+    link = harness.links[-1]
+    result = await service.prepare_print(job.id)
+    assert any("Многоцветная печать ещё не проверена" in w for w in result.warnings)
+    assert "🎨 Цвет 1" in result.text and "🎨 Цвет 3" in result.text and "слот 2" in result.text
+    assert "⚠️ ⚠️" not in result.text
+    conf = harness.store.confirmation(result.confirm_id)
+    assert conf.gate_hash == gate_hash(
+        sha(harness.data), 1, 0, 0, SECRETS.serial, "0.4", "Textured PEI Plate", slots={1: 1, 3: 2}
+    )
+    await until(lambda: harness.store.outbox_count() == 0)
+    await press(harness, f"start:{result.confirm_id}:go")
+    assert await pressed_to_the_end(harness, result.confirm_id) == "started"
+    assert link.projects[0]["feeds"] == [(0, 0), None, (0, 1), None]
+
+
+async def test_multi_prepare_refuses_a_wrong_material_in_one_slot(harness):
+    service, _single, printer = await print_harness(harness, plates=MULTI_PLATES)
+    blue = add_blue_spool(harness.store)
+    job = multi_sliced(harness, blue)
+    printer["print"]["ams"]["ams"][0]["tray"][1]["tray_type"] = "PLA"
+    with pytest.raises(PrintRefused) as e:
+        await service.prepare_print(job.id)
+    assert any(line.startswith("Цвет 3: ") for line in e.value.lines)
+
+
+async def test_multi_slice_records_the_slot_of_each_filament(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    result = json.loads(store.job(job.id).result_json)
+    assert {k: (v["ams"], v["slot"]) for k, v in result["slots"].items()} == {"1": (0, 0), "3": (0, 1)}
+    assert result["declared"] == 4
     store.close()
