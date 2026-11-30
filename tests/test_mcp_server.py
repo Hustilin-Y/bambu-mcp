@@ -1620,3 +1620,30 @@ def test_propose_job_takes_slots_for_a_multi_colour_job(jh):
     assert "one filament" in jh.error("propose_job", job_id=single, slots={"1": 1})
     assert "filament index" in jh.error("propose_job", job_id=job_id, slots={"x": 1})
     assert "slots=" in jh.error("slice_job", job_id=job_id, slot=1)
+
+
+def test_print_history_and_update_print_per_filament(h):
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "paw", start, start.replace(hour=11))
+    a = h.call("add_spool", brand="A", material="PLA", color_name="White", color_hex="#FFFFFF", price_uah=600, net_g=1000)
+    b = h.call("add_spool", brand="B", material="PLA", color_name="Ruby", color_hex="#D32F2F", price_uah=800, net_g=1000)
+    h.store.rebook_print_spool(print_id, 1, a["id"], 7.0, 4.2)
+    h.store.rebook_print_spool(print_id, 3, b["id"], 5.0, 4.0)
+    (row,) = h.call("print_history")["prints"]
+    assert row["grams"] == 12.0 and row["cost_filament"] == 8.2
+    assert row["spools"] == [
+        {"filament_index": 1, "spool_id": a["id"], "color_name": "White", "grams": 7.0},
+        {"filament_index": 3, "spool_id": b["id"], "color_name": "Ruby", "grams": 5.0},
+    ]
+    row = h.call("update_print", print_id=print_id, filament_index=3, grams=6.0)
+    assert row["grams"] == 13.0 and row["cost_filament"] == 9.0
+    remaining = {s["id"]: s["remaining_g"] for s in h.call("spools")["spools"]}
+    assert remaining == {a["id"]: 993.0, b["id"]: 994.0}
+    refused = h.call_raw("update_print", print_id=print_id, filament_index=2, grams=1.0)
+    assert refused.get("isError") and "filament_index" in json.dumps(refused, ensure_ascii=False)
+
+
+def test_print_history_single_has_no_spools(h):
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    _run_print(h.store, h.settings, "ring", start, start.replace(hour=11))
+    assert "spools" not in h.call("print_history")["prints"][0]

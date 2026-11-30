@@ -101,6 +101,11 @@ class Journal:
 
     def _book(self, print_id: int, match: JobMatch) -> None:
         self._store.set_print_fields(print_id, source="job", job_id=match.job_id, plate=match.plate)
+        job = self._store.job(match.job_id)
+        per_filament = _result_filaments(job, match.plate or 1) if job is not None else None
+        if per_filament:
+            self._book_spools(print_id, per_filament)
+            return
         spool = None
         if match.spool_id is not None:
             spool = self._spool_by_id(match.spool_id)
@@ -113,6 +118,49 @@ class Journal:
                 spool = None
         # Without the spool the grams wait for the slot's spool or the owner's answer (phase 1).
         rebook_grams(self._store, print_id, spool, match.grams)
+
+    def _book_spools(self, print_id: int, per_filament: list[tuple[int, float, int | None]]) -> None:
+        """A multi-colour print: each filament's grams from its own spool (``print_spools``)."""
+        row = self._store.print_by_id(print_id)
+        currency = row.currency if row is not None else self._store.currency()[0]
+        for index, grams, spool_id in per_filament:
+            spool = self._spool_by_id(spool_id)
+            if spool is not None and not spool.active:
+                spool = None
+            self._rebook_spool(print_id, index, spool, grams, currency)
+
+    def _rebook_spool(
+        self, print_id: int, index: int, spool: Spool | None, grams: float | None, currency: str
+    ) -> None:
+        cost = plastic_cost(grams, spool, currency)
+        if isinstance(cost, CurrencyMismatch):
+            log.warning("print %d filament %d: plastic recorded without cost: %s", print_id, index, cost.reason)
+            cost = None
+        self._store.rebook_print_spool(
+            print_id, index, spool.id if spool else None, grams, cost.amount if cost else None
+        )
+
+    def _settle_spools(self, row: PrintRow, event: Event) -> bool:
+        """The end of a multi-colour print: each filament keeps the share printed. Without a
+        percent the plastic goes back to every spool (the planned grams stay, without a spool)."""
+        rows = self._store.print_spools(row.id)
+        if not rows:
+            return False
+        if event.kind is EventKind.FINISHED:
+            return True
+        percent = event.state.percent
+        known = percent is not None and 0 <= percent <= 100
+        for r in rows:
+            if r.grams is None:
+                continue
+            if known:
+                grams = round(r.grams * percent / 100, 1)
+                spool = self._spool_by_id(r.spool_id)
+            else:
+                grams, spool = r.grams, None
+                log.warning("print %d: ended without a percent, filament %d given back", row.id, r.filament_index)
+            self._rebook_spool(row.id, r.filament_index, spool, grams, row.currency)
+        return True
 
     def _spool_by_id(self, spool_id: int | None) -> Spool | None:
         if spool_id is None:
@@ -127,6 +175,8 @@ class Journal:
         Runs once per row: the caller only gets here for a row it is closing.
         """
         assert row.job_id is not None
+        if self._settle_spools(row, event):
+            return False
         grams = row.grams
         plate = event.state.plate
         if row.plate is None and plate is not None:
@@ -415,6 +465,31 @@ def _result_plate(job: Job, plate: int) -> tuple[float, int | None] | None:
     slot = result.get("slot")
     spool_id = slot.get("spool_id") if isinstance(slot, dict) else None
     return float(sum(grams.values())), spool_id if type(spool_id) is int else None
+
+
+def _result_filaments(job: Job, plate: int) -> list[tuple[int, float, int | None]] | None:
+    """(filament index, grams, spool id) per filament of a multi-colour slice's ``plate``,
+    None for a single-colour job (no ``slots`` in its result)."""
+    try:
+        result = json.loads(job.result_json or "null")
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(result, dict) or not isinstance(result.get("slots"), dict) or not result["slots"]:
+        return None
+    entry = next(
+        (p for p in result.get("plates") or [] if isinstance(p, dict) and p.get("index") == plate), None
+    )
+    grams = entry.get("grams") if entry is not None else None
+    if not isinstance(grams, dict):
+        return None
+    out = []
+    for key, g in sorted(grams.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+        if not (str(key).isdigit() and _grams_ok(g)):
+            return None
+        slot = result["slots"].get(str(key))
+        spool_id = slot.get("spool_id") if isinstance(slot, dict) else None
+        out.append((int(key), float(g), spool_id if type(spool_id) is int else None))
+    return out or None
 
 
 def _grams_ok(value: object) -> bool:
