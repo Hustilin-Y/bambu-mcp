@@ -1,13 +1,14 @@
 /*
  * The Print tab's toolpaths: reads the CWTP file slice-agent writes at slicing (bambu-mcp
- * src/slice_agent/toolpath.py, version 1) and builds line geometry for viewer.js's setLines.
+ * src/slice_agent/toolpath.py, version 2, and version 1 files kept from before) and builds line geometry
+ * for viewer.js's setLines.
  * Lazy: loaded only when the owner opens Траектории. Served publicly: no data in here, the file
  * comes through api.file. Design: bambu-mcp docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md,
  * section 18.4.
  */
 
 const MAGIC = "CWTP";
-const VERSION = 1;
+const VERSIONS = [1, 2];  // 2 adds each layer's number in the G-code: a thinned file skips some
 
 export const FEATURES = ["outer_wall", "inner_wall", "top_surface", "bottom_surface", "sparse_infill",
   "internal_solid_infill", "support", "other"];
@@ -25,15 +26,17 @@ const COLOURS = {
 };
 const DIM = 0.55;  // layers other than the current one
 
-/* {simplified, plates: [{index, layers: [{z, counts[8]}], segments: Uint16Array (x0 y0 x1 y1, 0.01 mm)}]};
- * throws on a bad file. */
+/* {simplified, plates: [{index, layers: [{z, number (1-based), counts[8]}], segments: Uint16Array
+ * (x0 y0 x1 y1, 0.01 mm)}]}; throws on a bad file. */
 export function parse(buffer) {
   const view = new DataView(buffer);
   if (buffer.byteLength < 10 || String.fromCharCode(...new Uint8Array(buffer, 0, 4)) !== MAGIC) {
     throw new Error("not a toolpath file");
   }
   const version = view.getUint16(4, true);
-  if (version !== VERSION) throw new Error(`toolpath version ${version}, expected ${VERSION}`);
+  if (!VERSIONS.includes(version)) throw new Error(`toolpath version ${version}, expected ${VERSIONS.join(" or ")}`);
+  const head = version === 1 ? 4 : 8;  // z, then the number from version 2 on
+  const record = head + 32;
   const simplified = Boolean(view.getUint16(6, true) & 1);
   const count = view.getUint16(8, true);
   const plates = [];
@@ -44,14 +47,14 @@ export function parse(buffer) {
     const index = view.getUint16(o, true);
     const n = view.getUint32(o + 2, true);
     o += 6;
-    need(n * 36);
+    need(n * record);
     const layers = [];
     let total = 0;
     for (let l = 0; l < n; l++) {
-      const counts = FEATURES.map((_, f) => view.getUint32(o + 4 + 4 * f, true));
-      layers.push({ z: view.getFloat32(o, true), counts });
+      const counts = FEATURES.map((_, f) => view.getUint32(o + head + 4 * f, true));
+      layers.push({ z: view.getFloat32(o, true), number: version === 1 ? l + 1 : view.getUint32(o + 4, true), counts });
       total += counts.reduce((a, b) => a + b, 0);
-      o += 36;
+      o += record;
     }
     plates.push({ index, layers, total });
   }

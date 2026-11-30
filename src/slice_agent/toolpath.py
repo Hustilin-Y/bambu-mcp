@@ -1,18 +1,19 @@
-"""Toolpaths of a sliced file, in a compact form the Mini App draws (CWTP, version 1).
+"""Toolpaths of a sliced file, in a compact form the Mini App draws (CWTP, version 2).
 
 Each `Metadata/plate_<n>.gcode` is read line by line. Every extruding move in X or Y becomes a segment of
 its layer and feature (output.FEATURES). Travels, retracts and retracting wipes are left out, and arcs
 are cut into chords. Moves before the first layer marker (start gcode, the purge line) are left out too.
 
 The file, little-endian:
-- header: b"CWTP", u16 version (1), u16 flags (bit 0: thinned), u16 plate count;
-- per plate: u16 plate index, u32 layer count, then per layer f32 z and 8 x u32 segment counts, one per
-  feature in FEATURES order;
+- header: b"CWTP", u16 version (2), u16 flags (bit 0: thinned), u16 plate count;
+- per plate: u16 plate index, u32 layer count, then per layer f32 z, u32 layer number (1-based, in the
+  G-code: thinning leaves gaps, the top layer always stays so the last number is the plate's height in
+  layers) and 8 x u32 segment counts, one per feature in FEATURES order;
 - then every segment, plate by plate, layer by layer, feature by feature: 4 x u16 (x0, y0, x1, y1) in
   0.01 mm, clamped to 0..655.35 mm.
 
 A file over `max_bytes` is thinned in steps until it fits: collinear neighbours merge and short segments
-go, then sparse infill stays on every other layer only, then every other layer goes, again and again.
+go, then sparse infill stays on every other layer only, then every other layer goes, again and again. The first and the top layer of a plate always stay.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from slice_agent.output import _ROLE_RE, _ROLES, FEATURES, MAX_GCODE_BYTES, MAX_
 log = logging.getLogger(__name__)
 
 MAGIC = b"CWTP"
-VERSION = 1
+VERSION = 2
 FLAG_THINNED = 1
 MAX_BYTES = 4 * 1024 * 1024
 MAX_SEGMENTS = 8_000_000  # about 64 MB of coordinates in memory: above it the file is not written
@@ -48,7 +49,7 @@ _LAYER_MARKERS = (b"CHANGE_LAYER", b"LAYER_CHANGE")
 _Z_RE = re.compile(rb"\s*(?:Z_HEIGHT|Z)\s*:\s*([-+0-9.eE]+)\s*$")
 _HEADER = struct.Struct("<4sHHH")
 _PLATE = struct.Struct("<HI")
-_LAYER = struct.Struct("<f8I")
+_LAYER = struct.Struct("<fI8I")
 
 
 class _TooMany(Exception):
@@ -80,8 +81,8 @@ class _Reader:
         self.budget = budget  # [segments left], shared across plates
         self.x = self.y = self.z = 0.0
         self.e = 0.0
-        self.rel_e = False
-        self.rel_xy = False
+        self.rel_e = False  # M83: E relative, M82: absolute
+        self.rel_xy = False  # G91: every axis relative, E too, whatever M82/M83 said; G90 gives E back to them
         self.role = FEATURES.index("other")
         self.pending_layer = False
 
@@ -131,9 +132,8 @@ class _Reader:
                 self.pending_layer = False
         delta = 0.0
         if b"E" in vals:
-            delta = vals[b"E"] if self.rel_e else vals[b"E"] - self.e
-            if not self.rel_e:
-                self.e = vals[b"E"]
+            delta = vals[b"E"] if self.rel_e or self.rel_xy else vals[b"E"] - self.e
+            self.e += delta
         moved = b"X" in vals or b"Y" in vals
         if moved and delta > 0:
             if cmd in (b"G2", b"G3") and (b"I" in vals or b"J" in vals):
@@ -239,15 +239,18 @@ def _merge(segs: array) -> array:
 
 
 def _pick(plates: list[tuple[int, list[_Layer]]], layer_stride: int, infill_stride: int):
-    """The layers and segments kept at one thinning level, as (index, [(z, [array per feature])])."""
+    """The layers and segments kept at one thinning level, as (index, [(number, z, [array per feature])])."""
     out = []
     for index, layers in plates:
+        chosen = list(range(0, len(layers), layer_stride))
+        if chosen and chosen[-1] != len(layers) - 1:
+            chosen.append(len(layers) - 1)  # the top layer always stays
         kept = []
-        for n, layer in enumerate(layers[::layer_stride]):
-            segs = list(layer.segs)
+        for n, i in enumerate(chosen):
+            segs = list(layers[i].segs)
             if n % infill_stride:
                 segs[SPARSE] = array("H")
-            kept.append((layer.z, segs))
+            kept.append((i + 1, layers[i].z, segs))
         out.append((index, kept))
     return out
 
@@ -256,7 +259,7 @@ def _size(picked) -> int:
     size = _HEADER.size
     for _, layers in picked:
         size += _PLATE.size + _LAYER.size * len(layers)
-        size += sum(len(s) * 2 for _, segs in layers for s in segs)
+        size += sum(len(s) * 2 for _, _, segs in layers for s in segs)
     return size
 
 
@@ -267,10 +270,10 @@ def _write(dest: Path, picked, thinned: bool) -> None:
             f.write(_HEADER.pack(MAGIC, VERSION, FLAG_THINNED if thinned else 0, len(picked)))
             for index, layers in picked:
                 f.write(_PLATE.pack(index, len(layers)))
-                for z, segs in layers:
-                    f.write(_LAYER.pack(z, *(len(s) // 4 for s in segs)))
+                for number, z, segs in layers:
+                    f.write(_LAYER.pack(z, number, *(len(s) // 4 for s in segs)))
             for _, layers in picked:
-                for _, segs in layers:
+                for _, _, segs in layers:
                     for s in segs:
                         if s:
                             f.write(s.tobytes() if _LITTLE else _le(s))
@@ -339,20 +342,21 @@ def build_toolpaths(sliced: Path, dest: Path, max_bytes: int = MAX_BYTES, deadli
             for layer in layers:
                 layer.segs = [_merge(s) for s in layer.segs]
         layer_stride, infill_stride = 1, 1
+        tallest = max(len(layers) for _, layers in plates)
         picked = _pick(plates, layer_stride, infill_stride)
         while _size(picked) > max_bytes:
             if infill_stride == 1:
                 infill_stride = 2
-            else:
-                layer_stride *= 2
-            if layer_stride > max(len(layers) for _, layers in plates):
+            elif layer_stride >= tallest - 1:  # every plate is down to its first and top layer
                 log.warning("toolpaths: cannot fit %s bytes, not written", max_bytes)
                 return None
+            else:
+                layer_stride *= 2
             picked = _pick(plates, layer_stride, infill_stride)
     _write(dest, picked, thinned)
     return {
         "plates": len(picked),
         "layers": sum(len(layers) for _, layers in picked),
-        "segments": sum(len(s) // 4 for _, layers in picked for _, segs in layers for s in segs),
+        "segments": sum(len(s) // 4 for _, layers in picked for _, _, segs in layers for s in segs),
         "simplified": thinned,
     }

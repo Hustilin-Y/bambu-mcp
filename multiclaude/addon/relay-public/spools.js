@@ -18,6 +18,9 @@ const NB = " ";
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
 const fromSlot = (n) => (n === 0 ? "с внешней катушки" : `из слота ${n}`);
+const fromPlaces = (places) => places.map(fromSlot).join(" и ");
+/* Every place a spool is in, the external one last; an older service sends only "slot". */
+const placesOf = (s) => (Array.isArray(s.slots) ? s.slots : s.slot == null ? [] : [s.slot]);
 const g = (x) => `${Math.round(Number(x) || 0)}`;
 
 /* The list as the page shows it: slotted first by slot, the rest newest first; search and filter. */
@@ -31,7 +34,8 @@ export function inventoryView(inv, { search = "", material = "" } = {}) {
     left: `${g(s.remaining_g)} из ${g(s.net_g)}${NB}г`,
     pct: s.net_g > 0 ? Math.max(0, Math.min(100, Math.round((100 * s.remaining_g) / s.net_g))) : 0,
     slotNumber: s.slot ?? null,
-    slot: s.slot == null ? "на складе" : s.slot === 0 ? "Внешняя" : `Слот ${s.slot}`,
+    places: placesOf(s),
+    slot: placesOf(s).length ? placesOf(s).map((n) => (n === 0 ? "Внешняя" : `Слот ${n}`)).join(", ") : "на складе",
     raw: s,
   }));
   const shown = rows.filter((r) => (r.active || inv.all) && (!material || r.label === material)
@@ -48,7 +52,7 @@ export function pickerView(inv, slot) {
   const rows = inventoryView(inv).rows.filter((r) => r.active && r.id !== slot?.spoolId);
   const type = (slot?.trayType || "").toUpperCase();
   const rank = (r) => (r.slotNumber != null ? 2 : type && (r.raw.material || "").toUpperCase() === type ? 0 : 1);
-  return rows.map((r) => ({ ...r, from: r.slotNumber != null ? fromSlot(r.slotNumber) : null }))
+  return rows.map((r) => ({ ...r, from: r.places.length ? fromPlaces(r.places) : null }))
     .sort((a, b) => rank(a) - rank(b) || b.id - a.id);
 }
 
@@ -109,11 +113,11 @@ function hoursLeft(m) {
   return total >= 60 ? `${Math.floor(total / 60)}${NB}ч ${total % 60}${NB}мин` : `${total}${NB}мин`;
 }
 
-const DRY_WORDS = { checking: "Проверяет", drying: "Сушит", cooling: "Остывает", stopping: "Останавливает",
+const DRY_WORDS = { checking: "Проверяет", drying: "Сушит", cooling: "Остывает", stopping: "Останавливается",
   error: "Ошибка сушки", runaway: "Ошибка сушки: перегрев", off: "Не сушит", unknown: "Нет данных" };
 
-/* One AMS unit's dryer as the card shows it, and what it offers. */
-export function dryView(a, gcode, idleStates = IDLE) {
+/* One AMS unit's dryer as the card shows it, and what it offers. link: the printer's, as the snapshot says. */
+export function dryView(a, gcode, idleStates = IDLE, link = null) {
   if (a.starting) return { word: "Запускаю сушку…", line: null, note: null, actions: [] };
   const active = ["checking", "drying", "cooling", "stopping", "error", "runaway"].includes(a.status) || a.minutes_left > 0;
   if (active) {
@@ -122,6 +126,8 @@ export function dryView(a, gcode, idleStates = IDLE) {
     return { word: DRY_WORDS[a.status] || "Сушит", line, note: null, actions: a.status === "stopping" ? [] : ["stop"] };
   }
   const base = { word: DRY_WORDS.off, line: null };
+  if (link && link !== "connected") return { ...base, note: "Принтер не на связи", actions: [] };
+  if (gcode === "UNKNOWN") return { ...base, note: "Нет данных от принтера", actions: [] };
   if (!idleStates.includes(gcode)) return { ...base, note: "Во время печати сушка недоступна", actions: [] };
   if (a.why) return { ...base, note: a.why, actions: [] };
   return { ...base, note: a.ignored || null, actions: ["open"] };
@@ -149,9 +155,9 @@ export function spoolsUi(host) {
     return host.state()?.spools || null;
   }
 
-  function twice(key, label, sure, run) {
+  function twice(key, label, sure, run, off = false) {
     const on = (armed.get(key) || 0) > Date.now();
-    return el("button", { className: `pt-button${on ? " sp-armed" : ""}`, onclick: () => {
+    return el("button", { className: `pt-button${on ? " sp-armed" : ""}`, disabled: off, onclick: () => {
       if (on) { armed.delete(key); run(); return; }
       armed.set(key, Date.now() + 4000);
       host.draw();
@@ -247,7 +253,8 @@ export function spoolsUi(host) {
     const s = form.spool;
     host.put(form.actions,
       el("button", { className: "pt-button primary", onclick: save }, form.spool ? "Сохранить" : "Добавить"),
-      s?.active ? twice(`retire:${s.id}`, "Убрать со склада", s.slot != null ? `Убрать? Уйдёт ${fromSlot(s.slot)}` : "Точно убрать?",
+      s?.active ? twice(`retire:${s.id}`, "Убрать со склада",
+        placesOf(s).length ? `Убрать №${s.id}? Она уйдёт ${fromPlaces(placesOf(s))}` : "Точно убрать?",
         async () => { if ((await host.ask("spool", { id: String(s.id), active: "0" }))?.text) host.back(); }) : null,
       s && !s.active ? el("button", { className: "pt-button", onclick: async () => {
         if ((await host.ask("spool", { id: String(s.id), active: "1" }))?.text) host.back();
@@ -295,7 +302,7 @@ export function spoolsUi(host) {
     const range = v.dryRange;
     if (!range || !v.ams.length) return [];
     return v.ams.map((a) => {
-      const d = dryView(a, v.status.state, v.idleStates);
+      const d = dryView(a, v.status.state, v.idleStates, v.status.link);
       const unit = String(a.unit);
       const pick = dryPicks.get(a.unit);
       const off = Boolean(v.down);
@@ -315,7 +322,7 @@ export function spoolsUi(host) {
         d.note ? el("div", { className: "sub pt-reason" }, d.note) : null,
         d.actions.includes("open") && !pick ? el("button", { className: "pt-button", disabled: off,
           onclick: () => { dryPicks.set(a.unit, { temp: a.preset.temp, hours: a.preset.hours }); host.draw(); } }, "Сушка") : null,
-        d.actions.includes("stop") ? twice(`drystop:${unit}`, "Остановить", "Точно остановить?", () => host.ask("drystop", { unit })) : null,
+        d.actions.includes("stop") ? twice(`drystop:${unit}`, "Остановить", "Точно остановить?", () => host.ask("drystop", { unit }), off) : null,
         panel);
     });
   }

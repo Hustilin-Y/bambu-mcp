@@ -4,6 +4,16 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Changed
+- Toolpath file format CWTP v2: each layer carries its real G-code layer number, so "слой N из M" stays right after thinning. Thinning always keeps a plate's top layer and gives up rather than keep layer 0 only. The tab still reads v1 files. Deploy the tab before slice-agent.
+- Spool cards list every place a spool is in (`slots`), for example «Слот 3, Внешняя». Retire and busy texts follow the spec form: «Убрать №12? Она уйдёт из слота 2», «№12 сейчас печатает из слота 2».
+
+### Fixed
+- Toolpaths: a kit plate left out for a too-big G-code says so instead of showing another plate. A slice whose toolpaths could not be fetched says there are none (`toolpath_failed`) instead of "появятся после новой нарезки". A lost 3D context offers to open the toolpaths again. `/v1/jobs/<id>/toolpath.bin` needs a job with a sliced file. `G91` makes E relative in the toolpath reader.
+- Spools: `net_g` below 1 g is refused, as the error text says. A new-spool refusal names the missing fields. A put into an AMS unit the printer does not see keeps no mapping.
+- Print tab: a focused input (Склад search, spool card fields) keeps focus and caret through a poll redraw.
+- AMS drying: the end text goes once per run when the status flaps. `cooling_temp` has an upper bound (150). Only the profile's AMS units get a drying card. Offline and UNKNOWN show their own reason. Stop is refused while stopping and is off while the service is down. «Останавливается» instead of «Останавливает». More tests for restarts, reports without dryer data and a stop while starting.
+
 ## 2026-11-30
 
 ### Changed

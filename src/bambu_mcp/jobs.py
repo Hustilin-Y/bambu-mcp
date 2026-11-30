@@ -86,6 +86,7 @@ def incoming_dir(settings: Settings) -> Path:
 
 
 TOOLPATH_FILE = "toolpath.bin"  # the slice's toolpaths for the Mini App (spec 18.4)
+TOOLPATH_FAILED = "toolpath.failed"  # empty: the slice named toolpaths but they did not come
 
 
 def job_dir(settings: Settings, job_id: int) -> Path:

@@ -217,7 +217,7 @@ def test_put_cannot_take_the_spool_feeding_the_print(api):
     spool = create(api)
     api.store.map_slot(0, 1, spool["id"])
     r = api.post("/v1/slots/3", headers=APP, json={"spool_id": spool["id"]})
-    assert r.status_code == 409 and r.json()["error"] == "катушка сейчас в печати, слот 2"
+    assert r.status_code == 409 and r.json()["error"] == f"№{spool['id']} сейчас печатает из слота 2"
     assert api.store.spool_slots(spool["id"]) == [(0, 1)]
 
 
@@ -237,3 +237,43 @@ def test_external_mapping_without_type_differs(tmp_path):
     [slot] = build_snapshot(env.service, env.store, env.settings, NOW)["slots"]
     assert slot["slot"] == "external" and slot["differs"] is True
     env.store.close()
+
+
+def test_net_weight_below_one_gram_refused(api):
+    r = api.post("/v1/spools", headers=APP, json={**PETG, "net_g": 0.5})
+    assert r.status_code == 422 and r.json()["error"] == "вес катушки: от 1 до 10000 г"
+    assert create(api, net_g=1)["net_g"] == 1
+
+
+def test_new_spool_refusal_names_the_missing_field(api):
+    body = {k: v for k, v in PETG.items() if k != "price"}
+    r = api.post("/v1/spools", headers=APP, json=body)
+    assert r.status_code == 422 and r.json()["error"] == "не хватает полей катушки: цена"
+    body = {k: v for k, v in PETG.items() if k not in ("brand", "net_g")}
+    assert api.post("/v1/spools", headers=APP, json=body).json()["error"] == "не хватает полей катушки: бренд, вес катушки"
+
+
+def test_spool_in_two_places_lists_both(api):
+    spool = create(api)
+    api.store.map_slot(0, 2, spool["id"])
+    api.store.map_slot(255, 254, spool["id"])
+    [entry] = api.get("/v1/spools", headers=APP).json()["spools"]
+    assert entry["slots"] == [3, 0] and entry["slot"] == 0
+    assert create(api)["slots"] == []
+
+
+def test_put_into_a_missing_ams_unit_keeps_no_mapping(api):
+    idle(api)
+    spool = create(api)
+    r = api.post("/v1/slots/5", headers=APP, json={"spool_id": spool["id"]})  # AMS 2, not in the report
+    assert r.status_code == 409 and r.json()["error"] == "Принтер не видит этот AMS."
+    assert api.store.slot_spool(1, 0) is None and api.store.spool_slots(spool["id"]) == []
+    assert api.service.trays_sent == []
+
+
+def test_put_of_the_spool_feeding_the_print_names_it(api):
+    api.service.state = replace(api.service.state, tray_now=254)  # the external spool feeds the print
+    spool = create(api)
+    api.store.map_slot(255, 254, spool["id"])
+    r = api.post("/v1/slots/3", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 409 and r.json()["error"] == f"№{spool['id']} сейчас печатает с внешней катушки"

@@ -55,6 +55,7 @@ export function view(state, now = Date.now() / 1000) {
     down,
     status: {
       state: gcode,
+      link: status.link || null,
       label: STATES[gcode] || gcode,
       job: status.job_name || null,
       percent: status.percent ?? null,
@@ -95,7 +96,7 @@ export function view(state, now = Date.now() / 1000) {
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
       slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
-      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, canSlice: CLAIMABLE.includes(j.status),
+      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, toolpathFailed: Boolean(j.toolpath_failed), canSlice: CLAIMABLE.includes(j.status),
       canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit", kind: j.kind || "part",
       printBlocked: down ? "Сервис не отвечает" : pending.some((p) => p.kind === "start") ? "Подтверждение уже ждёт"
         : START_FROM.includes(gcode) ? null
@@ -385,14 +386,19 @@ export function mount(root, api) {
     return inFlight(jobId) || [...running].some((k) => k.startsWith(`prepare|${jobId}|`));
   }
 
+  /* A redraw re-attaches the kept fields (the searches, a spool card's inputs), and a browser blurs a
+   * re-attached field: the one being typed in gets its focus and caret back, so the keyboard stays up. */
   function draw() {
     const doc = globalThis.document;
-    const typing = Boolean(doc) && doc.activeElement === searchInput;
+    const field = doc?.activeElement;
+    const typing = field && /^(input|textarea|select)$/i.test(field.tagName || field.tag || "") ? field : null;
+    const caret = typing && typeof typing.selectionStart === "number" ? [typing.selectionStart, typing.selectionEnd] : null;
     drawPage();
-    if (typing && doc.activeElement !== searchInput) {  // the redraw re-parented the field: give it its focus back
-      const at = searchInput.value.length;
-      searchInput.focus?.();
-      searchInput.setSelectionRange?.(at, at);
+    if (typing && doc.activeElement !== typing && typing.isConnected !== false) {
+      typing.focus?.({ preventScroll: true });
+      try {
+        if (caret) typing.setSelectionRange?.(...caret);
+      } catch { /* a field type with no caret */ }
     }
   }
 
@@ -463,14 +469,16 @@ export function mount(root, api) {
     if (detail?.kind === "model") return v.jobs.filter((j) => j.model_id === detail.id).sort((a, b) => b.id - a.id)[0] || null;
     return null;
   }
-  function switchKey(job) { return job ? `${job.status}:${job.toolpath}` : ""; }
+  function switchKey(job) { return job ? `${job.status}:${job.toolpath}:${job.toolpathFailed}` : ""; }
 
   /* A sliced job's view: Модель · Траектории, or when its toolpaths come (spec 18.4). */
   function pathsSwitch() {
     const job = detailJob(view(state));
     shownSwitch = switchKey(job);
     if (job?.status !== "sliced") return null;
-    if (!job.toolpath) return el("p", { className: "sub" }, "Траектории появятся после новой нарезки");
+    if (!job.toolpath) {
+      return el("p", { className: "sub" }, job.toolpathFailed ? "Для этой нарезки траекторий нет" : "Траектории появятся после новой нарезки");
+    }
     const on = opened?.mode === "paths";
     const seg = (label, paths, go) => el("button", { className: `pt-seg${on === paths ? " pt-seg-on" : ""}`,
       "aria-pressed": String(on === paths), onclick: () => (on === paths ? null : go()) }, label);
@@ -500,16 +508,27 @@ export function mount(root, api) {
 
   function drawLines(o) {
     const plate = o.file.plates.find((p) => p.index === o.plate);
-    if (!plate) return;
+    if (!plate) {  // a kit plate the agent left out: none of another plate's lines stay
+      o.upTo = null;
+      o.handle?.setLines?.(null);
+      return;
+    }
     if (o.upTo == null) o.upTo = plate.layers.length - 1;
     o.handle?.setLines?.(o.tp.lines(plate, { upTo: o.upTo, ghost: o.ghost, hidden: o.hidden }));
     o.size = o.handle?.size?.() || o.size;
   }
 
+  /* The layer's number in the G-code, of the plate's last one: a thinned file skips layers, keeps the top one. */
   function layerText(o) {
     const layers = o.file.plates.find((p) => p.index === o.plate)?.layers || [];
     const z = layers[o.upTo]?.z ?? 0;
-    return `слой ${o.upTo + 1} из ${layers.length} · ${String(Math.round(z * 100) / 100).replace(".", ",")}${NB}мм`;
+    return `слой ${layers[o.upTo]?.number ?? o.upTo + 1} из ${layers.at(-1)?.number ?? layers.length} · ${String(Math.round(z * 100) / 100).replace(".", ",")}${NB}мм`;
+  }
+
+  /* A kit plate missing from the toolpaths: slice-agent leaves out a plate whose G-code is over its cap. */
+  function skippedPlate(o) {
+    if (!o.file || o.error || o.file.plates.some((p) => p.index === o.plate)) return null;
+    return el("p", { className: "sub" }, `Траектории стола ${o.plate} не построены: его G-code слишком большой.`);
   }
 
   /* Under the toolpaths: the layer slider, all layers or up to it, supports and infill, a thinned file. */
@@ -783,7 +802,10 @@ export function mount(root, api) {
         if (opened !== mine) return;
         mine.handle?.destroy?.();
         if (paths) {
-          Object.assign(mine, { tp, file: read, plates: read.plates.map((p) => p.index) });
+          // a kit lists all its plates, the ones the file left out too (they say so, never show another)
+          const listed = (mine.job?.plates || []).map((p) => p.index).filter((n) => n != null);
+          const all = [...new Set([...listed, ...read.plates.map((p) => p.index)])].sort((a, b) => a - b);
+          Object.assign(mine, { tp, file: read, plates: all });
           if (!mine.plates.includes(mine.plate)) mine.plate = mine.plates[0];
           if (mine.plate == null) throw new Error("empty");
         } else {
@@ -795,7 +817,7 @@ export function mount(root, api) {
           onTouch: () => { mine.touched = true; mine.hint?.remove?.(); },  // no redraw mid-touch
           onLost: () => {
             if (opened !== mine) return;
-            mine.error = "Телефон выгрузил 3D, открой модель снова.";
+            mine.error = paths ? "Телефон выгрузил 3D, открой траектории снова." : "Телефон выгрузил 3D, открой модель снова.";
             drawViewer();
           } });
         mine.size = mine.handle.size?.() || null;
@@ -849,6 +871,7 @@ export function mount(root, api) {
       frame,
       o.error ? el("p", { className: "sub" }, o.error) : null,
       o.error ? el("button", { className: "pt-button", onclick: () => (paths ? openPaths(o.job) : openModel(o.id, o.name, o.hasPng)) }, "Повторить") : null,
+      paths ? skippedPlate(o) : null,
       paths ? pathsTools(o) : null,
       o.error && o.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: o.id }) }, "Показать картинку") : null,
       plates,

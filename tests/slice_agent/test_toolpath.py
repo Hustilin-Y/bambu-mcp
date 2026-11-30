@@ -13,7 +13,7 @@ def read_cwtp(path: Path) -> dict:
     data = path.read_bytes()
     assert data[:4] == b"CWTP"
     version, flags, nplates = struct.unpack_from("<HHH", data, 4)
-    assert version == 1
+    assert version == 2
     pos = 10
     plates = []
     for _ in range(nplates):
@@ -21,10 +21,10 @@ def read_cwtp(path: Path) -> dict:
         pos += 6
         layers = []
         for _ in range(nlayers):
-            z = struct.unpack_from("<f", data, pos)[0]
-            counts = list(struct.unpack_from("<8I", data, pos + 4))
-            pos += 36
-            layers.append({"z": z, "counts": counts})
+            z, number = struct.unpack_from("<fI", data, pos)
+            counts = list(struct.unpack_from("<8I", data, pos + 8))
+            pos += 40
+            layers.append({"z": z, "number": number, "counts": counts})
         plates.append({"index": index, "layers": layers})
     for plate in plates:
         for layer in plate["layers"]:
@@ -203,6 +203,42 @@ def test_big_plate_is_thinned_under_budget(tmp_path):
     assert walls > 0
 
 
+def test_layers_carry_their_real_numbers(tmp_path):
+    dest = tmp_path / "t.bin"
+    build_toolpaths(sliced(tmp_path, {1: TWO_LAYERS}), dest)
+    assert [layer["number"] for layer in read_cwtp(dest)["plates"][0]["layers"]] == [1, 2]
+
+
+def test_thinning_keeps_the_top_layer_and_the_real_numbers(tmp_path):
+    dest = tmp_path / "t.bin"
+    build_toolpaths(sliced(tmp_path, {1: dense_plate(100, 1000)}), dest, max_bytes=300_000)
+    layers = read_cwtp(dest)["plates"][0]["layers"]
+    assert len(layers) < 100
+    numbers = [layer["number"] for layer in layers]
+    assert numbers[0] == 1 and numbers[-1] == 100  # the top layer stays, and says it is the 100th
+    assert numbers == sorted(set(numbers))
+    assert layers[-1]["z"] == pytest.approx(20.0)
+    for layer in layers:
+        assert layer["z"] == pytest.approx(0.2 * layer["number"], abs=1e-4)
+
+
+def test_thinning_never_leaves_a_plate_with_its_first_layer_only(tmp_path):
+    # a short plate next to a tall one: the stride the tall one needs is past the short one's height
+    dest = tmp_path / "t.bin"
+    info = build_toolpaths(sliced(tmp_path, {1: dense_plate(3, 1000), 2: dense_plate(64, 1000)}), dest, max_bytes=150_000)
+    assert info is not None and dest.stat().st_size <= 150_000
+    short, tall = read_cwtp(dest)["plates"]
+    assert [layer["number"] for layer in short["layers"]] == [1, 3]
+    assert tall["layers"][-1]["number"] == 64
+
+
+def test_thinning_gives_up_rather_than_keep_the_first_layer_only(tmp_path):
+    # 4 layers: the first and the top one are over the budget, the first alone would fit
+    dest = tmp_path / "t.bin"
+    assert build_toolpaths(sliced(tmp_path, {1: dense_plate(4, 1000)}), dest, max_bytes=11_000) is None
+    assert not dest.exists()
+
+
 def test_collinear_and_short_segments_merge_first(tmp_path):
     # one straight wall cut into 100 pieces of 0.1 mm: thinning merges it into one segment
     moves = "\n".join(f"G1 X{10 + i * 0.1:.1f} Y10 E0.01" for i in range(1, 101))
@@ -247,6 +283,28 @@ def test_coordinates_off_the_bed_are_clamped(tmp_path):
     build_toolpaths(sliced(tmp_path, {1: gcode}), dest)
     (seg,) = read_cwtp(dest)["plates"][0]["layers"][0]["segs"]
     assert seg[1:] == (0, 10, 655.35, 10)
+
+
+def test_g91_makes_e_relative_too(tmp_path):
+    # Absolute E (M82) at 10, then G91: E1 extrudes and E-0.5 retracts; back under G90, E is absolute
+    # again and counts from where the relative moves left it (10.5).
+    gcode = (
+        "G90\nM82\nG92 E0\nG1 X10 Y10\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG1 X20 Y10 E10\n"
+        "G91\nG1 X5 Y0 E1\nG1 X0 Y5 E-0.5\nG90\nG1 X30 Y20 E10.4\nG1 X40 Y20 E11\n"
+    )
+    dest = tmp_path / "t.bin"
+    build_toolpaths(sliced(tmp_path, {1: gcode}), dest)
+    segs = read_cwtp(dest)["plates"][0]["layers"][0]["segs"]
+    assert [s[1:] for s in segs] == [(10, 10, 20, 10), (20, 10, 25, 10), (30, 20, 40, 20)]
+
+
+def test_g90_keeps_m83(tmp_path):
+    # M82/M83 set E alone: G91 then G90 leaves E relative as M83 said (Bambu Studio always emits M83)
+    gcode = "G90\nM83\nG1 X10 Y10\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG91\nG1 Z0.4\nG90\nG1 X20 Y10 E1\nG1 X30 Y10 E1\n"
+    dest = tmp_path / "t.bin"
+    build_toolpaths(sliced(tmp_path, {1: gcode}), dest)
+    segs = read_cwtp(dest)["plates"][0]["layers"][0]["segs"]
+    assert [s[1:] for s in segs] == [(10, 10, 20, 10), (20, 10, 30, 10)]
 
 
 def test_relative_positioning(tmp_path):

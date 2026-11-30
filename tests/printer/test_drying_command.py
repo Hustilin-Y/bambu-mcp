@@ -87,3 +87,14 @@ def test_reasons_and_unknown_info():
 
 def test_garbage_dry_time_is_dropped():
     assert apply(PrinterState.empty(), _unit(info="10001023", dry_time=715827)).dryers[0].minutes_left is None
+
+
+def test_cooling_temp_has_an_upper_bound():
+    from bambu_mcp.materials import DRY_PRESETS
+    from bambu_mcp.printer.link import DRY_COOLING_MAX
+    for preset in DRY_PRESETS.values():  # every Studio preset still goes out
+        assert drying_setting(ams=0, filament="PLA", temp=45, hours=1, cooling_temp=preset.cooling, profile=P2S)
+    with pytest.raises(ValueError):
+        drying_setting(ams=0, filament="PLA", temp=45, hours=1, cooling_temp=DRY_COOLING_MAX + 1, profile=P2S)
+    start = drying_setting(ams=0, filament="PLA", temp=45, hours=1, cooling_temp=45, profile=P2S)
+    assert not _is_allowed({"print": {**start["print"], "cooling_temp": 400}}, P2S)

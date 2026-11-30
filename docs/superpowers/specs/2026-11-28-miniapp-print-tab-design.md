@@ -688,12 +688,12 @@ Status: approved by the owner, 2026-11-29 ("Утверждаю"). This is the PM
 
 - **The file.** slice-agent writes `<out>.toolpath.bin` next to each `.gcode.3mf` right after a successful slice, from every `Metadata/plate_<n>.gcode` in it.
   - It reads line by line and never holds a whole plate.
-  - The format is `CWTP`, version 1, little-endian. It has a header (the plates, then per plate its layer count and the z of each layer), then per layer the segments grouped by feature.
+  - The format is `CWTP`, version 2, little-endian. It has a header (the plates, then per plate its layer count and the z and number of each layer), then per layer the segments grouped by feature. Version 2 added the layer number, so a thinned file still says "слой 13 из 31" with the G-code's numbers. The tab reads version 1 files too.
   - The features are outer wall, inner wall, infill, solid infill, top and bottom, support, bridge and other.
   - Points are uint16 in 0.01 mm over the bed. Segments are end pairs, which the viewer draws as `gl.LINES`.
   - Travel moves are left out. [call]
 - **The budget.** A file is at most 4 MB, so it passes the relay with room to spare. [call]
-  - Over the budget, short segments merge into longer ones first (collinear within 0.05 mm, shorter than 0.4 mm). If that is not enough, infill is drawn on every other layer only.
+  - Over the budget, short segments merge into longer ones first (collinear within 0.05 mm, shorter than 0.4 mm). If that is not enough, infill is drawn on every other layer only, then every other layer goes, again and again. The first and the top layer of a plate always stay. A file that does not fit then is not written.
   - The header says when a file was thinned, and the tab shows "упрощено".
 - **The service.** It fetches the toolpath file with the sliced file in `_keep_sliced` and keeps it as `jobs/<id>/toolpath.bin`.
   - A missing file is not an error: it means an older slice or an older agent.
@@ -704,7 +704,8 @@ Status: approved by the owner, 2026-11-29 ("Утверждаю"). This is the PM
   - Траектории draws the plate's layers in feature colours, with a layer slider ("слой 13 из 31, 2,6 мм") and "все слои / до этого слоя". The current layer is drawn brighter.
   - Chips turn supports and infill on and off.
   - The CWTP reader and the line drawing live in a new lazy module `toolpath.js` (budget 15 KB gzip). It uses the viewer's camera and gestures. [call]
-  - A job sliced before this feature says "Траектории появятся после новой нарезки".
+  - A job sliced before this feature says "Траектории появятся после новой нарезки". A slice whose toolpaths did not come (the service keeps `jobs/<id>/toolpath.failed`, the snapshot says `toolpath_failed`) says "Для этой нарезки траекторий нет".
+  - A kit plate the file left out (its G-code over the cap) says "Траектории стола N не построены: его G-code слишком большой." and never shows another plate.
 
 **Built (part A, 2026-11-29).** Plan `docs/superpowers/plans/2026-11-29-toolpaths.md`, owner check `docs/miniapp-toolpaths-check.md`.
 - The writer is `src/slice_agent/toolpath.py`. The format's per-layer counts follow `output.FEATURES` (8 features: outer and inner wall, top and bottom surface, sparse and solid infill, support, other), so bridges count as "other". Moves before the first layer marker (start G-code, the purge line) are not drawn. Points off the bed are clamped to 0..655.35 mm.

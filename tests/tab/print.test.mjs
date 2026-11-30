@@ -1523,7 +1523,7 @@ test("source filter chips are 44 px targets and a failed thumbs request can be a
 
 // -- phase 5 part A: toolpaths (spec 18.4) ------------------------------------------------------
 
-const TP_PLATE = (index, layers) => ({ index, layers: Array.from({ length: layers }, (_, i) => ({ z: 0.2 * (i + 1), counts: [] })) });
+const TP_PLATE = (index, layers) => ({ index, layers: Array.from({ length: layers }, (_, i) => ({ z: 0.2 * (i + 1), number: i + 1, counts: [] })) });
 
 function pathsStub(log = [], file = { simplified: false, plates: [TP_PLATE(1, 31), TP_PLATE(2, 5)] }) {
   const viewer = viewerStub(log);
@@ -1564,6 +1564,63 @@ const lastLines = (log) => log.filter(([w]) => w === "lines").at(-1)[1];
 test("view carries a job's toolpath flag", () => {
   const v = view(flowState({ jobs: [toolpathJob({ toolpath: 1700000000250 }), sliced(9)] }));
   assert.deepEqual(v.jobs.map((j) => j.toolpath), [1700000000250, null]);
+});
+
+test("a slice whose toolpaths failed says so, never that they come with a new slice", async () => {
+  const { api, root } = await openPathsDetail([]);
+  api.listeners[0](flowState({ jobs: [toolpathJob({ toolpath: false, toolpath_failed: true })] }));
+  assert.equal(segButton(root, "Траектории").length, 0);
+  assert.ok(textNodes(root).includes("Для этой нарезки траекторий нет"));
+  assert.ok(!textNodes(root).includes("Траектории появятся после новой нарезки"));
+});
+
+test("a thinned file labels the layers with their real numbers", async () => {
+  const log = [];
+  const plate = { index: 1, layers: [1, 3, 5, 8].map((number) => ({ z: 0.2 * number, number, counts: [] })) };
+  const { root, s, api } = await openPathsDetail(log, {}, { simplified: true, plates: [plate] });
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  assert.ok(plainText(textNodes(root)).includes("слой 8 из 8 · 1,6 мм"));
+  const slider = find(root, (n) => n.tag === "input" && n.props.type === "range")[0];
+  assert.equal(slider.props.max, "3");
+  slider.props.oninput({ target: { value: "1" } });
+  assert.ok(plainText(textNodes(root)).includes("слой 3 из 8 · 0,6 мм"));
+});
+
+test("a kit plate left out of the toolpaths says so, never shows another plate", async () => {
+  const log = [];
+  const kit = { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] };
+  const { root, s, api } = await openPathsDetail(log, kit, { simplified: false, plates: [TP_PLATE(1, 31)] });
+  api.listeners[0]({ ...s, files: [{ name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"))[0].props.onclick();
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 2 }, { name: "model:j-8", key: "m1", at: 1 }] });
+  await ticks();
+  const skipped = "Траектории стола 2 не построены: его G-code слишком большой.";
+  assert.ok(textNodes(root).includes(skipped));
+  assert.ok(!log.some(([w, l]) => w === "lines" && l?.plate === 1));
+  assert.equal(find(root, (n) => n.tag === "input" && n.props.type === "range").length, 0);
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 1"))[0].props.onclick();  // the plate there still shows
+  assert.deepEqual(lastLines(log), { plate: 1, upTo: 30, ghost: true, hidden: [] });
+  assert.ok(!textNodes(root).includes(skipped));
+  find(root, (n) => n.tag === "button" && textNodes(n).includes("Стол 2"))[0].props.onclick();
+  assert.equal(lastLines(log), null);  // the lines of plate 1 go
+  assert.ok(textNodes(root).includes(skipped));
+});
+
+test("a lost 3D context in Траектории offers to open the toolpaths again", async () => {
+  const log = [];
+  const { root, s, api } = await openPathsDetail(log);
+  await segButton(root, "Траектории")[0].props.onclick();
+  api.listeners[0]({ ...s, files: [{ name: "toolpath:8", key: "t1", at: 1 }] });
+  await ticks();
+  log.filter(([w]) => w === "mount").at(-1)[1].onLost();
+  assert.ok(textNodes(root).includes("Телефон выгрузил 3D, открой траектории снова."));
+  const asked = api.requests.filter(([a]) => a === "toolpath").length;
+  await find(root, (n) => n.tag === "button" && textNodes(n).includes("Повторить"))[0].props.onclick();
+  assert.equal(api.requests.filter(([a]) => a === "toolpath").length, asked + 1);
 });
 
 test("the switch shows only for a sliced job with toolpaths, an older one says when they come", async () => {

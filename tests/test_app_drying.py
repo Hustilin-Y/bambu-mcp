@@ -87,3 +87,15 @@ def test_snapshot_a1_has_no_ams(tmp_path):
     snap = build_snapshot(env.service, env.store, env.settings, NOW)
     assert snap["ams"] == [] and snap["printer"]["ams_drying"] is None
     env.store.close()
+
+
+def test_snapshot_lists_only_the_profile_units(dry):
+    dry.service.state = replace(dry.service.state, dryers=(AmsDryer(0, "off", 0, None, None, None, ()),
+                                                           AmsDryer(128, "off", 0, None, None, None, ())))
+    assert [e["unit"] for e in build_snapshot(dry.service, dry.store, dry.settings, NOW)["ams"]] == [1]
+
+
+def test_dry_stop_while_stopping_409(dry):
+    dry.service.refuse = DryRefused("stopping", "x")
+    r = dry.post("/v1/ams/1/dry-stop", headers=APP)
+    assert r.status_code == 409 and r.json()["error"] == "AMS уже останавливается."

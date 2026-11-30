@@ -23,6 +23,7 @@ from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
 
 TEXT_MAX = 40
+NET_MIN = 1.0
 NET_MAX = 10_000.0
 PRICE_MAX = 1_000_000.0
 
@@ -42,11 +43,13 @@ def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
     key = material_key(spool, settings.profile)
     label = next((m.label for m in listed if m.key == key), spool.material)
     numbers = sorted(slot_number(a, s) for a, s in slots)
+    places = sorted(numbers, key=lambda n: (n == 0, n))  # every place it is in, the external one last
     return {
         "id": spool.id, "brand": spool.brand, "material": spool.material, "key": key, "label": label,
         "color_name": spool.color_name, "color_hex": spool.color_hex, "net_g": spool.net_g,
         "remaining_g": round(spool.remaining_g, 1), "price": round(spool.price_uah, 2),
         "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
+        "slots": places,
     }
 
 
@@ -80,11 +83,11 @@ async def _body(request: Request) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def _number(value: object, low: float, high: float, *, low_open: bool = False) -> float | None:
+def _number(value: object, low: float, high: float) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     number = float(value)
-    if number != number or number > high or number < low or (low_open and number == low):
+    if number != number or number > high or number < low:
         return None
     return number
 
@@ -100,13 +103,17 @@ class _Bad(Exception):
     pass
 
 
+FIELD_NAMES = {"brand": "бренд", "material": "материал", "color_name": "название цвета", "color_hex": "цвет",
+               "price": "цена", "net_g": "вес катушки"}
+
+
 def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spool | None) -> dict[str, Any]:
     """Store fields from the tab's body. A new spool needs them all. _Bad with the reason."""
     out: dict[str, Any] = {}
     needed = ("brand", "material", "color_name", "color_hex", "price", "net_g") if current is None else ()
-    for name in needed:
-        if name not in body:
-            raise _Bad("не хватает полей катушки")
+    missing = [FIELD_NAMES[name] for name in needed if name not in body]
+    if missing:
+        raise _Bad(f"не хватает полей катушки: {', '.join(missing)}")
     if "brand" in body:
         out["brand"] = _text(body["brand"]) or _raise("бренд: от 1 до 40 знаков")
     if "color_name" in body:
@@ -120,7 +127,7 @@ def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spo
         price = _number(body["price"], 0, PRICE_MAX)
         out["price_uah"] = price if price is not None else _raise("цена: число от 0")
     if "net_g" in body:
-        net = _number(body["net_g"], 0, NET_MAX, low_open=True)
+        net = _number(body["net_g"], NET_MIN, NET_MAX)
         out["net_g"] = net if net is not None else _raise("вес катушки: от 1 до 10000 г")
     net_g = out.get("net_g", current.net_g if current else None)
     if "remaining_g" in body:
@@ -232,14 +239,16 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(422, "катушка убрана со склада, сначала верни её")
         feeding = slot_in_use(service.state, settings)
         if feeding is not None and feeding in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
-            where = "внешняя катушка" if feeding == 0 else f"слот {feeding}"
-            return _refused(409, f"катушка сейчас в печати, {where}")
+            where = "с внешней катушки" if feeding == 0 else f"из слота {feeding}"
+            return _refused(409, f"№{spool_id} сейчас печатает {where}")
         if service.state.gcode_state not in profile.idle_states:
             store.place_spool(*where, spool_id)
             return JSONResponse({**answer, "why": RU["busy"]})
         try:
             load_tray(service, store, profile, spool, *where, place=True)
         except SpoolRefused as exc:
+            if exc.code == "no_unit":  # no such unit installed: nothing to map
+                return _refused(409, RU["no_unit"])
             store.place_spool(*where, spool_id)
             return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason)})
         return JSONResponse({**answer, "sent": True})

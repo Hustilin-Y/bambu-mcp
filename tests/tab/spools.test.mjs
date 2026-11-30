@@ -207,7 +207,7 @@ test("retiring asks once before it sends", async () => {
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   button(root, "Убрать со склада").props.onclick();
   assert.ok(!api.requests.some(([a]) => a === "spool"));
-  await button(root, "Убрать? Уйдёт из слота 2").props.onclick();
+  await button(root, "Убрать №4? Она уйдёт из слота 2").props.onclick();
   assert.deepEqual(api.requests.at(-1), ["spool", { id: "4", active: "0" }]);
 });
 
@@ -345,4 +345,115 @@ test("no drying card without ams_drying", async () => {
   api.listeners[0](dryState("IDLE", [], null));
   assert.equal(button(root, "Сушка"), undefined);
   assert.ok(!texts(root).includes("Сушка AMS"));
+});
+
+// -- deferred review findings ---------------------------------------------------------------------
+
+test("a spool in two places shows both", () => {
+  const data = inv([spool(4, { slot: 0, slots: [3, 0] }), spool(5, { slot: 2, slots: [2] })]);
+  const rows = inventoryView(data).rows;
+  assert.equal(rows.find((r) => r.id === 4).slot, "Слот 3, Внешняя");
+  assert.equal(rows.find((r) => r.id === 5).slot, "Слот 2");
+  assert.equal(pickerView(data, { trayType: "PETG", spoolId: null }).find((r) => r.id === 4).from, "из слота 3 и с внешней катушки");
+});
+
+test("retiring the external spool names it in the spec's form", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](state("IDLE", [], inv([spool(12, { slot: 0, slots: [0] })])));
+  await button(root, "Склад").props.onclick();
+  find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  button(root, "Убрать со склада").props.onclick();
+  assert.ok(button(root, "Убрать №12? Она уйдёт с внешней катушки"));
+});
+
+test("stopping reads «Останавливается» and offers no stop", () => {
+  const d = dryView(ams({ status: "stopping" }), "IDLE");
+  assert.equal(d.word, "Останавливается");
+  assert.deepEqual(d.actions, []);
+});
+
+test("offline or unknown printer gives its own reason, not the print one", () => {
+  const offline = dryView(ams(), "IDLE", undefined, "disconnected");
+  assert.equal(offline.note, "Принтер не на связи");
+  assert.deepEqual(offline.actions, []);
+  const unknown = dryView(ams(), "UNKNOWN", undefined, "connected");
+  assert.equal(unknown.note, "Нет данных от принтера");
+  assert.deepEqual(unknown.actions, []);
+  assert.equal(dryView(ams(), "RUNNING", undefined, "connected").note, "Во время печати сушка недоступна");
+});
+
+test("the drying card passes the printer's link", () => {
+  const s = dryState("IDLE", [ams()]);
+  s.snapshot.status.link = "disconnected";
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](s);
+  assert.ok(texts(root).includes("Принтер не на связи"));
+  assert.equal(button(root, "Сушка"), undefined);
+});
+
+test("the stop button is off while the service is down", () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0]({ ...dryState("IDLE", [ams({ status: "drying", minutes_left: 30 })]), down: "Сервис печати не отвечает" });
+  assert.equal(button(root, "Остановить").props.disabled, true);
+  api.listeners[0](dryState("IDLE", [ams({ status: "drying", minutes_left: 30 })]));
+  assert.equal(Boolean(button(root, "Остановить").props.disabled), false);
+});
+
+/* A put on the redrawn body detaches its children, as a browser blurs a re-attached field. */
+function focusHarness(root, input) {
+  const bodies = find(root, (n) => n.tag === "div" && (n.children || []).length > 0);
+  for (const b of bodies) {
+    const put = b.replaceChildren.bind(b);
+    b.replaceChildren = (...c) => { if (globalThis.document) globalThis.document.activeElement = null; put(...c); };
+  }
+  const calls = { focus: 0, range: null };
+  input.focus = () => { calls.focus++; globalThis.document.activeElement = input; };
+  input.setSelectionRange = (a, b) => { calls.range = [a, b]; };
+  return calls;
+}
+
+test("typing in the Склад search survives a poll redraw with its caret", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  const data = state("IDLE", [], inv([spool(12)]));
+  api.listeners[0](data);
+  await button(root, "Склад").props.onclick();
+  const input = find(root, (n) => n.tag === "input" && n.props.type === "search")[0];
+  const calls = focusHarness(root, input);
+  Object.assign(input, { value: "sun", selectionStart: 1, selectionEnd: 2 });
+  globalThis.document = { activeElement: input };
+  try {
+    api.listeners[0](data);  // a poll
+    assert.equal(calls.focus, 1);
+    assert.deepEqual(calls.range, [1, 2]);
+    assert.equal(globalThis.document.activeElement, input);
+    globalThis.document.activeElement = null;  // not typing: focus is not taken
+    api.listeners[0](data);
+    assert.equal(calls.focus, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("typing in a spool card's field survives a poll redraw", async () => {
+  const { api, root } = fakeApi();
+  mount(root, api);
+  const data = state("IDLE", [], inv([spool(12)]));
+  api.listeners[0](data);
+  await button(root, "Склад").props.onclick();
+  find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  const input = find(root, (n) => n.tag === "input" && n.props.placeholder === "Бренд")[0];
+  const calls = focusHarness(root, input);
+  Object.assign(input, { value: "SUNL", selectionStart: 4, selectionEnd: 4 });
+  globalThis.document = { activeElement: input };
+  try {
+    api.listeners[0](data);
+    assert.equal(calls.focus, 1);
+    assert.deepEqual(calls.range, [4, 4]);
+  } finally {
+    delete globalThis.document;
+  }
 });
