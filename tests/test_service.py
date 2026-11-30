@@ -4571,6 +4571,30 @@ async def test_a_failed_toolpath_fetch_keeps_the_slice(tmp_path):
     job = await service.slice_job(job.id)
     assert job.status == "sliced"
     assert not old.exists()
+    assert (job_dir(service._settings, job.id) / "toolpath.failed").is_file()  # the tab tells it from an older slice
+    store.close()
+
+
+async def test_kept_toolpaths_clear_an_earlier_failure(tmp_path):
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path)
+    job = add_job(store, service._settings)
+    failed = job_dir(service._settings, job.id) / "toolpath.failed"
+    failed.write_bytes(b"")
+    job = await service.slice_job(job.id)
+    assert job.status == "sliced" and not failed.exists()
+    store.close()
+
+
+async def test_a_slice_without_a_toolpath_name_is_no_failure(tmp_path):
+    """An agent that names no toolpaths (older than them): the tab still says they come with a new slice."""
+    from bambu_mcp.jobs import job_dir
+    service, store, slicer = _toolpath_service(tmp_path, name=None)
+    job = add_job(store, service._settings)
+    failed = job_dir(service._settings, job.id) / "toolpath.failed"
+    failed.write_bytes(b"")
+    job = await service.slice_job(job.id)
+    assert job.status == "sliced" and not failed.exists()
     store.close()
 
 

@@ -46,6 +46,8 @@ READ_COMMANDS: Final = (GET_VERSION, PUSH_ALL)
 AMS_FILAMENT_SETTING: Final = "ams_filament_setting"
 AMS_FILAMENT_DRYING: Final = "ams_filament_drying"  # Bambu Studio DevDryer.cpp, not sent on the P2S yet
 DRY_COOLING_MIN: Final = 45  # a lower cooling_temp makes the printer ignore the command (ha-bambulab #1448)
+# Not a dryer temperature (the profile's ams_drying range): Studio's presets go up to PA's 150.
+DRY_COOLING_MAX: Final = 150
 # Bambu filament_type spellings; support material is PLA-S (no bare "SUPPORT" type exists).
 TRAY_TYPES: Final = ("PLA", "PETG", "ABS", "ASA", "TPU", "PC", "PA", "PLA-CF", "PETG-CF", "PVA", "PLA-S")
 AMS_UNITS: Final = range(4)  # the P2S geometry; a printer's own comes from its profile
@@ -356,7 +358,7 @@ def drying_setting(*, ams: int, filament: str, temp: int, hours: int, cooling_te
                    profile: PrinterProfile | None = None) -> dict:
     """Start drying an AMS unit by time (``ams_filament_drying``, mode 1). ``ValueError`` on a value
     outside the profile's ``ams_drying`` range, an unknown type or a printer that can't dry.
-    ``cooling_temp`` is raised to ``DRY_COOLING_MIN``."""
+    ``cooling_temp`` is raised to ``DRY_COOLING_MIN``, above ``DRY_COOLING_MAX`` it is refused."""
     profile = profile or load_profile()
     rng = profile.ams_drying
     if rng is None:
@@ -369,8 +371,8 @@ def drying_setting(*, ams: int, filament: str, temp: int, hours: int, cooling_te
         raise ValueError(f"temp must be an integer {rng.temp_min}..{rng.temp_max}")
     if not (_is_int(hours) and 1 <= hours <= rng.hours_max):
         raise ValueError(f"hours must be an integer 1..{rng.hours_max}")
-    if not _is_int(cooling_temp):
-        raise ValueError("cooling_temp must be an integer")
+    if not (_is_int(cooling_temp) and cooling_temp <= DRY_COOLING_MAX):
+        raise ValueError(f"cooling_temp must be an integer up to {DRY_COOLING_MAX}")
     return {"print": {"sequence_id": "0", "command": AMS_FILAMENT_DRYING, "ams_id": ams, "zone_id": 0, "mode": 1,
                       "filament": filament, "temp": temp, "duration": hours, "humidity": 0, "rotate_tray": False,
                       "cooling_temp": max(DRY_COOLING_MIN, cooling_temp), "close_power_conflict": False}}

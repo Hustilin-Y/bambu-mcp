@@ -23,7 +23,7 @@ Design: `docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md`, section
 | 8 | A kit: Стол 2 in the model view, then Траектории | Plate 2's toolpaths, plate buttons switch plates (no "Все столы") |
 | 9 | Модель | The model view again |
 | 10 | Back | The list, nothing left on screen |
-| 11 | A big plate (a dense infill, many layers) | Drawn, maybe with "упрощено" under the chips |
+| 11 | A big plate (a dense infill, many layers) | Drawn, maybe with "упрощено" under the chips. Thinned, the slider skips layer numbers and ends on the top layer, "слой M из M" |
 
 Anything that differs: a screenshot and the step number to Claude.
 

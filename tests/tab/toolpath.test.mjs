@@ -1,5 +1,6 @@
-// The Print tab's toolpaths (multiclaude/addon/relay-public/toolpath.js): reading CWTP v1, which
-// slice-agent's src/slice_agent/toolpath.py writes (spec 18.4). kit.toolpath.bin was written by it.
+// The Print tab's toolpaths (multiclaude/addon/relay-public/toolpath.js): reading CWTP v2, which
+// slice-agent's src/slice_agent/toolpath.py writes (spec 18.4), and v1 files kept from before.
+// kit.toolpath.bin was written by it, kit-v1.toolpath.bin by its version 1 from the same G-code.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,14 +13,15 @@ const fixture = (name) => {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 };
 
-/* A CWTP file from [{index, layers: [{z, segs: {feature: [[x0, y0, x1, y1] mm]}}]}]. */
-function cwtp(plates, flags = 0) {
+/* A CWTP file from [{index, layers: [{z, number, segs: {feature: [[x0, y0, x1, y1] mm]}}]}]. */
+function cwtp(plates, flags = 0, version = 2) {
   const head = [];
   const segs = [];
   for (const plate of plates) {
     head.push(["u16", plate.index], ["u32", plate.layers.length]);
     for (const layer of plate.layers) {
       head.push(["f32", layer.z]);
+      if (version >= 2) head.push(["u32", layer.number]);
       for (const f of FEATURES) {
         const list = layer.segs[f] || [];
         head.push(["u32", list.length]);
@@ -31,7 +33,7 @@ function cwtp(plates, flags = 0) {
   const buf = new ArrayBuffer(size);
   const v = new DataView(buf);
   [..."CWTP"].forEach((c, i) => v.setUint8(i, c.charCodeAt(0)));
-  v.setUint16(4, 1, true);
+  v.setUint16(4, version, true);
   v.setUint16(6, flags, true);
   v.setUint16(8, plates.length, true);
   let o = 10;
@@ -45,9 +47,9 @@ function cwtp(plates, flags = 0) {
 }
 
 const THREE = cwtp([{ index: 1, layers: [
-  { z: 0.2, segs: { outer_wall: [[10, 10, 20, 10]], sparse_infill: [[0, 0, 5, 5], [5, 5, 9, 0]] } },
-  { z: 0.4, segs: { outer_wall: [[10, 10, 20, 12]], support: [[30, 30, 40, 30]] } },
-  { z: 0.6, segs: { inner_wall: [[11, 11, 19, 11]] } },
+  { z: 0.2, number: 1, segs: { outer_wall: [[10, 10, 20, 10]], sparse_infill: [[0, 0, 5, 5], [5, 5, 9, 0]] } },
+  { z: 0.4, number: 3, segs: { outer_wall: [[10, 10, 20, 12]], support: [[30, 30, 40, 30]] } },
+  { z: 0.6, number: 5, segs: { inner_wall: [[11, 11, 19, 11]] } },
 ] }], 1);
 
 test("the file slice-agent wrote reads back with its layers, z and counts", () => {
@@ -66,6 +68,17 @@ test("the file slice-agent wrote reads back with its layers, z and counts", () =
   assert.equal(p2.layers.length, 1);
   assert.equal(at(p2.layers[0], "top_surface"), 1);
   assert.deepEqual([...p2.segments], [10000, 10000, 11000, 10000]);
+  assert.deepEqual(file.plates.map((p) => p.layers.map((l) => l.number)), [[1, 2], [1]]);
+});
+
+test("a version 1 file kept from before reads the same, its layers numbered in order", () => {
+  const old = parse(fixture("kit-v1.toolpath.bin"));
+  const now = parse(fixture("kit.toolpath.bin"));
+  assert.deepEqual(old, now);
+});
+
+test("a thinned file keeps the layers' real numbers", () => {
+  assert.deepEqual(parse(THREE).plates[0].layers.map((l) => l.number), [1, 3, 5]);
 });
 
 test("the thinned flag reads back", () => {
@@ -76,7 +89,7 @@ test("a bad file is refused, never drawn", () => {
   const good = new Uint8Array(THREE);
   const bad = (edit) => { const b = good.slice(); edit(b); return b.buffer; };
   assert.throws(() => parse(bad((b) => { b[0] = 88; })), /toolpath/);
-  assert.throws(() => parse(bad((b) => { b[4] = 2; })), /version/);
+  assert.throws(() => parse(bad((b) => { b[4] = 3; })), /version/);
   assert.throws(() => parse(good.slice(0, good.length - 2).buffer), /cut short|counts/);
   assert.throws(() => parse(new Uint8Array([...good, 0, 0]).buffer), /counts/);
   assert.throws(() => parse(new ArrayBuffer(4)), /toolpath/);

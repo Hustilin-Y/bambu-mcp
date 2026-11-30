@@ -28,6 +28,8 @@ def ams_entries(service: Any, settings: Settings) -> list[dict[str, Any]]:
     spools_of = getattr(service, "unit_spools", None)
     out = []
     for dryer in getattr(service.state, "dryers", ()):
+        if not 0 <= dryer.ams < settings.profile.ams_units:  # an AMS HT (128 and up): the start can't reach it
+            continue
         preset = dry_preset(spools_of(dryer.ams) if callable(spools_of) else [])
         mine = watch.get(dryer.ams) or {}
         out.append({

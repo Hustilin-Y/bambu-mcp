@@ -548,6 +548,7 @@ class Service:
         self._presence_synced = False  # the store's slot presence was compared with a report this run
         self._dry_watch: dict[int, dict[str, Any]] = {}  # AMS unit -> the last drying start (design 17.4)
         self._dry_stopped: dict[int, float] = {}  # AMS unit -> when we sent a stop
+        self._dry_ended: dict[int, int] = {}  # AMS unit -> minutes left when its end text went out
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
@@ -761,12 +762,15 @@ class Service:
             raise DryRefused("offline", "the printer link is not connected, nothing was sent") from None
         except ValueError as exc:
             raise DryRefused("range", f"refused before sending: {exc}") from None
+        self._dry_ended.pop(ams, None)  # a new run
         self._dry_watch[ams] = {"state": "starting", "at": self._clock().timestamp(), "why": None,
                                 "temp": temp, "hours": hours, "filament": preset.type}
         return {k: v for k, v in sent["print"].items() if k != "sequence_id"}
 
     def stop_drying(self, ams: int) -> None:
         dryer = self._dry_ready(ams)
+        if dryer.status == "stopping":
+            raise DryRefused("stopping", f"AMS unit {ams} is stopping already")
         if dryer.status not in ACTIVE and not (dryer.minutes_left or 0) > 0:
             raise DryRefused("not_drying", f"AMS unit {ams} is not drying")
         try:
@@ -794,7 +798,8 @@ class Service:
         return {ams: dict(w) for ams, w in self._dry_watch.items()}
 
     def _track_drying(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
-        """A start the reports confirm, and one Telegram text when drying ends by itself."""
+        """A start the reports confirm, and one Telegram text when drying ends by itself, once per run:
+        a status flapping back to drying with no more minutes left than at the end is the same run."""
         before = {d.ams: d for d in prev.dryers}
         now = at.timestamp()
         for dryer in new.dryers:
@@ -802,9 +807,15 @@ class Service:
             if watch and watch["state"] in ("starting", "ignored") and (dryer.status in ("checking", "drying")
                                                           or (dryer.minutes_left or 0) > 0):
                 watch["state"] = "started"
+            ended = self._dry_ended.get(dryer.ams)
+            if ended is not None and dryer.status in ACTIVE and (dryer.minutes_left or 0) > ended + 1:
+                del self._dry_ended[dryer.ams]  # the timer started again: a new run
             old = before.get(dryer.ams)
             if old is not None and old.status in ("drying", "cooling") and dryer.status == "off":
+                if dryer.ams in self._dry_ended:
+                    continue
                 if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
+                    self._dry_ended[dryer.ams] = old.minutes_left or 0
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
 
@@ -1914,6 +1925,7 @@ class Service:
         slicer = self._require_slicer()
         toolpath = jobs_module.job_dir(self._settings, job.id) / jobs_module.TOOLPATH_FILE
         toolpath.unlink(missing_ok=True)  # an older slice's toolpaths never pass for this one
+        toolpath.with_name(jobs_module.TOOLPATH_FAILED).unlink(missing_ok=True)
         data = await self._ready_to_slice(job, plan)
         outcome = await self._slice_once(job, plan, slicer, data)
         # Before the job turns sliced: a re-slice claimed after that never meets this fetch still running.
@@ -1923,7 +1935,8 @@ class Service:
 
     async def _keep_toolpath(self, slicer: Slicer, job_id: int, outcome: SliceOutcome, dest: Path) -> None:
         """Fetch the slice's toolpaths for the Mini App (spec 18.4). Never raises: without
-        them the tab says they come with a new slice."""
+        them the tab says they come with a new slice, or after a failed fetch (TOOLPATH_FAILED)
+        that this slice has none."""
         if not outcome.toolpath:
             dest.unlink(missing_ok=True)
             return
@@ -1931,6 +1944,8 @@ class Service:
             await slicer.fetch_toolpath(outcome.toolpath, dest)
         except Exception as exc:  # noqa: BLE001 - a preview, the slice is done
             log.warning("job %d: toolpaths not kept: %s", job_id, type(exc).__name__)
+            with contextlib.suppress(OSError):
+                dest.with_name(jobs_module.TOOLPATH_FAILED).touch()
             return
         log.info("job %d: toolpaths kept", job_id)
 

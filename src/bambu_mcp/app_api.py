@@ -23,7 +23,7 @@ from bambu_mcp.foreign import note_text
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
-from bambu_mcp.jobs import TOOLPATH_FILE, job_dir
+from bambu_mcp.jobs import TOOLPATH_FAILED, TOOLPATH_FILE, job_dir
 from bambu_mcp.models import Catalog
 from bambu_mcp.printgate import ControlRefused
 from bambu_mcp.proposal import slot_number
@@ -212,6 +212,7 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
             )
     costs = {c.get("index"): c.get("total_uah") for c in result.get("costs") or () if isinstance(c, dict)}
     folder = job_dir(settings, job.id)
+    toolpath = _toolpath_version(folder) if job.sliced_file else None
     model_path = folder / "preview.bin"
     for plate in plates:
         total = costs.get(plate["index"])
@@ -221,7 +222,8 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
     return {"id": job.id, "name": job.name, "kind": job.kind, "status": job.status, "plates": plates,
             "model_id": f"j-{job.id}" if model_path.is_file() else None,
             "on_server": sliced_on_server(settings, job), "slot": job.slot,
-            "toolpath": _toolpath_version(folder) if job.sliced_file else None,
+            "toolpath": toolpath,
+            "toolpath_failed": bool(job.sliced_file) and toolpath is None and (folder / TOOLPATH_FAILED).is_file(),
             "goal": _loads(job.goal_json).get("primary"),
             "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
             "variants": _variants_shown(job)}
@@ -465,7 +467,8 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
 
     async def toolpath(request: Request) -> Response:
         job_id = request.path_params["job_id"]
-        path = job_dir(settings, job_id) / TOOLPATH_FILE if job_id > 0 else None
+        job = store.job(job_id) if job_id > 0 else None
+        path = job_dir(settings, job_id) / TOOLPATH_FILE if job is not None and job.sliced_file else None  # as the snapshot
         if path is None or not path.is_file():
             return JSONResponse({"error": "траекторий нет, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})

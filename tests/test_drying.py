@@ -1,7 +1,5 @@
 """AMS drying in the service and the MCP tools (design 2026-11-28, 17.4)."""
 
-from datetime import timedelta
-
 import pytest
 
 from bambu_mcp.drying import DryRefused
@@ -163,7 +161,10 @@ async def test_a1_refuses(harness, tmp_path):
     with pytest.raises(DryRefused) as refused:
         service.start_drying(0)
     assert refused.value.code == "unsupported"
-    assert harness.clock.now - harness.clock.now == timedelta(0)
+    with pytest.raises(DryRefused) as refused:
+        service.stop_drying(0)
+    assert refused.value.code == "unsupported"
+    assert harness.links[-1].dries == []  # nothing reached the printer
 
 
 # -- MCP tools ----------------------------------------------------------------------------
@@ -236,3 +237,76 @@ def test_ams_status_shows_the_dryers_and_the_watch(h):
     out = h.call("ams_status")
     assert out["dryers"] == [{"ams": 0, "status": "off", "minutes_left": 0, "temp": None, "hours": None,
                               "filament": None, "reasons": [], "start": "ignored", "why": "Принтер не принял команду сушки."}]
+
+
+STOPPING = "10001043"
+
+
+def ends(h):
+    return [t for t in texts(h.notifier) if "закончилась" in t]
+
+
+async def test_end_text_once_per_run_when_the_status_flaps(svc):
+    h, service = svc
+    await h.feed_report(unit(info=DRYING, dry_time=300))
+    await h.feed_report(unit(dry_time=0))
+    await h.feed_report(unit(info=DRYING, dry_time=297), minutes=3)  # the same run reported again
+    await h.feed_report(unit(dry_time=0), minutes=3)
+    await h.feed_report(unit(info=DRYING, dry_time=290), minutes=3)
+    await h.feed_report(unit(dry_time=0), minutes=3)
+    assert len(ends(h)) == 1
+    await h.feed_report(unit(info=DRYING, dry_time=720), minutes=10)  # a new run from the printer's screen
+    await h.feed_report(unit(info=COOLING, dry_time=0))
+    await h.feed_report(unit())
+    assert len(ends(h)) == 2
+
+
+async def test_our_start_begins_a_new_run(svc):
+    h, service = svc
+    await h.feed_report(unit(info=DRYING, dry_time=5))
+    await h.feed_report(unit())
+    service.start_drying(0, hours=1)
+    await h.feed_report(unit(info=DRYING, dry_time=5))  # the last minutes of a short run
+    await h.feed_report(unit(), minutes=10)
+    assert len(ends(h)) == 2
+
+
+async def test_no_end_text_after_a_restart(svc):
+    h, service = svc
+    await h.feed_report(unit(info=DRYING, dry_time=400))
+    await h.stop()
+    await h.start()
+    await _status(h, LinkStatus.CONNECTED)
+    await h.feed_report(unit())  # it ended while the service was down
+    await h.feed_report(unit())
+    assert ends(h) == []
+
+
+async def test_watch_ignores_reports_without_dryer_data(svc):
+    h, service = svc
+    service.start_drying(0)
+    for _ in range(3):
+        await h.feed_report({"print": {"gcode_state": "IDLE", "mc_percent": 0}}, minutes=0.1)
+    assert service.drying_watch()[0]["state"] == "starting"  # 18 s: not yet
+    await h.feed_report({"print": {"gcode_state": "IDLE"}}, minutes=0.25)
+    watch = service.drying_watch()[0]
+    assert watch["state"] == "ignored" and "не принял" in watch["why"]
+    assert len(h.links[-1].dries) == 1
+
+
+async def test_stop_while_starting_is_refused(svc):
+    h, service = svc
+    service.start_drying(0)
+    with pytest.raises(DryRefused) as refused:
+        service.stop_drying(0)
+    assert refused.value.code == "not_drying"
+    assert len(h.links[-1].dries) == 1 and service.drying_watch()[0]["state"] == "starting"
+
+
+async def test_stop_while_stopping_is_refused(svc):
+    h, service = svc
+    await h.feed_report(unit(info=STOPPING, dry_time=0))
+    with pytest.raises(DryRefused) as refused:
+        service.stop_drying(0)
+    assert refused.value.code == "stopping" and refused.value.text == "AMS уже останавливается."
+    assert h.links[-1].dries == []
