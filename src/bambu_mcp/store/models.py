@@ -129,6 +129,7 @@ class Job:
     variant_json: str | None = None  # the chosen evaluation variant's settings (a settings layer)
     variants_json: str | None = None  # the evaluated variants of the last run
     explicit_json: str | None = None  # the owner's explicit settings (ruling R2), a settings layer
+    slots_json: str | None = None  # a multi-filament job's slots {"<filament index>": slot}, None: one filament
 
 
 @dataclass(frozen=True)
