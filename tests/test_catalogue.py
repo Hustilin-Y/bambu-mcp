@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from bambu_mcp.catalogue import Catalogue, CatalogueError, Line, load_builtin, merge, parse_lines
+from bambu_mcp.catalogue import Catalogue, CatalogueError, Line, _load_dir, load_builtin, merge, parse_lines
 
 MINIMAL = """
 [[line]]
@@ -98,8 +98,33 @@ def test_missing_id_reports_index():
 def test_duplicate_id_across_files_fails():
     a = parse_lines(MINIMAL, "a.toml")
     b = parse_lines(MINIMAL, "b.toml")
+    with pytest.raises(CatalogueError, match="sunlu-petg") as e:
+        merge(("a.toml", a), ("b.toml", b))
+    assert "a.toml" in str(e.value) and "b.toml" in str(e.value)
     with pytest.raises(CatalogueError, match="sunlu-petg"):
         merge(a, b)
+
+
+def test_load_dir_names_bad_file(tmp_path):
+    (tmp_path / "good.toml").write_text(MINIMAL, encoding="utf-8")
+    (tmp_path / "bad.toml").write_text(doc(material="NOPE", lid="bad-one"), encoding="utf-8")
+    with pytest.raises(CatalogueError) as e:
+        _load_dir(tmp_path)
+    assert "bad.toml" in str(e.value) and "bad-one" in str(e.value)
+
+
+def test_load_dir_names_both_files_on_duplicate(tmp_path):
+    (tmp_path / "a.toml").write_text(MINIMAL, encoding="utf-8")
+    (tmp_path / "b.toml").write_text(MINIMAL, encoding="utf-8")
+    with pytest.raises(CatalogueError) as e:
+        _load_dir(tmp_path)
+    assert "a.toml" in str(e.value) and "b.toml" in str(e.value)
+
+
+def test_catalogue_lines_are_read_only():
+    cat = merge(parse_lines(MINIMAL, "a"))
+    with pytest.raises(TypeError):
+        cat.lines["x"] = cat.get("sunlu-petg")  # type: ignore[index]
 
 
 def test_find_is_case_insensitive():

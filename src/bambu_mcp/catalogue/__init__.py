@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from importlib.resources import files
+from importlib.resources.abc import Traversable
+from types import MappingProxyType
 from typing import Any
 
 from bambu_mcp.printer.link import TRAY_TYPES
@@ -70,7 +73,10 @@ class Line:
 
 @dataclass(frozen=True)
 class Catalogue:
-    lines: dict[str, Line] = field(default_factory=dict)
+    lines: Mapping[str, Line] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "lines", MappingProxyType(dict(self.lines)))
 
     def get(self, id: str) -> Line:
         """The line with this id, KeyError when there is none."""
@@ -238,24 +244,33 @@ def parse_lines(text: str, origin: str) -> list[Line]:
     return out
 
 
-def merge(*line_lists: list[Line]) -> Catalogue:
-    """One catalogue from several line lists. ``CatalogueError`` when an id appears twice."""
+def merge(*line_lists: list[Line] | tuple[str, list[Line]]) -> Catalogue:
+    """One catalogue from several line lists, each a plain list or an ``(origin, lines)`` pair.
+
+    ``CatalogueError`` naming both origins (a plain list is "list N") when an id appears twice.
+    """
     lines: dict[str, Line] = {}
-    for lst in line_lists:
+    where: dict[str, str] = {}
+    for n, part in enumerate(line_lists):
+        origin, lst = part if isinstance(part, tuple) else (f"list {n}", part)
         for line in lst:
             if line.id in lines:
-                raise CatalogueError(f"duplicate line id {line.id!r} across catalogue files")
+                raise CatalogueError(f"duplicate line id {line.id!r} in {where[line.id]} and {origin}")
             lines[line.id] = line
+            where[line.id] = origin
     return Catalogue(lines)
+
+
+def _load_dir(data: Traversable) -> Catalogue:
+    parts = [
+        (p.name, parse_lines(p.read_text(encoding="utf-8"), p.name))
+        for p in sorted(data.iterdir(), key=lambda p: p.name)
+        if p.name.endswith(".toml")
+    ]
+    return merge(*parts)
 
 
 @cache
 def load_builtin() -> Catalogue:
     """Every ``data/*.toml`` of this package, merged."""
-    data = files(__name__).joinpath("data")
-    parts = [
-        parse_lines(p.read_text(encoding="utf-8"), p.name)
-        for p in sorted(data.iterdir(), key=lambda p: p.name)
-        if p.name.endswith(".toml")
-    ]
-    return merge(*parts)
+    return _load_dir(files(__name__).joinpath("data"))
