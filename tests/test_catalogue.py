@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import pytest
+
+from bambu_mcp.catalogue import Catalogue, CatalogueError, Line, load_builtin, merge, parse_lines
+
+MINIMAL = """
+[[line]]
+id = "sunlu-petg"
+brand = "SUNLU"
+name = "PETG"
+material = "PETG"
+
+[[line.spool]]
+kind = "plastic"
+net_g = 1000
+tare_g = 189
+tare_source = "spoolmandb"
+"""
+
+
+def doc(extra: str = "", spool_extra: str = "", lid: str = "sunlu-petg", material: str = "PETG") -> str:
+    return f"""
+[[line]]
+id = "{lid}"
+brand = "SUNLU"
+name = "PETG"
+material = "{material}"
+{extra}
+
+[[line.spool]]
+kind = "plastic"
+net_g = 1000
+tare_g = 189
+tare_source = "spoolmandb"
+{spool_extra}
+"""
+
+
+def test_parse_minimal_line():
+    (line,) = parse_lines(MINIMAL, "mem")
+    assert isinstance(line, Line)
+    assert line.spool("plastic").tare_g == 189
+    assert line.spool("cardboard") is None
+    assert line.verified is False
+    assert line.researched is False
+    assert line.diameter_mm == 1.75
+    assert line.local is False
+    assert line.tags == ()
+    assert line.nozzle_c is None
+
+
+def test_parse_full_line():
+    text = doc(
+        'tags = ["silk"]\ndiameter_mm = 2.85\ndensity = 1.27\nnozzle_c = [230, 250]\nbed_c = [70, 80]\n'
+        'base_preset = "Generic PETG"\ntray_info_idx = "GFG99"\ndry_c = 65\ndry_h = 8\n'
+        'hygroscopic = "medium"\nnotes = ["a"]\nsources = ["https://x"]\nverified = true\nresearched = true'
+    )
+    (line,) = parse_lines(text, "mem")
+    assert line.nozzle_c == (230, 250)
+    assert line.bed_c == (70, 80)
+    assert line.dry_h == 8.0
+    assert line.hygroscopic == "medium"
+    assert line.tags == ("silk",)
+    assert line.verified and line.researched
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        MINIMAL + MINIMAL,
+        doc(material="NOPE"),
+        doc(spool_extra='\n[[line.spool]]\nkind = "wood"\nnet_g = 1\ntare_g = 1\ntare_source = "x"'),
+        doc().replace("tare_g = 189", "tare_g = 601"),
+        doc().replace("tare_g = 189", "tare_g = -1"),
+        doc().replace("net_g = 1000", "net_g = 0"),
+        doc().replace("net_g = 1000", "net_g = 10001"),
+        doc(lid="Sunlu_PETG"),
+        doc(lid="sunlu--petg"),
+        doc(extra="nozzle_c = [260, 240]"),
+        doc(extra="nozle_c = [240, 260]"),
+        doc(extra='hygroscopic = "extreme"'),
+        doc(spool_extra="colour = 1"),
+    ],
+)
+def test_rejects_bad_lines(text):
+    with pytest.raises(CatalogueError) as e:
+        parse_lines(text, "origin.toml")
+    assert "origin.toml" in str(e.value)
+    assert "sunlu" in str(e.value).lower() or "line 0" in str(e.value)
+
+
+def test_missing_id_reports_index():
+    with pytest.raises(CatalogueError, match=r"origin.toml.*line 0"):
+        parse_lines('[[line]]\nbrand = "x"\n', "origin.toml")
+
+
+def test_duplicate_id_across_files_fails():
+    a = parse_lines(MINIMAL, "a.toml")
+    b = parse_lines(MINIMAL, "b.toml")
+    with pytest.raises(CatalogueError, match="sunlu-petg"):
+        merge(a, b)
+
+
+def test_find_is_case_insensitive():
+    lines = parse_lines(MINIMAL, "a")
+    lines += parse_lines(
+        doc(lid="elegoo-petg", extra='tags = ["Silk"]').replace('"SUNLU"', '"ELEGOO"'), "b"
+    )
+    cat = merge(lines)
+    assert isinstance(cat, Catalogue)
+    assert [l.id for l in cat.find(brand="Elegoo")] == ["elegoo-petg"]
+    assert len(cat.find(material="petg")) == 2
+    assert [l.id for l in cat.find(text="silk")] == ["elegoo-petg"]
+    assert len(cat.find()) == 2
+    assert cat.get("sunlu-petg").brand == "SUNLU"
+    with pytest.raises(KeyError):
+        cat.get("nope")
+
+
+def test_builtin_loads():
+    assert isinstance(load_builtin(), Catalogue)
