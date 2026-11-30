@@ -1,0 +1,56 @@
+"""The shipped catalogue data: both brands imported, the owner's core lines researched."""
+
+import pytest
+
+from bambu_mcp.catalogue import SPOOL_KINDS, load_builtin
+
+TARE_SOURCES = {"maker", "community", "spoolmandb"}
+
+RESEARCHED = [
+    "sunlu-petg",
+    "sunlu-pla",
+    "sunlu-pla-plus",
+    "sunlu-pla-plus-2-0",
+    "sunlu-silk-pla-plus",
+    "sunlu-matte-pla",
+    "sunlu-high-speed-pla",
+    "sunlu-petg-2-0",
+    "sunlu-high-speed-matte-petg",
+    "elegoo-pla",
+    "elegoo-pla-plus",
+    "elegoo-silk-pla",
+    "elegoo-matte-pla",
+    "elegoo-rapid-pla-plus",
+    "elegoo-pro-petg",
+    "elegoo-rapid-petg",
+]
+
+
+def test_builtin_has_both_brands():
+    cat = load_builtin()
+    assert len(cat.find(brand="SUNLU")) >= 30
+    assert len(cat.find(brand="ELEGOO")) >= 9
+
+
+def test_every_line_has_a_source_and_known_tare_sources():
+    for line in load_builtin().lines.values():
+        assert line.sources, line.id
+        assert line.verified is False, line.id
+        for s in line.spools:
+            assert s.kind in SPOOL_KINDS
+            assert s.tare_source in TARE_SOURCES, (line.id, s.tare_source)
+
+
+@pytest.mark.parametrize("line_id", RESEARCHED)
+def test_researched_lines(line_id):
+    line = load_builtin().get(line_id)
+    assert line.researched is True
+    assert len(line.sources) >= 1
+    assert line.spools, "a researched line names at least one spool kind"
+    for s in line.spools:
+        assert s.tare_source != "spoolmandb", s.kind
+    assert line.dry_c is not None
+    assert line.dry_h is not None
+    assert line.base_preset
+    assert line.tray_info_idx
+    assert line.notes
