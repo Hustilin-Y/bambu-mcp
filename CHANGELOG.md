@@ -4,17 +4,19 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
-### Added
-- Jobs from a ready 3MF (MakerWorld, Printables): MCP `create_job_from_3mf(path, name?)` inside the new `ready_3mf_root`, and `bambu-mcp upload --3mf FILE`. The author's print settings are dropped, geometry, filament assignments and colour paint kept; a file that changes colour by layer or by height range is refused. Manifests gain an optional `filaments` list (root and per plate) for multi-colour jobs; schema stays 1.
-- Multi-colour jobs get a slot per filament: picked by material, then nearest colour, never two filaments in one slot unless the owner says so. `propose_job` and `slice_job` take `slots` {"<filament>": slot}; the proposal lists each colour with its slot and a «Цвет N: сменить слот» button. The Print tab's job shows `filaments` read-only. Single-colour jobs are unchanged.
-- Multi-colour slicing: the service sends a preset and a colour per declared filament (`filaments`, `colors`); slice-agent loads copies of the presets with the slot colours, a prime tower on and supports in the current filament. An older slice-agent is named in the failure text («обнови slice-agent на ПК»). Update slice-agent on the PC before slicing a multi-colour job.
-- Multi-colour starts: `project_file` maps each declared filament (`ams_mapping` per filament, -1 and 255/255 for unused ones), and the publish guard rebuilds and checks such payloads too. The slice result records each filament's slot; pre-flight checks each slot («Цвет N: …»), sums grams per spool and refuses the external spool; the gate hash binds the whole mapping (single-slot hashes unchanged). The confirmation lists «🎨 Цвет N → слот» and warns while `multi_filament` is unverified in the profile (docs/multicolor-golden-test.md).
-- Multi-colour prints in the journal: grams, plastic cost and deduction per filament and its spool (`print_spools`, migration 18); the print row keeps the totals and the first filament's spool. A failed print keeps each filament's share; without a percent every spool gets its plastic back. `print_history` rows list `spools`, and `update_print(filament_index=…)` corrects one filament.
+## 2026-12-01
 
-### Fixed (multi-colour review)
-- A multi-colour print ending without a percent no longer deducts its total from the feeding slot's spool; `update_print` on a multi-colour print needs `filament_index` for grams or spool.
-- Pre-flight checks only the filaments the plate prints with (kits, unused filaments at 0 g), and keeps the «нить внешней катушки в голове» stop.
-- Ready 3MF: per-layer G-code other than a pause is refused; a file using one filament other than its first prints through the slot mapping.
+### Added
+- Jobs from a ready 3MF (MakerWorld, Printables): MCP `create_job_from_3mf(path, name?)` inside the new `ready_3mf_root`, and `bambu-mcp upload --3mf FILE`. The author's print settings are dropped, geometry, filament assignments and colour paint kept; a file that changes colour by layer or by height range is refused. Manifests gain an optional `filaments` list (root and per plate) for multi-colour jobs; schema stays 1 (#37).
+- Multi-colour jobs get a slot per filament: picked by material, then nearest colour, never two filaments in one slot unless the owner says so. `propose_job` and `slice_job` take `slots` {"<filament>": slot}; the proposal lists each colour with its slot and a «Цвет N: сменить слот» button. The Print tab's job shows `filaments` read-only. Single-colour jobs are unchanged (#38).
+- Multi-colour slicing: the service sends a preset and a colour per declared filament (`filaments`, `colors`); slice-agent loads copies of the presets with the slot colours, a prime tower on and supports in the current filament. An older slice-agent is named in the failure text («обнови slice-agent на ПК»). Update slice-agent on the PC before slicing a multi-colour job (#39).
+- Multi-colour starts: `project_file` maps each declared filament (`ams_mapping` per filament, -1 and 255/255 for unused ones), and the publish guard rebuilds and checks such payloads too. The slice result records each filament's slot; pre-flight checks each slot («Цвет N: …»), sums grams per spool and refuses the external spool; the gate hash binds the whole mapping (single-slot hashes unchanged). The confirmation lists «🎨 Цвет N → слот» and warns while `multi_filament` is unverified in the profile (docs/multicolor-golden-test.md) (#40).
+- Multi-colour prints in the journal: grams, plastic cost and deduction per filament and its spool (`print_spools`, migration 18); the print row keeps the totals and the first filament's spool. A failed print keeps each filament's share; without a percent every spool gets its plastic back. `print_history` rows list `spools`, and `update_print(filament_index=…)` corrects one filament (#41).
+
+### Fixed
+- A multi-colour print ending without a percent no longer deducts its total from the feeding slot's spool; `update_print` on a multi-colour print needs `filament_index` for grams or spool (#42).
+- Pre-flight checks only the filaments the plate prints with (kits, unused filaments at 0 g), and keeps the «нить внешней катушки в голове» stop (#42).
+- Ready 3MF: per-layer G-code other than a pause is refused; a file using one filament other than its first prints through the slot mapping (#42).
 
 ## 2026-11-30
 
