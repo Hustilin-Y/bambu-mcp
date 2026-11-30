@@ -671,3 +671,31 @@ def test_gate_hash_slots():
     assert paw != single
     assert gate_hash(**_BASE, slots={1: 3, 3: 2}) != paw
     assert gate_hash(**_BASE, slots={3: 4, 1: 3}) == paw
+
+
+def test_multi_checks_only_the_filaments_of_this_plate():
+    petg = Tray(0, 1, "PETG", "000000FF", None)
+    choices = {1: SlotChoice(0, 2, 11, None, tray_type="PLA"), 2: SlotChoice(0, 1, 14, None, tray_type="PETG"),
+               3: SlotChoice(0, 3, 12, None, tray_type="PLA")}
+    spools = {1: _pla(11), 2: _spool(id=14), 3: _pla(12)}
+    result = _multi(state=_state(trays=(WHITE_TRAY, petg, RED_TRAY)), choices=choices, spools_by_filament=spools)
+    assert result.blocking == []
+
+
+def test_multi_unused_filament_at_zero_grams_is_no_problem():
+    info = PrintFileInfo(md5=MD5[1], grams=13.0, minutes=20.0, filament_types=("PLA",), filament_count=4,
+                         filaments=(FilamentUse(1, "PLA", 9.0), FilamentUse(2, "PLA", 0.0),
+                                    FilamentUse(3, "PLA", 4.0), FilamentUse(4, "PLA", 0.0)))
+    assert _multi(info=info).blocking == []
+
+
+def test_multi_after_an_external_print_asks_to_pull_the_strand_out():
+    from bambu_mcp.printgate import EXTERNAL_IN_HEAD_TEXT
+
+    assert EXTERNAL_IN_HEAD_TEXT in _multi(last_feed=(255, 254)).blocking
+
+
+def test_multi_file_without_filament_grams_blocks():
+    info = PrintFileInfo(md5=MD5[1], grams=13.0, minutes=20.0, filament_types=("PLA",), filament_count=2)
+    result = _multi(info=info)
+    assert any("нарежь заново" in line for line in result.blocking)

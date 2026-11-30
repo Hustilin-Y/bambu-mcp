@@ -67,7 +67,7 @@ from bambu_mcp.manifest import (
     GOAL_KEYS,
     Manifest,
     ManifestError,
-    is_multi,
+    needs_mapping,
     parse_manifest,
     used_filaments,
     verify_file,
@@ -1849,7 +1849,7 @@ class Service:
             spool = self._store.slot_spool(tray.ams, tray.slot)
             if spool is not None:
                 spools[(tray.ams, tray.slot)] = spool
-        multi = is_multi(manifest)
+        multi = needs_mapping(manifest)
         if multi and slot is not None:
             raise ValueError("this job uses several filaments: pass slots={filament: slot}")
         if not multi and slots:

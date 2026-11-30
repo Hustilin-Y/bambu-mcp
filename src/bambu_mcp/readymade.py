@@ -37,6 +37,7 @@ _SETTINGS = "Metadata/model_settings.config"
 _PROJECT = "Metadata/project_settings.config"
 _LAYER_GCODE = "Metadata/custom_gcode_per_layer.xml"
 _COLOR_CHANGE_TYPES = {"0", "2"}  # M600 colour change, tool change (Bambu CustomGCode types)
+_PAUSE_TYPE = "1"  # the only per-layer entry a ready file may keep: a pause
 _KEEP_META = {"name", "extruder", "matrix"}
 _DROP_PROJECT = ("flush_volumes_matrix", "flush_volumes_vector")
 _TRIANGLE_ATTRS_DROPPED = re.compile(r'\s(?:paint_supports|paint_seam)="[^"]*"')
@@ -225,6 +226,12 @@ def _check_layer_changes(z: zipfile.ZipFile) -> None:
             "colour change by layer",
             "в файле смена цвета по высоте (на заданном слое): такую печать я пока не запускаю, "
             "печатай её из Bambu Studio",
+        )
+    if any(layer.get("type") != _PAUSE_TYPE for layer in root.iter("layer")):
+        raise ReadyError(
+            "custom G-code by layer",
+            "в файле свой G-code на слоях (шаблон или произвольный код): из чужого файла я его не печатаю, "
+            "убери его в Bambu Studio или печатай оттуда",
         )
 
 

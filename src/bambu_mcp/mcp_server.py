@@ -1049,6 +1049,11 @@ def build_mcp(
             updated = store.print_by_id(print_id)
             assert updated is not None
             return _print(updated, tz, store)
+        if (grams is not None or spool_id is not None) and store.print_spools(print_id):
+            indexes = [r.filament_index for r in store.print_spools(print_id)]
+            raise ToolError(
+                f"print {print_id} is multi-colour: pass filament_index (one of {indexes}) with grams or spool_id"
+            )
         new_spool_id = row.spool_id if spool_id is None else spool_id
         new_grams = row.grams if grams is None else grams
         spool = _spool_by_id(store, new_spool_id) if new_spool_id is not None else None
