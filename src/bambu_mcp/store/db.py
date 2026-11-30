@@ -22,6 +22,7 @@ from bambu_mcp.store.models import (
     OutboxRow,
     Plate,
     PrintRow,
+    PrintSpool,
     SentRef,
     Spool,
     Tariff,
@@ -29,7 +30,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 17
+_SCHEMA_VERSION = 18
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -142,6 +143,18 @@ _MIGRATIONS = {
     "ALTER TABLE outbox ADD COLUMN keep_buttons INTEGER NOT NULL DEFAULT 0;",
     # A multi-filament job's slots, {"<filament index>": <slot 1..16>}; NULL: one filament (slot).
     17: "ALTER TABLE jobs ADD COLUMN slots_json TEXT;",
+    # A multi-colour print: grams, cost and deduction per filament and its spool. The prints row
+    # keeps the totals (grams, cost_filament_uah) and the first filament's spool.
+    18: "CREATE TABLE print_spools (\n"
+    "    print_id INTEGER NOT NULL REFERENCES prints(id),\n"
+    "    filament_index INTEGER NOT NULL,\n"
+    "    spool_id INTEGER REFERENCES spools(id),\n"
+    "    grams REAL,\n"
+    "    cost_uah REAL,\n"
+    "    deducted_g REAL,\n"
+    "    deducted_spool_id INTEGER REFERENCES spools(id),\n"
+    "    PRIMARY KEY (print_id, filament_index)\n"
+    ");",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -702,6 +715,61 @@ class Store:
             .fetchone()
         )
         return _print(row) if row else None
+
+    def print_spools(self, print_id: int) -> list[PrintSpool]:
+        rows = self._conn().execute(
+            "SELECT * FROM print_spools WHERE print_id = ? ORDER BY filament_index", (print_id,)
+        ).fetchall()
+        return [
+            PrintSpool(r["print_id"], r["filament_index"], r["spool_id"], r["grams"], r["cost_uah"], r["deducted_g"])
+            for r in rows
+        ]
+
+    def rebook_print_spool(
+        self, print_id: int, filament_index: int, spool_id: int | None, grams: float | None, cost_uah: float | None
+    ) -> None:
+        """Set one filament of a multi-colour print to ``spool_id`` and ``grams``, moving its own
+        deduction as ``rebook_print_grams`` does, then the print's totals: grams and plastic cost
+        summed, the spool of its first filament."""
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM prints WHERE id = ?", (print_id,)).fetchone() is None:
+                raise KeyError(f"no print {print_id}")
+            old = conn.execute(
+                "SELECT deducted_spool_id, deducted_g FROM print_spools WHERE print_id = ? AND filament_index = ?",
+                (print_id, filament_index),
+            ).fetchone()
+            if old is not None and old["deducted_spool_id"] is not None and old["deducted_g"]:
+                conn.execute(
+                    "UPDATE spools SET remaining_g = remaining_g + ? WHERE id = ?",
+                    (old["deducted_g"], old["deducted_spool_id"]),
+                )
+            deducted_spool, deducted = None, None
+            if spool_id is not None:
+                spool = conn.execute("SELECT remaining_g FROM spools WHERE id = ?", (spool_id,)).fetchone()
+                if spool is None:
+                    raise KeyError(f"no spool {spool_id}")
+                if grams:
+                    deducted_spool = spool_id
+                    deducted = min(grams, max(spool["remaining_g"], 0.0))
+                    conn.execute("UPDATE spools SET remaining_g = remaining_g - ? WHERE id = ?", (deducted, spool_id))
+            conn.execute(
+                "INSERT INTO print_spools (print_id, filament_index, spool_id, grams, cost_uah, deducted_g,"
+                " deducted_spool_id) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(print_id, filament_index) DO UPDATE SET spool_id = excluded.spool_id,"
+                " grams = excluded.grams, cost_uah = excluded.cost_uah, deducted_g = excluded.deducted_g,"
+                " deducted_spool_id = excluded.deducted_spool_id",
+                (print_id, filament_index, spool_id, grams, cost_uah, deducted, deducted_spool),
+            )
+            totals = conn.execute(
+                "SELECT SUM(grams) AS g, SUM(cost_uah) AS c,"
+                " (SELECT spool_id FROM print_spools WHERE print_id = ? ORDER BY filament_index LIMIT 1) AS s"
+                " FROM print_spools WHERE print_id = ?",
+                (print_id, print_id),
+            ).fetchone()
+            conn.execute(
+                "UPDATE prints SET spool_id = ?, grams = ?, cost_filament_uah = ? WHERE id = ?",
+                (totals["s"], totals["g"], totals["c"], print_id),
+            )
 
     def rebook_print_grams(
         self,

@@ -611,3 +611,86 @@ def test_job_prints_never_take_a_plan(store):
     store.set_print_fields(print_id, source="job")
     journal.set_plan(print_id, Plan(99.0))
     assert store.print_by_id(print_id).plan_g is None
+
+
+# -- multi-colour prints -----------------------------------------------------------------
+
+
+def multi_job(store, white, red) -> int:
+    job_id = store.add_job("Paw", "part", "{}", "a" * 64, T0)
+    result = {
+        "plates": [{"index": 1, "minutes": 30.0, "grams": {"1": 7.0, "3": 5.0}}],
+        "slot": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA", "color": "white"},
+        "slots": {"1": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA"},
+                  "3": {"ams": 0, "slot": 3, "spool_id": red, "tray_type": "PLA"}},
+        "declared": 4,
+    }
+    store.update_job(job_id, status="sliced", result_json=json.dumps(result))
+    return job_id
+
+
+def two_spools(store):
+    white = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    red = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    return white, red
+
+
+def test_multi_print_books_each_spool(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    row = store.print_by_id(print_id)
+    assert row.spool_id == white and row.grams == pytest.approx(12.0)
+    assert row.deducted_spool_id is None  # the per-spool rows carry the deductions
+    assert row.cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+    assert [(p.filament_index, p.spool_id, p.grams) for p in store.print_spools(print_id)] == [
+        (1, white, pytest.approx(7.0)), (3, red, pytest.approx(5.0)),
+    ]
+    assert remaining(store, white) == pytest.approx(993.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+    journal.on_event(job_ev(EventKind.FINISHED, f"paw-{job_id}-p1", LATER), slot=(0, 2))
+    assert remaining(store, white) == pytest.approx(993.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+
+
+def test_multi_failed_print_keeps_each_share(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    journal.on_event(job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=50), slot=(0, 2))
+    assert [p.grams for p in store.print_spools(print_id)] == [pytest.approx(3.5), pytest.approx(2.5)]
+    assert store.print_by_id(print_id).grams == pytest.approx(6.0)
+    assert remaining(store, white) == pytest.approx(996.5)
+    assert remaining(store, red) == pytest.approx(997.5)
+
+
+def test_multi_failed_without_percent_gives_the_plastic_back(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    journal.on_event(job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=None), slot=(0, 2))
+    assert remaining(store, white) == pytest.approx(1000.0)
+    assert remaining(store, red) == pytest.approx(1000.0)
+    assert all(p.spool_id is None for p in store.print_spools(print_id))
+
+
+def test_rebook_one_filament(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    store.rebook_print_spool(print_id, 3, red, 6.0, 6.0 * 0.8)
+    assert remaining(store, red) == pytest.approx(994.0)
+    assert remaining(store, white) == pytest.approx(993.0)
+    assert store.print_by_id(print_id).grams == pytest.approx(13.0)
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 6 * 0.8)
+
+
+def test_single_print_writes_no_spool_rows(store):
+    spool = add_spool(store)
+    job_id = sliced_job(store, spool_id=spool)
+    print_id = Journal(store, Settings()).on_event(job_ev(EventKind.STARTED, f"lamp-arm-{job_id}-p1"))
+    assert store.print_spools(print_id) == []

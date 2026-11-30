@@ -45,7 +45,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
-from bambu_mcp.cost import tariff_reminder_enabled
+from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.foreign import note_text
@@ -337,7 +337,7 @@ def _finite(*values: float | None) -> bool:
     return all(v is None or math.isfinite(v) for v in values)
 
 
-def _print(row: PrintRow, tz: ZoneInfo) -> dict[str, Any]:
+def _print(row: PrintRow, tz: ZoneInfo, store: Store | None = None) -> dict[str, Any]:
     costs = [c for c in (row.cost_filament_uah, row.cost_power_uah, row.cost_amort) if c is not None]
     return {
         "id": row.id,
@@ -357,7 +357,21 @@ def _print(row: PrintRow, tz: ZoneInfo) -> dict[str, Any]:
         "cost_total": _money(sum(costs)) if costs else None,
         "currency": row.currency,
         "fit": row.fit,
+        **_print_spools(row, store),
     }
+
+
+def _print_spools(row: PrintRow, store: Store | None) -> dict[str, Any]:
+    """``{"spools": [...]}`` for a multi-colour print, ``{}`` otherwise (single prints unchanged)."""
+    rows = store.print_spools(row.id) if store is not None else []
+    if not rows:
+        return {}
+    names = {s.id: s.color_name for s in store.spools(active_only=False)} if store is not None else {}
+    return {"spools": [
+        {"filament_index": r.filament_index, "spool_id": r.spool_id,
+         "color_name": names.get(r.spool_id) if r.spool_id is not None else None, "grams": r.grams}
+        for r in rows
+    ]}
 
 
 def _status(state: PrinterState, link: LinkStatus) -> dict[str, Any]:
@@ -762,7 +776,7 @@ def build_mcp(
         Costs (`cost_filament`, `cost_power`, `cost_amort`, `cost_total`) are in the row's `currency`.
         """
         limit = max(1, min(limit, HISTORY_MAX))
-        return {"prints": [_print(r, tz) for r in store.history(part, limit)]}
+        return {"prints": [_print(r, tz, store) for r in store.history(part, limit)]}
 
     @mcp.tool(annotations=READ)
     async def spools() -> dict[str, Any]:
@@ -1005,8 +1019,12 @@ def build_mcp(
         grams: float | None = None,
         spool_id: int | None = None,
         fit: str | None = None,
+        filament_index: int | None = None,
     ) -> dict[str, Any]:
-        """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool."""
+        """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool.
+
+        For a multi-colour print (its history row lists `spools`), `filament_index` corrects that
+        one filament's grams and spool; the totals follow."""
         row = store.print_by_id(print_id)
         if row is None:
             raise ToolError(f"no print {print_id}")
@@ -1014,6 +1032,23 @@ def build_mcp(
             raise ToolError(f"fit must be one of {sorted(FIT_VALUES)}")
         if grams is not None and grams < 0:
             raise ToolError("grams must not be negative")
+        if filament_index is not None:
+            parts = {r.filament_index: r for r in store.print_spools(print_id)}
+            part = parts.get(filament_index)
+            if part is None:
+                raise ToolError(f"filament_index must be one of {sorted(parts)} for print {print_id}")
+            new_spool_id = part.spool_id if spool_id is None else spool_id
+            spool = _spool_by_id(store, new_spool_id) if new_spool_id is not None else None
+            new_grams = part.grams if grams is None else grams
+            cost = plastic_cost(new_grams, spool, row.currency)
+            amount = cost.amount if cost is not None and not isinstance(cost, CurrencyMismatch) else None
+            with _tool_errors():
+                store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
+            if fit is not None:
+                store.set_print_fields(print_id, fit=fit)
+            updated = store.print_by_id(print_id)
+            assert updated is not None
+            return _print(updated, tz, store)
         new_spool_id = row.spool_id if spool_id is None else spool_id
         new_grams = row.grams if grams is None else grams
         spool = _spool_by_id(store, new_spool_id) if new_spool_id is not None else None
@@ -1026,7 +1061,7 @@ def build_mcp(
             store.set_print_fields(print_id, fit=fit)
         updated = store.print_by_id(print_id)
         assert updated is not None
-        return _print(updated, tz)
+        return _print(updated, tz, store)
 
     # -- jobs ------------------------------------------------------------------
 

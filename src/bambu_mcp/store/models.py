@@ -144,3 +144,15 @@ class Confirmation:
     expires_at: float  # epoch seconds, claims at or after it fail
     state: str  # "pending", "used", "expired" or "cancelled"
     outcome: str | None  # what happened after the press, None until then
+
+
+@dataclass(frozen=True)
+class PrintSpool:
+    """One filament of a multi-colour print: its spool, grams, plastic cost and deduction."""
+
+    print_id: int
+    filament_index: int
+    spool_id: int | None
+    grams: float | None
+    cost_uah: float | None
+    deducted_g: float | None
