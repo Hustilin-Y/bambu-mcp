@@ -10,6 +10,7 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 ### Changed
 - Prints the service starts on the P2S record a timelapse, as prints from Bambu Studio do: `print_flags.timelapse` is on in the P2S profile. The printer keeps the video, and Bambu Studio lists it (#29).
 - Phase 5 parts B (live camera) and C (the service fetching timelapses) are dropped for now (#29).
+- Every MCP tool declares all four hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as explicit booleans. `openWorldHint` is false for all tools, and `idempotentHint` is true only where a repeated call changes nothing more. Raised by the M8ven Trust Index scan, and required by OpenAI's MCP directory.
 
 ### Added
 - Toolpaths in 3D in the Print tab: a sliced job's view gets "Модель · Траектории", with a layer slider, all layers or up to the current one, and chips for supports and infill. slice-agent builds a compact toolpath file (CWTP, at most 4 MB, thinned beyond) when bambu-service fetches it after a slice, and the service serves it as `/v1/jobs/<id>/toolpath.bin` (#28).
