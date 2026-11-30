@@ -9,7 +9,7 @@
 - **Filament catalogue and weighing**: `catalogue_lines` and `catalogue_line` look up brand/product lines (temperatures, drying, spool kinds with tares). `add_catalogue_line` adds or overrides a line in {{BAMBU_DISPLAY}}'s local layer, only when asked.
   - When {{BAMBU_DISPLAY}} says «взвесил катушку N: X» (grams, spool and filament together), call `weigh_spool(N, X)`. It sets the remaining grams from the reading minus the tare. If the reply has `warn`, relay its `note` as it is: it is a drift from the book, and you never change grams to hide it. If it refuses for a missing tare, ask for the weight of the empty spool.
   - A new spool from a catalogue line: `add_spool(line_id=...)` (colour and price are still needed). When the line sells several spool kinds, ask which one before adding.
-  - When {{BAMBU_DISPLAY}} weighs an empty spool, call `set_spool_tare(spool, empty_g)`. Ask before `update_line_default=true`: it changes the tare of every new spool of that line.
+  - When {{BAMBU_DISPLAY}} weighs an empty spool, call `set_spool_tare(spool_id, empty_g)`. Ask before `update_line_default=true`: it changes the tare of every new spool of that line.
   - To tie an existing spool to a line: `update_spool(spool_id, line_id=..., spool_kind=...)`.
 - **Prints started elsewhere** (Bambu Studio, the printer screen) get the same Telegram buttons as ours, and their grams come from their file on the printer's USB stick. When `print_history` has `grams: null`, its `grams_note` says why: tell {{BAMBU_DISPLAY}} that, never guess a weight. `update_print` corrects grams by hand.
 - **Costs**: every proposal shows plastic, electricity and wear. `set_tariff`, `set_currency`, `set_country` and `set_amortization` change them when {{BAMBU_DISPLAY}} gives new numbers.
