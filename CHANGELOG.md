@@ -4,20 +4,18 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
-### Fixed
-- Print tab: after a cancelled or failed print (the printer in FAILED) the plate rows' print buttons and the print bar were disabled, though the service starts from FAILED. They now follow `printBlocked`, which uses the service's start states.
+## 2026-11-30
 
 ### Changed
-- Prints the service starts on the P2S record a timelapse, as prints from Bambu Studio do: `print_flags.timelapse` is on in the P2S profile. The printer keeps the video, and Bambu Studio lists it (#29).
-- Phase 5 parts B (live camera) and C (the service fetching timelapses) are dropped for now (#29).
-- Every MCP tool declares all four hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as explicit booleans. `openWorldHint` is false for all tools, and `idempotentHint` is true only where a repeated call changes nothing more. Raised by the M8ven Trust Index scan, and required by OpenAI's MCP directory.
+- Every MCP tool declares all four hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as explicit booleans. `openWorldHint` is false for all tools, and `idempotentHint` is true only where a repeated call changes nothing more. Raised by the M8ven Trust Index scan, and required by OpenAI's MCP directory (#32).
 
-### Added
-- Toolpaths in 3D in the Print tab: a sliced job's view gets "Модель · Траектории", with a layer slider, all layers or up to the current one, and chips for supports and infill. slice-agent builds a compact toolpath file (CWTP, at most 4 MB, thinned beyond) when bambu-service fetches it after a slice, and the service serves it as `/v1/jobs/<id>/toolpath.bin` (#28).
+### Fixed
+- Print tab: after a cancelled or failed print (the printer in FAILED) the plate rows' print buttons and the print bar were disabled, though the service starts from FAILED. They now follow `printBlocked`, which uses the service's start states (#31).
 
 ## 2026-11-29
 
 ### Added
+- Toolpaths in 3D in the Print tab: a sliced job's view gets "Модель · Траектории", with a layer slider, all layers or up to the current one, and chips for supports and infill. slice-agent builds a compact toolpath file (CWTP, at most 4 MB, thinned beyond) when bambu-service fetches it after a slice, and the service serves it as `/v1/jobs/<id>/toolpath.bin` (#28).
 - This changelog (#24).
 - Prints started elsewhere: pause and stop buttons also for prints without a task id (the printer screen), and the Print tab can resume them (#25).
 - Grams and cost for prints started from Bambu Studio or the printer screen, read from the print's file on the USB stick and deducted from the slot's spool. When they can't be known, the history says why (`grams_note`) (#25).
@@ -30,9 +28,13 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 - Print tab UX rework in five steps: quick wins, a state-driven printer screen, a detail view with 3D on top, a start checklist with a fresh frame of the bed and the camera refreshing while printing, a models grid with pictures (#16, #17, #18, #19, #20).
 
 ### Changed
+- Prints the service starts on the P2S record a timelapse, as prints from Bambu Studio do: `print_flags.timelapse` is on in the P2S profile. The printer keeps the video, and Bambu Studio lists it (#29).
+- Phase 5 parts B (live camera) and C (the service fetching timelapses) are dropped for now (#29).
+- Print tab redesign: a row per plate with icon buttons and a print bar for the plate shown, plate cards and tile filters, the status card with Pause, Snapshot and Stop in one row and slots in two columns, a model from «Модели» opens its newest job. Toolpath layers above the slider are drawn see-through (#30).
 - MCP cost fields are currency-neutral: `cost_filament`, `cost_power`, `cost_total` instead of `cost_*_uah` (#23).
 
 ### Fixed
+- Print tab: the first draw no longer crashes with a cached state (`detailJob` before initialization), and the print bar follows the plate picked in the 3D viewer instead of plate 1 (#30).
 - Four deferred review minors in the add-in teardown, `install.sh` and the printer check (#23).
 - An AMS start right after printing from the external spool no longer prints with the strand still in the head (#26).
 
