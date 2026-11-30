@@ -1035,8 +1035,8 @@ def build_mcp(
         update_line_default=true also writes it as the tare of the spool's kind in the local
         catalogue, so new spools of that line start with it. Needs the spool to have a line and kind.
         """
-        if not 0 < empty_g <= 2000:
-            raise ToolError("empty_g must be in (0, 2000] g")
+        if not 0 <= empty_g <= 600:
+            raise ToolError("empty_g must be in 0..600 g")
         spool = _spool_by_id(store, spool_id)
         if update_line_default:
             if spool.line_id is None or spool.spool_kind is None:
@@ -1074,12 +1074,22 @@ def build_mcp(
     async def add_catalogue_line(line_id: str, data: dict[str, Any]) -> dict[str, Any]:
         """Add or override a catalogue line in the local layer. `data` has the keys of a catalogue
         line (brand, name, material, tags, nozzle_c, bed_c, dry_c, dry_h, notes, sources, spool: a
-        list of {kind, net_g, tare_g, tare_source}). A new id needs a complete line. An existing
-        id replaces this tool's earlier entry for it; keys you leave out keep the built-in value.
+        list of {kind, net_g, tare_g, tare_source}). A new id needs a complete line. Keys in `data`
+        override the line's earlier local entry, keys you leave out keep their earlier local or
+        built-in value, and spool kinds merge by kind (so a measured tare of another kind stays).
         Validated before anything is stored."""
         with _tool_errors():
-            catalogue = merged(load_builtin(), {**store.local_lines(), line_id: data})
-            store.put_local_line(line_id, data)
+            local = store.local_lines()
+            entry = {**local.get(line_id, {}), **{k: v for k, v in data.items() if k != "spool"}}
+            if "spool" in data:
+                new = data["spool"]
+                if not isinstance(new, list) or not all(isinstance(k, dict) for k in new):
+                    raise ValueError(f"local: {line_id}: spool must be an array of tables")
+                kept = {k.get("kind"): k for k in entry.get("spool", [])}
+                kept.update({k.get("kind"): k for k in new})
+                entry["spool"] = list(kept.values())
+            catalogue = merged(load_builtin(), {**local, line_id: entry})
+            store.put_local_line(line_id, entry)
             return _line_full(catalogue.get(line_id))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)

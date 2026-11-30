@@ -483,6 +483,27 @@ def test_set_spool_tare_and_line_default(h):
     assert h.call("catalogue_line", line_id="sunlu-pla")["local"] is False
 
 
+def test_add_catalogue_line_keeps_earlier_local_keys_and_measured_tare(h):
+    spool = _line_spool(h)
+    h.call("set_spool_tare", spool_id=spool["id"], empty_g=195.0, update_line_default=True)
+    line = h.call("add_catalogue_line", line_id="sunlu-petg", data={"dry_c": 55})
+    assert line["dry_c"] == 55
+    assert line["spools"] == [{"kind": "plastic", "net_g": 1000, "tare_g": 195, "tare_source": "measured"}]
+    again = h.call("add_catalogue_line", line_id="sunlu-petg", data={"nozzle_c": [230, 250]})
+    assert again["dry_c"] == 55 and again["nozzle_c"] == [230, 250]
+    new_kind = {"kind": "cardboard", "net_g": 1000, "tare_g": 120, "tare_source": "measured"}
+    kinds = h.call("add_catalogue_line", line_id="sunlu-petg", data={"spool": [new_kind]})["spools"]
+    assert {k["kind"]: k["tare_g"] for k in kinds} == {"plastic": 195, "cardboard": 120}
+
+
+def test_set_spool_tare_bounds(h):
+    spool = _line_spool(h)
+    assert h.call("set_spool_tare", spool_id=spool["id"], empty_g=0)["tare_g"] == 0
+    assert h.call("set_spool_tare", spool_id=spool["id"], empty_g=600)["tare_g"] == 600
+    assert h.call_raw("set_spool_tare", spool_id=spool["id"], empty_g=600.5)["isError"] is True
+    assert h.call_raw("set_spool_tare", spool_id=spool["id"], empty_g=-1)["isError"] is True
+
+
 def test_set_spool_tare_line_default_needs_line_and_kind(h):
     spool = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
                    price_uah=1.0, net_g=1000)
