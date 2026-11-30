@@ -16,7 +16,8 @@
 - The service never writes the catalogue files. Owner data (local lines, measured tare, weighings, prices) only in SQLite.
 - No Bambu Studio / Orca preset JSON in the repo (AGPL). Catalogue values are facts with `sources` URLs.
 - `tests/test_no_owner_values.py` must stay green: no owner IPs, user names, paths in tracked files.
-- DB: forward-only migration 18 in `_MIGRATIONS`, `_SCHEMA_VERSION = 18`, existing rows untouched (new columns nullable or with defaults).
+- Baseline: `tests/test_jobs.py::test_ready_3mf_outside_root_refused` fails on Windows before this work (OSError), ignore it.
+- DB: forward-only migration 19 in `_MIGRATIONS`, `_SCHEMA_VERSION = 19`, existing rows untouched (new columns nullable or with defaults).
 - Every new MCP tool declares all four hints; update `TOOL_NAMES` / `WRITE_TOOLS` / `IDEMPOTENT_WRITES` in `tests/test_mcp_server.py`.
 - Owner-facing text Russian, code/docs/commits English. No em dash or semicolon in Russian UI text the owner reads.
 - CHANGELOG.md entry under Unreleased in the same PR.
@@ -84,10 +85,10 @@
 - [ ] **Step 5:** Run `uv run pytest tests/test_catalogue_data.py tests/test_import_spoolmandb.py tests/test_no_owner_values.py -v`: PASS.
 - [ ] **Step 6:** Commit `feat(catalogue): SUNLU and ELEGOO lines from SpoolmanDB plus researched core lines`.
 
-### Task 3: Store: migration 18, spool line/tare fields, local layer, weighings
+### Task 3: Store: migration 19, spool line/tare fields, local layer, weighings
 
 **Files:**
-- Modify: `src/bambu_mcp/store/db.py` (`_MIGRATIONS[18]`, `_SCHEMA_VERSION`, `_SPOOL_FIELDS`, `_spool`, `add_spool`, new methods)
+- Modify: `src/bambu_mcp/store/db.py` (`_MIGRATIONS[19]`, `_SCHEMA_VERSION`, `_SPOOL_FIELDS`, `_spool`, `add_spool`, new methods)
 - Modify: `src/bambu_mcp/store/models.py` (`Spool` new fields, `Weighing`)
 - Create: `src/bambu_mcp/catalogue/local.py`
 - Test: `tests/store/test_weighings.py`, `tests/test_catalogue_local.py`
@@ -95,7 +96,7 @@
 **Interfaces:**
 - Consumes: `Line`, `SpoolKind`, `Catalogue`, `parse_lines` (Task 1).
 - Produces:
-  - Migration 18: `spools` + `line_id TEXT`, `spool_kind TEXT`, `tare_g REAL`, `tare_source TEXT`, `batch TEXT`, `seller TEXT`, `bought_on TEXT`; tables `weighings (id INTEGER PK, spool_id INTEGER NOT NULL REFERENCES spools(id), at TEXT NOT NULL, gross_g REAL NOT NULL, tare_g REAL NOT NULL, remaining_g REAL NOT NULL, book_g REAL NOT NULL, drift_g REAL NOT NULL)` and `catalogue_local (line_id TEXT PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`.
+  - Migration 19: `spools` + `line_id TEXT`, `spool_kind TEXT`, `tare_g REAL`, `tare_source TEXT`, `batch TEXT`, `seller TEXT`, `bought_on TEXT`; tables `weighings (id INTEGER PK, spool_id INTEGER NOT NULL REFERENCES spools(id), at TEXT NOT NULL, gross_g REAL NOT NULL, tare_g REAL NOT NULL, remaining_g REAL NOT NULL, book_g REAL NOT NULL, drift_g REAL NOT NULL)` and `catalogue_local (line_id TEXT PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`.
   - `Spool` gains `line_id: str | None = None`, `spool_kind: str | None = None`, `tare_g: float | None = None`, `tare_source: str | None = None`, `batch: str | None = None`, `seller: str | None = None`, `bought_on: str | None = None`; these join `_SPOOL_FIELDS`.
   - `@dataclass(frozen=True) class Weighing: id: int; spool_id: int; at: datetime; gross_g: float; tare_g: float; remaining_g: float; book_g: float; drift_g: float`
   - `Store.add_weighing(spool_id: int, at: datetime, gross_g: float, tare_g: float, remaining_g: float, book_g: float) -> Weighing` (one transaction: insert row with `drift_g = remaining_g - book_g`, set spool `remaining_g`)
@@ -104,7 +105,7 @@
   - `catalogue/local.py`: `merged(builtin: Catalogue, local: dict[str, dict]) -> Catalogue`: a local entry whose id is in builtin overrides only the keys it has; its `spool` list replaces kinds by `kind` one by one; a new id must be a complete line; result lines from local data have `local=True`. Invalid local data raises `CatalogueError`.
   - `catalogue_for(store: Store) -> Catalogue` = `merged(load_builtin(), store.local_lines())`.
 - [ ] **Step 1: Failing tests.**
-  - `test_migration_18_keeps_spools`: a v17 DB with one spool migrates; spool keeps fields, new ones `None`.
+  - `test_migration_19_keeps_spools`: a v18 DB with one spool migrates; spool keeps fields, new ones `None`.
   - `test_add_weighing_sets_remaining_and_drift`: spool net 1000 remaining 640; `add_weighing(..., gross_g=830, tare_g=189, remaining_g=641, book_g=640)` → `drift_g == 1`, spool remaining 641, `weighings(id)[0].gross_g == 830`.
   - `test_update_spool_accepts_line_fields`.
   - `test_local_overrides_one_field` (builtin `sunlu-petg` tare plastic 189, local `{"spool":[{"kind":"plastic","net_g":1000,"tare_g":176,"tare_source":"measured"}]}` → plastic tare 176, name and nozzle unchanged, `local` True).
@@ -112,7 +113,7 @@
 - [ ] **Step 2:** Run, expect FAIL.
 - [ ] **Step 3:** Implement. `at` stored as ISO UTC string like other timestamps in `db.py`.
 - [ ] **Step 4:** Run `uv run pytest tests/store tests/test_catalogue_local.py -v` and the full suite `uv run pytest -q`: PASS.
-- [ ] **Step 5:** Commit `feat(store): spool line and tare, weighings, local catalogue layer (v18)`.
+- [ ] **Step 5:** Commit `feat(store): spool line and tare, weighings, local catalogue layer (v19)`.
 
 ### Task 4: Spool creation from a line
 
@@ -195,7 +196,7 @@
 ### Task 8: Docs, changelog, deploy notes
 
 **Files:**
-- Modify: `CHANGELOG.md` (Unreleased: Added catalogue, weighing, tare tools, tab field; note migration 18 and that `relay deploy` is needed for the tab)
+- Modify: `CHANGELOG.md` (Unreleased: Added catalogue, weighing, tare tools, tab field; note migration 19 and that `relay deploy` is needed for the tab)
 - Modify: `multiclaude/addon/rules.md` (when the owner says «взвесил катушку N: X» → `weigh_spool`; a new spool from a catalogue line → `add_spool(line_id=...)`, ask the spool kind when the line sells several)
 - Create: `docs/filament-kb-stage1-check.md` (owner's acceptance steps: weigh an empty SUNLU spool and set tare with line default, add a spool from a line, weigh a used spool, see the drift line, the tab field on the phone)
 
