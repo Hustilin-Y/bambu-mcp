@@ -222,7 +222,8 @@ class Journal:
                 log.exception("settling the grams of a %s job print failed", event.kind)
             row = self._store.print_by_id(row.id) or row
         spool = self._store.slot_spool(*slot) if slot is not None else None
-        if spool is not None and row.spool_id is None and not refunded:
+        multi = bool(self._store.print_spools(row.id))
+        if spool is not None and row.spool_id is None and not refunded and not multi:
             # Grams given earlier without a spool are deducted from this one now.
             rebook_grams(self._store, row.id, spool, row.grams)
         if row.job_id is None:

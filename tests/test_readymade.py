@@ -211,6 +211,14 @@ def test_refusals(kwargs, words):
     assert words in e.value.text
 
 
+@pytest.mark.parametrize("kind", ["3", "4"])
+def test_refuses_custom_layer_gcode(kind):
+    gcode = f'<custom_gcodes_per_layer><plate><layer top_z="1.4" type="{kind}" extruder="1" extra="M104 S300"/></plate></custom_gcodes_per_layer>'
+    with pytest.raises(ReadyError) as e:
+        read_3mf(build_3mf(custom_gcode=gcode))
+    assert "G-code" in e.value.text
+
+
 def test_pause_layer_is_fine():
     gcode = '<custom_gcodes_per_layer><plate><layer top_z="1.4" type="1" extruder="1"/></plate></custom_gcodes_per_layer>'
     assert read_3mf(build_3mf(custom_gcode=gcode)).filaments

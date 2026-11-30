@@ -1647,3 +1647,14 @@ def test_print_history_single_has_no_spools(h):
     start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
     _run_print(h.store, h.settings, "ring", start, start.replace(hour=11))
     assert "spools" not in h.call("print_history")["prints"][0]
+
+
+def test_update_print_on_a_multi_colour_print_needs_the_filament(h):
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "paw", start, start.replace(hour=11))
+    a = h.call("add_spool", brand="A", material="PLA", color_name="White", color_hex="#FFFFFF", price_uah=600, net_g=1000)
+    h.store.rebook_print_spool(print_id, 1, a["id"], 7.0, 4.2)
+    refused = h.call_raw("update_print", print_id=print_id, grams=20.0)
+    assert refused.get("isError") and "filament_index" in json.dumps(refused, ensure_ascii=False)
+    assert {s["id"]: s["remaining_g"] for s in h.call("spools")["spools"]} == {a["id"]: 993.0}
+    assert h.call("update_print", print_id=print_id, fit="ok")["fit"] == "ok"  # fit alone is fine

@@ -163,6 +163,18 @@ def used_filaments(m: Manifest, plate: int | None = None) -> tuple[FilamentInfo,
     return tuple(f for f in m.filaments if f.index in found.filaments)
 
 
+def needs_mapping(m: Manifest) -> bool:
+    """The job prints with a slot per filament: several used, or one that is not the file's only
+    filament (a ready 3MF using filament 3 of 4: the G-code calls that extruder)."""
+    if is_multi(m):
+        return True
+    if not m.filaments:
+        return False
+    declared = m.source.get("declared_filaments")
+    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else 1
+    return m.filaments[0].index != 1 or declared > 1
+
+
 def is_multi(m: Manifest, plate: int | None = None) -> bool:
     """More than one filament used (on the plate, when given)."""
     return len(used_filaments(m, plate)) > 1

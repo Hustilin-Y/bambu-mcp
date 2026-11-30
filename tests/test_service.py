@@ -4810,3 +4810,14 @@ async def test_multi_slice_records_the_slot_of_each_filament(tmp_path):
     assert {k: (v["ams"], v["slot"]) for k, v in result["slots"].items()} == {"1": (0, 0), "3": (0, 1)}
     assert result["declared"] == 4
     store.close()
+
+
+async def test_one_filament_that_is_not_the_first_is_mapped(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings, filaments=[{"index": 3, "material": "PETG", "color": "#FFFFFF"}],
+                  source={"kind": "3mf", "declared_filaments": 4})
+    plan = service._plan(job, None, "standard")
+    assert set(plan.choices) == {3}
+    assert plan.presets == (PRESET,) * 4
+    store.close()

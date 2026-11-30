@@ -694,3 +694,14 @@ def test_single_print_writes_no_spool_rows(store):
     job_id = sliced_job(store, spool_id=spool)
     print_id = Journal(store, Settings()).on_event(job_ev(EventKind.STARTED, f"lamp-arm-{job_id}-p1"))
     assert store.print_spools(print_id) == []
+
+
+def test_multi_failed_without_percent_deducts_nothing_from_the_feeding_slot(store):
+    white, red = two_spools(store)
+    store.map_slot(0, 2, white)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    journal.on_event(job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=None), slot=(0, 2))
+    assert remaining(store, white) == pytest.approx(1000.0)
+    assert remaining(store, red) == pytest.approx(1000.0)

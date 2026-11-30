@@ -378,7 +378,16 @@ def preflight(
         if nozzle_line:
             blocking.append(nozzle_line)
     if choices:
+        # Only the filaments this plate prints with: a kit's other plates use the rest.
+        printed = {f.index for f in info.filaments if f.grams > 0}
+        choices = {i: c for i, c in choices.items() if i in printed}
+        if not choices:
+            blocking.append("В нарезанном файле нет граммов по цветам этой пластины, нарежь заново")
+            return Preflight(blocking=blocking, warnings=[])
         blocking += _multi_lines(state, fresh, plate, choices, spools_by_filament or {}, info)
+        first = choices[min(choices)] if choices else slot_choice
+        if manual_unload_needed(last_feed, first):
+            blocking.append(EXTERNAL_IN_HEAD_TEXT)
     else:
         blocking += _slot_lines(state, fresh, slot_choice, spool, info)
         if manual_unload_needed(last_feed, slot_choice):
@@ -432,7 +441,7 @@ def _multi_lines(
     """Per used filament: its slot as a one-filament start would check it, prefixed «Цвет N: »;
     then the grams of each spool summed over the filaments it feeds."""
     out: list[str] = []
-    by_index = {f.index: f for f in info.filaments}
+    by_index = {f.index: f for f in info.filaments if f.grams > 0}
     if any((c.ams, c.slot) == (EXTERNAL_AMS, EXTERNAL_TRAY) for c in choices.values()):
         out.append(MULTI_EXTERNAL_TEXT)
     for index, choice in sorted(choices.items()):
