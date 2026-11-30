@@ -724,3 +724,72 @@ def test_external_mismatch_warning_names_it():
     for choice in (auto, forced):
         assert "слот 0" not in choice.warning
         assert "внешняя катушка" in choice.warning
+
+
+# -- per-filament slots (multi-colour) -------------------------------------------------
+
+from bambu_mcp.manifest import FilamentInfo  # noqa: E402
+from bambu_mcp.proposal import pick_slots, slots_from_json, slots_to_json  # noqa: E402
+
+WHITE = FilamentInfo(1, "PLA", "#FFFFFF")
+
+
+def _pspool(*args, **kwargs):
+    return replace(_spool(*args, **kwargs), filament_preset="Generic PLA @BBL P2S")
+DARK_RED = FilamentInfo(3, "PLA", "#792B36")
+
+
+def _ams_three():
+    trays = [_tray(0, 0, "PLA", "FFFFFFFF"), _tray(0, 2, "PLA", "A08754FF"), _tray(0, 3, "PLA", "D32F2FFF")]
+    spools = {
+        (0, 0): _pspool(1, "PLA", "белый", hex="#FFFFFF"),
+        (0, 2): _pspool(2, "PLA", "древесный", hex="#A08754"),
+        (0, 3): _pspool(3, "PLA", "ruby red", hex="#D32F2F"),
+    }
+    return trays, spools
+
+
+def test_pick_slots_by_colour():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {})
+    assert (got[1].ams, got[1].slot) == (0, 0)
+    assert (got[3].ams, got[3].slot) == (0, 3)
+    assert got[1].warning is None and got[3].warning is None
+
+
+def test_pick_slots_forced():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {3: (0, 3), 1: (0, 2)})
+    assert (got[1].ams, got[1].slot, got[1].spool_id) == (0, 2, 2)
+    assert (got[3].ams, got[3].slot, got[3].spool_id) == (0, 3, 3)
+
+
+def test_pick_slots_forced_same_slot_allowed():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {1: (0, 0), 3: (0, 0)})
+    assert got[1].slot == got[3].slot == 0
+
+
+def test_pick_slots_never_doubles_up_automatically():
+    trays = [_tray(0, 0, "PLA", "FFFFFFFF"), _tray(0, 1, "PETG", "000000FF")]
+    spools = {(0, 0): _pspool(1, "PLA", "белый", hex="#FFFFFF"), (0, 1): _pspool(2, "PETG", "чёрный")}
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {})
+    assert got[1].slot == 0
+    assert got[3].ams is None and got[3].slot is None
+    assert "Нет свободного слота" in got[3].warning and "PLA" in got[3].warning and "3" in got[3].warning
+
+
+def test_pick_slots_forced_unusable():
+    trays, spools = _ams_three()
+    with pytest.raises(SlotUnusable):
+        pick_slots(trays, spools, [WHITE, DARK_RED], {1: (0, 1)})
+
+
+def test_slots_json_round_trip():
+    assert slots_from_json(None) == {}
+    assert slots_from_json(slots_to_json({3: 4, 1: 3})) == {1: 3, 3: 4}
+    for bad in ({1: 0}, {1: 17}, {0: 3}, {17: 3}):
+        with pytest.raises(ValueError):
+            slots_to_json(bad)
+    with pytest.raises(ValueError):
+        slots_from_json('{"1": 99}')

@@ -4620,3 +4620,96 @@ async def test_toolpaths_are_fetched_before_the_job_is_sliced(tmp_path):
     job = await service.slice_job(job.id)
     assert seen == ["slicing"] and job.status == "sliced"
     store.close()
+
+
+# -- multi-colour jobs ------------------------------------------------------------------
+
+MULTI = [
+    {"index": 1, "material": "PETG", "color": "#FFFFFF"},
+    {"index": 3, "material": "PETG", "color": "#1E4FC8"},
+]
+
+
+def add_multi_job(store: Store, settings: Settings):
+    return add_job(store, settings, filaments=MULTI, source={"kind": "3mf", "declared_filaments": 4})
+
+
+async def test_multi_proposal_lists_each_colour_with_its_slot(tmp_path):
+    service, store, notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    text = await service.propose(job.id)
+    await drain(service)
+    assert "Цвет 1" in text and "Цвет 3" in text
+    assert "слот 1" in text and "слот 2" in text
+    ids = notifier.button_ids(0)
+    assert f"job:{job.id}:fpick:1" in ids and f"job:{job.id}:fpick:3" in ids
+    assert not [i for i in ids if ":slot:" in i]
+    store.close()
+
+
+async def test_multi_plan_presets_and_colours_per_declared_filament(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert {i: (c.ams, c.slot) for i, c in plan.choices.items()} == {1: (0, 0), 3: (0, 1)}
+    assert plan.presets == (PRESET, PRESET, BLUE_PRESET, PRESET)
+    assert plan.colors == ("#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF")
+    store.close()
+
+
+async def test_multi_propose_with_slots_stores_them(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.propose(job.id, slots={3: 1, 1: 2})
+    assert json.loads(store.job(job.id).slots_json) == {"1": 2, "3": 1}
+    plan = service._plan(store.job(job.id), None, "standard")
+    assert {i: c.slot for i, c in plan.choices.items()} == {1: 1, 3: 0}
+    store.close()
+
+
+async def test_slot_and_slots_are_not_mixed_up(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    multi = add_multi_job(store, service._settings)
+    single = add_job(store, service._settings)
+    with pytest.raises(ValueError, match="slots="):
+        await service.propose(multi.id, slot=2)
+    with pytest.raises(ValueError, match="one filament"):
+        await service.propose(single.id, slots={1: 2})
+    store.close()
+
+
+async def test_single_job_plan_has_no_choices(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choices == {} and plan.presets == () and plan.colors == ()
+    store.close()
+
+
+async def test_fpick_and_fslot_presses_change_one_colour(harness):
+    harness.slicer, harness.waker = FakeSlicer(), FakeWaker()
+    harness.settings = job_settings(harness.settings.data_dir)
+    service = await harness.start()
+    service._state = replace(PrinterState.empty(), trays=TRAYS)
+    add_spool(harness.store)
+    add_blue_spool(harness.store)
+    job = add_multi_job(harness.store, harness.settings)
+    queue = harness.notifier.press_queue
+    await queue.put(Press(1, "m4", f"job:{job.id}:fpick:3", T0))
+    await until(lambda: harness.notifier.sent)
+    picker = harness.notifier.sent[0]
+    assert "Цвет 3" in picker["text"]
+    assert [b.id for b in flat_buttons(picker["buttons"])] == [f"job:{job.id}:fslot:3:1", f"job:{job.id}:fslot:3:2"]
+    await queue.put(Press(2, "m5", f"job:{job.id}:fslot:3:1", T0))
+    await until(lambda: harness.store.job(job.id).slots_json is not None)
+    assert json.loads(harness.store.job(job.id).slots_json) == {"3": 1}
+    await until(lambda: len(harness.notifier.sent) >= 2 or harness.notifier.edits)

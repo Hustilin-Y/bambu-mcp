@@ -13,7 +13,7 @@ from datetime import datetime
 
 from bambu_mcp.config import Settings
 from bambu_mcp.cost import CostBreakdown, CurrencyMismatch, full_cost, print_kwh
-from bambu_mcp.manifest import Manifest
+from bambu_mcp.manifest import FilamentInfo, Manifest
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, Tray
 from bambu_mcp.store.models import Amortization, Job, Spool, Tariff
 from slice_agent.runner import Overrides
@@ -355,6 +355,96 @@ def _forced_slot(
         color_name=spool.color_name,
         remaining_g=spool.remaining_g,
     )
+
+
+# -- several filaments ----------------------------------------------------------------
+
+
+def _rgb(text: str | None) -> tuple[int, int, int] | None:
+    h = (text or "").strip().lstrip("#")[:6]
+    if len(h) != 6:
+        return None
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return None
+
+
+def _distance(a: str | None, b: str | None) -> float:
+    ra, rb = _rgb(a), _rgb(b)
+    if ra is None or rb is None:
+        return float("inf")
+    return sum((x - y) ** 2 for x, y in zip(ra, rb, strict=True)) ** 0.5
+
+
+def pick_slots(
+    trays: Sequence[Tray],
+    spools_by_slot: Mapping[tuple[int, int], Spool],
+    filaments: Sequence[FilamentInfo],
+    forced: Mapping[int, tuple[int, int]],
+) -> dict[int, SlotChoice]:
+    """A slot per filament of one plate, keyed by filament index.
+
+    ``forced`` {index: (ams, slot)} is the owner's choice (``_forced_slot`` rules, so a slot
+    may serve two filaments only when the owner says so). The rest take a free usable slot of
+    the same material with the nearest colour (spool hex, else the tray's), ties by slot
+    number. None left: a choice without a slot and a warning naming material and filament.
+    """
+    from bambu_mcp.messages import md_literal  # messages imports this module
+
+    out: dict[int, SlotChoice] = {}
+    taken: set[tuple[int, int]] = set()
+    for f in filaments:
+        if f.index in forced:
+            choice = _forced_slot(trays, spools_by_slot, f.material, forced[f.index])
+            out[f.index] = choice
+            taken.add((choice.ams, choice.slot))
+    usable = usable_slots(trays, spools_by_slot)
+    colours = {(t.ams, t.slot): (t.color_rgba or "")[:6] for t in trays}
+    for f in filaments:
+        if f.index in out:
+            continue
+        pool = [
+            u for u in usable
+            if (u.ams, u.slot) not in taken and _norm(u.spool.material) == _norm(f.material)
+        ]
+        if not pool:
+            out[f.index] = SlotChoice(
+                None, None, None, f"⚠️ Нет свободного слота с {md_literal(f.material)} для цвета {f.index}"
+            )
+            continue
+        best = min(
+            pool,
+            key=lambda u: (_distance(f.color, u.spool.color_hex or colours.get((u.ams, u.slot))), u.number),
+        )
+        taken.add((best.ams, best.slot))
+        tray_type = next((t.tray_type for t in trays if (t.ams, t.slot) == (best.ams, best.slot)), None)
+        out[f.index] = SlotChoice(
+            best.ams, best.slot, best.spool.id, None,
+            tray_type=tray_type, color_name=best.spool.color_name, remaining_g=best.spool.remaining_g,
+        )
+    return out
+
+
+def slots_to_json(slots: Mapping[int, int]) -> str:
+    """``{filament index: slot}`` as stored in ``jobs.slots_json``. ``ValueError`` out of range."""
+    for index, number in slots.items():
+        if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= 16:
+            raise ValueError(f"filament index must be 1..16, got {index!r}")
+        if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= MAX_SLOT_NUMBER:
+            raise ValueError(f"slot must be 1..{MAX_SLOT_NUMBER} (AMS only), got {number!r}")
+    return json.dumps({str(k): v for k, v in sorted(slots.items())})
+
+
+def slots_from_json(text: str | None) -> dict[int, int]:
+    if not text:
+        return {}
+    raw = json.loads(text)
+    if not isinstance(raw, dict):
+        raise ValueError("slots_json must be an object")
+    out = {int(k): v for k, v in raw.items()}
+    slots_to_json(out)  # validates
+    return out
 
 
 # -- cost ---------------------------------------------------------------------------

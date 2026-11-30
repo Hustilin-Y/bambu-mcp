@@ -29,7 +29,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 16
+_SCHEMA_VERSION = 17
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -140,6 +140,8 @@ _MIGRATIONS = {
     "ALTER TABLE prints ADD COLUMN plan_note TEXT;\n"
     "ALTER TABLE prints ADD COLUMN end_percent REAL;\n"
     "ALTER TABLE outbox ADD COLUMN keep_buttons INTEGER NOT NULL DEFAULT 0;",
+    # A multi-filament job's slots, {"<filament index>": <slot 1..16>}; NULL: one filament (slot).
+    17: "ALTER TABLE jobs ADD COLUMN slots_json TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -182,7 +184,7 @@ _PRINT_FIELDS = frozenset(
 )
 _JOB_FIELDS = frozenset({
     "status", "settings_json", "result_json", "sliced_file", "error", "slot",
-    "goal_json", "variant_json", "variants_json", "explicit_json",
+    "goal_json", "variant_json", "variants_json", "explicit_json", "slots_json",
 })
 
 
@@ -287,6 +289,7 @@ def _job(row: sqlite3.Row) -> Job:
         variant_json=row["variant_json"],
         variants_json=row["variants_json"],
         explicit_json=row["explicit_json"],
+        slots_json=row["slots_json"],
     )
 
 

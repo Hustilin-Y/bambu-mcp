@@ -605,6 +605,20 @@ def _slot_warning(result: Mapping) -> str | None:
     return warning if isinstance(warning, str) and warning else None
 
 
+def _filament_slots(slots: Mapping[str, Any] | None, profile: PrinterProfile) -> dict[int, int] | None:
+    """``{"<filament index>": slot}`` from a tool call as ints; ``ToolError`` when malformed."""
+    if not slots:
+        return None
+    out: dict[int, int] = {}
+    for key, number in slots.items():
+        if not (isinstance(key, str) and key.isascii() and key.isdigit() and 1 <= int(key) <= 16):
+            raise ToolError(f"slots: filament index must be 1..16, got {key!r}")
+        if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= profile.max_slot_number:
+            raise ToolError(f"slots: slot must be 1..{profile.max_slot_number} (AMS slots only), got {number!r}")
+        out[int(key)] = number
+    return out
+
+
 def _check_slot_number(slot: int | None, profile: PrinterProfile) -> None:
     """The owner's slot number range; whether it can be printed from is the service's check.
 
@@ -1069,7 +1083,10 @@ def build_mcp(
 
     @mcp.tool(annotations=WRITE)
     async def propose_job(
-        job_id: int, slot: int | None = None, goal: str | list[str] | None = None
+        job_id: int,
+        slot: int | None = None,
+        goal: str | list[str] | None = None,
+        slots: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Send the job's proposal (settings, AMS slot, plate, goal) to Telegram with slice, change,
         slot and goal buttons.
@@ -1082,12 +1099,17 @@ def build_mcp(
         It is stored with the job and sets that goal's base settings. Without it the stored
         goal is used, else the CAD agent's, else balanced. Returns the same text. Nothing is
         sliced or printed.
+
+        `slots` is for a multi-colour job (create_job_from_3mf lists its `filaments`):
+        {"<filament index>": slot 1..16}, only the filaments the owner named; the others get a
+        slot by material and colour. A multi-colour job takes `slots`, never `slot`.
         """
         job_or_error(job_id)
         _check_slot_number(slot, profile)
         _check_goal(goal)
+        by_filament = _filament_slots(slots, profile)
         try:
-            text = await service.propose(job_id, slot, goal)
+            text = await service.propose(job_id, slot, goal, slots=by_filament)
         except JobBusy:
             raise ToolError(f"job {job_id} is being sliced already") from None
         except KeyError:
@@ -1102,6 +1124,7 @@ def build_mcp(
         settings: dict[str, Any] | None = None,
         slot: int | None = None,
         goal: str | list[str] | None = None,
+        slots: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Start slicing a job on the owner's PC (woken if needed). Returns at once, never prints.
 
@@ -1116,15 +1139,18 @@ def build_mcp(
         when the owner names one) is stored with the job and its base settings apply under
         `settings`. Follow it with job_status; the
         summary also goes to Telegram. `warning` is the AMS slot warning (a material mismatch,
-        Russian) or null: tell the owner.
+        Russian) or null: tell the owner. `slots` as in propose_job, for a multi-colour job.
         """
         job = job_or_error(job_id)
         explicit, named = explicit_settings(settings, _job_nozzle(job), profile)
         _check_slot_number(slot, profile)
         _check_goal(goal)
+        by_filament = _filament_slots(slots, profile)
         options: dict[str, Any] = {"named_set": named} if named else {}
         if slot is not None:
             options["slot"] = slot
+        if by_filament:
+            options["slots"] = by_filament
         if goal is not None:
             options["goal"] = goal
         try:
