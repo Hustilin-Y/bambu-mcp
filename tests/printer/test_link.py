@@ -1049,3 +1049,56 @@ def test_resume_payload_exact_and_sent(h):
     h.client.calls.clear()
     assert h.link.resume() is None
     assert h.client.calls == [("publish", f"device/{SERIAL}/request", RESUME_PRINT)]
+
+
+# -- several filaments ------------------------------------------------------------------
+
+PAW_FEEDS = [(0, 2), None, (0, 3), None]  # filament 1 from slot 3, filament 3 from slot 4, 2 and 4 unused
+
+
+def test_multi_project_file_maps_each_declared_filament():
+    body = project_file(**{**PROJECT, "ams": None, "slot": None}, feeds=PAW_FEEDS, profile=P2S)["print"]
+    assert body["use_ams"] is True
+    assert body["ams_mapping"] == [2, -1, 3, -1]
+    assert body["ams_mapping2"] == [
+        {"ams_id": 0, "slot_id": 2}, {"ams_id": 255, "slot_id": 255},
+        {"ams_id": 0, "slot_id": 3}, {"ams_id": 255, "slot_id": 255},
+    ]
+    assert _is_allowed({"print": body}, P2S)
+
+
+def test_multi_project_file_sent(h):
+    h.client.fire_connect()
+    h.client.calls.clear()
+    h.link.start_project(**{**PROJECT, "ams": None, "slot": None}, feeds=PAW_FEEDS)
+    (sent,) = _sent(h)
+    assert sent["print"]["ams_mapping"] == [2, -1, 3, -1]
+
+
+def test_single_feeds_equal_today(h):
+    assert project_file(**PROJECT, feeds=None) == PROJECT_PAYLOAD
+
+
+@pytest.mark.parametrize(
+    "feeds",
+    [
+        [None, None],  # nothing used
+        [(0, 2), (255, 254)],  # the external spool in a multi mapping
+        [(0, 9), (0, 1)],  # a slot out of range
+        [(0, 1)] * 17,  # too many filaments
+    ],
+)
+def test_multi_project_file_rejects_bad_feeds(feeds):
+    with pytest.raises(ValueError):
+        project_file(**{**PROJECT, "ams": None, "slot": None}, feeds=feeds, profile=P2S_EXT)
+
+
+def test_multi_project_file_tampered_refused():
+    body = project_file(**{**PROJECT, "ams": None, "slot": None}, feeds=PAW_FEEDS, profile=P2S)["print"]
+    for change in (
+        {"ams_mapping": [2, -1, 1, -1]},
+        {"ams_mapping": [2, -1, 3]},
+        {"ams_mapping2": [{"ams_id": 0, "slot_id": 2}] * 4},
+        {"use_ams": False},
+    ):
+        assert not _is_allowed({"print": {**body, **change}}, P2S)

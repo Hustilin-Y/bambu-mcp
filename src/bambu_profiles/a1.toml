@@ -17,7 +17,7 @@ plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Te
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]
 unverified = [
-  "hms_prefix",
+  "hms_prefix", "multi_filament",
   "machine_presets", "process_sets", "filaments", "plate_types", "layer_heights",
   "nozzle_temp_range", "power_w", "heatup_kwh", "print_flags", "idle_states", "stoppable_states",
 ]

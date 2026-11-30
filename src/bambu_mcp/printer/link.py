@@ -24,7 +24,7 @@ import re
 import secrets as _secrets
 import ssl
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import Any, Final
 
@@ -261,11 +261,17 @@ def project_file(
     md5: str,
     subtask_name: str,
     task_id: str,
-    ams: int,
-    slot: int,
+    ams: int | None,
+    slot: int | None,
     profile: PrinterProfile | None = None,
+    feeds: Sequence[tuple[int, int] | None] | None = None,
 ) -> dict:
     """The ``project_file`` payload that prints ``plate`` of ``file`` from the storage root.
+
+    ``feeds`` (a multi-colour file): the (ams, slot) of each filament the file declares, in
+    index order, None for one it does not use. ``ams_mapping`` then has an entry per declared
+    filament, -1 for an unused one, and ``ams_mapping2`` {"ams_id": 255, "slot_id": 255} there,
+    as Bambu Studio sends it; AMS slots only. Unverified on the P2S (``multi_filament``).
 
     As verified on the P2S in phase 0 (docs/phase0-report.md, row 4), one AMS slot, with the
     profile's flags (default P2S). From the external spool (ams 255, slot 254): ``use_ams``
@@ -284,11 +290,15 @@ def project_file(
         raise ValueError("subtask_name must be the file name without .gcode.3mf")
     if not (isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id)):
         raise ValueError("task_id must be 1..19 digits")
-    _check_unit_slot(ams, slot, profile)
-    ams_id, slot_id = tray_ids(ams, slot)
-    if (ams, slot) == EXTERNAL:
-        feed: dict[str, Any] = {"use_ams": False, "ams_mapping": [-1]}
+    if feeds is not None:
+        feed = _multi_feed(feeds, profile)
+    elif (ams, slot) == EXTERNAL:
+        _check_unit_slot(ams, slot, profile)
+        feed = {"use_ams": False, "ams_mapping": [-1]}
     else:
+        _check_unit_slot(ams, slot, profile)
+        assert ams is not None and slot is not None
+        ams_id, slot_id = tray_ids(ams, slot)
         feed = {
             "use_ams": True,
             "ams_mapping": [ams * profile.ams_slots + slot],
@@ -313,6 +323,34 @@ def project_file(
     }
 
 
+MAX_FEEDS = 16
+UNUSED_TRAY = {"ams_id": 255, "slot_id": 255}
+
+
+def _multi_feed(feeds: Sequence[tuple[int, int] | None], profile: PrinterProfile) -> dict[str, Any]:
+    if not isinstance(feeds, list | tuple) or not 1 < len(feeds) <= MAX_FEEDS:
+        raise ValueError(f"feeds must list 2..{MAX_FEEDS} filaments")
+    if all(f is None for f in feeds):
+        raise ValueError("feeds must use at least one AMS slot")
+    mapping: list[int] = []
+    mapping2: list[dict[str, int]] = []
+    for f in feeds:
+        if f is None:
+            mapping.append(-1)
+            mapping2.append(dict(UNUSED_TRAY))
+            continue
+        if not (isinstance(f, tuple) and len(f) == 2):
+            raise ValueError("each feed must be (ams, slot) or None")
+        ams, slot = f
+        if _is_int(ams) and _is_int(slot) and (ams, slot) == EXTERNAL:
+            raise ValueError("a multi-colour print uses AMS slots only, not the external spool")
+        _check_unit_slot(ams, slot, profile)
+        ams_id, slot_id = tray_ids(ams, slot)
+        mapping.append(ams * profile.ams_slots + slot)
+        mapping2.append({"ams_id": ams_id, "slot_id": slot_id})
+    return {"use_ams": True, "ams_mapping": mapping, "ams_mapping2": mapping2}
+
+
 def _is_project_file(payload: Any, profile: PrinterProfile) -> bool:
     """True only for a payload ``project_file`` builds itself, key for key and type for type."""
     if not isinstance(payload, dict) or set(payload) != {"print"}:
@@ -326,6 +364,27 @@ def _is_project_file(payload: Any, profile: PrinterProfile) -> bool:
         return False
     if set(body) == _PROJECT_KEYS - {"ams_mapping2"}:
         unit_slot: tuple[int, int] | None = EXTERNAL  # the rebuild below checks use_ams and the mapping
+    elif set(body) == _PROJECT_KEYS and isinstance(body["ams_mapping2"], list) and len(body["ams_mapping2"]) > 1:
+        feeds: list[tuple[int, int] | None] = []
+        for entry in body["ams_mapping2"]:
+            if not isinstance(entry, dict) or set(entry) != {"ams_id", "slot_id"}:
+                return False
+            if _same_json(entry, UNUSED_TRAY):
+                feeds.append(None)
+                continue
+            unit_slot = _unit_slot_of(entry["ams_id"], entry["slot_id"], profile)
+            if unit_slot is None or unit_slot == EXTERNAL:
+                return False
+            feeds.append(unit_slot)
+        try:
+            rebuilt = project_file(
+                file=body["file"], plate=int(match.group(1)), md5=body["md5"],
+                subtask_name=body["subtask_name"], task_id=body["task_id"],
+                ams=None, slot=None, profile=profile, feeds=feeds,
+            )
+        except (ValueError, TypeError):
+            return False
+        return _same_json(rebuilt, payload)
     elif set(body) == _PROJECT_KEYS:
         mapping2 = body["ams_mapping2"]
         if not (isinstance(mapping2, list) and len(mapping2) == 1):
@@ -605,10 +664,12 @@ class PrinterLink:
         md5: str,
         subtask_name: str,
         task_id: str,
-        ams: int,
-        slot: int,
+        ams: int | None,
+        slot: int | None,
+        feeds: Sequence[tuple[int, int] | None] | None = None,
     ) -> None:
-        """Start printing ``plate`` of ``file`` (already on the USB root) from one AMS slot.
+        """Start printing ``plate`` of ``file`` (already on the USB root) from one AMS slot,
+        or, with ``feeds``, from a slot per filament (``project_file``).
 
         ``ValueError`` on a bad field, ``PrinterNotConnected`` when the message was not
         handed to the connected printer. Sent at most once per call, never retried or
@@ -623,9 +684,13 @@ class PrinterLink:
             ams=ams,
             slot=slot,
             profile=self._profile,
+            feeds=feeds,
         )
         self._send_once(payload)
-        log.info("sent project_file: %s plate %d task_id %s AMS %d slot %d", file, plate, task_id, ams, slot)
+        log.info(
+            "sent project_file: %s plate %d task_id %s mapping %s",
+            file, plate, task_id, payload["print"]["ams_mapping"],
+        )
 
     def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict:
         """Start drying an AMS unit. Returns the payload published. ``ValueError`` on a bad value,

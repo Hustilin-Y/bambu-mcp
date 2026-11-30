@@ -98,6 +98,9 @@ class PrinterProfile:
 
 
 _FIELDS = tuple(f.name for f in fields(PrinterProfile))
+# Capabilities a profile may list as unverified besides its fields: a multi-colour start
+# (``ams_mapping`` with an entry per filament) until it was seen to work on that printer.
+_CAPABILITIES = ("multi_filament",)
 
 
 def _is_int(v: Any) -> bool:
@@ -177,7 +180,7 @@ def _parse(text: str, name: str) -> PrinterProfile:
               and all(_is_int(v) and v > 0 for v in drying.values()) and drying["temp_min"] < drying["temp_max"],
               "ams_drying", "a table of positive integers temp_min < temp_max and hours_max")
     unverified = _str_list(raw, "unverified")
-    bad = set(unverified) - set(_FIELDS)
+    bad = set(unverified) - set(_FIELDS) - set(_CAPABILITIES)
     _need(not bad, "unverified", f"field names, not {', '.join(sorted(bad))}")
 
     return PrinterProfile(
