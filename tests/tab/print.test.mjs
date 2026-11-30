@@ -1778,3 +1778,35 @@ test("a blocked print disables the plate row's print button too", async () => {
   const rowPrint = find(root, (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2")[0];
   assert.equal(rowPrint.props.disabled, true);
 });
+
+test("after a cancelled print (FAILED) a kit's plate buttons and print bar stay enabled", async () => {
+  // The service starts from IDLE, FINISH and FAILED: the tab once allowed only IDLE and FINISH, so
+  // after a cancel every print button was dead while the chat's confirmation still worked.
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 14, name: "hex-spool", kind: "kit", status: "sliced", slot: null, goal: null,
+    plates: [{ index: 1, minutes: 232, grams: 85, cost: 102 }, { index: 2, minutes: 257, grams: 87, cost: 108 }] };
+  api.listeners[0](flowState({ jobs: [job], status: { gcode_state: "FAILED", job_name: "hex-spool-14-kit", hms: [] } }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  const rowPrint = find(root, (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2")[0];
+  assert.equal(rowPrint.props.disabled, false);
+  const bar = find(root, (n) => n.tag === "button" && /pt-bar-main/.test(n.props?.className || ""))[0];
+  assert.equal(bar.props.disabled, false);
+  await rowPrint.props.onclick();
+  assert.deepEqual(api.requests.filter(([a]) => a === "prepare").at(-1), ["prepare", { job_id: "14", plate: "2" }]);
+});
+
+test("while printing a kit's plate buttons and print bar are disabled", async () => {
+  const { api, root } = backApi();
+  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  setViewerHooks(viewerStub());
+  mount(root, api);
+  const job = { id: 14, name: "hex-spool", kind: "kit", status: "sliced", slot: null, goal: null,
+    plates: [{ index: 1, minutes: 232, grams: 85, cost: 102 }, { index: 2, minutes: 257, grams: 87, cost: 108 }] };
+  api.listeners[0](flowState({ jobs: [job], status: { gcode_state: "RUNNING", remaining_min: 30, hms: [] } }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  assert.equal(find(root, (n) => n.tag === "button" && n.props["aria-label"] === "Печатать стол 2")[0].props.disabled, true);
+  assert.equal(find(root, (n) => n.tag === "button" && /pt-bar-main/.test(n.props?.className || ""))[0].props.disabled, true);
+});
