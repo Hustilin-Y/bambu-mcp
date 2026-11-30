@@ -131,9 +131,18 @@ STOP_NOTE = (
     "Telegram (valid 10 minutes)."
 )
 
-READ = ToolAnnotations(read_only_hint=True)
-WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False)
-DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True)
+# All four hints on every tool, explicit booleans. open_world is false everywhere: the tools reach
+# only the owner's printer, PC, database and Telegram chat. Idempotent: the same call again changes
+# nothing more (the plain WRITE and DESTRUCTIVE ones add rows, start work or send a new message).
+READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+WRITE_IDEMPOTENT = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+DESTRUCTIVE_IDEMPOTENT = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+)
 
 Camera = Callable[[], Awaitable[bytes | None]]
 
@@ -782,7 +791,7 @@ def build_mcp(
         )
         return _spool(_spool_by_id(store, spool_id))
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def update_spool(
         spool_id: int,
         brand: str | None = None,
@@ -833,7 +842,7 @@ def build_mcp(
             store.update_spool(spool_id, **fields)
         return _spool(_spool_by_id(store, spool_id))
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_spool_weight(spool_id: int, remaining_g: float) -> dict[str, Any]:
         """Set the remaining filament weight of a spool, in grams."""
         if remaining_g < 0:
@@ -842,7 +851,7 @@ def build_mcp(
             store.set_spool_weight(spool_id, remaining_g)
         return _spool(_spool_by_id(store, spool_id))
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def map_slot(ams: int, slot: int, spool_id: int | None) -> dict[str, Any]:
         """Record which spool sits in an AMS slot (null clears it). Sends nothing to the printer.
 
@@ -858,7 +867,7 @@ def build_mcp(
         spool = store.slot_spool(ams, slot)
         return {"ams": ams, "slot": slot, "spool": _spool(spool) if spool else None}
 
-    @mcp.tool(annotations=DESTRUCTIVE)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def load_spool(spool_id: int, ams: int, slot: int) -> dict[str, Any]:
         """Tell the printer which filament is in an AMS slot (material, colour, nozzle range)
         and map the spool to that slot. The only tool that writes to the printer.
@@ -886,14 +895,14 @@ def build_mcp(
         plate_id = store.add_plate(name, bed_type)
         return _plate(next(p for p in store.plates() if p.id == plate_id))
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_default_plate(plate_id: int) -> dict[str, Any]:
         """Make one plate the default."""
         with _tool_errors():
             store.set_default_plate(plate_id)
         return {"plates": [_plate(p) for p in store.plates()]}
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_tariff(
         valid_from: date, day_uah: float, night_uah: float | None = None
     ) -> dict[str, Any]:
@@ -908,7 +917,7 @@ def build_mcp(
         store.add_tariff(valid_from, day_uah, night_uah)
         return _tariff(store.tariff_on(valid_from))
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_amortization(
         valid_from: date, printer_price: float, life_hours: float, upkeep_per_hour: float = 0
     ) -> dict[str, Any]:
@@ -934,7 +943,7 @@ def build_mcp(
             raise ToolError("amortization was not stored")
         return _amortization(entry)
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_currency(code: str, symbol: str) -> dict[str, Any]:
         """The currency of new prices and rates: an ISO code (UAH, EUR) and the symbol shown
         in messages (the local word for the hryvnia, €). Nothing is converted: a cost whose inputs are in another currency is
@@ -948,7 +957,7 @@ def build_mcp(
         current, current_symbol = store.currency()
         return {"currency": current, "currency_symbol": current_symbol}
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_country(code: str) -> dict[str, Any]:
         """The owner's country, an ISO code (UA, PL). It sets the default timezone (unless
         config.toml names one) and whether the quarterly tariff reminder runs (UA only)."""
@@ -968,7 +977,7 @@ def build_mcp(
             result["note"] = "the timezone applies after a service restart"
         return result
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def update_print(
         print_id: int,
         grams: float | None = None,
@@ -1160,7 +1169,7 @@ def build_mcp(
             raise ToolError(str(exc)) from None
         return {"job_id": job_id, "text": text}
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def reset_settings(job_id: int, keys: list[str] | None = None) -> dict[str, Any]:
         """Clear the owner's explicit settings of a job (those slice_job or evaluate_job stored),
         when the owner asks to drop them: all of them, or only `keys` (setting names, as in
@@ -1240,7 +1249,7 @@ def build_mcp(
         except ValueError as exc:
             raise ToolError(str(exc)) from None
 
-    @mcp.tool(annotations=DESTRUCTIVE)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def pause_print() -> dict[str, Any]:
         """Pause the current print. Works only while the printer is RUNNING, sent once.
 
@@ -1266,7 +1275,7 @@ def build_mcp(
             raise ToolError(str(exc)) from None
         return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
 
-    @mcp.tool(annotations=DESTRUCTIVE)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def stop_drying(ams: int) -> dict[str, Any]:
         """Stop drying an AMS unit. Sent once."""
         try:

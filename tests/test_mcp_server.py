@@ -244,6 +244,30 @@ def test_lists_exact_tool_names(h):
         assert word not in text
 
 
+# Repeating these with the same arguments changes nothing more. The rest create rows,
+# start work on the PC or the printer, or send a new Telegram message on every call.
+IDEMPOTENT_WRITES = {
+    "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
+    "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
+    "reset_settings", "pause_print", "stop_drying",
+}
+HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+
+
+def test_every_tool_declares_all_four_hints(h):
+    for tool in h.rpc("tools/list")["tools"]:
+        name, hints = tool["name"], tool["annotations"]
+        for key in HINT_KEYS:
+            assert isinstance(hints.get(key), bool), f"{name}: {key}"
+        # Only the owner's printer, PC, database and Telegram chat: a closed domain.
+        assert hints["openWorldHint"] is False, name
+        if hints["readOnlyHint"]:
+            assert hints["destructiveHint"] is False, name
+            assert hints["idempotentHint"] is True, name
+        else:
+            assert hints["idempotentHint"] is (name in IDEMPOTENT_WRITES), name
+
+
 def test_tool_list_has_no_start_print(h):
     tools = {t["name"]: t for t in h.rpc("tools/list")["tools"]}
     assert not {name for name in tools if "start" in name or "resume" in name}
