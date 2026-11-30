@@ -509,12 +509,20 @@ class Store:
         tray_info_idx: str | None = None,
         nozzle_temp_min: int | None = None,
         nozzle_temp_max: int | None = None,
+        line_id: str | None = None,
+        spool_kind: str | None = None,
+        tare_g: float | None = None,
+        tare_source: str | None = None,
+        batch: str | None = None,
+        seller: str | None = None,
+        bought_on: str | None = None,
     ) -> int:
         with self._tx() as conn:
             cur = conn.execute(
                 "INSERT INTO spools (brand, material, color_name, color_hex, filament_preset,"
                 " price_uah, net_g, remaining_g, tray_info_idx, nozzle_temp_min, nozzle_temp_max,"
-                " currency) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " currency, line_id, spool_kind, tare_g, tare_source, batch, seller, bought_on)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     brand,
                     material,
@@ -528,6 +536,13 @@ class Store:
                     nozzle_temp_min,
                     nozzle_temp_max,
                     self.currency()[0],
+                    line_id,
+                    spool_kind,
+                    tare_g,
+                    tare_source,
+                    batch,
+                    seller,
+                    bought_on,
                 ),
             )
             return int(cur.lastrowid)

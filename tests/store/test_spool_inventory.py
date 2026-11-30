@@ -96,7 +96,11 @@ def test_migration_15_on_existing_db(tmp_path):
     s.migrate()
     conn = s._conn()
     conn.executescript("BEGIN; DROP TABLE weighings; DROP TABLE catalogue_local; ALTER TABLE spools DROP COLUMN line_id; ALTER TABLE spools DROP COLUMN spool_kind; ALTER TABLE spools DROP COLUMN tare_g; ALTER TABLE spools DROP COLUMN tare_source; ALTER TABLE spools DROP COLUMN batch; ALTER TABLE spools DROP COLUMN seller; ALTER TABLE spools DROP COLUMN bought_on; DROP TABLE slot_presence; ALTER TABLE prints DROP COLUMN plan_g; ALTER TABLE prints DROP COLUMN plan_note; ALTER TABLE prints DROP COLUMN end_percent; ALTER TABLE outbox DROP COLUMN keep_buttons; ALTER TABLE jobs DROP COLUMN slots_json; DROP TABLE print_spools; PRAGMA user_version = 14; COMMIT;")
-    spool = _spool(s)
+    # add_spool writes the post-19 columns, so seed the old schema directly
+    spool = conn.execute(
+        "INSERT INTO spools (brand, material, color_name, color_hex, price_uah, net_g, remaining_g)"
+        " VALUES ('SUNLU', 'PETG', 'blue', '#1E4FC8', 700, 1000, 1000)"
+    ).lastrowid
     s.migrate()
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
     assert s.spools()[0].id == spool
