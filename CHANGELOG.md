@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Every PR that lands adds its entry under "Unreleased" in the same PR. A deploy to the server moves "Unreleased" into a dated section.
+All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Every PR into `dev` adds a fragment in [`changes/`](changes/) instead of editing this file. The release PR `dev` → `main` folds the fragments (and anything still under "Unreleased") into a dated section.
 
 ## [Unreleased]
 
