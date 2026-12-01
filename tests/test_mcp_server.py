@@ -83,6 +83,7 @@ TOOL_NAMES = {
     "request_stop",
     "dry_ams",
     "stop_drying",
+    "mark_dried",
     "calibration_add",
     "calibrations",
     "calibration_set_active",
@@ -159,6 +160,11 @@ class FakeService:
         self.calls: list[tuple] = []
         self.slicer = FakeStudioSlicer()
         self.wakes = 0
+        self.low_checks = 0
+
+    def check_low_stock(self):
+        self.low_checks += 1
+        return []
 
     async def awake_slicer(self):
         self.wakes += 1
@@ -305,7 +311,7 @@ def test_lists_exact_tool_names(h):
 IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
-    "reset_settings", "pause_print", "stop_drying", "add_catalogue_line", "set_spool_tare",
+    "reset_settings", "pause_print", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
@@ -468,6 +474,7 @@ def test_catalogue_lines_filters_case_insensitively(h):
 def test_catalogue_line_full_and_unknown(h):
     line = h.call("catalogue_line", line_id="sunlu-petg")
     assert line["brand"] == "SUNLU" and line["nozzle_c"] == [240, 260] and line["notes"]
+    assert line["tips"] and all(isinstance(t, str) for t in line["tips"])
     missing = h.call_raw("catalogue_line", line_id="nope")
     assert missing["isError"] is True and "nope" in missing["content"][0]["text"]
 
@@ -626,6 +633,21 @@ def _loadable_spool(h, **changes) -> dict:
 
 def _idle(h, gcode_state: str = "IDLE") -> None:
     h.service.state = replace(h.service.state, gcode_state=gcode_state)
+
+
+def test_load_spool_lists_the_tips_of_a_linked_spool(h):
+    _idle(h)
+    spool = _loadable_spool(h, line_id="sunlu-petg", spool_kind="plastic")
+    out = h.call("load_spool", spool_id=spool["id"], ams=0, slot=0)
+    tips = h.call("catalogue_line", line_id="sunlu-petg")["tips"]
+    assert out["tips"] == tips and 1 <= len(tips) <= 3
+    assert all("—" not in t and ";" not in t for t in out["tips"])
+
+
+def test_load_spool_of_an_unlinked_spool_has_no_tips(h):
+    _idle(h)
+    spool = _loadable_spool(h)
+    assert h.call("load_spool", spool_id=spool["id"], ams=0, slot=0)["tips"] == []
 
 
 def test_load_spool_maps_slot_and_sends_once(h):
@@ -2154,3 +2176,36 @@ def test_studio_tools_on_the_real_service_wake_the_pc(jh):
     assert jh.call("studio_presets_scan") == {"presets": [preset]}
     assert jh.waker.calls == 1
     asyncio.run(http.aclose())
+
+
+# -- low-stock notice (filament KB stage 4, task 5) ---------------------------------------------
+
+
+def test_spool_tools_take_and_show_low_stock_g(h):
+    spool = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                   price_uah=1.0, net_g=1000, low_stock_g=200)
+    assert spool["low_stock_g"] == 200
+    assert h.call("update_spool", spool_id=spool["id"], low_stock_g=0)["low_stock_g"] == 0  # 0 = off
+    plain = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                   price_uah=1.0, net_g=1000)
+    assert plain["low_stock_g"] is None
+    assert h.call_raw("update_spool", spool_id=spool["id"], low_stock_g=-1)["isError"] is True
+    assert h.call_raw("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                      price_uah=1.0, net_g=1000, low_stock_g=-5)["isError"] is True
+    assert len(h.store.spools()) == 2
+
+
+def test_spool_changing_tools_check_low_stock(h):
+    spool = _line_spool(h)
+    sid = spool["id"]
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "gear", start, start.replace(hour=11))
+    for call in (
+        ("weigh_spool", {"spool_id": sid, "gross_g": 1100.0}),
+        ("set_spool_weight", {"spool_id": sid, "remaining_g": 100.0}),
+        ("update_spool", {"spool_id": sid, "net_g": 900.0}),
+        ("update_print", {"print_id": print_id, "grams": 10.0, "spool_id": sid}),
+    ):
+        before = h.service.low_checks
+        h.call(call[0], **call[1])
+        assert h.service.low_checks == before + 1, call[0]

@@ -36,7 +36,7 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
-from bambu_mcp.catalogue import load_builtin
+from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
@@ -81,6 +81,8 @@ from bambu_mcp.messages import (
     UNLOAD_ASK_TEXT,
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
+    drying_reminder,
+    low_stock_notice,
     unload_buttons,
     eval_buttons,
     fit_question,
@@ -110,6 +112,7 @@ from bambu_mcp.messages import (
     spool_buttons,
     spool_question,
     start_buttons,
+    tip_lines,
     control_buttons,
     snap_buttons,
     stop_buttons,
@@ -172,7 +175,7 @@ from bambu_mcp.slicer import (
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
-from bambu_mcp.materials import dry_preset
+from bambu_mcp.materials import dry_settings
 
 log = logging.getLogger(__name__)
 
@@ -189,6 +192,10 @@ ACTIVE_STATES = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 AUTH_FAILED_TEXT = "Принтер отклонил код доступа: проверь, не сменился ли он"
 TARIFF_META_KEY = "tariff_reminded_on"
 TARIFF_CHECK_INTERVAL_S = 24 * 3600
+DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
+LOW_STOCK_BASELINE_META_KEY = "low_stock_baseline"  # set once the spools already low were stamped silently
+LOW_STOCK_CHECK_INTERVAL_S = 10 * 60  # the safety net: the hooks after a booking or a weighing do the work
+DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
 MAX_SPOOL_BUTTONS = MAX_BUTTONS - 1  # plus "не списывать"
@@ -780,6 +787,11 @@ class Service:
                     out.append(tray.tray_type)
         return out
 
+    def dry_defaults(self, ams: int) -> tuple[Any, int, int]:
+        """The AMS type and cooling (preset), temperature and hours a start without values uses:
+        the loaded spools' catalogue lines, else the material presets, clamped to the profile's range."""
+        return dry_settings(self.unit_spools(ams), catalogue_for(self._store), self._settings.profile.ams_drying)
+
     def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit: idle printer, no reason from the unit, not drying already. Sent
         once. The next reports show whether the printer took it (``drying_watch``)."""
@@ -797,9 +809,9 @@ class Service:
         if dryer.reasons:
             raise DryRefused("reason", f"the printer says AMS unit {ams} can't dry now: {list(dryer.reasons)}",
                              reason_text(dryer.reasons))
-        preset = dry_preset(self.unit_spools(ams))
-        temp = min(max(preset.temp, rng.temp_min), rng.temp_max) if temp is None else temp
-        hours = preset.hours if hours is None else hours
+        preset, default_temp, default_hours = self.dry_defaults(ams)
+        temp = default_temp if temp is None else temp
+        hours = default_hours if hours is None else hours
         try:
             sent = self._running_link().dry(ams=ams, filament=preset.type, temp=temp, hours=hours,
                                             cooling_temp=preset.cooling)
@@ -863,6 +875,16 @@ class Service:
                     self._dry_ended[dryer.ams] = old.minutes_left or 0
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
+                    try:
+                        self._mark_unit_dried(dryer.ams, at)
+                    except Exception:
+                        log.exception("marking the spools of AMS %d as dried failed", dryer.ams + 1)
+
+    def _mark_unit_dried(self, ams: int, at: datetime) -> None:
+        """A run that ended by itself: every active spool mapped to the unit's slots was dried today."""
+        ids = [s.id for s in self.unit_spools(ams) if isinstance(s, Spool)]
+        if ids:
+            self._store.mark_dried(ids, at.astimezone(self._tz).date())
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -892,6 +914,8 @@ class Service:
             asyncio.create_task(self._send_outbox(), name="bambu-outbox"),
             asyncio.create_task(self._consume_presses(), name="bambu-presses"),
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
+            asyncio.create_task(self._drying_reminder_loop(), name="bambu-dry-remind"),
+            asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         link.start()
@@ -937,6 +961,94 @@ class Service:
             self._enqueue("tariff", text, f"tariff-reminder|{today.isoformat()}")
             self._store.set_meta(TARIFF_META_KEY, today.isoformat())
         return True
+
+    def check_drying_reminder(self, now: datetime) -> bool:
+        """Queue the daily drying reminder when due. Returns True when it was queued.
+
+        At or after ``dry_remind_hour`` (owner's time), once a day: hygroscopic spools in AMS slots
+        (line level high or medium) whose last drying is older than the limit or unknown. The sent
+        date is kept in meta because the outbox forgets a message once it is delivered.
+        """
+        local = now.astimezone(self._tz)
+        if local.hour < self._settings.dry_remind_hour:
+            return False
+        today = local.date()
+        if self._store.get_meta(DRY_REMIND_META_KEY) == today.isoformat():
+            return False
+        units = self._dry_due(today)
+        if not units:
+            return False
+        with self._store.transaction():
+            self._enqueue("drying", drying_reminder(units), f"dry-remind|{today.isoformat()}")
+            self._store.set_meta(DRY_REMIND_META_KEY, today.isoformat())
+        return True
+
+    def _dry_due(self, today: date) -> dict[int, list[tuple[Spool, int | None]]]:
+        """Per AMS unit: the loaded spools that are hygroscopic enough and not dried recently."""
+        limits = {"high": self._settings.dry_remind_days_high, "medium": self._settings.dry_remind_days_medium}
+        catalogue = catalogue_for(self._store)
+        out: dict[int, list[tuple[Spool, int | None]]] = {}
+        drying = {d.ams for d in self._state.dryers if d.status in ACTIVE}
+        for ams in sorted({tray.ams for tray in self._state.trays}):
+            if not 0 <= ams < self._settings.profile.ams_units or ams in drying:
+                continue  # the external spool, an AMS HT, or a unit that is drying right now
+            for spool in self.unit_spools(ams):
+                if isinstance(spool, str):
+                    continue
+                line = catalogue.lines.get(spool.line_id) if spool.line_id else None
+                if line is None:  # no line: the material's default level
+                    line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
+                limit = limits.get(effective_hygroscopic(line))
+                if limit is None:
+                    continue
+                days = None
+                if spool.last_dried_on:
+                    days = (today - date.fromisoformat(spool.last_dried_on)).days
+                    if days <= limit:
+                        continue
+                out.setdefault(ams, []).append((spool, days))
+        return out
+
+    def check_low_stock(self) -> list[int]:
+        """Queue one notice per active spool that fell to its threshold. Returns their ids.
+
+        The threshold is the spool's own ``low_stock_g`` (0 turns it off) or the config's. A spool
+        notifies once: ``low_notified_at`` is set with the message and cleared when the remaining
+        grams are above the threshold again, so a later fall notifies anew. The very first check
+        only stamps the spools that are low already, without a message (nothing crossed then).
+
+        Safe to call after a write has committed: a failure is logged and gives [].
+        """
+        try:
+            return self._check_low_stock()
+        except Exception:
+            log.exception("low-stock check failed")
+            return []
+
+    def _check_low_stock(self) -> list[int]:
+        notified: list[int] = []
+        code, symbol = self._store.currency()
+        stamp = self._clock().isoformat()
+        with self._store.transaction():
+            baseline = self._store.get_meta(LOW_STOCK_BASELINE_META_KEY) is None
+            for spool in self._store.spools(active_only=True):
+                limit = spool.low_stock_g if spool.low_stock_g is not None else self._settings.low_stock_g
+                low = limit > 0 and spool.remaining_g is not None and spool.remaining_g <= limit
+                if low and not spool.low_notified_at:
+                    if not baseline:
+                        self._enqueue("low-stock", low_stock_notice(spool, symbol, code), f"low|{spool.id}|{stamp}")
+                        notified.append(spool.id)
+                    self._store.update_spool(spool.id, low_notified_at=stamp)
+                elif not low and spool.low_notified_at:
+                    self._store.update_spool(spool.id, low_notified_at=None)
+            if baseline:
+                self._store.set_meta(LOW_STOCK_BASELINE_META_KEY, stamp)
+        return notified
+
+    async def _low_stock_loop(self) -> None:
+        while True:
+            self.check_low_stock()
+            await asyncio.sleep(LOW_STOCK_CHECK_INTERVAL_S)
 
     async def send_next(self) -> float | None:
         """Try the oldest outbox message once.
@@ -1237,6 +1349,14 @@ class Service:
                 log.exception("tariff reminder check failed")
             await asyncio.sleep(TARIFF_CHECK_INTERVAL_S)
 
+    async def _drying_reminder_loop(self) -> None:
+        while True:
+            try:
+                self.check_drying_reminder(self._clock())
+            except Exception:
+                log.exception("drying reminder check failed")
+            await asyncio.sleep(DRY_REMIND_CHECK_INTERVAL_S)
+
     # -- outbox ----------------------------------------------------------------
 
     def _enqueue(
@@ -1434,6 +1554,7 @@ class Service:
                 text = self._on_job_press(press)
             else:
                 text = self._journal.on_press(press)
+                self.check_low_stock()  # a spool answer books grams
             if text is not None:
                 await self._notifier.edit(press.message_id, text)
         except Exception:
@@ -1583,6 +1704,7 @@ class Service:
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
         if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
+            self.check_low_stock()
             return
         buttons = ref = expires_at = None
         keep = False
@@ -1611,6 +1733,7 @@ class Service:
         # No questions for a print interrupted unseen: there is no finished part to ask about.
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
+        self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
@@ -1679,6 +1802,7 @@ class Service:
             self._journal.set_plan(print_id, plan)
         except Exception:
             log.exception("recording a foreign print's grams failed")
+        self.check_low_stock()  # the plan may have booked grams
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
@@ -2077,7 +2201,12 @@ class Service:
             log.exception("job %d: the proposal's cost failed, sent without it", job.id)
             cost = None
         code, symbol = self._store.currency()
-        return _proposal(job, plan, cost, symbol, code=code, stale=stale)
+        try:
+            tips = _tips(plan, catalogue_for(self._store))
+        except Exception:
+            log.exception("job %d: the proposal's tips failed, sent without them", job.id)
+            tips = []
+        return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:
         """The material whose power draw prices the plate: the slot spool's, else the file's."""
@@ -4430,11 +4559,13 @@ def _proposal(
     *,
     code: str | None = None,
     stale: bool = False,
+    tips: Sequence[str] = (),
 ) -> tuple[str, list[list[Button]]]:
     """The proposal's text and buttons: slice and change, the slot rows, the goal rows and,
     for a part, «Подобрать», then the variant row after an evaluation. At most
     ``MAX_BUTTONS``: the slot rows give way, and the goal rows to the variant row.
-    ``stale``: the cost's time is from a slice made with other settings."""
+    ``stale``: the cost's time is from a slice made with other settings. ``tips``: one
+    owner tip per filament, each a «Совет:» line after the source lines."""
     explicit = _explicit(job)
     text = render_proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
@@ -4443,7 +4574,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
-    text = "\n".join([text, *_source_lines(plan)])
+    text = "\n".join([text, *_source_lines(plan), *tip_lines(tips)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4481,6 +4612,22 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _tips(plan: SlicePlan, catalogue: Catalogue) -> list[str]:
+    """The first tip of each filament's spool line, in filament order. A line shows once
+    (two filaments on one line), a spool without a line or with an unknown one shows none."""
+    spools = (
+        [plan.spools_by_filament.get(i) for i in sorted(plan.choices)] if plan.choices else [plan.spool]
+    )
+    tips: list[str] = []
+    seen: set[str] = set()
+    for spool in spools:
+        if spool is None or not spool.line_id or spool.line_id in seen:
+            continue
+        seen.add(spool.line_id)
+        tips += catalogue.tips(spool.line_id)[:1]
+    return tips
 
 
 def _source_lines(plan: SlicePlan) -> list[str]:

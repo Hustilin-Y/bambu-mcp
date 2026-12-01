@@ -8,6 +8,7 @@ Russian for the tab.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,8 @@ from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
 from bambu_mcp.weighing import WeighRefused, weigh
+
+log = logging.getLogger(__name__)
 
 TEXT_MAX = 40
 NET_MIN = 1.0
@@ -214,6 +217,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
                 store.update_spool(spool_id, **f)
             if retire:
                 store.retire_spool(spool_id)
+        service.check_low_stock()
         return JSONResponse(entry(spool_id))
 
     async def weigh_spool(request: Request) -> Response:
@@ -228,6 +232,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(404, "нет такой катушки")
         except WeighRefused as exc:
             return _refused(409, exc.ru or exc.reason)
+        service.check_low_stock()
         return JSONResponse({"spool": entry(spool_id), "warn": result.warn, "note": result.note_ru})
 
     def position(number: int) -> tuple[int, int] | None:
@@ -238,6 +243,14 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         if (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY) and not profile.external_spool:
             return None
         return ams, slot
+
+    def tips_of(spool: Spool) -> list[str]:
+        """The spool line's tips, read after the placement: optional, never fails the put."""
+        try:
+            return list(catalogue_for(store).tips(spool.line_id))
+        except Exception:
+            log.exception("slot put: the tips of spool %d failed, answered without them", spool.id)
+            return []
 
     async def put(request: Request) -> Response:
         number = request.path_params["slot"]
@@ -252,7 +265,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(422, "не понял, какую катушку")
         if slot_in_use(service.state, settings) == number:
             return _refused(409, "слот печатает сейчас")
-        answer = {"slot": number, "spool_id": spool_id, "sent": False, "why": None}
+        answer = {"slot": number, "spool_id": spool_id, "sent": False, "why": None, "tips": []}
         if spool_id is None:
             store.place_spool(*where, None)
             return JSONResponse(answer)
@@ -267,15 +280,15 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(409, f"№{spool_id} сейчас печатает {where}")
         if service.state.gcode_state not in profile.idle_states:
             store.place_spool(*where, spool_id)
-            return JSONResponse({**answer, "why": RU["busy"]})
+            return JSONResponse({**answer, "why": RU["busy"], "tips": tips_of(spool)})
         try:
             load_tray(service, store, profile, spool, *where, place=True)
         except SpoolRefused as exc:
             if exc.code == "no_unit":  # no such unit installed: nothing to map
                 return _refused(409, RU["no_unit"])
             store.place_spool(*where, spool_id)
-            return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason)})
-        return JSONResponse({**answer, "sent": True})
+            return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason), "tips": tips_of(spool)})
+        return JSONResponse({**answer, "sent": True, "tips": tips_of(spool)})
 
     async def send(request: Request) -> Response:
         where = position(request.path_params["slot"])

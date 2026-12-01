@@ -185,6 +185,8 @@ class StatusSource(Protocol):
 
     async def propose(self, job_id: int, slot: int | None = None, goal: object = None) -> str: ...
 
+    def check_low_stock(self) -> list[int]: ...
+
     def start_evaluate(
         self, job_id: int, goal: object = None, explicit: Mapping | None = None
     ) -> asyncio.Task: ...
@@ -329,6 +331,8 @@ def _spool(s: Spool, catalogue: Catalogue) -> dict[str, Any]:
         "seller": s.seller,
         "bought_on": s.bought_on,
         "colour_slug": s.colour_slug,
+        "last_dried_on": s.last_dried_on,
+        "low_stock_g": s.low_stock_g,
     }
 
 
@@ -418,6 +422,11 @@ def _amortization(a: Amortization) -> dict[str, Any]:
 _CURRENCY_RE = re.compile(r"[A-Z]{3}", re.ASCII)
 _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
+
+
+def _check_low_stock_g(value: float | None) -> None:
+    if value is not None and not (_finite(value) and value >= 0):
+        raise ToolError("low_stock_g must be 0 (off) or more grams")
 
 
 def _finite(*values: float | None) -> bool:
@@ -820,12 +829,16 @@ def _scope_key(store: Store, line_id: str, scope: str, scope_key: str | None) ->
     return scope_key
 
 
-def _check_bought_on(bought_on: str | None) -> None:
-    if bought_on is not None:
+def _check_date(name: str, value: str | None) -> None:
+    if value is not None:
         try:
-            date.fromisoformat(bought_on)
+            date.fromisoformat(value)
         except ValueError:
-            raise ToolError(f"bought_on must be an ISO date (YYYY-MM-DD), got {bought_on!r}") from None
+            raise ToolError(f"{name} must be an ISO date (YYYY-MM-DD), got {value!r}") from None
+
+
+def _check_bought_on(bought_on: str | None) -> None:
+    _check_date("bought_on", bought_on)
 
 
 def _tray_fields(spool: Spool) -> dict[str, Any]:
@@ -986,6 +999,7 @@ def build_mcp(
         seller: str | None = None,
         bought_on: str | None = None,
         colour_slug: str | None = None,
+        low_stock_g: float | None = None,
     ) -> dict[str, Any]:
         """Add a full spool (remaining = net_g). price_uah is the whole spool's price in the
         current currency (see set_currency), whatever the parameter's name says.
@@ -997,7 +1011,10 @@ def build_mcp(
         tray_info_idx (the preset's filament_id) and nozzle_temp_min/max (°C) are what
         load_spool sends to the AMS; `slice-agent flatten` prints them per filament preset.
         bought_on is an ISO date. colour_slug (e.g. jet-black) picks the line's colour calibrations.
+        low_stock_g: this spool's low-stock threshold in grams (one Telegram notice when its
+        remaining falls to it); 0 turns the notice off, omitted uses the service default.
         """
+        _check_low_stock_g(low_stock_g)
         tare: dict[str, Any] = {}
         if line_id is None:
             if spool_kind is not None:
@@ -1045,6 +1062,8 @@ def build_mcp(
             colour_slug=colour_slug,
             **tare,
         )
+        if low_stock_g is not None:
+            store.update_spool(spool_id, low_stock_g=low_stock_g)
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -1067,6 +1086,7 @@ def build_mcp(
         seller: str | None = None,
         bought_on: str | None = None,
         colour_slug: str | None = None,
+        low_stock_g: float | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
 
@@ -1076,8 +1096,10 @@ def build_mcp(
         line_id and spool_kind link the spool to a catalogue line and kind (checked against the
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
-        colour_slug: see add_spool.
+        colour_slug, low_stock_g: see add_spool. low_stock_g: omitted leaves it unchanged, 0 turns
+        the notice off, and there is no way back to the service default yet.
         """
+        _check_low_stock_g(low_stock_g)
         fields = {
             k: v
             for k, v in {
@@ -1098,6 +1120,7 @@ def build_mcp(
                 "seller": seller,
                 "bought_on": bought_on,
                 "colour_slug": colour_slug,
+                "low_stock_g": low_stock_g,
             }.items()
             if v is not None
         }
@@ -1127,6 +1150,7 @@ def build_mcp(
                 fields.update(tare_g=None, tare_source=None)
         with _tool_errors():
             store.update_spool(spool_id, **fields)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE)
@@ -1143,6 +1167,7 @@ def build_mcp(
                 )
             except WeighRefused as exc:
                 raise ToolError(exc.reason) from None
+        service.check_low_stock()
         return {
             "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
             "weighing": _weighing(result.weighing),
@@ -1205,6 +1230,7 @@ def build_mcp(
             raise ToolError("remaining_g must not be negative")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -1261,18 +1287,22 @@ def build_mcp(
 
         Needs an idle printer (IDLE, FINISH or FAILED), ams and slot 0..3 of a reported
         AMS unit (or ams 255, slot 254: the external spool, unverified on the printer), and a spool with material, color_hex, tray_info_idx and nozzle_temp_min/max.
-        Sent once: check the printer screen afterwards.
+        Sent once: check the printer screen afterwards. The answer's `tips` are the spool's
+        catalogue line tips (short Russian hints for the owner, empty without a line): relay them.
         """
         spool = _spool_by_id(store, spool_id)
         try:
             sent = load_tray(service, store, profile, spool, ams, slot, place=False)
         except SpoolRefused as exc:
             raise ToolError(exc.reason) from None
+        catalogue = catalogue_for(store)
+        loaded = _spool_by_id(store, spool_id)
         return {
             "sent": sent,
             "ams": ams,
             "slot": slot,
-            "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
+            "spool": _spool(loaded, catalogue),
+            "tips": list(catalogue.tips(loaded.line_id)),
             "note": LOAD_SPOOL_NOTE,
         }
 
@@ -1397,6 +1427,7 @@ def build_mcp(
                 store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
             if fit is not None:
                 store.set_print_fields(print_id, fit=fit)
+            service.check_low_stock()
             updated = store.print_by_id(print_id)
             assert updated is not None
             return _print(updated, tz, store)
@@ -1415,6 +1446,7 @@ def build_mcp(
                 rebook_grams(store, print_id, spool, new_grams)
         if fit is not None:
             store.set_print_fields(print_id, fit=fit)
+        service.check_low_stock()
         updated = store.print_by_id(print_id)
         assert updated is not None
         return _print(updated, tz, store)
@@ -1716,15 +1748,34 @@ def build_mcp(
     async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit (ams 0 is the first). Runs the AMS heater: only when the owner asks.
 
-        Needs an idle printer and a unit that reports no reason against drying. Without temp the
-        lowest preset among the unit's loaded slots (safe for all of them), without hours 12. Sent
-        once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
+        Needs an idle printer and a unit that reports no reason against drying. Without temp or
+        hours the defaults come from the loaded spools' catalogue lines (dry_c, dry_h): the lowest
+        temperature among them (safe for all) and the longest time. A loaded spool without a line
+        or without drying values uses its material preset (12 h). Both stay inside the printer's
+        range. When the run ends by itself, every active spool mapped to the unit gets last_dried_on
+        = today (a run you stop does not count). Sent once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
         """
         try:
             sent = service.start_drying(ams, temp=temp, hours=hours)
         except DryRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def mark_dried(spool_id: int, dried_on: str | None = None) -> dict[str, Any]:
+        """Record that a spool was dried outside the AMS (oven, dryer box): sets its last_dried_on.
+
+        dried_on is an ISO date (YYYY-MM-DD), default today in the owner's timezone, never later than today.
+        """
+        _check_date("dried_on", dried_on)
+        _spool_by_id(store, spool_id)
+        today = datetime.now(tz).date()
+        day = date.fromisoformat(dried_on) if dried_on else today
+        if day > today:
+            raise ToolError("dried_on is in the future: a drying date cannot be after today")
+        with _tool_errors():
+            store.mark_dried([spool_id], day)
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def stop_drying(ams: int) -> dict[str, Any]:

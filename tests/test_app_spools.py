@@ -114,10 +114,26 @@ def test_put_while_idle_sends_once(api):
     idle(api)
     spool = create(api)
     r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
-    assert r.json() == {"slot": 2, "spool_id": spool["id"], "sent": True, "why": None}
+    assert r.json() == {"slot": 2, "spool_id": spool["id"], "sent": True, "why": None, "tips": []}
     assert api.service.trays_sent == [dict(ams=0, slot=1, tray_info_idx="GFG99", tray_type="PETG",
                                            color_rgba="1E4FC8FF", nozzle_temp_min=220, nozzle_temp_max=270)]
     assert api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_put_of_a_linked_spool_answers_with_its_tips(api):
+    idle(api)
+    spool = create(api)
+    api.store.update_spool(spool["id"], line_id="sunlu-petg", spool_kind="plastic")
+    tips = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["tips"]
+    assert 1 <= len(tips) <= 3 and tips[0].startswith("Если открыта дольше 48 часов")
+    assert all("—" not in t and ";" not in t for t in tips)
+
+
+def test_put_without_a_line_or_into_nothing_has_no_tips(api):
+    idle(api)
+    spool = create(api)
+    assert api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["tips"] == []
+    assert api.post("/v1/slots/2", headers=APP, json={"spool_id": None}).json()["tips"] == []
 
 
 def test_put_while_printing_maps_only(api):
@@ -169,7 +185,7 @@ def test_empty_slot_answers_question(api):
     api.store.record_presence(0, 3, False, 1.0)
     api.store.record_presence(0, 3, True, 2.0)
     r = api.post("/v1/slots/4", headers=APP, json={"spool_id": None})
-    assert r.json() == {"slot": 4, "spool_id": None, "sent": False, "why": None}
+    assert r.json() == {"slot": 4, "spool_id": None, "sent": False, "why": None, "tips": []}
     assert api.store.slot_questions() == {}
 
 
@@ -346,3 +362,28 @@ def test_a_broken_local_catalogue_entry_does_not_break_the_tab(api):
     assert r.json()["spools"][0]["tare_g"] == 180  # the built-in line's tare
     r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 1100})
     assert r.status_code == 200, r.text
+
+
+def test_weigh_and_edit_check_low_stock(api):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    before = api.service.low_checks
+    assert api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 890}).status_code == 200
+    assert api.service.low_checks == before + 1
+    assert api.post(f"/v1/spools/{spool_id}", headers=APP, json={"remaining_g": 100}).status_code == 200
+    assert api.service.low_checks == before + 2
+    api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1})  # refused: nothing changed
+    assert api.service.low_checks == before + 2
+
+
+def test_put_still_places_and_answers_when_the_tips_fail(api, monkeypatch):
+    idle(api)
+    spool = create(api)
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.app_spools.catalogue_for", broken)
+    r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 200 and r.json()["sent"] is True and r.json()["tips"] == []
+    assert api.store.slot_spool(0, 1).id == spool["id"]

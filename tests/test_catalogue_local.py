@@ -102,3 +102,23 @@ def test_delete_local_line(tmp_path: Path):
     assert s.local_lines() == {}
     assert s.delete_local_line("555-pla") is False
     s.close()
+
+
+def test_local_tips_override_and_round_trip_over_a_builtin_line():
+    b = load_builtin()
+    assert b.get("sunlu-petg").tips  # the shipped tips survive a merge that does not touch them
+    untouched = merged(b, {"sunlu-petg": {"dry_c": 55}}).get("sunlu-petg")
+    assert untouched.tips == b.get("sunlu-petg").tips
+    line = merged(b, {"sunlu-petg": {"tips": ["Своя заметка."]}}).get("sunlu-petg")
+    assert line.tips == ("Своя заметка.",)
+
+
+@pytest.mark.parametrize("tip", ["Сушить — всегда.", "Сушить; потом печатать.", "я" * 141])
+def test_local_bad_tips_are_rejected_naming_the_line(tip):
+    with pytest.raises(CatalogueError, match=r"local: 555-pla: tips"):
+        local_line(load_builtin(), "555-pla", {**_NEW, "tips": [tip]})
+    with pytest.raises(CatalogueError, match=r"local: sunlu-petg: tips"):
+        local_line(load_builtin(), "sunlu-petg", {"tips": [tip]})
+    cat = merged(load_builtin(), {"sunlu-petg": {"tips": [tip]}})
+    assert "sunlu-petg" in cat.broken
+    assert cat.get("sunlu-petg") == load_builtin().get("sunlu-petg")

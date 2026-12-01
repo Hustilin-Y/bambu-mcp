@@ -247,6 +247,37 @@ def tariff_reminder(tariff: Tariff, symbol: str) -> str:
     return f"Проверь тариф на электроэнергию: сейчас {rate} с {tariff.valid_from:%d.%m.%Y}"
 
 
+DRY_REMIND_UNKNOWN = "когда сушилась, неизвестно"
+DRY_REMIND_CLOSING = "Сушить: попроси ассистента или нажми в Складе."
+
+
+def drying_reminder(units: Mapping[int, Sequence[tuple[Spool, int | None]]]) -> str:
+    """The daily drying reminder: spools per AMS unit (index from 0) with the days since their drying,
+    None when the date is unknown."""
+    blocks = ["💧 Пора сушить катушки в AMS."]
+    for ams in sorted(units):
+        lines = [f"AMS {ams + 1}"]
+        for spool, days in units[ams]:
+            when = DRY_REMIND_UNKNOWN if days is None else f"сушилась {days} дн. назад"
+            name = md_literal(f"{spool.brand} {spool.material} {spool.color_name}")
+            lines.append(f"• №{spool.id} {name}: {when}")
+        blocks.append("\n".join(lines))
+    blocks.append(DRY_REMIND_CLOSING)
+    return "\n\n".join(blocks)
+
+
+def low_stock_notice(spool: Spool, symbol: str, code: str | None = None) -> str:
+    """One spool's low-stock message: its remaining grams and, when recorded, the last purchase
+    (price in the spool's own currency, seller). ``symbol``/``code``: the current currency."""
+    name = md_literal(f"{spool.brand} {spool.material} {spool.color_name}")
+    text = f"Катушка №{spool.id} {name}: осталось {round(spool.remaining_g)} г."
+    if spool.price_uah > 0:
+        label = md_literal(currency_label(spool.currency, symbol, code))
+        text += f" Последняя покупка {_number(spool.price_uah)} {label}"
+        text += f", продавец {md_literal(spool.seller)}." if spool.seller else "."
+    return text
+
+
 def _duration(minutes: int) -> str:
     hours, mins = divmod(max(minutes, 0), 60)
     return f"{hours} ч {mins:02d} мин" if hours else f"{mins} мин"
@@ -370,6 +401,11 @@ def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]
         if c.warning:
             lines.append(c.warning)
     return lines
+
+
+def tip_lines(tips: Sequence[str]) -> list[str]:
+    """«Совет: <tip>» per tip, escaped like the other proposal lines."""
+    return [f"Совет: {md_literal(tip)}" for tip in tips]
 
 
 def filament_pick_buttons(job_id: int, indexes: Sequence[int]) -> list[list[Button]]:

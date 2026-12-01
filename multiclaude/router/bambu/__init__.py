@@ -589,8 +589,12 @@ def _spool_action(user, action, values):
     if spool_id is None:
         return {"text": f"{name} пуст." if slot else "Внешняя катушка снята."}
     if answer.get("sent"):
-        return {"text": f"{name}: №{spool_id}, отправил на принтер."}
-    return {"text": " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))}
+        text = f"{name}: №{spool_id}, отправил на принтер."
+    else:
+        text = " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))
+    raw = answer.get("tips")
+    tips = [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+    return {"text": text, "tips": tips} if tips else {"text": text}
 
 
 def _read_spools(user, person, everything):

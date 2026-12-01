@@ -184,6 +184,75 @@ test("putting a spool asks for the inventory and puts the picked one", async () 
   assert.deepEqual(api.requests.at(-1), ["slot", { slot: "2", spool_id: "7" }]);
 });
 
+const holds7 = (api) => api.listeners[0](state("IDLE", [snapSlot(2, { spool: { id: 7, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 640 } })], inv([spool(7)])));
+
+test("a put that answers with tips shows the first one under the slot", async () => {
+  const { api, root } = fakeApi();
+  const TIP = "Если открыта дольше 48 часов, посуши 4-6 часов перед печатью.";
+  api.request = async function (action, values) { this.requests.push([action, values]);
+    return action === "slot" ? { text: "Слот 2: №7 сохранена.", tips: [TIP, "Второй совет."] } : { text: "ok" }; };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));
+  find(root, (n) => n.props?.className?.startsWith?.("pt-chip"))[0].props.onclick();
+  assert.ok(!texts(root).some((t) => t.startsWith("Совет")));
+  await button(root, "Поставить катушку").props.onclick();
+  await find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  holds7(api);  // the state refresh that follows a put
+  const line = find(root, (n) => n.props?.className === "sp-tip")[0];
+  assert.deepEqual(line.children, [`Совет: ${TIP}`]);  // text node, not markup
+  assert.ok(!texts(root).includes("Второй совет."));
+  assert.ok(!line.children.join("").match(/[;—]/));
+});
+
+test("a duplicate tap while a put runs does not wipe the shown tip", async () => {
+  const { api, root } = fakeApi();
+  let slow = false;
+  api.request = async function (action, values) { this.requests.push([action, values]);
+    if (slow) await new Promise((r) => setTimeout(r, 20));
+    return action === "slot" ? { text: "ok", tips: ["Совет один."] } : { text: "ok" }; };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));
+  find(root, (n) => n.props?.className?.startsWith?.("pt-chip"))[0].props.onclick();
+  await button(root, "Поставить катушку").props.onclick();
+  await find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  slow = true;
+  const again = button(root, "Поставить катушку");
+  await again.props.onclick();
+  const pick = find(root, (n) => n.props?.className === "sp-row")[0];
+  const first = pick.props.onclick();
+  await pick.props.onclick();  // the same press again while the first runs: ask answers undefined
+  await first;
+  holds7(api);
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 1);
+});
+
+test("the tip goes away when the slot is emptied by other means", async () => {
+  const { api, root } = fakeApi();
+  api.request = async function (action, values) { this.requests.push([action, values]);
+    return action === "slot" ? { text: "ok", tips: ["Совет один."] } : { text: "ok" }; };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));
+  find(root, (n) => n.props?.className?.startsWith?.("pt-chip"))[0].props.onclick();
+  await button(root, "Поставить катушку").props.onclick();
+  await find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  holds7(api);
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 1);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));  // emptied elsewhere
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 0);
+});
+
+test("a put without tips shows no tip line", async () => {
+  const { api, root } = fakeApi();
+  api.request = async function (action, values) { this.requests.push([action, values]);
+    return action === "slot" ? { text: "Слот 2: №7 сохранена.", tips: [] } : { text: "ok" }; };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));
+  find(root, (n) => n.props?.className?.startsWith?.("pt-chip"))[0].props.onclick();
+  await button(root, "Поставить катушку").props.onclick();
+  await find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 0);
+});
+
 test("a new spool is sent as strings and shows its number", async () => {
   const { api, root } = fakeApi();
   api.request = async function (action, values) { this.requests.push([action, values]);

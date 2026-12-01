@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -32,7 +32,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 20
+_SCHEMA_VERSION = 21
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -201,6 +201,11 @@ _MIGRATIONS = {
     "    created_at TEXT NOT NULL\n"
     ");\n"
     "CREATE INDEX calibrations_line ON calibrations (line_id, active);",
+    # Drying and low-stock care: the last drying date (ISO), a per-spool low-stock threshold in grams
+    # (0 turns the notice off) and when the low-stock notice was sent (empty until it is).
+    21: "ALTER TABLE spools ADD COLUMN last_dried_on TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN low_stock_g REAL;\n"
+    "ALTER TABLE spools ADD COLUMN low_notified_at TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -229,6 +234,9 @@ _SPOOL_FIELDS = frozenset(
         "seller",
         "bought_on",
         "colour_slug",
+        "last_dried_on",
+        "low_stock_g",
+        "low_notified_at",
     }
 )
 _PRINT_FIELDS = frozenset(
@@ -284,6 +292,9 @@ def _spool(row: sqlite3.Row) -> Spool:
         seller=row["seller"],
         bought_on=row["bought_on"],
         colour_slug=row["colour_slug"],
+        last_dried_on=row["last_dried_on"],
+        low_stock_g=row["low_stock_g"],
+        low_notified_at=row["low_notified_at"],
     )
 
 
@@ -604,6 +615,12 @@ class Store:
             cur = conn.execute(f"UPDATE spools SET {assignments} WHERE id = ?", (*fields.values(), id))
             if cur.rowcount == 0:
                 raise KeyError(f"no spool {id}")
+
+    def mark_dried(self, spool_ids: Iterable[int], on: date) -> None:
+        """Record the drying date of the given spools in one transaction."""
+        rows = [(on.isoformat(), int(i)) for i in spool_ids]
+        with self._tx() as conn:
+            conn.executemany("UPDATE spools SET last_dried_on = ? WHERE id = ?", rows)
 
     def spools(self, active_only: bool = True) -> list[Spool]:
         sql = "SELECT * FROM spools" + (" WHERE active = 1" if active_only else "") + " ORDER BY id"

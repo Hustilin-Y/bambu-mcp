@@ -33,6 +33,9 @@ class Spool:
     seller: str | None = None
     bought_on: str | None = None  # ISO date
     colour_slug: str | None = None  # key of colour-scope calibrations, e.g. "jet-black"
+    last_dried_on: str | None = None  # ISO date of the last drying
+    low_stock_g: float | None = None  # per-spool low-stock threshold, 0 = off, None = the default
+    low_notified_at: str | None = None  # when the low-stock notice was sent, empty until then
 
     @property
     def price_per_kg_uah(self) -> float:

@@ -135,6 +135,10 @@ class Settings:
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
+    dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
+    dry_remind_days_medium: int = 21  # ...and for a medium one
+    dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
+    low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
 
@@ -203,6 +207,16 @@ class Settings:
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
 
+        remind = {}
+        limits = (("dry_remind_days_high", None), ("dry_remind_days_medium", None), ("dry_remind_hour", 23),
+                  ("low_stock_g", None))
+        for key, top in limits:
+            value = raw.get(key, getattr(defaults, key))
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or (top is not None and value > top):
+                limit = "0 to 23" if top is not None else "0 or more"
+                raise ValueError(f"{key} must be a whole number, {limit}")
+            remind[key] = value
+
         ca_file = raw.get("ca_file")
         return cls(
             printer=printer,
@@ -225,6 +239,7 @@ class Settings:
             ready_3mf_root=Path(ready_root) if ready_root else None,
             halfway_message=halfway_message,
             halfway_min_left=halfway_min_left,
+            **remind,
             **urls,
         )
 
