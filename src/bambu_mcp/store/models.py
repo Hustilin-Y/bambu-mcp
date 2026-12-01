@@ -32,6 +32,7 @@ class Spool:
     batch: str | None = None
     seller: str | None = None
     bought_on: str | None = None  # ISO date
+    colour_slug: str | None = None  # key of colour-scope calibrations, e.g. "jet-black"
 
     @property
     def price_per_kg_uah(self) -> float:
@@ -178,3 +179,22 @@ class PrintSpool:
     grams: float | None
     cost_uah: float | None
     deducted_g: float | None
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Calibrated filament preset values of a catalogue line, or of one colour, batch or spool of it."""
+
+    id: int
+    line_id: str
+    scope: str  # line | colour | batch | spool
+    scope_key: str  # "" for line, the colour slug, the batch text, the spool id as text
+    printer_profile: str
+    nozzle_diameter: str  # the machine_presets key, e.g. "0.4"
+    nozzle_type: str  # standard | high-flow
+    values: dict[str, float | int]
+    test: str
+    measured_on: date
+    notes: str | None
+    active: bool
+    created_at: datetime
