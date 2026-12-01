@@ -1011,12 +1011,30 @@ def ok(file: str = "lamp-arm-1-p1.gcode.3mf", plates=PLATES) -> SliceOutcome:
 
 
 class FakeSlicer:
-    def __init__(self, *outcomes: SliceOutcome, png: bytes | None = PNG, gate: asyncio.Event | None = None):
+    def __init__(
+        self, *outcomes: SliceOutcome, png: bytes | None = PNG, gate: asyncio.Event | None = None,
+        bases: frozenset[str] | None = None,
+    ):
         self.outcomes = list(outcomes) or [ok()]
         self.png, self.gate = png, gate
         self.requests: list = []
         self.files: list[bytes] = []
         self.png_requests: list[tuple[str, int]] = []
+        self.answer_bases, self.cached = bases, None
+        self.bases_calls = 0
+        self.forgotten = 0
+
+    def known_bases(self):
+        return self.cached
+
+    def forget_bases(self) -> None:
+        self.forgotten += 1
+        self.cached = None
+
+    async def bases(self):
+        self.bases_calls += 1
+        self.cached = self.answer_bases
+        return self.answer_bases
 
     async def health(self) -> bool:
         return True
@@ -4918,3 +4936,184 @@ def test_an_invalid_catalogue_fails_the_start_before_anything_opens(monkeypatch,
     monkeypatch.setattr(service_module, "Store", no_store)
     with pytest.raises(CatalogueError, match="sunlu.toml: sunlu-petg"):
         asyncio.run(service_module._amain(Secrets(access_code="x", serial="y", host="z"), Settings(data_dir=str(tmp_path))))
+
+
+# -- linked spools: generated filament presets (filament KB stage 2) ---------------------
+
+SUNLU = "SUNLU PETG @BBL P2S"
+GENERIC = "Generic PETG @BBL P2S"
+OLD_AGENT_KB = "обнови slice-agent на ПК: он не знает пресеты из базы"
+
+
+def link_spool(store: Store, spool: int, colour: str | None = "black") -> None:
+    store.update_spool(spool, line_id="sunlu-petg", colour_slug=colour)
+
+
+def calibrate(store: Store, scope: str = "line", key: str = "", **values) -> None:
+    store.add_calibration(
+        "sunlu-petg", scope, key, "p2s", "0.4", "standard", values or {"filament_flow_ratio": 0.97},
+        "flow", date(2026, 12, 3), None, T0,
+    )
+
+
+async def test_linked_spool_slices_with_its_generated_preset(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = add_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    (req,) = slicer.requests
+    assert req.filament == SUNLU
+    assert req.filament_overrides == ({"filament_flow_ratio": 0.97},)
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    body = json.loads(req.to_json())
+    assert body["filament_overrides"] == {"filament_flow_ratio": 0.97}
+    assert body["filament_names"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert json.loads(store.job(job.id).result_json)["filament"] == SUNLU
+    store.close()
+
+
+async def test_linked_plan_carries_its_resolution(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    (res,) = plan.resolutions
+    assert res is not None and res.preset_name == "BMCP SUNLU PETG black @P2S 0.4"
+    assert plan.filament == SUNLU  # no bases known yet: the vendor base
+    store.close()
+
+
+async def test_unlinked_spool_request_is_as_today(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None,)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert set(json.loads(req.to_json())) == {
+        "job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type", "overrides",
+    }
+    assert req.filament == PRESET and not req.has_copy
+    assert slicer.bases_calls == 0  # an unlinked job never asks: an older agent keeps working
+    store.close()
+
+
+async def test_multi_colour_with_two_linked_spools_of_different_colours(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store), "black")
+    link_spool(store, add_blue_spool(store), "blue")
+    calibrate(store, "colour", "black", filament_flow_ratio=0.95)
+    calibrate(store, "colour", "blue", filament_flow_ratio=0.99)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filaments == (SUNLU, SUNLU, SUNLU, SUNLU)
+    assert req.filament_overrides == ({"filament_flow_ratio": 0.95}, None, {"filament_flow_ratio": 0.99}, None)
+    assert req.filament_names == (
+        "BMCP SUNLU PETG black @P2S 0.4", None, "BMCP SUNLU PETG blue @P2S 0.4", None,
+    )
+    body = json.loads(req.to_json())
+    assert body["filament_overrides"][0] != body["filament_overrides"][2]
+    store.close()
+
+
+async def test_multi_colour_mixes_a_linked_and_an_unlinked_spool(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store), "black")
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filaments == (SUNLU, SUNLU, BLUE_PRESET, SUNLU)
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4", None, None, None)
+    store.close()
+
+
+async def test_a_missing_vendor_base_falls_back_to_the_generic_one(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC, "Generic PLA @BBL P2S"}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filament == GENERIC
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    assert json.loads(store.job(job.id).result_json)["filament"] == GENERIC
+    store.close()
+
+
+async def test_bases_are_asked_after_the_pc_wakes_and_kept(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await service.slice_job(job.id)
+    assert slicer.bases_calls == 2  # the fake keeps no cache of its own: SliceClient does
+    assert service._plan(store.job(job.id), None, "standard").filament == GENERIC  # the cache serves the plan
+    store.close()
+
+
+@pytest.mark.parametrize("detail", [
+    "422: unknown job field: filament_overrides", "unknown job field: filament_names",
+])
+async def test_an_old_agent_fails_a_linked_spool_and_slices_an_unlinked_one(tmp_path, detail):
+    old = FakeSlicer(SliceOutcome("failed", detail=detail), ok())
+    service, store, notifier = job_service(tmp_path, slicer=old)  # bases: None (no route)
+    spool = add_spool(store)
+    link_spool(store, spool)
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    assert old.requests[0].filament == SUNLU  # no bases list: the vendor base
+    store.update_spool(spool, line_id=None)
+    old.outcomes = [ok()]
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced" and not old.requests[-1].has_copy
+    store.close()
+
+
+async def test_an_unknown_base_drops_the_cached_bases(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="unknown filament base: 'SUNLU PETG @BBL P2S'"),
+                        bases=frozenset({SUNLU}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert slicer.forgotten == 1
+    assert not any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_a_bad_override_is_named_not_blamed_on_an_old_agent(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="bad filament override: filament_flow_ratio out of range"),
+                        bases=frozenset({SUNLU}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    texts = " ".join(m["text"] for m in notifier.sent)
+    assert "filament" in texts and OLD_AGENT_KB not in texts
+    store.close()
+
+
+async def test_a_linked_spool_without_its_own_preset_still_slices(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store, preset=None))
+    job = add_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced" and slicer.requests[0].filament == SUNLU
+    store.close()

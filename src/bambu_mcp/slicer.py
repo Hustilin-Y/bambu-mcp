@@ -191,6 +191,24 @@ class SliceRequest:
     # A multi-filament slice: a preset and a colour per declared filament, in index order.
     filaments: tuple[str, ...] = ()
     colors: tuple[str, ...] = ()
+    # Generated presets of linked spools (filament KB stage 2): one entry per sliced filament
+    # (one for a single-filament job, else aligned with ``filaments``), None for a plain preset.
+    # Left out of the JSON when no entry has a copy, so an older agent slices unlinked spools.
+    filament_overrides: tuple[Mapping[str, float | int] | None, ...] = ()
+    filament_names: tuple[str | None, ...] = ()
+
+    @property
+    def has_copy(self) -> bool:
+        return any(o is not None for o in self.filament_overrides) or any(n is not None for n in self.filament_names)
+
+    def _copy_fields(self) -> dict[str, object]:
+        if not self.has_copy:
+            return {}
+        overrides = [None if o is None else dict(o) for o in self.filament_overrides]
+        names = list(self.filament_names)
+        if len(self.filaments) > 1:
+            return {"filament_overrides": overrides, "filament_names": names}
+        return {"filament_overrides": overrides[0] if overrides else None, "filament_names": names[0] if names else None}
 
     @property
     def out_file(self) -> str:
@@ -214,6 +232,7 @@ class SliceRequest:
                     if len(self.filaments) > 1
                     else {}
                 ),
+                **self._copy_fields(),
             }
         ).encode("utf-8")
 
@@ -302,6 +321,9 @@ def _error_detail(status: int, body: object) -> str:
     return f"slice-agent answered HTTP {status}"
 
 
+_NO_ROUTE = frozenset({"<no route>"})  # the cached answer of an agent without /filament-bases
+
+
 class SliceClient:
     """Every answer body is read with a cap: JSON 256 KB, a PNG 5 MB."""
 
@@ -309,6 +331,42 @@ class SliceClient:
         self._url = url.rstrip("/")
         self._token = token
         self._http = http
+        self._bases: frozenset[str] | None = None
+
+    def known_bases(self) -> frozenset[str] | None:
+        """The cached ``/filament-bases`` answer, without asking: None when not known (yet)."""
+        return None if self._bases is _NO_ROUTE else self._bases
+
+    def forget_bases(self) -> None:
+        """Drop the cached bases: the next ``bases()`` asks the agent again (a slice met an unknown base)."""
+        self._bases = None
+
+    async def bases(self) -> frozenset[str] | None:
+        """The filament bases slice-agent can resolve (``GET /filament-bases``), asked once and kept
+        until ``forget_bases``. None when it has no such route (an older agent, kept too) or did not
+        answer usably (not kept, asked again next time)."""
+        if self._bases is not None:
+            return self.known_bases()
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/filament-bases", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                status = resp.status_code
+                data = await _read_capped(resp, MAX_JSON_BYTES * 4) if status == 200 else b""
+        except (httpx.HTTPError, _TooLarge) as exc:
+            log.warning("slice-agent /filament-bases failed: %s", type(exc).__name__)
+            return None
+        if status == 404:
+            log.info("slice-agent has no /filament-bases: an older agent")
+            self._bases = _NO_ROUTE
+            return None
+        body = _json(data) if status == 200 else None
+        bases = body.get("bases") if isinstance(body, dict) else None
+        if not isinstance(bases, list) or not all(isinstance(b, str) for b in bases):
+            log.warning("slice-agent /filament-bases answered HTTP %d without a list", status)
+            return None
+        self._bases = frozenset(bases)
+        return self._bases
 
     async def health(self) -> bool:
         try:

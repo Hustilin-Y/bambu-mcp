@@ -791,3 +791,118 @@ async def test_multi_slice_reaches_the_agent(tmp_path):
         outcome = await client.slice(request(filaments=two, colors=("#FFFFFF", "#000000")), UPLOAD)
     assert outcome.status == "ok"
     assert studio.calls[0]["filaments"] == two
+
+
+# -- linked spools: generated filament presets (filament KB stage 2) ---------------------
+
+UNLINKED_JSON = (
+    b'{"job_id": 7, "name": "lamp-arm", "kit": false, "plates": [1], "nozzle": "0.4", "process_set": "standard",'
+    b' "filament": "Generic PETG @BBL P2S", "plate_type": "Textured PEI Plate",'
+    b' "overrides": {"wall_loops": 4, "sparse_infill_density": 25, "enable_support": false}}'
+)
+
+
+def test_slice_request_json_of_an_unlinked_spool_is_unchanged():
+    assert request().to_json() == UNLINKED_JSON
+
+
+def test_slice_request_json_single_with_a_preset_copy():
+    body = json.loads(request(
+        filament="SUNLU PETG @BBL P2S",
+        filament_overrides=({"filament_flow_ratio": 0.97},),
+        filament_names=("BMCP SUNLU PETG black @P2S 0.4",),
+    ).to_json())
+    assert body["filament"] == "SUNLU PETG @BBL P2S"
+    assert body["filament_overrides"] == {"filament_flow_ratio": 0.97}  # one filament: a dict, not a list
+    assert body["filament_names"] == "BMCP SUNLU PETG black @P2S 0.4"
+
+
+def test_slice_request_json_multi_aligns_the_copies_with_the_filaments():
+    body = json.loads(request(
+        filaments=("SUNLU PETG @BBL P2S", "Generic PETG @BBL P2S"),
+        colors=("#000000", "#FFFFFF"),
+        filament_overrides=({"filament_flow_ratio": 0.97}, None),
+        filament_names=("BMCP SUNLU PETG black @P2S 0.4", None),
+    ).to_json())
+    assert body["filament_overrides"] == [{"filament_flow_ratio": 0.97}, None]
+    assert body["filament_names"] == ["BMCP SUNLU PETG black @P2S 0.4", None]
+
+
+def test_slice_request_json_without_a_copy_sends_no_new_fields():
+    body = json.loads(request(
+        filaments=("Generic PETG @BBL P2S",) * 2, colors=("#000000", "#FFFFFF"),
+        filament_overrides=(None, None), filament_names=(None, None),
+    ).to_json())
+    assert "filament_overrides" not in body and "filament_names" not in body
+
+
+class Bases:
+    def __init__(self, *responses: httpx.Response | Exception) -> None:
+        self.responses = list(responses)
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        self.requests.append(req)
+        response = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def client(self) -> SliceClient:
+        return SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(self.handler)))
+
+
+async def test_bases_are_asked_once_and_cached():
+    agent = Bases(httpx.Response(200, json={"bases": ["Generic PETG @BBL P2S", "SUNLU PLA+ @BBL P2S"]}))
+    client = agent.client()
+    assert client.known_bases() is None
+    assert await client.bases() == frozenset({"Generic PETG @BBL P2S", "SUNLU PLA+ @BBL P2S"})
+    assert await client.bases() == frozenset({"Generic PETG @BBL P2S", "SUNLU PLA+ @BBL P2S"})
+    assert client.known_bases() == frozenset({"Generic PETG @BBL P2S", "SUNLU PLA+ @BBL P2S"})
+    (req,) = agent.requests
+    assert str(req.url) == f"{AGENT}/filament-bases"
+    assert req.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_bases_are_asked_again_once_forgotten():
+    agent = Bases(httpx.Response(200, json={"bases": ["A @BBL P2S"]}), httpx.Response(200, json={"bases": ["B @BBL P2S"]}))
+    client = agent.client()
+    assert await client.bases() == frozenset({"A @BBL P2S"})
+    client.forget_bases()
+    assert client.known_bases() is None
+    assert await client.bases() == frozenset({"B @BBL P2S"})
+
+
+async def test_an_old_agent_without_the_route_has_no_bases_and_is_not_asked_again():
+    agent = Bases(httpx.Response(404, json={"error": "not_found"}))
+    client = agent.client()
+    assert await client.bases() is None
+    assert await client.bases() is None
+    assert len(agent.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.ConnectError("refused"), httpx.Response(500), httpx.Response(200, json={"bases": "x"}),
+     httpx.Response(200, json={"bases": [1]}), httpx.Response(200, text="nope")],
+)
+async def test_bases_that_did_not_come_are_none_and_not_cached(response):
+    agent = Bases(response)
+    client = agent.client()
+    assert await client.bases() is None
+    assert await client.bases() is None
+    assert len(agent.requests) == 2
+
+
+async def test_a_preset_copy_reaches_the_agent(tmp_path):
+    studio = FakeStudio()
+    cfg = make_cfg(tmp_path)
+    app = create_app(cfg, slicer=studio, pc_agent=no_pc_agent())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        outcome = await client.slice(request(
+            filament_overrides=({"filament_flow_ratio": 0.97},), filament_names=("BMCP ACME PETG @P2S 0.4",),
+        ), UPLOAD)
+    assert outcome.status == "ok"
+    assert studio.calls[0]["filament_overrides"] == ({"filament_flow_ratio": 0.97},)
+    assert studio.calls[0]["filament_names"] == ("BMCP ACME PETG @P2S 0.4",)
