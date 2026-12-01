@@ -41,6 +41,9 @@ class AgentConfig:
     printer: str = "p2s"  # a bambu_profiles name
     models_dir: Path | None = None  # the cad-workshop folder whose previews GET /models lists
     uv_path: str = "uv"  # the uv that runs cad.py for a build (the scheduled task's PATH may lack it)
+    # The Studio account folder under <studio_data>/user that BMCP presets are exported to. None: the
+    # only numeric folder there.
+    studio_user_dir: str | None = None
 
     @property
     def profile(self) -> PrinterProfile:
@@ -108,4 +111,5 @@ def load_config(
         printer=printer,
         models_dir=Path(raw["models_dir"]) if raw.get("models_dir") else None,
         uv_path=str(raw.get("uv_path") or "uv"),
+        studio_user_dir=str(raw["studio_user_dir"]) if "studio_user_dir" in raw else None,
     )

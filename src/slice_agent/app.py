@@ -15,6 +15,13 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   name, 400 {"error": "bad filament override: <key>..."} when invalid, before any slicing.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
+- GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
+  string `inherits`: {name, inherits, account, values: {registry key: number}, other_keys: [names]}.
+- POST /studio-presets/export: JSON {name, base, values} writes the Studio user preset
+  `<account>/filament/<name>.json` (studio_presets.export). 200 {name, account, file}, 400
+  {"error": "bad filament override: <key>..."} for a bad value, 409 {"error": "export_refused", detail}
+  when the name is not `BMCP *`, the account folder is ambiguous or missing, the target is not an own
+  BMCP preset or the base does not resolve, 422 for a malformed body. Nothing is written on a refusal.
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
@@ -58,6 +65,7 @@ from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
 from slice_agent.profiles import UnknownFilament, filament_bases, filament_tray_info, flatten_all
+from slice_agent import studio_presets
 from slice_agent.runner import (
     OUT_SUFFIX,
     Overrides,
@@ -559,6 +567,35 @@ class SliceAgent:
             return self.unauthorized()
         return JSONResponse({"bases": await anyio.to_thread.run_sync(filament_bases, self.cfg)})
 
+    async def studio_presets(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        return JSONResponse({"presets": await anyio.to_thread.run_sync(studio_presets.scan, self.cfg)})
+
+    async def studio_export(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, UnicodeDecodeError):
+            return _error(422, "bad_request", detail="body must be JSON")
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("name"), str)
+            or not isinstance(body.get("base"), str)
+            or not isinstance(body.get("values", {}), dict)
+        ):
+            return _error(422, "bad_request", detail="expected {name: str, base: str, values: object}")
+        try:
+            path = await anyio.to_thread.run_sync(
+                studio_presets.export, self.cfg, body["name"], body["base"], body.get("values", {})
+            )
+        except FilamentKeyError as e:
+            return _error(400, _detail(f"bad filament override: {e}"), detail=_detail(str(e)))
+        except ValueError as e:
+            return _error(409, "export_refused", detail=_detail(self.redact(str(e))))
+        return JSONResponse({"name": body["name"], "account": path.parent.parent.name, "file": path.name})
+
     def _failed(self, detail: str, log_tail: str) -> dict:
         return {"error": "slice_failed", "detail": _detail(self.redact(detail)), "log_tail": self.redact(log_tail)}
 
@@ -784,6 +821,8 @@ def create_app(
             Route("/health", agent.health, methods=["GET"]),
             Route("/slice", agent.slice, methods=["POST"]),
             Route("/filament-bases", agent.bases, methods=["GET"]),
+            Route("/studio-presets", agent.studio_presets, methods=["GET"]),
+            Route("/studio-presets/export", agent.studio_export, methods=["POST"]),
             Route("/sliced/{name}", agent.sliced, methods=["GET"]),
             Route("/sliced/{name}/plate/{n:int}.png", agent.plate_png, methods=["GET"]),
             Route("/toolpaths/{name}", agent.toolpaths, methods=["GET"]),
