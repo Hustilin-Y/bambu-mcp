@@ -321,9 +321,6 @@ def _error_detail(status: int, body: object) -> str:
     return f"slice-agent answered HTTP {status}"
 
 
-_NO_ROUTE = frozenset({"<no route>"})  # the cached answer of an agent without /filament-bases
-
-
 class SliceClient:
     """Every answer body is read with a cap: JSON 256 KB, a PNG 5 MB."""
 
@@ -335,7 +332,7 @@ class SliceClient:
 
     def known_bases(self) -> frozenset[str] | None:
         """The cached ``/filament-bases`` answer, without asking: None when not known (yet)."""
-        return None if self._bases is _NO_ROUTE else self._bases
+        return self._bases
 
     def forget_bases(self) -> None:
         """Drop the cached bases: the next ``bases()`` asks the agent again (a slice met an unknown base)."""
@@ -343,10 +340,10 @@ class SliceClient:
 
     async def bases(self) -> frozenset[str] | None:
         """The filament bases slice-agent can resolve (``GET /filament-bases``), asked once and kept
-        until ``forget_bases``. None when it has no such route (an older agent, kept too) or did not
-        answer usably (not kept, asked again next time)."""
+        until ``forget_bases`` (or the agent is seen down). None when it has no such route (an older
+        agent) or did not answer usably: never kept, so an updated agent is asked next time."""
         if self._bases is not None:
-            return self.known_bases()
+            return self._bases
         try:
             async with self._http.stream(
                 "GET", f"{self._url}/filament-bases", headers=_bearer(self._token), timeout=FILE_TIMEOUT
@@ -358,7 +355,6 @@ class SliceClient:
             return None
         if status == 404:
             log.info("slice-agent has no /filament-bases: an older agent")
-            self._bases = _NO_ROUTE
             return None
         body = _json(data) if status == 200 else None
         bases = body.get("bases") if isinstance(body, dict) else None
@@ -369,6 +365,14 @@ class SliceClient:
         return self._bases
 
     async def health(self) -> bool:
+        """True when slice-agent answers. False drops the cached bases: the agent that comes back
+        may be another version (the cache lives for one agent start)."""
+        up = await self._health()
+        if not up:
+            self.forget_bases()
+        return up
+
+    async def _health(self) -> bool:
         try:
             async with self._http.stream("GET", f"{self._url}/health", timeout=HEALTH_TIMEOUT) as resp:
                 if resp.status_code != 200:

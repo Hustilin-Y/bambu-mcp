@@ -4986,6 +4986,17 @@ async def test_linked_plan_carries_its_resolution(tmp_path):
     store.close()
 
 
+def today_json(job_id: int, settings: dict, **multi) -> bytes:
+    """The request JSON as the service sent it before filament KB stage 2."""
+    from bambu_mcp.service import PROCESS_SET
+
+    return json.dumps({
+        "job_id": job_id, "name": "lamp-arm", "kit": False, "plates": [1], "nozzle": "0.4",
+        "process_set": PROCESS_SET, "filament": PRESET, "plate_type": "Textured PEI Plate",
+        "overrides": settings, **multi,
+    }).encode("utf-8")
+
+
 async def test_unlinked_spool_request_is_as_today(tmp_path):
     slicer = FakeSlicer(bases=frozenset({GENERIC}))
     service, store, _notifier = job_service(tmp_path, slicer=slicer)
@@ -4995,11 +5006,27 @@ async def test_unlinked_spool_request_is_as_today(tmp_path):
     assert plan.resolutions == (None,)
     await service.slice_job(job.id)
     (req,) = slicer.requests
-    assert set(json.loads(req.to_json())) == {
-        "job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type", "overrides",
-    }
+    assert req.to_json() == today_json(job.id, plan.settings)
     assert req.filament == PRESET and not req.has_copy
     assert slicer.bases_calls == 0  # an unlinked job never asks: an older agent keeps working
+    store.close()
+
+
+async def test_unlinked_multi_spools_request_is_as_today(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None, None, None, None)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.to_json() == today_json(
+        job.id, plan.settings,
+        filaments=[PRESET, PRESET, BLUE_PRESET, PRESET], colors=["#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF"],
+    )
+    assert slicer.bases_calls == 0
     store.close()
 
 
@@ -5049,7 +5076,7 @@ async def test_a_missing_vendor_base_falls_back_to_the_generic_one(tmp_path):
     store.close()
 
 
-async def test_bases_are_asked_after_the_pc_wakes_and_kept(tmp_path):
+async def test_bases_are_asked_once_awake_for_each_linked_slice_and_feed_the_next_plan(tmp_path):
     slicer = FakeSlicer(bases=frozenset({GENERIC}))
     service, store, _notifier = job_service(tmp_path, slicer=slicer)
     link_spool(store, add_spool(store))
@@ -5116,4 +5143,103 @@ async def test_a_linked_spool_without_its_own_preset_still_slices(tmp_path):
     job = add_job(store, service._settings)
     done = await service.slice_job(job.id)
     assert done.status == "sliced" and slicer.requests[0].filament == SUNLU
+    store.close()
+
+
+async def test_an_agent_updated_after_a_404_slices_the_linked_spool_with_the_generic_base(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: filament_overrides"), ok())
+    service, store, notifier = job_service(tmp_path, slicer=slicer)  # old agent: no bases
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    slicer.answer_bases, slicer.outcomes = frozenset({GENERIC}), [ok()]  # the owner updated slice-agent
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    assert slicer.requests[-1].filament == GENERIC
+    assert slicer.requests[-1].filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    store.close()
+
+
+class LinkedEvalSlicer(EvalSlicer):
+    def __init__(self, bases: frozenset[str]) -> None:
+        super().__init__()
+        self.answer = bases
+
+    def known_bases(self):
+        return None
+
+    def forget_bases(self) -> None:
+        pass
+
+    async def bases(self):
+        return self.answer
+
+
+async def test_every_evaluation_variant_carries_the_generated_preset(tmp_path):
+    slicer = LinkedEvalSlicer(frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer, FakeWaker())
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = add_job(store, service._settings, hints=STRENGTH_HINTS)
+    await service.evaluate(job.id)
+    assert len(slicer.requests) == 6
+    assert {r.filament for r in slicer.requests} == {GENERIC}
+    assert [r.filament_overrides for r in slicer.requests] == [({"filament_flow_ratio": 0.97},)] * 6
+    assert {r.filament_names for r in slicer.requests} == {("BMCP SUNLU PETG black @P2S 0.4",)}
+    store.close()
+
+
+async def test_a_resolution_that_fails_once_awake_tells_the_owner_why(tmp_path, monkeypatch):
+    import bambu_mcp.service as service_module
+
+    real = service_module.resolve
+
+    def refuse(spool, catalogue, calibrations, profile, nozzle, bases):
+        if bases is not None:
+            raise ValueError("no Generic preset for material 'XYZ' of line sunlu-petg")
+        return real(spool, catalogue, calibrations, profile, nozzle, bases)
+
+    monkeypatch.setattr(service_module, "resolve", refuse)
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    stored = store.job(job.id)
+    assert stored.status == "slice_failed" and "no Generic preset" in stored.error
+    texts = " ".join(m["text"] for m in notifier.sent)
+    assert "no Generic preset" in texts and "внутренняя ошибка сервиса" not in texts
+    assert slicer.requests == []
+    store.close()
+
+
+async def test_a_linked_spool_without_its_own_preset_gets_a_slot_button(tmp_path):
+    service, store, notifier = job_service(tmp_path)
+    add_spool(store)
+    linked = add_spool(store, preset=None, slot=(0, 1))
+    link_spool(store, linked)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert linked in [u.spool.id for u in plan.usable]
+    await service.propose(job.id)
+    await drain(service)
+    assert f"job:{job.id}:slot:2" in notifier.button_ids(0)
+    store.close()
+
+
+async def test_multi_picks_a_linked_spool_without_its_own_preset(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, filament_preset=None)
+    link_spool(store, blue, "blue")
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choices[3].slot == 1 and plan.spools_by_filament[3].id == blue
+    assert plan.presets == (PRESET, PRESET, SUNLU, PRESET)
+    assert plan.resolutions[2] is not None
     store.close()

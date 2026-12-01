@@ -802,8 +802,25 @@ UNLINKED_JSON = (
 )
 
 
+UNLINKED_MULTI_JSON = (
+    b'{"job_id": 7, "name": "lamp-arm", "kit": false, "plates": [1], "nozzle": "0.4", "process_set": "standard",'
+    b' "filament": "Generic PETG @BBL P2S", "plate_type": "Textured PEI Plate",'
+    b' "overrides": {"wall_loops": 4, "sparse_infill_density": 25, "enable_support": false},'
+    b' "filaments": ["Generic PETG @BBL P2S", "Generic PETG @BBL P2S", "Generic PETG HF @BBL P2S",'
+    b' "Generic PETG @BBL P2S"], "colors": ["#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF"]}'
+)
+
+
 def test_slice_request_json_of_an_unlinked_spool_is_unchanged():
     assert request().to_json() == UNLINKED_JSON
+
+
+def test_slice_request_json_of_unlinked_multi_spools_is_unchanged():
+    four = ("Generic PETG @BBL P2S", "Generic PETG @BBL P2S", "Generic PETG HF @BBL P2S", "Generic PETG @BBL P2S")
+    colours = ("#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF")
+    assert request(filaments=four, colors=colours).to_json() == UNLINKED_MULTI_JSON
+    no_copy = request(filaments=four, colors=colours, filament_overrides=(None,) * 4, filament_names=(None,) * 4)
+    assert no_copy.to_json() == UNLINKED_MULTI_JSON
 
 
 def test_slice_request_json_single_with_a_preset_copy():
@@ -873,12 +890,48 @@ async def test_bases_are_asked_again_once_forgotten():
     assert await client.bases() == frozenset({"B @BBL P2S"})
 
 
-async def test_an_old_agent_without_the_route_has_no_bases_and_is_not_asked_again():
+async def test_an_old_agent_without_the_route_has_no_bases_and_is_asked_again():
     agent = Bases(httpx.Response(404, json={"error": "not_found"}))
     client = agent.client()
     assert await client.bases() is None
     assert await client.bases() is None
-    assert len(agent.requests) == 1
+    assert len(agent.requests) == 2  # a 404 is never kept: the agent may be updated meanwhile
+
+
+async def test_an_agent_updated_after_a_404_gives_its_bases():
+    agent = Bases(httpx.Response(404), httpx.Response(200, json={"bases": ["SUNLU PETG @BBL P2S"]}))
+    client = agent.client()
+    assert await client.bases() is None
+    assert await client.bases() == frozenset({"SUNLU PETG @BBL P2S"})
+    assert client.known_bases() == frozenset({"SUNLU PETG @BBL P2S"})
+
+
+class Restarting:
+    """An agent that answers bases A, goes down, and comes back (updated) with bases B."""
+
+    def __init__(self) -> None:
+        self.up, self.bases = True, ["A @BBL P2S"]
+        self.base_requests = 0
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"ok": True}) if self.up else httpx.Response(503)
+        self.base_requests += 1
+        return httpx.Response(200, json={"bases": self.bases})
+
+
+async def test_bases_are_kept_while_the_agent_is_up_and_dropped_once_it_was_down():
+    agent = Restarting()
+    client = SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(agent.handler)))
+    assert await client.bases() == frozenset({"A @BBL P2S"})
+    assert await client.health() is True
+    assert await client.bases() == frozenset({"A @BBL P2S"}) and agent.base_requests == 1
+    agent.up = False
+    assert await client.health() is False  # the waker's probe sees the PC down
+    assert client.known_bases() is None
+    agent.up, agent.bases = True, ["A @BBL P2S", "B @BBL P2S"]
+    assert await client.health() is True
+    assert await client.bases() == frozenset({"A @BBL P2S", "B @BBL P2S"}) and agent.base_requests == 2
 
 
 @pytest.mark.parametrize(

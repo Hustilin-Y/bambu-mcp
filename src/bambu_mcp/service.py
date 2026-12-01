@@ -2004,7 +2004,10 @@ class Service:
         if not any(r is not None for r in plan.resolutions):
             return plan
         available = await slicer.bases()
-        return self._resolved(plan, lambda: available)
+        try:
+            return self._resolved(plan, lambda: available)
+        except ValueError as e:  # no Generic base for the line, a calibration row the registry refuses
+            raise _SliceFailed(str(e), md_literal(str(e))) from None
 
     def _predict(
         self, grams: float | None, minutes: float | None, spool: Spool | None, material: str
