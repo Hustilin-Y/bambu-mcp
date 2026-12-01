@@ -39,7 +39,7 @@ Anything that differs: a screenshot and the step number to Claude.
 
 ## AMS drying (spec section 17)
 
-The drying command comes from Bambu Studio's sources and has not been sent to your P2S yet. The profile lists `ams_drying` as unverified until check D1 passes. Claude sends nothing to the printer for this check: you press the buttons, with the printer in front of you.
+The drying command comes from Bambu Studio's sources. It was checked live on the P2S on 2026-12-01 (D1 to D4), and `ams_drying` is no longer in the profile's `unverified` list. Claude sends nothing to the printer for this check: you press the buttons.
 
 | # | Do | See |
 | --- | --- | --- |
@@ -50,4 +50,10 @@ The drying command comes from Bambu Studio's sources and has not been sent to yo
 | D5 | While a print runs | The card says «Во время печати сушка недоступна», no button |
 | D6 | Ask the assistant "посуши AMS 1" | It uses `dry_ams`. The same card shows the drying |
 
-After D1 to D4 pass, `ams_drying` comes off the profile's `unverified` list in a small follow-up change.
+### Results
+
+- D1 passed 2026-12-01: the P2S took the command over LAN (`sent ams_filament_drying: AMS 0 PLA 45 C 1 h`), the card showed «Сушит» and `ams_status` reported drying, 45 °C, 1 h. While drying the printer reports `dry_sf_reason` 6, «Уже сушит».
+- D2: not reached, the command was accepted.
+- D3 passed: stop sent, the card went back to «Не сушит», no Telegram text.
+- D4 passed: a 1 h drying ran to its end and the owner got one «🌬 Сушка AMS 1 закончилась.».
+- D5, D6: not checked yet.

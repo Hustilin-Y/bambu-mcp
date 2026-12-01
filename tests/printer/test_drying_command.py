@@ -1,7 +1,7 @@
 """AMS drying: the command, the allowlist and the report (design 2026-11-28, 17.2 and 17.3).
 
-The payload follows Bambu Studio's DevDryer.cpp and ha-bambulab. It is not checked on the P2S
-yet (AC7.7), so the profile lists ams_drying as unverified.
+The payload follows Bambu Studio's DevDryer.cpp and ha-bambulab. Checked live on the P2S
+on 2026-12-01 (AC7.7, checks D1 to D4).
 """
 
 import pytest
@@ -15,7 +15,7 @@ P2S, A1 = load_profile("p2s"), load_profile("a1")
 
 def test_profile_drying_range():
     assert (P2S.ams_drying.temp_min, P2S.ams_drying.temp_max, P2S.ams_drying.hours_max) == (45, 65, 24)
-    assert "ams_drying" in P2S.unverified
+    assert "ams_drying" not in P2S.unverified  # checked live 2026-12-01 (D1-D4)
 
 
 def test_a1_has_no_drying():
