@@ -234,6 +234,107 @@ The registry of allowed keys and ranges lives in `bambu_profiles.filament_keys`,
   overrides (or per-plate variants) and records the plan; after printing, the owner says the winner
   and it becomes a calibration record.
 
+**Stage 5 decisions (brainstorm with the owner 2026-12-01, supersede the text above where they differ)**
+
+Why: printing is fine today. The owner wants a tool to calibrate any filament precisely and
+repeatably: test print, pick the winner, the value lands in the knowledge base with its history.
+Accuracy and an honest record come before convenience.
+
+Facts that shaped it (Bambu Studio master source, OrcaSlicer wiki, local Studio profiles):
+
+- The CLI honours per-layer custom G-code stored in the 3MF (`Metadata/custom_gcode_per_layer.xml`)
+  unless `--skip-modified-gcodes` or `--load-custom-gcodes` is passed (neither is today).
+- Per-object, per-part and height-range settings carry process keys only. `nozzle_temperature`,
+  `retraction_length`, `filament_flow_ratio`, `pressure_advance` are global or per filament.
+- Studio's own temperature, retraction and PA towers are slicer "calib modes" set only by the GUI
+  Plater. The CLI cannot trigger them and the 3MF does not persist them.
+- Retraction cannot change mid-print without the slicer generating it (no documented firmware
+  retraction on Bambu printers).
+- P2S defaults (0.4): `retraction_length` 0.8, speed 30, `z_hop` 0.4. Bambu PETG HF: retraction 0.4.
+
+Decisions:
+
+1. **Tests in scope**: temperature tower, retraction test, fit set. No flow or PA test: the printer
+   calibrates K itself (stage 3 territory) and Studio's flow-rate wizard covers flow (non-goal: do not
+   reimplement Studio wizards).
+2. **Temperature tower: one print, per-layer `M104`** (owner's choice A). The slice-agent writes
+   `custom_gcode_per_layer.xml` into its work copy of the input 3MF from the manifest's sections
+   before calling the CLI. The CAD repo stays slicer-agnostic. Only `M104 S<int>` in the registry
+   range of `nozzle_temperature` is accepted as a section command. The job's `nozzle_temperature` and
+   `nozzle_temperature_initial_layer` are set to the first (bottom) section's value, so the first
+   layer prints at it. Each later section's command sits at the first layer whose bottom is at or
+   above the section's start (heights aligned to the job's layer height). Hottest at the bottom,
+   step down by `step`.
+3. **Retraction: one short print per value** (owner's choice A). Each value is its own job, sliced
+   with `filament_retraction_length` = value as a filament override on top of the spool's resolved
+   preset. Every print starts on its own Telegram press (safety rules unchanged, no "series" button).
+   Retraction speed is not part of the default run: a separate run with `filament_retraction_speed`
+   as the variable, only when the owner asks. `z_hop` is never changed by a run.
+4. **Fit set: the existing cad-workshop coupons** (`cad.py coupon hole|press|slide|magnet|thread`).
+   They already step the clearance and label each sample. The winner is not a slicer setting, so it
+   never reaches a preset: it is stored per material and nozzle (owner's answer: material level is
+   enough) in its own table, and the reply names the `printer.toml` key it maps to. Changing
+   `printer.toml` in cad-workshop stays a separate step on the owner's word (as the coupon README
+   describes today). bambu-mcp does not compute `clearance_add_mm`.
+5. **Model sources**: new cad-workshop models `calibration/temp-tower/` and `calibration/retraction/`
+   (build123d, parameters by `--set`, value labels embossed, so a run builds its own copy). Geometry
+   from proven designs, not copied: tower blocks 10 mm high with an overhang, a short bridge and the
+   temperature label, footprint about 45 x 10 mm. Retraction test: two Ø3 x 10 mm pillars about
+   22 mm apart on a thin base with the value label, about 5-8 minutes.
+6. **Manifest contract**: the print manifest (schema 1, consumer already tolerates unknown top-level
+   fields) gets an optional top-level `calibration` block written by cad-workshop:
+   `test` (`temp_tower` | `retraction` | `fit`), `variable` (a registry key, or the `printer.toml`
+   key for fit), and either `sections` (`z_from_mm`, `z_to_mm`, `value`, for the tower), `value`
+   (one retraction print) or `samples` (`label`, `value`, for a coupon). bambu-mcp refuses a
+   calibration manifest whose variable or values fall outside the registry.
+7. **Building with parameters**: the slice-agent build endpoint today runs only `build <folder>
+   --print-ready` or `kit <folder>`. It gains a calibration build: `build calibration/<name>
+   --print-ready --set KEY=VALUE` with a whitelist of folders and keys, and `coupon <feature>
+   --print-ready --material M --nozzle N --from --to --step`. One build at a time as today. A run
+   builds, then turns the output into a job before the next build overwrites `out/`.
+8. **Default values**: tower range from the line's catalogue `nozzle_c` range (unverified values are
+   fine here, they only set the test range, never a preset), step 5 °C, clamped to the registry
+   range. Retraction set by material: PLA 0.2-1.2, PETG 0.2-1.4, others 0.2-1.4, step 0.2.
+   Fit uses the coupon's default range. The owner can override range, step or the value list.
+9. **Calibration run** (new table, schema v22): kind, line, spool and slot, nozzle diameter and type,
+   material, variable, the planned values, the job per value (or the one tower job and its
+   sections), status (`open`, `done`, `cancelled`), winner, the resulting calibration or fit record,
+   timestamps. It is the "recorded plan".
+10. **Picking the winner**: the owner names it in Telegram (assistant) or Claude Code. Tower and
+    retraction: a `calibrations` record through the existing store path, scope `line` by default
+    (owner may narrow to colour, batch, spool), `test` naming the run (e.g. "temp tower run #3,
+    260-230 step 5"), values `{nozzle_temperature: v}` or `{filament_retraction_length: v}`.
+    `nozzle_temperature_initial_layer` is left to the base preset (builder's call). Fit: one row per
+    feature in the fit table, a new one deactivates the previous for the same material, nozzle and
+    feature. Picking does not require every print of a run to be done, but the reply says which
+    values were never printed.
+11. **Surfaces**: MCP tools to start a run, list and show runs, pick the winner, cancel; all four
+    hints each. Telegram works through the assistant over MCP as for weighing. No Mini App screen in
+    this stage (builder's call: runs are rare, the conversation is the natural place).
+12. **Process is pinned** (builder's call, builder check Q1): run jobs are sliced with the default
+    process for the nozzle (`0.20mm Standard @BBL P2S` for 0.4) and no goal or variant;
+    `evaluate_job` and `choose_variant` refuse a run job. The process name is stored in the run and
+    in the calibration's `test` text, so the record says under which speed it was measured.
+13. **Fit value and material** (builder's call, builder check Q3): the fit table stores the raw
+    winning clearance from the coupon label, with the `printer.toml` material it was printed in.
+    Translating it into `[tolerances]` (minus `clearance_add_mm` for a non-PLA material) stays in
+    cad-workshop, where the coupon build already prints that rule; the reply names the key and the
+    material. The material is the line's material when it is a `[materials.*]` key of
+    `printer.toml` (exact name, case-insensitive), else the run is refused until the owner names
+    one of those keys.
+14. **Spool guard** (owner's answer, builder check Q2): `prepare_print` refuses a run job when the
+    spool now in the run's slot is not the run's spool, with the reason in Russian ("прогон #3 для
+    катушки 2, в слоте катушка 5"). A refusal cannot start anything, so the safety rules of sections
+    9 and 16 only gain a check. A cancelled or done run's jobs are refused the same way.
+15. **Two PRs**: cad-workshop first (two models, the `calibration` manifest block, coupon manifests
+    carry it too), then bambu-mcp (slice-agent build and per-layer G-code, run table, tools). The
+    bambu-mcp side tests against fixture manifests, so it does not wait for a cad-workshop deploy.
+
+Acceptance: a real tower slice of the owner's PETG whose G-code has the expected `M104` at each
+section's first layer, one retraction job sliced with the test value visible in the output's
+filament settings, a coupon run recorded, and a picked winner visible in `calibrations` /
+`calibration_resolve`.
+
 ## Constraints
 
 - Python, existing stack. Slice-agent runs on Windows: pathlib, no POSIX-only calls; files it writes
@@ -255,4 +356,5 @@ The registry of allowed keys and ranges lives in `bambu_profiles.filament_keys`,
 - Allowed preset key list and ranges for calibration values.
 - Mini App layout for weighing, calibration list and preset view, within the existing tab style.
 - Drift threshold defaults after the first real weighings.
-- How stage 5 passes per-section overrides to the slicer (modifiers in 3MF vs one plate per value).
+- ~~How stage 5 passes per-section overrides to the slicer~~: decided in section 7 (per-layer
+  `M104` for the tower, one print per value for retraction).
