@@ -877,3 +877,42 @@ def test_source_lines_have_no_em_dash_or_semicolon():
 def test_source_line_without_values_takes_everything_from_the_base():
     (line,) = filament_source_lines(_res({}, base="Generic PETG @BBL P2S", name="BMCP X @P2S 0.4"), "")
     assert line == "Пресет BMCP X @P2S 0.4: всё из Generic PETG"
+
+
+# --- the CAD part's locked layer -----------------------------------------------------------------
+
+def _locked_manifest(locked=("magnet pocket depth on 0.2 mm layers",), layer=0.2):
+    data = json.loads((Path(__file__).parent / "fixtures" / "manifest" / "part.print.json").read_text(encoding="utf-8"))
+    data["profile"].update({"layer_mm": layer, "layer_locked": list(locked)})
+    return parse_manifest(data)
+
+
+def test_layer_lock_only_when_the_part_needs_it():
+    from bambu_mcp.proposal import layer_lock
+
+    assert layer_lock(_locked_manifest()) == {"layer_height": 0.2}
+    assert layer_lock(_locked_manifest(locked=())) == {}
+
+
+def test_locked_layer_beats_goal_and_variant_but_not_the_owner():
+    from bambu_mcp.proposal import resolve_settings
+
+    lock = {"layer_height": 0.2}
+    fit = {"wall_loops": 3, "layer_height": 0.16}
+    s = resolve_settings({}, None, {}, "standard", goal_base=fit, variant={"layer_height": 0.12}, locked=lock)
+    assert s["layer_height"] == 0.2 and s["wall_loops"] == 3
+    s = resolve_settings({"layer_height": 0.12}, None, {}, "standard", goal_base=fit, locked=lock)
+    assert s["layer_height"] == 0.12
+
+
+def test_proposal_says_the_layer_is_kept_or_warns():
+    from types import SimpleNamespace
+
+    from bambu_mcp.service import _layer_lock_lines
+
+    m = _locked_manifest()
+    (kept,) = _layer_lock_lines(SimpleNamespace(manifest=m, settings={"layer_height": 0.2}))
+    assert "0.2" in kept and "magnet" in kept
+    (other,) = _layer_lock_lines(SimpleNamespace(manifest=m, settings={"layer_height": 0.12}))
+    assert other.startswith("⚠️") and "0.12" in other
+    assert _layer_lock_lines(SimpleNamespace(manifest=_locked_manifest(locked=()), settings={})) == []

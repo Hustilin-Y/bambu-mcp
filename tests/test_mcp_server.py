@@ -2209,3 +2209,20 @@ def test_spool_changing_tools_check_low_stock(h):
         before = h.service.low_checks
         h.call(call[0], **call[1])
         assert h.service.low_checks == before + 1, call[0]
+
+
+def _locked_profile(layer=0.2):
+    profile = json.loads((MANIFESTS / "part.print.json").read_text(encoding="utf-8"))["profile"]
+    return {**profile, "layer_mm": layer, "layer_locked": ["magnet pocket depth on 0.2 mm layers"]}
+
+
+def test_a_locked_layer_holds_in_every_variant_and_slice(jh):
+    job_id = jh.add_job(hints=EVAL_HINTS, profile=_locked_profile())
+    result = jh.call("evaluate_job", job_id=job_id, goal="fit")      # fit's own points use 0.16 and 0.12
+    assert {dict(r.overrides)["layer_height"] for r in jh.slicer.requests} == {0.2}
+    assert "слой 0.2 мм задан моделью" in result["text"]
+    assert json.loads(jh.store.job(job_id).explicit_json or "{}") == {}   # the lock is not stored as the owner's
+    jh.slicer.requests.clear()
+    jh.call("slice_job", job_id=job_id, settings={"layer_height": 0.12})  # the owner's word wins
+    jh.wait_status(job_id, "sliced")
+    assert dict(jh.slicer.requests[-1].overrides)["layer_height"] == 0.12
