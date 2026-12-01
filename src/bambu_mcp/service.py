@@ -82,6 +82,7 @@ from bambu_mcp.messages import (
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
     drying_reminder,
+    low_stock_notice,
     unload_buttons,
     eval_buttons,
     fit_question,
@@ -191,6 +192,7 @@ AUTH_FAILED_TEXT = "Принтер отклонил код доступа: пр�
 TARIFF_META_KEY = "tariff_reminded_on"
 TARIFF_CHECK_INTERVAL_S = 24 * 3600
 DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
+LOW_STOCK_CHECK_INTERVAL_S = 10 * 60  # the safety net: the hooks after a booking or a weighing do the work
 DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
@@ -908,6 +910,7 @@ class Service:
             asyncio.create_task(self._consume_presses(), name="bambu-presses"),
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
             asyncio.create_task(self._drying_reminder_loop(), name="bambu-dry-remind"),
+            asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         link.start()
@@ -997,6 +1000,39 @@ class Service:
                         continue
                 out.setdefault(ams, []).append((spool, days))
         return out
+
+    def check_low_stock(self) -> list[int]:
+        """Queue one notice per active spool that fell to its threshold. Returns their ids.
+
+        The threshold is the spool's own ``low_stock_g`` (0 turns it off) or the config's. A spool
+        notifies once: ``low_notified_at`` is set with the message and cleared when the remaining
+        grams are above the threshold again, so a later fall notifies anew.
+        """
+        notified: list[int] = []
+        symbol, code = self._store.currency()[1], self._store.currency()[0]
+        stamp = self._clock().isoformat()
+        with self._store.transaction():
+            for spool in self._store.spools(active_only=True):
+                limit = spool.low_stock_g if spool.low_stock_g is not None else self._settings.low_stock_g
+                low = limit > 0 and spool.remaining_g is not None and spool.remaining_g <= limit
+                if low and not spool.low_notified_at:
+                    self._enqueue("low-stock", low_stock_notice(spool, symbol, code), f"low|{spool.id}|{stamp}")
+                    self._store.update_spool(spool.id, low_notified_at=stamp)
+                    notified.append(spool.id)
+                elif not low and spool.low_notified_at:
+                    self._store.update_spool(spool.id, low_notified_at=None)
+        return notified
+
+    def _check_low_stock_safely(self) -> None:
+        try:
+            self.check_low_stock()
+        except Exception:
+            log.exception("low-stock check failed")
+
+    async def _low_stock_loop(self) -> None:
+        while True:
+            self._check_low_stock_safely()
+            await asyncio.sleep(LOW_STOCK_CHECK_INTERVAL_S)
 
     async def send_next(self) -> float | None:
         """Try the oldest outbox message once.
@@ -1502,6 +1538,7 @@ class Service:
                 text = self._on_job_press(press)
             else:
                 text = self._journal.on_press(press)
+                self._check_low_stock_safely()  # a spool answer books grams
             if text is not None:
                 await self._notifier.edit(press.message_id, text)
         except Exception:
@@ -1647,6 +1684,7 @@ class Service:
         except Exception:
             log.exception("journal update for a %s event failed", event.kind)
             print_id = cost = duration = None
+        self._check_low_stock_safely()  # the booking above may have taken a spool under its threshold
 
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
@@ -1747,6 +1785,7 @@ class Service:
             self._journal.set_plan(print_id, plan)
         except Exception:
             log.exception("recording a foreign print's grams failed")
+        self._check_low_stock_safely()  # the plan may have booked grams
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name

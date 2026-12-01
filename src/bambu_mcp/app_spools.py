@@ -214,6 +214,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
                 store.update_spool(spool_id, **f)
             if retire:
                 store.retire_spool(spool_id)
+        service.check_low_stock()
         return JSONResponse(entry(spool_id))
 
     async def weigh_spool(request: Request) -> Response:
@@ -228,6 +229,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(404, "нет такой катушки")
         except WeighRefused as exc:
             return _refused(409, exc.ru or exc.reason)
+        service.check_low_stock()
         return JSONResponse({"spool": entry(spool_id), "warn": result.warn, "note": result.note_ru})
 
     def position(number: int) -> tuple[int, int] | None:

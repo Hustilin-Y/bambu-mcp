@@ -346,3 +346,15 @@ def test_a_broken_local_catalogue_entry_does_not_break_the_tab(api):
     assert r.json()["spools"][0]["tare_g"] == 180  # the built-in line's tare
     r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 1100})
     assert r.status_code == 200, r.text
+
+
+def test_weigh_and_edit_check_low_stock(api):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    before = api.service.low_checks
+    assert api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 890}).status_code == 200
+    assert api.service.low_checks == before + 1
+    assert api.post(f"/v1/spools/{spool_id}", headers=APP, json={"remaining_g": 100}).status_code == 200
+    assert api.service.low_checks == before + 2
+    api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1})  # refused: nothing changed
+    assert api.service.low_checks == before + 2

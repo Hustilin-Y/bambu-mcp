@@ -266,6 +266,18 @@ def drying_reminder(units: Mapping[int, Sequence[tuple[Spool, int | None]]]) -> 
     return "\n\n".join(blocks)
 
 
+def low_stock_notice(spool: Spool, symbol: str, code: str | None = None) -> str:
+    """One spool's low-stock message: its remaining grams and, when recorded, the last purchase
+    (price in the spool's own currency, seller). ``symbol``/``code``: the current currency."""
+    name = md_literal(f"{spool.brand} {spool.material} {spool.color_name}")
+    text = f"Катушка №{spool.id} {name}: осталось {round(spool.remaining_g)} г."
+    if spool.price_uah > 0:
+        label = md_literal(currency_label(spool.currency, symbol, code))
+        text += f" Последняя покупка {_number(spool.price_uah)} {label}"
+        text += f", продавец {md_literal(spool.seller)}." if spool.seller else "."
+    return text
+
+
 def _duration(minutes: int) -> str:
     hours, mins = divmod(max(minutes, 0), 60)
     return f"{hours} ч {mins:02d} мин" if hours else f"{mins} мин"

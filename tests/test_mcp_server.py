@@ -160,6 +160,11 @@ class FakeService:
         self.calls: list[tuple] = []
         self.slicer = FakeStudioSlicer()
         self.wakes = 0
+        self.low_checks = 0
+
+    def check_low_stock(self):
+        self.low_checks += 1
+        return []
 
     async def awake_slicer(self):
         self.wakes += 1
@@ -2155,3 +2160,36 @@ def test_studio_tools_on_the_real_service_wake_the_pc(jh):
     assert jh.call("studio_presets_scan") == {"presets": [preset]}
     assert jh.waker.calls == 1
     asyncio.run(http.aclose())
+
+
+# -- low-stock notice (filament KB stage 4, task 5) ---------------------------------------------
+
+
+def test_spool_tools_take_and_show_low_stock_g(h):
+    spool = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                   price_uah=1.0, net_g=1000, low_stock_g=200)
+    assert spool["low_stock_g"] == 200
+    assert h.call("update_spool", spool_id=spool["id"], low_stock_g=0)["low_stock_g"] == 0  # 0 = off
+    plain = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                   price_uah=1.0, net_g=1000)
+    assert plain["low_stock_g"] is None
+    assert h.call_raw("update_spool", spool_id=spool["id"], low_stock_g=-1)["isError"] is True
+    assert h.call_raw("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                      price_uah=1.0, net_g=1000, low_stock_g=-5)["isError"] is True
+    assert len(h.store.spools()) == 2
+
+
+def test_spool_changing_tools_check_low_stock(h):
+    spool = _line_spool(h)
+    sid = spool["id"]
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "gear", start, start.replace(hour=11))
+    for call in (
+        ("weigh_spool", {"spool_id": sid, "gross_g": 1100.0}),
+        ("set_spool_weight", {"spool_id": sid, "remaining_g": 100.0}),
+        ("update_spool", {"spool_id": sid, "net_g": 900.0}),
+        ("update_print", {"print_id": print_id, "grams": 10.0, "spool_id": sid}),
+    ):
+        before = h.service.low_checks
+        h.call(call[0], **call[1])
+        assert h.service.low_checks == before + 1, call[0]

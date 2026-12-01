@@ -185,6 +185,8 @@ class StatusSource(Protocol):
 
     async def propose(self, job_id: int, slot: int | None = None, goal: object = None) -> str: ...
 
+    def check_low_stock(self) -> list[int]: ...
+
     def start_evaluate(
         self, job_id: int, goal: object = None, explicit: Mapping | None = None
     ) -> asyncio.Task: ...
@@ -330,6 +332,7 @@ def _spool(s: Spool, catalogue: Catalogue) -> dict[str, Any]:
         "bought_on": s.bought_on,
         "colour_slug": s.colour_slug,
         "last_dried_on": s.last_dried_on,
+        "low_stock_g": s.low_stock_g,
     }
 
 
@@ -419,6 +422,11 @@ def _amortization(a: Amortization) -> dict[str, Any]:
 _CURRENCY_RE = re.compile(r"[A-Z]{3}", re.ASCII)
 _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
+
+
+def _check_low_stock_g(value: float | None) -> None:
+    if value is not None and not (_finite(value) and value >= 0):
+        raise ToolError("low_stock_g must be 0 (off) or more grams")
 
 
 def _finite(*values: float | None) -> bool:
@@ -991,6 +999,7 @@ def build_mcp(
         seller: str | None = None,
         bought_on: str | None = None,
         colour_slug: str | None = None,
+        low_stock_g: float | None = None,
     ) -> dict[str, Any]:
         """Add a full spool (remaining = net_g). price_uah is the whole spool's price in the
         current currency (see set_currency), whatever the parameter's name says.
@@ -1002,7 +1011,10 @@ def build_mcp(
         tray_info_idx (the preset's filament_id) and nozzle_temp_min/max (°C) are what
         load_spool sends to the AMS; `slice-agent flatten` prints them per filament preset.
         bought_on is an ISO date. colour_slug (e.g. jet-black) picks the line's colour calibrations.
+        low_stock_g: this spool's low-stock threshold in grams (one Telegram notice when its
+        remaining falls to it); 0 turns the notice off, omitted uses the service default.
         """
+        _check_low_stock_g(low_stock_g)
         tare: dict[str, Any] = {}
         if line_id is None:
             if spool_kind is not None:
@@ -1050,6 +1062,8 @@ def build_mcp(
             colour_slug=colour_slug,
             **tare,
         )
+        if low_stock_g is not None:
+            store.update_spool(spool_id, low_stock_g=low_stock_g)
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -1072,6 +1086,7 @@ def build_mcp(
         seller: str | None = None,
         bought_on: str | None = None,
         colour_slug: str | None = None,
+        low_stock_g: float | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
 
@@ -1081,8 +1096,9 @@ def build_mcp(
         line_id and spool_kind link the spool to a catalogue line and kind (checked against the
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
-        colour_slug: see add_spool.
+        colour_slug, low_stock_g: see add_spool.
         """
+        _check_low_stock_g(low_stock_g)
         fields = {
             k: v
             for k, v in {
@@ -1103,6 +1119,7 @@ def build_mcp(
                 "seller": seller,
                 "bought_on": bought_on,
                 "colour_slug": colour_slug,
+                "low_stock_g": low_stock_g,
             }.items()
             if v is not None
         }
@@ -1132,6 +1149,7 @@ def build_mcp(
                 fields.update(tare_g=None, tare_source=None)
         with _tool_errors():
             store.update_spool(spool_id, **fields)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE)
@@ -1148,6 +1166,7 @@ def build_mcp(
                 )
             except WeighRefused as exc:
                 raise ToolError(exc.reason) from None
+        service.check_low_stock()
         return {
             "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
             "weighing": _weighing(result.weighing),
@@ -1210,6 +1229,7 @@ def build_mcp(
             raise ToolError("remaining_g must not be negative")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -1402,6 +1422,7 @@ def build_mcp(
                 store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
             if fit is not None:
                 store.set_print_fields(print_id, fit=fit)
+            service.check_low_stock()
             updated = store.print_by_id(print_id)
             assert updated is not None
             return _print(updated, tz, store)
@@ -1420,6 +1441,7 @@ def build_mcp(
                 rebook_grams(store, print_id, spool, new_grams)
         if fit is not None:
             store.set_print_fields(print_id, fit=fit)
+        service.check_low_stock()
         updated = store.print_by_id(print_id)
         assert updated is not None
         return _print(updated, tz, store)

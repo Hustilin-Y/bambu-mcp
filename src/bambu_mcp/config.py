@@ -138,6 +138,7 @@ class Settings:
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
+    low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
 
@@ -207,7 +208,9 @@ class Settings:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
 
         remind = {}
-        for key, top in (("dry_remind_days_high", None), ("dry_remind_days_medium", None), ("dry_remind_hour", 23)):
+        limits = (("dry_remind_days_high", None), ("dry_remind_days_medium", None), ("dry_remind_hour", 23),
+                  ("low_stock_g", None))
+        for key, top in limits:
             value = raw.get(key, getattr(defaults, key))
             if isinstance(value, bool) or not isinstance(value, int) or value < 0 or (top is not None and value > top):
                 limit = "0 to 23" if top is not None else "0 or more"

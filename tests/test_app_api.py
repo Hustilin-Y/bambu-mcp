@@ -31,6 +31,11 @@ class StubService:
     link_status: LinkStatus = LinkStatus.CONNECTED
     app_notes: list = field(default_factory=list)
     local_key: str | None = None
+    low_checks: int = 0
+
+    def check_low_stock(self):
+        self.low_checks += 1
+        return []
 
     def print_key(self, state: PrinterState) -> str | None:
         return self.local_key or state.task_id

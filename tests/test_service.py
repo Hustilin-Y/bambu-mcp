@@ -5322,3 +5322,142 @@ async def test_multi_proposal_mixes_linked_and_manual_presets(tmp_path):
     assert "Цвет 3: пресет BMCP SUNLU PETG blue @P2S 0.4" in text
     assert "Цвет 1: ручной пресет Generic PETG @BBL P2S, без калибровки из базы" in text
     store.close()
+
+
+# -- low-stock notice (filament KB stage 4, task 5) ---------------------------------------------
+
+
+def _low_spool(store, remaining, *, price=750.0, seller=None, **fields):
+    sid = store.add_spool("SUNLU", "PETG", "белый клей", "#FFFFFF", None, price, 1000.0, seller=seller)
+    store.update_spool(sid, remaining_g=remaining, **fields)
+    return sid
+
+
+async def _low_check(harness, service):
+    """Run the check, deliver the outbox, return (ids notified, texts sent)."""
+    before = len(harness.notifier.sent)
+    ids = service.check_low_stock()
+    await until(lambda: harness.store.outbox_count() == 0)
+    return ids, [m["text"] for m in harness.notifier.sent[before:]]
+
+
+async def test_low_stock_notifies_once_with_the_last_purchase(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 140, seller="Rozetka")
+    ids, sent = await _low_check(harness, service)
+    assert ids == [sid]
+    assert sent == [f"Катушка №{sid} SUNLU PETG белый клей: осталось 140 г. Последняя покупка 750 грн, продавец Rozetka."]
+    stamp = harness.store.spools()[0].low_notified_at
+    assert stamp == harness.clock.now.isoformat()
+    assert await _low_check(harness, service) == ([], [])  # once
+    assert harness.store.spools()[0].low_notified_at == stamp
+
+
+async def test_low_stock_dedupe_key_carries_the_notified_stamp(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert service.check_low_stock() == [sid]
+    stamp = harness.store.spools()[0].low_notified_at
+    assert harness.store.outbox_dedupes() == {f"low|{sid}|{stamp}"}
+
+
+async def test_low_stock_without_seller_or_price_drops_that_part(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    plain = _low_spool(harness.store, 100)
+    free = _low_spool(harness.store, 90, price=0.0, seller="Rozetka")
+    _ids, sent = await _low_check(harness, service)
+    assert sent == [
+        f"Катушка №{plain} SUNLU PETG белый клей: осталось 100 г. Последняя покупка 750 грн.",
+        f"Катушка №{free} SUNLU PETG белый клей: осталось 90 г.",
+    ]
+
+
+async def test_low_stock_shows_the_spool_currency(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    harness.store.set_currency("EUR", "€")
+    _low_spool(harness.store, 100)
+    harness.store.set_currency("UAH", "грн")  # the spool keeps the currency it was bought in
+    _ids, sent = await _low_check(harness, service)
+    assert sent[0].endswith("Последняя покупка 750 EUR.")
+
+
+async def test_low_stock_threshold_per_spool_zero_off_and_default(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    above = _low_spool(harness.store, 140, low_stock_g=100)  # own threshold below the stock
+    off = _low_spool(harness.store, 5, low_stock_g=0)
+    own = _low_spool(harness.store, 300, low_stock_g=300)  # at the threshold counts
+    default = _low_spool(harness.store, 150)  # config default 150, at it counts
+    fine = _low_spool(harness.store, 151)
+    ids, _sent = await _low_check(harness, service)
+    assert ids == [own, default]
+    assert {s.id for s in harness.store.spools() if s.low_notified_at} == {own, default}
+    assert above not in ids and off not in ids and fine not in ids
+
+
+async def test_low_stock_uses_the_config_default(harness):
+    harness.settings = replace(harness.settings, low_stock_g=50)
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert service.check_low_stock() == []
+    harness.store.update_spool(sid, remaining_g=50)
+    assert service.check_low_stock() == [sid]
+
+
+async def test_low_stock_inactive_never_notifies(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 10)
+    harness.store.update_spool(sid, active=False)
+    assert await _low_check(harness, service) == ([], [])
+    assert harness.store.spools(active_only=False)[0].low_notified_at is None
+
+
+async def test_low_stock_weighed_back_up_then_low_again_notifies_again(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert (await _low_check(harness, service))[0] == [sid]
+    harness.store.update_spool(sid, remaining_g=600)  # a weighing or a correction
+    assert await _low_check(harness, service) == ([], [])
+    assert harness.store.spools()[0].low_notified_at is None  # cleared
+    harness.clock.advance(hours=1)
+    harness.store.adjust_spool(sid, 500)  # a print books it below again
+    ids, sent = await _low_check(harness, service)
+    assert ids == [sid] and len(sent) == 1
+
+
+async def test_low_stock_multicolour_print_notifies_each_crossing_spool_once(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    a = _low_spool(harness.store, 120)
+    b = _low_spool(harness.store, 130)
+    c = _low_spool(harness.store, 900)
+    ids, sent = await _low_check(harness, service)
+    assert ids == [a, b] and len(sent) == 2
+    harness.store.adjust_spool(a, 10)  # a rebook of the same print: still low, no new message
+    harness.store.adjust_spool(c, 10)
+    assert await _low_check(harness, service) == ([], [])
+
+
+async def test_low_stock_text_has_no_dash_or_semicolon(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    _low_spool(harness.store, 100, seller="Rozetka")
+    _ids, sent = await _low_check(harness, service)
+    assert "—" not in sent[0] and ";" not in sent[0]
+
+
+async def test_low_stock_checked_after_the_spool_press_books_grams(harness):
+    spool = harness.store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    harness.store.update_spool(spool, remaining_g=200)
+    await harness.start()
+    await harness.feed("running_layer0", "running_layer2", "finish")
+    row = harness.store.print_by_identity(("cube", "1795385329", None))
+    harness.store.set_print_fields(row.id, grams=120.0)
+    spool_mid = f"m{len(harness.notifier.sent)}"
+    before = len(harness.notifier.sent)
+    await harness.notifier.press_queue.put(Press(2, spool_mid, f"spool:{row.id}:{spool}", T0))
+    await until(lambda: any("осталось 80 г" in m["text"] for m in harness.notifier.sent[before:]))
+    assert harness.store.spools()[0].low_notified_at
+
+
+def test_low_stock_loop_runs_every_ten_minutes():
+    from bambu_mcp.service import LOW_STOCK_CHECK_INTERVAL_S
+
+    assert LOW_STOCK_CHECK_INTERVAL_S == 600

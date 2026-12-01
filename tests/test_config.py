@@ -277,3 +277,14 @@ def test_drying_reminder_settings(tmp_path):
         toml.write_text(bad + "\n")
         with pytest.raises(ValueError):
             Settings.load(toml)
+
+
+def test_low_stock_setting(tmp_path):
+    assert Settings().low_stock_g == 150
+    toml = tmp_path / "config.toml"
+    toml.write_text("low_stock_g = 0\n")
+    assert Settings.load(toml).low_stock_g == 0
+    for bad in ("low_stock_g = -1", "low_stock_g = 1.5", "low_stock_g = true", 'low_stock_g = "150"'):
+        toml.write_text(bad + "\n")
+        with pytest.raises(ValueError):
+            Settings.load(toml)
