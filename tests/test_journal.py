@@ -666,6 +666,51 @@ def test_multi_failed_print_keeps_each_share(store):
     assert remaining(store, red) == pytest.approx(997.5)
 
 
+def multi_kit(store, white, red) -> int:
+    job_id = store.add_job("Paws", "kit", "{}", "a" * 64, T0)
+    result = {
+        "plates": [
+            {"index": 1, "minutes": 30.0, "grams": {"1": 7.0, "3": 5.0}},
+            {"index": 2, "minutes": 40.0, "grams": {"1": 2.0, "3": 9.0}},
+        ],
+        "slot": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA", "color": "white"},
+        "slots": {"1": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA"},
+                  "3": {"ams": 0, "slot": 3, "spool_id": red, "tray_type": "PLA"}},
+        "declared": 4,
+    }
+    store.update_job(job_id, status="sliced", result_json=json.dumps(result))
+    return job_id
+
+
+def test_multi_kit_plate_learnt_at_the_close_rebooks_each_spool(store):
+    white, red = two_spools(store)
+    job_id = multi_kit(store, white, red)
+    name = f"paws-{job_id}-kit"
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, name, plate=None))
+    assert remaining(store, white) == pytest.approx(993.0)  # plate 1 grams meanwhile
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER, plate=2), slot=(0, 2))
+    row = store.print_by_id(print_id)
+    assert row.plate == 2 and row.grams == pytest.approx(11.0)
+    assert [(p.filament_index, p.grams) for p in store.print_spools(print_id)] == [
+        (1, pytest.approx(2.0)), (3, pytest.approx(9.0)),
+    ]
+    assert remaining(store, white) == pytest.approx(998.0)
+    assert remaining(store, red) == pytest.approx(991.0)
+
+
+def test_multi_kit_plate_learnt_at_a_failed_close_takes_its_share(store):
+    white, red = two_spools(store)
+    job_id = multi_kit(store, white, red)
+    name = f"paws-{job_id}-kit"
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, name, plate=None))
+    journal.on_event(job_ev(EventKind.FAILED, name, LATER, plate=2, percent=50), slot=(0, 2))
+    assert [p.grams for p in store.print_spools(print_id)] == [pytest.approx(1.0), pytest.approx(4.5)]
+    assert remaining(store, white) == pytest.approx(999.0)
+    assert remaining(store, red) == pytest.approx(995.5)
+
+
 def test_multi_failed_without_percent_gives_the_plastic_back(store):
     white, red = two_spools(store)
     job_id = multi_job(store, white, red)

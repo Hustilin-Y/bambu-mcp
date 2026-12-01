@@ -16,6 +16,14 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 ### Changed
 - Multi-colour printing is checked live on the P2S (the Чукі paw, print 27): `multi_filament` is out of `unverified` in `p2s.toml`, and the start confirmation no longer warns «Многоцветная печать ещё не проверена». The A1 profile keeps it unverified.
 
+### Fixed
+- Ready 3MF: a text member that is not UTF-8 (UTF-16 with or without a BOM, NUL bytes) is refused, so the DOCTYPE check cannot be dodged by an encoding. A file with more than 2000 members or over 256 MB unpacked in total is refused.
+- Multi-colour proposal: a refused «Цвет N: сменить слот» press, or one for a colour the job does not print, answers with a message instead of only a log line. With many colours the «Цвет N» buttons stay within the 24-button limit, the goal rows give way first.
+- Multi-colour start confirmation: the second line gives only the time and grams («Всего …»), the slot of each colour is in the «🎨 Цвет N» lines.
+- A spool colour that is not `#RRGGBB` refuses a multi-colour proposal or slice with the spool number and the `update_spool` call that fixes it, instead of a generic slice failure.
+- A multi-colour kit print whose plate was unknown at the start takes the grams of the plate learnt at the end, per filament (the single-colour path already did).
+- `test_ready_3mf_outside_root_refused` no longer fails where symlinks need a privilege: the symlink case is its own test and is skipped there.
+
 ## 2026-12-01
 
 ### Added

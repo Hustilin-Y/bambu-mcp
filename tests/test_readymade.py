@@ -239,6 +239,65 @@ def test_refuses_too_big_member(monkeypatch):
     assert "слишком" in e.value.text
 
 
+def _with_member(data: bytes, name: str, body: bytes) -> bytes:
+    """The file with one member replaced (or added)."""
+    src = zipfile.ZipFile(io.BytesIO(data))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as w:
+        for info in src.infolist():
+            if info.filename != name:
+                w.writestr(info, src.read(info))
+        w.writestr(name, body)
+    return out.getvalue()
+
+
+_UTF16_DOCTYPE = (
+    '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE m [<!ENTITY x "y">]>'
+    f'<model xmlns="{NS}"><resources/></model>'
+).encode("utf-16")
+
+
+@pytest.mark.parametrize("name", ["3D/Objects/object_1.model", "Metadata/model_settings.config", "Metadata/extra.xml"])
+def test_refuses_a_utf16_member(name):
+    with pytest.raises(ReadyError) as e:
+        read_3mf(_with_member(build_3mf(), name, _UTF16_DOCTYPE))
+    assert "UTF-8" in e.value.text
+    with pytest.raises(ReadyError):
+        clean_3mf(_with_member(build_3mf(), name, _UTF16_DOCTYPE))
+
+
+def test_refuses_a_text_member_with_nul_bytes():
+    body = '<?xml version="1.0"?><model/>'.encode("utf-16-le")  # no BOM: valid UTF-8, full of NULs
+    with pytest.raises(ReadyError) as e:
+        read_3mf(_with_member(build_3mf(), "Metadata/extra.xml", body))
+    assert "UTF-8" in e.value.text
+
+
+def test_binary_members_are_not_checked_as_text():
+    png = bytes([0x89, 0x50, 0x4E, 0x47]) + bytes(range(256))
+    assert read_3mf(_with_member(build_3mf(), "Metadata/plate_1.png", png)).declared == 4
+
+
+def test_refuses_too_many_members(monkeypatch):
+    import bambu_mcp.readymade as rm
+
+    monkeypatch.setattr(rm, "MAX_MEMBERS", 3)
+    with pytest.raises(ReadyError) as e:
+        read_3mf(build_3mf())
+    assert "файлов" in e.value.text
+
+
+def test_refuses_too_big_in_total(monkeypatch):
+    import bambu_mcp.readymade as rm
+
+    data = build_3mf()
+    biggest = max(i.file_size for i in zipfile.ZipFile(io.BytesIO(data)).infolist())
+    monkeypatch.setattr(rm, "MAX_TOTAL_BYTES", biggest + 1)  # every member fits, the sum does not
+    with pytest.raises(ReadyError) as e:
+        read_3mf(data)
+    assert "слишком" in e.value.text
+
+
 # -- cleaning -------------------------------------------------------------------------
 
 

@@ -474,10 +474,22 @@ def test_ready_3mf_outside_root_refused(store, settings, tmp_path):
     root.mkdir()
     outside = tmp_path / "x.3mf"
     outside.write_bytes(build_3mf())
-    (root / "link.3mf").symlink_to(outside)
-    for path in (outside, root / "link.3mf"):
-        with pytest.raises(JobError, match="outside"):
-            create_job_from_3mf(store, settings, path, root)
+    with pytest.raises(JobError, match="outside"):
+        create_job_from_3mf(store, settings, outside, root)
+    assert store.jobs(10) == []
+
+
+def test_ready_3mf_symlink_out_of_root_refused(store, settings, tmp_path):
+    root = tmp_path / "prints"
+    root.mkdir()
+    outside = tmp_path / "x.3mf"
+    outside.write_bytes(build_3mf())
+    try:
+        (root / "link.3mf").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks need a privilege here (Windows without developer mode)")
+    with pytest.raises(JobError, match="outside"):
+        create_job_from_3mf(store, settings, root / "link.3mf", root)
     assert store.jobs(10) == []
 
 

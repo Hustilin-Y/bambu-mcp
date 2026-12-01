@@ -912,9 +912,11 @@ def render_start_confirmation(
     ``cost``: the plate's predicted cost, priced as if the print started now.
     """
     where = f", пластина {plate}" if plate is not None else ""
+    size = f"{_about(_duration(round(minutes)))}, {_grams(grams)}"
     lines = [
         f"🖨 Печатать «{job_name(name)}»{where}?",
-        f"{_slot_text(slot_choice)}, {_about(_duration(round(minutes)))}, {_grams(grams)}",
+        # A multi-colour start names each colour's slot below: one slot here would read as the only one.
+        f"Всего {size}" if filaments else f"{_slot_text(slot_choice)}, {size}",
         *filaments,
         *(render_cost(cost, symbol, start_now=True) if cost is not None else ()),
         f"На столе должна лежать {md_literal(plate_type)}",

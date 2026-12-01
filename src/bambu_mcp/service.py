@@ -239,6 +239,7 @@ REPORT_WAIT_S = 5.0  # a fresh pushall before the checks
 START_REPORTED = frozenset({"PREPARE", "RUNNING"})
 UPLOAD_TIMEOUT_S = 300.0  # the whole FTPS upload: ftps.upload has only per-socket timeouts
 _CONFIRM_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_HEX_COLOUR = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)  # a spool colour slice-agent takes
 _HASH_CHUNK = 1 << 16
 UPLOADING_TEXT = "⏳ Загружаю на принтер…"
 STARTING_TEXT = "⏳ Уже запускаю печать"
@@ -1915,6 +1916,13 @@ class Service:
         fallback_preset = (first_spool.filament_preset or "") if first_spool else ""
         presets, colors = [], []
         colour_of = {f.index: f.color for f in filaments}
+        for spool in by_filament.values():
+            # A legacy colour would reach slice-agent as is and come back as a generic slice failure.
+            if spool and spool.color_hex and not _HEX_COLOUR.fullmatch(spool.color_hex):
+                raise ValueError(
+                    f"spool №{spool.id} has colour {spool.color_hex!r}, not #RRGGBB: "
+                    f"исправь через update_spool(spool_id={spool.id}, color_hex=\"#RRGGBB\")"
+                )
         for i in range(1, declared + 1):
             spool = by_filament.get(i)
             presets.append((spool.filament_preset or "") if spool else fallback_preset)
@@ -2305,15 +2313,23 @@ class Service:
             plan = self._plan(job, None, DEFAULT_NAMED_SET)
         except ValueError as exc:
             log.warning("job %d: filament press refused: %s", job.id, exc)
+            self._colour_refused(job, index, str(exc))
             return
         choice = plan.choices.get(index)
         if choice is None:
+            text = f"Цвет {index} в «{job_name(job.name)}» не печатается: выбирать для него слот не нужно"
+            self._enqueue("job_slot", text, _job_key(job.id, f"fpick:{index}"))
             return
         chosen = slot_number(choice.ams, choice.slot) if choice.ams is not None and choice.slot is not None else None
         colour = next((f.color for f in used_filaments(plan.manifest) if f.index == index), "?")
         text = f"🎨 Цвет {index} ({md_literal(colour)}) для «{job_name(job.name)}»: из какого слота печатать?"
         buttons = filament_slot_buttons(job.id, index, plan.usable, chosen)
         self._enqueue("job_slot", text, _job_key(job.id, f"fpick:{index}"), buttons=buttons)
+
+    def _colour_refused(self, job: Job, index: int, reason: str) -> None:
+        """Tell the owner a «Цвет N» press did nothing, as the single slot press does."""
+        text = f"Не получилось выбрать слот для цвета {index} в «{job_name(job.name)}»: {md_literal(reason)}"
+        self._enqueue("job_slot", text, _job_key(job.id, f"fpick:{index}"))
 
     async def _on_fslot_press(self, press: Press) -> None:
         """``job:<id>:fslot:<n>:<slot>``: store the slot of filament ``n`` and send the proposal again."""
@@ -2334,6 +2350,7 @@ class Service:
             return
         except ValueError as exc:
             log.warning("job %d: filament slot press refused: %s", job.id, exc)
+            self._colour_refused(job, index, str(exc))
             return
         merged = _merged_slots(job, {index: number}) or {}
         if not self._store.transition_job(job.id, CLAIMABLE, slots_json=slots_to_json(merged)):
@@ -4355,13 +4372,20 @@ def _proposal(
     evaluate = eval_buttons(job.id) if plan.manifest.kind == "part" else []
     reset = reset_buttons(job.id) if explicit else []
     fixed = len(head) + sum(len(r) for r in (*evaluate, *variants, *reset))
-    if variants and fixed + sum(len(r) for r in goals) + len(plan.usable) > MAX_BUTTONS:
+    # A multi-colour job shows a «Цвет N» button per colour instead of the slot rows.
+    slots = len(plan.choices) if plan.choices else len(plan.usable)
+    if variants and fixed + sum(len(r) for r in goals) + slots > MAX_BUTTONS:
         goals = []  # spec 5.8: after an evaluation the variant row replaces the goal rows
-    elif reset and fixed + sum(len(r) for r in goals) + len(plan.usable) > MAX_BUTTONS:
+    elif reset and fixed + sum(len(r) for r in goals) + slots > MAX_BUTTONS:
         goals = _without_one_goal(goals, plan.goal[0])  # the reset button takes a goal's place
+    if plan.choices and fixed + sum(len(r) for r in goals) + slots > MAX_BUTTONS:
+        goals = []  # every colour needs its button to be printable; goals stay settable over MCP
     room = MAX_BUTTONS - fixed - sum(len(r) for r in goals)
     if plan.choices:
-        picks = filament_pick_buttons(job.id, sorted(plan.choices))
+        indexes = sorted(plan.choices)
+        if len(indexes) > room:
+            log.warning("job %d: %d colours, only %d «Цвет N» buttons fit", job.id, len(indexes), room)
+        picks = filament_pick_buttons(job.id, indexes[: max(room, 0)])
         rows = [head, *picks, *goals, *evaluate, *variants, *reset]
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
