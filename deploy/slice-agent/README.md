@@ -64,6 +64,7 @@ Start from `slice-agent.example.toml`. Without the file every key takes its defa
 | `sliced_dir` | `%USERPROFILE%\bambu-mcp\sliced` | output, plus `.incoming` and `.work-*` scratch folders |
 | `models_dir` | none | the cad-workshop folder whose 3D previews (`out/*.preview.bin`) `GET /models` lists for the Mini App's Print tab, e.g. `E:\\Projects\\cad-workshop`. Without it the list is empty |
 | `uv_path` | `uv` | the `uv` that runs `cad.py` when the Print tab asks for a build (`POST /models/<id>/build`). The scheduled task's PATH may lack it: then give the full path to `uv.exe` |
+| `studio_user_dir` | none | the Studio account folder under `<studio_data>\user\` that `export_presets` writes into. Without it the only numeric folder is used, with two or more the export is refused |
 | `listen` | `["0.0.0.0", 11436]` | `[host, port]` |
 | `filaments` | `["Generic PETG @BBL P2S"]` | filament presets to flatten |
 | `[machine]` | `"0.4" = "Bambu Lab P2S 0.4 nozzle"` | nozzle -> machine preset |
@@ -137,7 +138,9 @@ One slice at a time: a second request gets 409 `busy`, and the service retries o
 
 Several colours: a multi-colour job sends one filament preset and one colour per filament the 3MF declares (`filaments`, `colors`). The agent writes copies of those presets into the slice's work dir with the slot's colour as `filament_colour` (Studio computes the flush volumes from them), and a copy of the process with `enable_prime_tower` on and `support_filament` / `support_interface_filament` 0, then passes them to `--load-filaments` joined by `;`. Every preset named must be in `filaments` of `slice-agent.toml` and flattened. An agent older than this refuses the request with "unknown job field", and bambu-service tells the owner to update it.
 
-Update to a new version: `git pull` in the repo root, then the restart below. Nothing to flatten unless the filament list changed.
+Filament knowledge base (stage 2): a spool linked to a catalogue line is sliced with a generated `BMCP ...` filament preset. The agent resolves any filament preset named with the printer's suffix (e.g. `Elegoo PLA @BBL P2S`) from `studio_data` on demand, caches the flattened result in `profiles_dir` until `slice-agent flatten` drops it, and applies the override values of the request (`filament_overrides`, `filament_names`) to a copy in the slice's work dir. Such bases need no entry in `filaments`. `GET /filament-bases` lists the bases it can resolve, `GET /studio-presets` the owner's Studio user filament presets, `POST /studio-presets/export` writes a `BMCP *.json` preset into the Studio account folder (never another file, never a deletion, no `.info` file). An agent older than this fails a linked spool with "обнови slice-agent на ПК", unlinked spools still slice.
+
+Update to a new version: `git pull` in the repo root, then the restart below. Nothing to flatten unless the filament list changed. After a stage 2 update an unauthenticated `GET /filament-bases` answers 401 when the new code serves and 404 when the old process still holds the port.
 
 Output: `<name>-<job id>-p1.gcode.3mf` for a part, `<name>-<job id>-kit.gcode.3mf` for a kit (one file with all plates). Open it in Bambu Studio and print from there. Do **not** rename it: the service matches the print to the job by this name (Studio sends it as the print's subtask name, without `.gcode.3mf`). A re-slice overwrites the file of the same name.
 
@@ -149,7 +152,7 @@ Get-NetTCPConnection -LocalPort 11436 -State Listen -ErrorAction SilentlyContinu
 Start-ScheduledTask -TaskName "bambu-mcp slice-agent"
 ```
 
-If the second line still shows a listener after the stop, a child process survived: stop that `OwningProcess` before starting the task again.
+If the second line still shows a listener after the stop, a child process survived (`schtasks /end` does the same: the python child keeps serving the old code on 11436): stop that `OwningProcess` (`Stop-Process -Id <pid>`) before starting the task again (`schtasks /run /tn "bambu-mcp slice-agent"` works too).
 
 Check from workshop. Keep the token out of argv: create a mode-600 header file once, typing the token (`install -m 600 /dev/null /srv/bambu/.curl-slice-auth`, then `nano` it to one line `Authorization: Bearer <SLICE_AGENT_TOKEN>`), and delete it afterwards:
 

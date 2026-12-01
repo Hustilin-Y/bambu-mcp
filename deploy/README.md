@@ -199,6 +199,10 @@ How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KE
 
 A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool chosen at slicing, **without asking** the spool question. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
 
+### Filament knowledge base, stage 2
+
+Calibrations and generated BMCP presets. Server: restart `bambu-service` (only while the printer is idle), the start migrates `bambu.db` to schema v20 (table `calibrations`, column `spools.colour_slug`, existing rows untouched), then run `multiclaude/install.sh` for the new assistant rules. The router and the Mini App tab are unchanged. PC: `git pull` in the slice-agent checkout and restart it as in deploy/slice-agent/README.md section 6, then check that an unauthenticated `GET /filament-bases` answers 401 (404 means the old process still serves). Until then a spool linked to a catalogue line fails to slice with «обнови slice-agent на ПК». Owner acceptance: docs/filament-kb-stage2-check.md.
+
 ### Spools and `load_spool`
 
 Spool records have three new fields for `load_spool`: `tray_info_idx`, `nozzle_temp_min` and `nozzle_temp_max`. Copy them from the `slice-agent flatten` output on the PC (one line per filament preset) with `add_spool` or `update_spool`. `update_spool` can set or change them but **cannot clear** them.
