@@ -1792,3 +1792,57 @@ def test_update_print_on_a_multi_colour_print_needs_the_filament(h):
     assert refused.get("isError") and "filament_index" in json.dumps(refused, ensure_ascii=False)
     assert {s["id"]: s["remaining_g"] for s in h.call("spools")["spools"]} == {a["id"]: 993.0}
     assert h.call("update_print", print_id=print_id, fit="ok")["fit"] == "ok"  # fit alone is fine
+
+
+_CARDBOARD = {"kind": "cardboard", "net_g": 1000, "tare_g": 120, "tare_source": "maker"}
+
+
+def test_update_spool_new_kind_or_line_drops_the_catalogue_tare_snapshot(h):
+    h.call("add_catalogue_line", line_id="sunlu-petg", data={"spool": [_CARDBOARD]})
+    spool = _line_spool(h)
+    assert (spool["tare_g"], spool["tare_source"]) == (180, "catalogue")
+    got = h.call("update_spool", spool_id=spool["id"], spool_kind="cardboard")
+    assert (got["tare_g"], got["tare_source"]) == (None, None)
+    assert (got["effective_tare_g"], got["effective_tare_source"]) == (120, "catalogue")
+    got = h.call("update_spool", spool_id=spool["id"], line_id="sunlu-pla", spool_kind="plastic")
+    assert (got["effective_tare_g"], got["effective_tare_source"]) == (220, "catalogue")
+
+
+def test_update_spool_keeps_a_measured_tare(h):
+    h.call("add_catalogue_line", line_id="sunlu-petg", data={"spool": [_CARDBOARD]})
+    spool = _line_spool(h)
+    h.call("set_spool_tare", spool_id=spool["id"], empty_g=190.0)
+    got = h.call("update_spool", spool_id=spool["id"], spool_kind="cardboard")
+    assert (got["tare_g"], got["tare_source"]) == (190, "measured")
+    same = h.call("update_spool", spool_id=spool["id"], spool_kind="cardboard", batch="b2")
+    assert (same["tare_g"], same["tare_source"]) == (190, "measured")
+
+
+def test_update_spool_same_line_and_kind_keeps_the_snapshot(h):
+    spool = _line_spool(h)
+    got = h.call("update_spool", spool_id=spool["id"], line_id="sunlu-petg", spool_kind="plastic")
+    assert (got["tare_g"], got["tare_source"]) == (180, "catalogue")
+
+
+def test_set_spool_tare_line_default_updates_neighbours_with_catalogue_tare(h):
+    a, b, c = _line_spool(h), _line_spool(h), _line_spool(h)
+    h.call("set_spool_tare", spool_id=c["id"], empty_g=170.0)  # its own weighing stays
+    other = h.call("add_spool", line_id="sunlu-pla", color_name="X", color_hex="#000000", price_uah=1.0)
+    got = h.call("set_spool_tare", spool_id=a["id"], empty_g=195.0, update_line_default=True)
+    assert got["updated_spools"] == [b["id"]]
+    by_id = {s["id"]: s for s in h.call("spools")["spools"]}
+    assert (by_id[b["id"]]["tare_g"], by_id[b["id"]]["tare_source"]) == (195, "measured")
+    assert (by_id[c["id"]]["tare_g"], by_id[c["id"]]["tare_source"]) == (170, "measured")
+    assert by_id[other["id"]]["tare_source"] == "catalogue"
+    assert h.call("set_spool_tare", spool_id=a["id"], empty_g=196.0)["updated_spools"] == []
+
+
+def test_spools_report_the_effective_tare(h):
+    linked = _line_spool(h)
+    h.store.update_spool(linked["id"], tare_g=None, tare_source=None)  # a live fallback to the line
+    legacy = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                    price_uah=1.0, net_g=1000)
+    by_id = {s["id"]: s for s in h.call("spools")["spools"]}
+    assert by_id[linked["id"]]["tare_g"] is None
+    assert (by_id[linked["id"]]["effective_tare_g"], by_id[linked["id"]]["effective_tare_source"]) == (180, "catalogue")
+    assert (by_id[legacy["id"]]["effective_tare_g"], by_id[legacy["id"]]["effective_tare_source"]) == (None, None)

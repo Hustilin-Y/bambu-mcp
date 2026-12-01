@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from bambu_mcp.catalogue import Catalogue, Line
+from bambu_mcp.catalogue import Catalogue, Line, SpoolKind
 from bambu_mcp.store.models import Spool
+
+
+def tare_source(kind: SpoolKind) -> str:
+    """A kind's tare as a spool reports it: "measured" when the owner weighed it, else "catalogue"
+    (the raw TOML sources such as "maker" or "community" stay in the catalogue)."""
+    return "measured" if kind.tare_source == "measured" else "catalogue"
 
 
 def spool_defaults(line: Line, kind: str | None) -> dict[str, Any]:
@@ -27,7 +33,7 @@ def spool_defaults(line: Line, kind: str | None) -> dict[str, Any]:
         "material": line.material,
         "net_g": chosen.net_g,
         "tare_g": chosen.tare_g,
-        "tare_source": chosen.tare_source if line.local else "catalogue",
+        "tare_source": tare_source(chosen),
         "spool_kind": chosen.kind,
     }
 
@@ -45,4 +51,4 @@ def effective_tare(spool: Spool, catalogue: Catalogue) -> tuple[float, str] | No
     kind = line.spool(spool.spool_kind)
     if kind is None:
         return None
-    return kind.tare_g, kind.tare_source if line.local else "catalogue"
+    return kind.tare_g, tare_source(kind)

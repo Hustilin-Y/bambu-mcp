@@ -45,7 +45,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
-from bambu_mcp.catalogue import Line, load_builtin
+from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for, merged
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
@@ -84,7 +84,7 @@ from bambu_mcp.printer.link import (
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
-from bambu_mcp.spool_lines import spool_defaults
+from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff, Weighing
@@ -288,7 +288,8 @@ def _money(value: float | None) -> float | None:
     return None if value is None else round(value, 2)
 
 
-def _spool(s: Spool) -> dict[str, Any]:
+def _spool(s: Spool, catalogue: Catalogue) -> dict[str, Any]:
+    tare = effective_tare(s, catalogue)  # the spool's own tare, else its line's live one
     return {
         "id": s.id,
         "brand": s.brand,
@@ -309,6 +310,8 @@ def _spool(s: Spool) -> dict[str, Any]:
         "spool_kind": s.spool_kind,
         "tare_g": s.tare_g,
         "tare_source": s.tare_source,
+        "effective_tare_g": tare[0] if tare else None,
+        "effective_tare_source": tare[1] if tare else None,
         "batch": s.batch,
         "seller": s.seller,
         "bought_on": s.bought_on,
@@ -786,6 +789,7 @@ def build_mcp(
         """AMS trays as last reported, each with the spool mapped to its slot (or null), and each
         unit's dryer: status, minutes left, target, and whether the last dry_ams start was taken."""
         trays = []
+        catalogue = catalogue_for(store)
         for t in service.state.trays:
             spool = store.slot_spool(t.ams, t.slot)
             trays.append(
@@ -795,7 +799,7 @@ def build_mcp(
                     "tray_type": t.tray_type,
                     "color_rgba": t.color_rgba,
                     "remain_pct": t.remain_pct,
-                    "spool": _spool(spool) if spool else None,
+                    "spool": _spool(spool, catalogue) if spool else None,
                 }
             )
         watch_of = getattr(service, "drying_watch", None)
@@ -831,7 +835,8 @@ def build_mcp(
     @mcp.tool(annotations=READ)
     async def spools() -> dict[str, Any]:
         """All spools, active and inactive."""
-        return {"spools": [_spool(s) for s in store.spools(active_only=False)]}
+        catalogue = catalogue_for(store)
+        return {"spools": [_spool(s, catalogue) for s in store.spools(active_only=False)]}
 
     @mcp.tool(annotations=READ)
     async def spool_weighings(spool_id: int, limit: int = 20) -> dict[str, Any]:
@@ -931,7 +936,7 @@ def build_mcp(
             bought_on=bought_on,
             **tare,
         )
-        return _spool(_spool_by_id(store, spool_id))
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def update_spool(
@@ -959,7 +964,8 @@ def build_mcp(
 
         tray_info_idx and nozzle_temp_min/max: see add_spool (needed by load_spool).
         line_id and spool_kind link the spool to a catalogue line and kind (checked against the
-        catalogue, nothing else is copied: the spool's tare changes with set_spool_tare).
+        catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
+        follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
         """
         fields = {
             k: v
@@ -1002,9 +1008,13 @@ def build_mcp(
                 kind = spool_kind if spool_kind is not None else current.spool_kind
                 if kind is not None and line.spool(kind) is None:
                     spool_defaults(line, kind)  # raises ValueError naming the kinds the line sells
+            moved = (line_ref, kind) != (current.line_id, current.spool_kind)
+            if moved and current.tare_g is not None and current.tare_source not in (None, "measured"):
+                # The catalogue tare of the old line or kind: fall back live to the new one's.
+                fields.update(tare_g=None, tare_source=None)
         with _tool_errors():
             store.update_spool(spool_id, **fields)
-        return _spool(_spool_by_id(store, spool_id))
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE)
     async def weigh_spool(spool_id: int, gross_g: float) -> dict[str, Any]:
@@ -1021,7 +1031,7 @@ def build_mcp(
             except WeighRefused as exc:
                 raise ToolError(exc.reason) from None
         return {
-            "spool": _spool(_spool_by_id(store, spool_id)),
+            "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
             "weighing": _weighing(result.weighing),
             "tare_source": result.tare_source,
             "warn": result.warn,
@@ -1033,11 +1043,14 @@ def build_mcp(
         """Set the spool's measured empty-spool weight in grams (tare_source "measured").
 
         update_line_default=true also writes it as the tare of the spool's kind in the local
-        catalogue, so new spools of that line start with it. Needs the spool to have a line and kind.
+        catalogue, so new spools of that line start with it, and gives it to the other spools of the
+        same line and kind that hold a catalogue tare (their ids in `updated_spools`); spools with
+        their own measured tare keep it. Needs the spool to have a line and kind.
         """
         if not 0 <= empty_g <= 600:
             raise ToolError("empty_g must be in 0..600 g")
         spool = _spool_by_id(store, spool_id)
+        data: dict[str, Any] | None = None  # the line's new local entry
         if update_line_default:
             if spool.line_id is None or spool.spool_kind is None:
                 raise ToolError(
@@ -1056,10 +1069,21 @@ def build_mcp(
                 kinds = [k for k in local.get("spool", []) if k.get("kind") != spool.spool_kind]
                 data = {**local, "spool": [*kinds, entry]}
                 merged(load_builtin(), {**store.local_lines(), spool.line_id: data})
+        neighbours = [
+            s.id
+            for s in store.spools(active_only=False)
+            if update_line_default
+            and s.id != spool_id
+            and (s.line_id, s.spool_kind) == (spool.line_id, spool.spool_kind)
+            and s.tare_g is not None
+            and s.tare_source not in (None, "measured")
+        ]
+        with _tool_errors(), store.transaction():
+            if data is not None and spool.line_id is not None:
                 store.put_local_line(spool.line_id, data)
-        with _tool_errors():
-            store.update_spool(spool_id, tare_g=empty_g, tare_source="measured")
-        return _spool(_spool_by_id(store, spool_id))
+            for other in (spool_id, *neighbours):
+                store.update_spool(other, tare_g=empty_g, tare_source="measured")
+        return {**_spool(_spool_by_id(store, spool_id), catalogue_for(store)), "updated_spools": neighbours}
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_spool_weight(spool_id: int, remaining_g: float) -> dict[str, Any]:
@@ -1068,7 +1092,7 @@ def build_mcp(
             raise ToolError("remaining_g must not be negative")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
-        return _spool(_spool_by_id(store, spool_id))
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def add_catalogue_line(line_id: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -1106,7 +1130,7 @@ def build_mcp(
             store.map_slot(ams, slot, spool_id)
             store.answer_slot(ams, slot)
         spool = store.slot_spool(ams, slot)
-        return {"ams": ams, "slot": slot, "spool": _spool(spool) if spool else None}
+        return {"ams": ams, "slot": slot, "spool": _spool(spool, catalogue_for(store)) if spool else None}
 
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def load_spool(spool_id: int, ams: int, slot: int) -> dict[str, Any]:
@@ -1126,7 +1150,7 @@ def build_mcp(
             "sent": sent,
             "ams": ams,
             "slot": slot,
-            "spool": _spool(_spool_by_id(store, spool_id)),
+            "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
             "note": LOAD_SPOOL_NOTE,
         }
 

@@ -85,3 +85,20 @@ def test_add_spool_stores_line_fields(tmp_path):
     sp = _get(s, sid)
     assert (sp.line_id, sp.spool_kind, sp.tare_g, sp.tare_source, sp.batch, sp.seller, sp.bought_on) == (
         "l", "plastic", 150.0, "measured", "b1", "shop", "2026-12-01")
+
+
+def test_local_edit_of_one_kind_leaves_the_other_kind_catalogue(tmp_path):
+    """A local edit makes the whole line local: the untouched kind still reports "catalogue",
+    never its raw TOML source ("maker", "community")."""
+    line = dataclasses.replace(
+        _two_kinds(), local=True,
+        spools=(SpoolKind("plastic", 1000, 176, "measured"), SpoolKind("cardboard", 1000, 40, "maker")),
+    )
+    assert spool_defaults(line, "plastic")["tare_source"] == "measured"
+    assert spool_defaults(line, "cardboard")["tare_source"] == "catalogue"
+    s = _store(tmp_path)
+    cat = Catalogue({line.id: line})
+    plastic = s.add_spool("B", "PETG", "x", "#000000", None, 1.0, 1000, line_id=line.id, spool_kind="plastic")
+    cardboard = s.add_spool("B", "PETG", "x", "#000000", None, 1.0, 1000, line_id=line.id, spool_kind="cardboard")
+    assert effective_tare(_get(s, plastic), cat) == (176, "measured")
+    assert effective_tare(_get(s, cardboard), cat) == (40, "catalogue")
