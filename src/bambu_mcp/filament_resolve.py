@@ -9,6 +9,7 @@ network access here.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -28,8 +29,13 @@ BATCH_TOKEN_MAX = 24
 
 
 def batch_token(batch: str) -> str:
-    """The batch text reduced to file-name-safe characters, "" when nothing is left."""
-    return _BATCH_DROP.sub("-", batch).strip("-")[:BATCH_TOKEN_MAX].strip("-")
+    """The batch text reduced to file-name-safe characters (ruling R4). When that changed,
+    truncated or emptied the text, 6 hex of its sha1 follow, so different batches stay apart."""
+    token = _BATCH_DROP.sub("-", batch).strip("-")[:BATCH_TOKEN_MAX].strip("-")
+    if token == batch:
+        return token
+    digest = hashlib.sha1(batch.encode("utf-8")).hexdigest()[:6]
+    return f"{token}-{digest}" if token else digest
 
 
 @dataclass(frozen=True)
@@ -57,18 +63,19 @@ def _generic(key: str, suffix: str) -> str:
 
 def fallback_base(line: Line, suffix: str) -> str:
     """The Generic preset standing in for a line's missing vendor base (planner's call 2)."""
-    if line.tray_info_idx:
-        same = next((m for m in BUILT_IN if m.tray_info_idx == line.tray_info_idx), None)
-        if same is not None:
-            return _generic(same.key, suffix)
     material = line.material.upper()
     tags = {t.lower() for t in line.tags}
+    # Tag rules first: a silk or hs line keeps its kind even when its idx is a plain Generic one.
     if material == "PLA" and "silk" in tags:
         return _generic("Generic PLA Silk", suffix)
     if material == "PLA" and "hs" in tags:
         return _generic("Generic PLA High Speed", suffix)
     if material == "PETG" and "hs" in tags:
         return _generic("Generic PETG HF", suffix)
+    if line.tray_info_idx:
+        same = next((m for m in BUILT_IN if m.tray_info_idx == line.tray_info_idx), None)
+        if same is not None:
+            return _generic(same.key, suffix)
     keys = {m.key for m in BUILT_IN}
     for candidate in (material, material.split("-")[0]):
         if f"Generic {candidate}" in keys:
@@ -174,9 +181,7 @@ def resolve(
     if spool.colour_slug:
         parts.append(spool.colour_slug)
     if "batch" in applied:
-        token = batch_token(spool.batch or "")
-        if token:
-            parts.append(f"b-{token}")
+        parts.append(f"b-{batch_token(spool.batch or '')}")
     if "spool" in applied:
         parts.append(f"#{spool.id}")
     parts.append(f"@{model} {nozzle}")

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from datetime import date, datetime
 
 import pytest
 
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
-from bambu_mcp.filament_resolve import Resolution, Value, fallback_base, resolve
+from bambu_mcp.filament_resolve import Resolution, Value, batch_token, fallback_base, resolve
+from bambu_mcp.materials import BUILT_IN
 from bambu_mcp.store.models import Calibration, Spool
 from bambu_profiles import load_profile
 
@@ -179,11 +181,20 @@ def test_silk_line_falls_back_to_generic_pla_silk():
         ("TPU", ("silk",), None, "Generic TPU"),
         ("PA", ("cf",), None, "Generic PA"),
         ("PLA", (), "GFL95", "Generic PLA High Speed"),
+        ("PETG", ("hs",), "GFG99", "Generic PETG HF"),
+        ("PLA", ("silk",), "GFL99", "Generic PLA Silk"),
+        ("PLA", ("hs",), "GFL99", "Generic PLA High Speed"),
     ],
 )
 def test_fallback_base(material, tags, idx, expected):
     line = Line(id="x", brand="X", name="X", material=material, tags=tags, tray_info_idx=idx)
     assert fallback_base(line, SUFFIX) == expected + SUFFIX
+
+
+def test_every_builtin_line_falls_back_to_a_built_in_material():
+    keys = {m.key + SUFFIX for m in BUILT_IN}
+    for line in load_builtin().lines.values():
+        assert fallback_base(line, SUFFIX) in keys, line.id
 
 
 def test_line_without_base_preset_uses_generic_with_note():
@@ -225,14 +236,33 @@ def test_notes_have_no_em_dash_or_semicolon():
         assert "—" not in text and ";" not in text
 
 
+def _sha6(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:6]
+
+
 @pytest.mark.parametrize(
     ("batch", "token"),
-    [("A/B:C*?", " b-A-B-C"), ("  lot 2026/12  ", " b-lot-2026-12"), ("/:*?", ""), ("x" * 40, " b-" + "x" * 24)],
+    [
+        ("B12", "B12"),
+        ("lot-2026.12_a", "lot-2026.12_a"),
+        ("A/B:C*?", "A-B-C-" + _sha6("A/B:C*?")),
+        ("  lot 2026/12  ", "lot-2026-12-" + _sha6("  lot 2026/12  ")),
+        ("/:*?", _sha6("/:*?")),
+        ("x" * 40, "x" * 24 + "-" + _sha6("x" * 40)),
+    ],
 )
 def test_batch_token_is_file_name_safe(batch, token):
+    assert batch_token(batch) == token
     s = spool(colour_slug="black", batch=batch)
     r = run(s, [cal("batch", batch)])
-    assert r.preset_name == f"BMCP ACME PETG black{token} @P2S 0.4"
+    assert r.preset_name == f"BMCP ACME PETG black b-{token} @P2S 0.4"
+
+
+def test_batch_tokens_do_not_collide():
+    assert batch_token("A/B") != batch_token("A:B")
+    assert batch_token("x" * 30 + "1") != batch_token("x" * 30 + "2")
+    assert batch_token("/") != batch_token(":")
+    assert batch_token("A/B") != batch_token("A-B")
 
 
 def test_preset_name_has_no_windows_unsafe_characters():
