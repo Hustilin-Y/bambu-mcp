@@ -378,3 +378,23 @@ def test_multi_colour_copies_over_multi_variant_bases(tmp_path):
     assert first["nozzle_temperature"] == ["220", "215", "225"]
     assert first["filament_colour"] == ["#FFFFFF"]
     assert load(two)["filament_flow_ratio"] == ["0.9"]  # a single-variant base stays one element
+
+
+def test_filament_bases_skips_a_damaged_preset(tmp_path):
+    cfg = make_cfg(tmp_path)
+    sysroot = cfg.studio_data / "system" / "BBL"
+    put(sysroot, "filament", "Odd PETG @BBL P2S", include="not-a-list-of-names")  # TypeError shape
+    put(sysroot, "filament", "Odder PETG @BBL P2S", include=[{"x": 1}])
+    assert profiles.filament_bases(cfg) == [PETG, SUNLU]
+
+
+def test_bom_presets_resolve_and_flatten(tmp_path):
+    cfg = make_cfg(tmp_path)
+    path = cfg.studio_data / "system" / "BBL" / "filament" / f"{SUNLU}.json"
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    assert load(profiles.flatten_filament(cfg, SUNLU))["nozzle_temperature"] == ["245"]
+    cached = profiles.base_file(cfg, SUNLU)
+    cached.write_text(cached.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    stamp = cached.stat().st_mtime_ns
+    assert profiles.flatten_filament(cfg, SUNLU) == cached and cached.stat().st_mtime_ns == stamp  # reused
+    assert SUNLU in profiles.filament_bases(cfg)

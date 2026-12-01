@@ -19,6 +19,7 @@ from bambu_profiles.filament_keys import KEYS, FilamentKeyError, check_values, p
 from slice_agent.config import AgentConfig
 from slice_agent.profiles import (
     NIL,
+    RESOLVE_ERRORS,
     VARIANT_KEY,
     UnknownFilament,
     _index,
@@ -40,8 +41,7 @@ IDENTITY_KEYS = frozenset({
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ACCOUNT_RE = re.compile(r"[0-9]+")
 READ_MAX = 1024 * 1024  # a preset file larger than this is not read (Studio's are a few KB)
-# What resolving a damaged preset tree can raise (a missing preset, a loop, odd JSON shapes).
-_RESOLVE_ERRORS = (KeyError, ValueError, OSError, TypeError, AttributeError, RecursionError)
+_RESOLVE_ERRORS = RESOLVE_ERRORS
 
 
 def _pick(value: object, index: int) -> tuple[object, bool]:

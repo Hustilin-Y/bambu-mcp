@@ -871,7 +871,7 @@ def flatten(cfg: AgentConfig) -> int:
     for path in paths:
         if not path.name.startswith("filament-"):
             continue
-        preset = json.loads(path.read_text(encoding="utf-8"))
+        preset = json.loads(path.read_text(encoding="utf-8-sig"))
         info = filament_tray_info(preset)
         fields = " ".join(f"{k}={'?' if v is None else v}" for k, v in info.items())
         print(f"filament {preset.get('name')}: {fields}")

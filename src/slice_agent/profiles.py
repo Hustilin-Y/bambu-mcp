@@ -24,6 +24,8 @@ _MACHINE_KEEP = {"name", "inherits", "compatible_printers", "from", "type", "set
 _ID_KEY = {"machine": "printer_settings_id", "process": "print_settings_id", "filament": "filament_settings_id"}
 
 Index = dict[str, dict[str, Path]]
+# What resolving a damaged preset tree can raise (a missing preset, a loop, odd JSON shapes).
+RESOLVE_ERRORS = (KeyError, ValueError, OSError, TypeError, AttributeError, RecursionError)
 # Studio's per-extruder-variant lists: one entry per filament_extruder_variant, "nil" = inherit.
 VARIANT_KEY = "filament_extruder_variant"
 STANDARD = "Direct Drive Standard"
@@ -86,7 +88,7 @@ def _resolve(kind: str, name: str, idx: Index, seen: tuple[str, ...] = ()) -> di
         path = idx[kind][name]
     except KeyError:
         raise KeyError(f"{kind} preset not found: {name!r}") from None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     parent = data.get("inherits")
     merged = _resolve(kind, parent, idx, (*seen, name)) if parent else {}
     for inc in data.get("include", []):  # order: parent < included templates < own keys
@@ -200,7 +202,7 @@ def flatten_filament(cfg: AgentConfig, name: str) -> Path:
     """
     path = base_file(cfg, name)
     try:
-        if json.loads(path.read_text(encoding="utf-8")).get("inherits") == name:
+        if json.loads(path.read_text(encoding="utf-8-sig")).get("inherits") == name:
             return path
     except (OSError, ValueError, AttributeError):
         pass
@@ -227,7 +229,7 @@ def filament_bases(cfg: AgentConfig) -> list[str]:
             continue
         try:
             _resolve("filament", name, idx)
-        except (KeyError, ValueError, OSError, RecursionError):
+        except RESOLVE_ERRORS:  # a damaged preset is not a base, never a 500
             continue
         out.append(name)
     return sorted(out)

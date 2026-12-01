@@ -200,7 +200,7 @@ def write_filament_copies(
     values = [preset_values(check_values(o)) if o else {} for o in overrides]  # all checked before any write
     paths, _ = multi_files(out_dir, count)
     for i, (path, base) in enumerate(zip(paths, bases, strict=True)):
-        data = json.loads(base_path(cfg, base).read_text(encoding="utf-8"))
+        data = json.loads(base_path(cfg, base).read_text(encoding="utf-8-sig"))
         data.update(variant_values(data, values[i]))  # the override at the Standard variant
         if names[i]:
             data["name"] = names[i]
@@ -230,7 +230,7 @@ def write_multi_profiles(
     prof = cfg.profiles_dir
     _, process_path = multi_files(out_dir, len(filaments))
     process = nozzle_process_set(cfg, process_set, nozzle)
-    data = json.loads((prof / f"process-{process}.json").read_text(encoding="utf-8"))
+    data = json.loads((prof / f"process-{process}.json").read_text(encoding="utf-8-sig"))
     data.update(MULTI_PROCESS_KEYS)
     process_path.write_text(json.dumps(data, indent=4), encoding="utf-8")
 
