@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from bambu_mcp.catalogue import Catalogue, CatalogueError, SpoolKind, load_builtin
-from bambu_mcp.catalogue.local import catalogue_for, merged
+from bambu_mcp.catalogue.local import catalogue_for, local_line, merged
 from bambu_mcp.store.db import Store
 
 _NEW = {
@@ -48,7 +48,8 @@ def test_local_scalar_key_overrides():
 
 def test_local_new_line_must_be_complete():
     with pytest.raises(CatalogueError):
-        merged(load_builtin(), {"new-line": {"brand": "555"}})
+        local_line(load_builtin(), "new-line", {"brand": "555"})
+    assert "new-line" in merged(load_builtin(), {"new-line": {"brand": "555"}}).broken
 
 
 def test_local_new_complete_line():
@@ -69,8 +70,19 @@ def test_local_new_complete_line():
     ],
 )
 def test_invalid_local_data_raises(lid, data):
-    with pytest.raises(CatalogueError):
-        merged(load_builtin(), {lid: data})
+    with pytest.raises(CatalogueError, match="local: "):
+        local_line(load_builtin(), lid, data)
+
+
+def test_merged_skips_a_broken_entry_and_names_it(caplog):
+    b = load_builtin()
+    cat = merged(b, {"sunlu-petg": {"material": "Unobtainium"}, "555-pla": _NEW, "acme": {"brand": "x"}})
+    assert set(cat.broken) == {"sunlu-petg", "acme"}
+    assert "Unobtainium" in cat.broken["sunlu-petg"]
+    assert cat.get("sunlu-petg") == b.get("sunlu-petg")  # the built-in line, without the broken edit
+    assert cat.get("555-pla").local and "acme" not in cat.lines
+    assert "sunlu-petg" in caplog.text and "acme" in caplog.text
+    assert dict(merged(b, {}).broken) == {} and dict(b.broken) == {}
 
 
 def test_catalogue_for_reads_store(tmp_path: Path):
@@ -79,4 +91,14 @@ def test_catalogue_for_reads_store(tmp_path: Path):
     s.put_local_line("555-pla", _NEW)
     cat = catalogue_for(s)
     assert cat.get("555-pla").local and "sunlu-petg" in cat.lines
+    s.close()
+
+
+def test_delete_local_line(tmp_path: Path):
+    s = Store(tmp_path / "d.db")
+    s.migrate()
+    s.put_local_line("555-pla", _NEW)
+    assert s.delete_local_line("555-pla") is True
+    assert s.local_lines() == {}
+    assert s.delete_local_line("555-pla") is False
     s.close()

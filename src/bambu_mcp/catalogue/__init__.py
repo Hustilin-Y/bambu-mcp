@@ -74,9 +74,12 @@ class Line:
 @dataclass(frozen=True)
 class Catalogue:
     lines: Mapping[str, Line] = field(default_factory=dict)
+    # Local entries left out because they fail validation: line id -> the error.
+    broken: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "lines", MappingProxyType(dict(self.lines)))
+        object.__setattr__(self, "broken", MappingProxyType(dict(self.broken)))
 
     def get(self, id: str) -> Line:
         """The line with this id, KeyError when there is none."""

@@ -46,7 +46,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
-from bambu_mcp.catalogue.local import catalogue_for, merged
+from bambu_mcp.catalogue.local import catalogue_for, local_line
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
@@ -692,6 +692,18 @@ def _check_slot_number(slot: int | None, profile: PrinterProfile) -> None:
         raise ToolError(f"slot must be {' or '.join(ranges) or 'nothing: no slots'}, got {slot}")
 
 
+def _local_entry(store: Store, line_id: str) -> dict[str, Any]:
+    """A line's stored local entry to build on. A malformed one (not a table, spool not a list of
+    tables) yields what is usable of it, so a writer can repair it."""
+    entry = store.local_lines().get(line_id)
+    if not isinstance(entry, dict):
+        return {}
+    spools = entry.get("spool")
+    if "spool" in entry and not (isinstance(spools, list) and all(isinstance(k, dict) for k in spools)):
+        entry = {k: v for k, v in entry.items() if k != "spool"}
+    return entry
+
+
 def _spool_by_id(store: Store, spool_id: int) -> Spool:
     spool = next((s for s in store.spools(active_only=False) if s.id == spool_id), None)
     if spool is None:
@@ -851,9 +863,12 @@ def build_mcp(
     ) -> dict[str, Any]:
         """Filament catalogue lines (brand + product), filtered. brand and material match
         case-insensitively, text is a substring of the name or a tag. Each line lists its spool
-        kinds with their tare; `local` marks the owner's own entries and overrides."""
-        lines = catalogue_for(store).find(brand=brand, material=material, text=text)
-        return {"lines": [_line_summary(x) for x in lines]}
+        kinds with their tare; `local` marks the owner's own entries and overrides. `broken` names
+        local entries left out because they are invalid, with the error: fix one with
+        add_catalogue_line or drop it with remove_catalogue_line."""
+        catalogue = catalogue_for(store)
+        lines = catalogue.find(brand=brand, material=material, text=text)
+        return {"lines": [_line_summary(x) for x in lines], "broken": dict(catalogue.broken)}
 
     @mcp.tool(annotations=READ)
     async def catalogue_line(line_id: str) -> dict[str, Any]:
@@ -1065,10 +1080,10 @@ def build_mcp(
                     "tare_g": empty_g,
                     "tare_source": "measured",
                 }
-                local = store.local_lines().get(spool.line_id, {})
+                local = _local_entry(store, spool.line_id)
                 kinds = [k for k in local.get("spool", []) if k.get("kind") != spool.spool_kind]
                 data = {**local, "spool": [*kinds, entry]}
-                merged(load_builtin(), {**store.local_lines(), spool.line_id: data})
+                local_line(load_builtin(), spool.line_id, data)  # only this entry must be valid
         neighbours = [
             s.id
             for s in store.spools(active_only=False)
@@ -1103,8 +1118,7 @@ def build_mcp(
         built-in value, and spool kinds merge by kind (so a measured tare of another kind stays).
         Validated before anything is stored."""
         with _tool_errors():
-            local = store.local_lines()
-            entry = {**local.get(line_id, {}), **{k: v for k, v in data.items() if k != "spool"}}
+            entry = {**_local_entry(store, line_id), **{k: v for k, v in data.items() if k != "spool"}}
             if "spool" in data:
                 new = data["spool"]
                 if not isinstance(new, list) or not all(isinstance(k, dict) for k in new):
@@ -1112,9 +1126,19 @@ def build_mcp(
                 kept = {k.get("kind"): k for k in entry.get("spool", [])}
                 kept.update({k.get("kind"): k for k in new})
                 entry["spool"] = list(kept.values())
-            catalogue = merged(load_builtin(), {**local, line_id: entry})
+            line = local_line(load_builtin(), line_id, entry)  # other broken entries do not block it
             store.put_local_line(line_id, entry)
-            return _line_full(catalogue.get(line_id))
+            return _line_full(line)
+
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
+    async def remove_catalogue_line(line_id: str) -> dict[str, Any]:
+        """Delete the owner's local entry of a catalogue line (an own line, or local changes to a
+        built-in one, measured tares included). A built-in line goes back to its repo values, an
+        own line is gone: spools linked to it keep their own tare, see effective_tare_g. Repairs a
+        `broken` entry of catalogue_lines. `removed` is false when there was no local entry."""
+        removed = store.delete_local_line(line_id)
+        line = catalogue_for(store).lines.get(line_id)
+        return {"line_id": line_id, "removed": removed, "line": _line_summary(line) if line else None}
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def map_slot(ams: int, slot: int, spool_id: int | None) -> dict[str, Any]:

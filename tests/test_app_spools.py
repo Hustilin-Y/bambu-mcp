@@ -335,3 +335,14 @@ def test_spool_entry_tare_fields(api):
     _with_tare(api, spool_id)
     first = api.get("/v1/spools", headers=APP).json()["spools"][0]
     assert first["tare_g"] == 250.0 and first["tare_source"] == "measured" and first["line_id"] is None
+
+
+def test_a_broken_local_catalogue_entry_does_not_break_the_tab(api):
+    spool_id = create(api)["id"]
+    api.store.update_spool(spool_id, line_id="sunlu-petg", spool_kind="plastic")
+    api.store.put_local_line("sunlu-petg", {"material": "Unobtainium"})
+    r = api.get("/v1/spools", headers=APP)
+    assert r.status_code == 200, r.text
+    assert r.json()["spools"][0]["tare_g"] == 180  # the built-in line's tare
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 1100})
+    assert r.status_code == 200, r.text

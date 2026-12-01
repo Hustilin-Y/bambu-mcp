@@ -8,12 +8,15 @@ a complete line. Both go through the catalogue's own validation.
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import TYPE_CHECKING, Any
 
 from bambu_mcp.catalogue import Catalogue, CatalogueError, Line, _line, load_builtin
 
 if TYPE_CHECKING:
     from bambu_mcp.store.db import Store
+
+log = logging.getLogger(__name__)
 
 _OPTIONAL = (
     "density", "nozzle_c", "bed_c", "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic",
@@ -48,21 +51,33 @@ def _overlay(raw: dict[str, Any], local: dict) -> dict[str, Any]:
     return out
 
 
+def local_line(builtin: Catalogue, line_id: str, data: Any) -> Line:
+    """One local entry applied to ``builtin``. ``CatalogueError`` naming the id when it is invalid."""
+    try:
+        if not isinstance(data, dict):
+            raise ValueError("entry must be a table")
+        if data.get("id", line_id) != line_id:
+            raise ValueError(f"id {data['id']!r} differs from {line_id!r}")
+        base = _raw(builtin.lines[line_id]) if line_id in builtin.lines else {"id": line_id}
+        line = _line(_overlay(base, {**data, "id": line_id}))
+    except ValueError as e:
+        raise CatalogueError(f"local: {line_id}: {e}") from e
+    return dataclasses.replace(line, local=True)
+
+
 def merged(builtin: Catalogue, local: dict[str, dict]) -> Catalogue:
-    """``builtin`` with the local entries applied. ``CatalogueError`` on any invalid local entry."""
+    """``builtin`` with the local entries applied. An invalid entry is left out (a built-in line
+    keeps its repo values), logged, and named in ``broken``, so one bad row breaks nothing else;
+    ``remove_catalogue_line`` or a valid ``add_catalogue_line`` repairs it."""
     lines = dict(builtin.lines)
+    broken: dict[str, str] = {}
     for line_id, data in local.items():
         try:
-            if not isinstance(data, dict):
-                raise ValueError("entry must be a table")
-            if data.get("id", line_id) != line_id:
-                raise ValueError(f"id {data['id']!r} differs from {line_id!r}")
-            base = _raw(builtin.lines[line_id]) if line_id in builtin.lines else {"id": line_id}
-            line = _line(_overlay(base, {**data, "id": line_id}))
-        except ValueError as e:
-            raise CatalogueError(f"local: {line_id}: {e}") from e
-        lines[line_id] = dataclasses.replace(line, local=True)
-    return Catalogue(lines)
+            lines[line_id] = local_line(builtin, line_id, data)
+        except CatalogueError as e:
+            log.warning("catalogue: skipping invalid %s", e)
+            broken[line_id] = str(e)
+    return Catalogue(lines, broken)
 
 
 def catalogue_for(store: Store) -> Catalogue:

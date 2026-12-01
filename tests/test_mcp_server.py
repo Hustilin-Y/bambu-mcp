@@ -56,6 +56,7 @@ TOOL_NAMES = {
     "catalogue_lines",
     "catalogue_line",
     "add_catalogue_line",
+    "remove_catalogue_line",
     "weigh_spool",
     "set_spool_tare",
     "spool_weighings",
@@ -83,7 +84,9 @@ TOOL_NAMES = {
     "dry_ams",
     "stop_drying",
 }
-DESTRUCTIVE_TOOLS = {"prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying"}
+DESTRUCTIVE_TOOLS = {
+    "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+}
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
     "ams_status",
@@ -260,6 +263,7 @@ IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
     "reset_settings", "pause_print", "stop_drying", "add_catalogue_line", "set_spool_tare",
+    "remove_catalogue_line",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 
@@ -1846,3 +1850,37 @@ def test_spools_report_the_effective_tare(h):
     assert by_id[linked["id"]]["tare_g"] is None
     assert (by_id[linked["id"]]["effective_tare_g"], by_id[linked["id"]]["effective_tare_source"]) == (180, "catalogue")
     assert (by_id[legacy["id"]]["effective_tare_g"], by_id[legacy["id"]]["effective_tare_source"]) == (None, None)
+
+
+def test_a_broken_local_entry_blocks_nothing_and_can_be_removed(h):
+    h.store.put_local_line("sunlu-petg", {"material": "Unobtainium"})  # e.g. written by an older version
+    h.store.put_local_line("acme-x", {"brand": "Acme"})
+    listed = h.call("catalogue_lines", brand="SUNLU")
+    assert set(listed["broken"]) == {"sunlu-petg", "acme-x"} and "Unobtainium" in listed["broken"]["sunlu-petg"]
+    assert next(x for x in listed["lines"] if x["id"] == "sunlu-petg")["local"] is False  # the built-in one
+    spool = _line_spool(h)  # spool tools keep working
+    assert h.call("spools")["spools"][0]["id"] == spool["id"]
+    data = {"brand": "Acme", "name": "Pro", "material": "PLA", "spool": [
+        {"kind": "plastic", "net_g": 1000, "tare_g": 200, "tare_source": "measured"}]}
+    assert h.call("add_catalogue_line", line_id="acme-pro", data=data)["local"] is True
+    other = h.call("add_spool", line_id="sunlu-pla", color_name="X", color_hex="#000000", price_uah=1.0)
+    got = h.call("set_spool_tare", spool_id=other["id"], empty_g=200.0, update_line_default=True)
+    assert got["tare_g"] == 200
+    bad = h.call_raw("add_catalogue_line", line_id="acme-x", data={"name": "X"})  # still incomplete: refused
+    assert bad["isError"] is True and "acme-x" in bad["content"][0]["text"]
+    gone = h.call("remove_catalogue_line", line_id="sunlu-petg")
+    assert gone["removed"] is True and gone["line"]["local"] is False and gone["line"]["id"] == "sunlu-petg"
+    gone = h.call("remove_catalogue_line", line_id="acme-x")
+    assert gone == {"line_id": "acme-x", "removed": True, "line": None}
+    assert h.call("catalogue_lines")["broken"] == {}
+    assert h.call("remove_catalogue_line", line_id="acme-x")["removed"] is False
+
+
+def test_add_catalogue_line_repairs_a_malformed_entry(h):
+    h.store.put_local_line("sunlu-petg", {"dry_c": 55, "spool": "plastic"})
+    assert "sunlu-petg" in h.call("catalogue_lines")["broken"]
+    line = h.call("add_catalogue_line", line_id="sunlu-petg", data={"dry_c": 50})
+    assert line["dry_c"] == 50 and line["spools"][0]["tare_g"] == 180
+    assert h.call("catalogue_lines")["broken"] == {}
+    h.store.put_local_line("sunlu-pla", ["not", "a", "table"])
+    assert h.call("add_catalogue_line", line_id="sunlu-pla", data={"dry_c": 45})["dry_c"] == 45

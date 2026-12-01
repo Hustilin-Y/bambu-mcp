@@ -609,6 +609,12 @@ class Store:
         rows = self._conn().execute("SELECT line_id, data_json FROM catalogue_local ORDER BY line_id")
         return {r["line_id"]: json.loads(r["data_json"]) for r in rows}
 
+    def delete_local_line(self, line_id: str) -> bool:
+        """Remove a line's local entry. False when it had none."""
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM catalogue_local WHERE line_id = ?", (line_id,))
+            return cur.rowcount > 0
+
     def put_local_line(self, line_id: str, data: dict) -> None:
         """Set a line's local entry, replacing the previous one. Validated when merged, not here."""
         with self._tx() as conn:
