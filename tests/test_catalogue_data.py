@@ -1,9 +1,12 @@
 """The shipped catalogue data: both brands imported, the owner's core lines researched."""
 
+import re
+
 import pytest
 
-from bambu_mcp.catalogue import SPOOL_KINDS, load_builtin
+from bambu_mcp.catalogue import HYGROSCOPIC, SPOOL_KINDS, load_builtin
 
+CYRILLIC = re.compile("[А-Яа-яЁё]")
 TARE_SOURCES = {"maker", "community", "spoolmandb"}
 
 RESEARCHED = [
@@ -54,3 +57,13 @@ def test_researched_lines(line_id):
     assert line.base_preset
     assert line.tray_info_idx
     assert line.notes
+    assert line.hygroscopic in HYGROSCOPIC
+    assert 1 <= len(line.tips) <= 3
+    for tip in line.tips:
+        assert CYRILLIC.search(tip), tip
+        assert len(tip) <= 140, tip
+
+
+def test_researched_list_matches_the_catalogue():
+    flagged = sorted(i for i, line in load_builtin().lines.items() if line.researched)
+    assert flagged == sorted(RESEARCHED)

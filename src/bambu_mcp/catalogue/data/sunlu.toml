@@ -234,6 +234,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+  "Вес пустой катушки примерный, лучше взвесить свою пустую.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -368,6 +374,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+  "Вес пустой катушки примерный, лучше взвесить свою пустую.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -425,6 +437,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Матовый: сушить равномерно, влага портит матовую текстуру.",
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -463,6 +481,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Шёлк: слои держатся слабо на скоростях по умолчанию. Производитель советует 50-200 мм/с, быстрее теряется глянец.",
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -595,6 +619,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+  "Вес пустой катушки примерный, лучше взвесить свою пустую.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -631,6 +661,13 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "medium"
+tips = [
+  "Если открыта дольше 48 часов, посуши 4-6 часов перед печатью.",
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+  "Вес пустой катушки примерный, лучше взвесить свою пустую.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -668,6 +705,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "medium"
+tips = [
+  "Держи сухой и вдали от УФ, так советует производитель.",
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -706,6 +749,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "medium"
+tips = [
+  "Впитывает меньше влаги, чем обычный PETG. Сушить, если открыта дольше 3-5 дней.",
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -782,6 +831,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "AMS: когда катушка SUNLU почти пустая, она может проскальзывать. Помогает кольцо на катушку или вес.",
+  "Вес пустой катушки примерный, лучше взвесить свою пустую.",
+]
 
 [[line.spool]]
 kind = "plastic"

@@ -50,6 +50,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "medium"
+tips = [
+  "Производитель обещает печать до 600 мм/с.",
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"
@@ -83,6 +89,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "medium"
+tips = [
+  "Скорость печати по данным производителя 40-100 мм/с.",
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"
@@ -115,6 +127,11 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"
@@ -149,6 +166,11 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Шёлк: детали бывают со слабым сцеплением слоёв на скоростях по умолчанию.",
+]
 
 [[line.spool]]
 kind = "plastic"
@@ -182,6 +204,11 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"
@@ -215,6 +242,11 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"
@@ -249,6 +281,12 @@ sources = [
 ]
 verified = false
 researched = true
+# No maker statement of moisture sensitivity: the level is the material default.
+hygroscopic = "low"
+tips = [
+  "Производитель обещает печать до 600 мм/с.",
+  "Картонную катушку AMS стирает до расслоения края. Помогает печатное кольцо для филамента от ELEGOO.",
+]
 
 [[line.spool]]
 kind = "cardboard"

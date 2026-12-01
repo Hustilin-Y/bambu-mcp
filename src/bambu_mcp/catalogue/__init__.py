@@ -21,11 +21,18 @@ from bambu_mcp.printer.link import TRAY_TYPES
 
 SPOOL_KINDS: tuple[str, ...] = ("plastic", "cardboard", "refill")
 HYGROSCOPIC: tuple[str, ...] = ("low", "medium", "high")
+# Material defaults when a line states no level of its own (PLA family and anything else: low).
+_HYGROSCOPIC_BY_MATERIAL = MappingProxyType(
+    {"PA": "high", "PC": "high", "TPU": "high", "PVA": "high",
+     "PETG": "medium", "PETG-CF": "medium", "ABS": "medium", "ASA": "medium"}
+)
+TIP_MAX_CHARS = 140
+TIP_MAX_COUNT = 3
 _ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _LINE_KEYS = frozenset(
     {
         "id", "brand", "name", "material", "tags", "diameter_mm", "density", "nozzle_c", "bed_c",
-        "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic", "notes", "sources",
+        "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic", "notes", "tips", "sources",
         "spool", "verified", "researched",
     }
 )
@@ -61,6 +68,7 @@ class Line:
     dry_h: float | None = None
     hygroscopic: str | None = None
     notes: tuple[str, ...] = ()
+    tips: tuple[str, ...] = ()  # short Russian hints for the owner, notes stay English research
     sources: tuple[str, ...] = ()
     spools: tuple[SpoolKind, ...] = ()
     verified: bool = False
@@ -102,6 +110,11 @@ class Catalogue:
         return out
 
 
+def effective_hygroscopic(line: Line) -> str:
+    """The line's own level, else the default of its material (``low`` for the PLA family)."""
+    return line.hygroscopic or _HYGROSCOPIC_BY_MATERIAL.get(line.material, "low")
+
+
 def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
@@ -126,6 +139,18 @@ def _strs(raw: dict, key: str) -> tuple[str, ...]:
     if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
         raise ValueError(f"{key} must be a list of non-empty strings")
     return tuple(v)
+
+
+def _tips(raw: dict) -> tuple[str, ...]:
+    tips = _strs(raw, "tips")
+    if len(tips) > TIP_MAX_COUNT:
+        raise ValueError(f"tips: at most {TIP_MAX_COUNT} allowed, got {len(tips)}")
+    for tip in tips:
+        if "—" in tip or ";" in tip:
+            raise ValueError(f"tips: no em dash or semicolon allowed: {tip!r}")
+        if len(tip) > TIP_MAX_CHARS:
+            raise ValueError(f"tips: a tip is over {TIP_MAX_CHARS} characters ({len(tip)}): {tip[:30]!r}")
+    return tips
 
 
 def _flag(raw: dict, key: str) -> bool:
@@ -213,6 +238,7 @@ def _line(raw: Any) -> Line:
         dry_h=_bounded(raw, "dry_h", 0, 72),
         hygroscopic=hygroscopic,
         notes=_strs(raw, "notes"),
+        tips=_tips(raw),
         sources=_strs(raw, "sources"),
         spools=spools,
         verified=_flag(raw, "verified"),
