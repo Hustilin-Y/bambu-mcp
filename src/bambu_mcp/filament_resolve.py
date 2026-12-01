@@ -9,6 +9,7 @@ network access here.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -21,6 +22,14 @@ from bambu_profiles.filament_keys import FilamentKeyError, check_values
 SCOPES: tuple[str, ...] = ("line", "colour", "batch", "spool")  # lowest first
 NOZZLE_TYPE = "standard"
 CATALOGUE_SOURCE = "каталог"
+_BATCH_DROP = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSAFE = re.compile(r'[<>:"/\\|?*]')  # not allowed in a Windows file name (Task 7 export)
+BATCH_TOKEN_MAX = 24
+
+
+def batch_token(batch: str) -> str:
+    """The batch text reduced to file-name-safe characters, "" when nothing is left."""
+    return _BATCH_DROP.sub("-", batch).strip("-")[:BATCH_TOKEN_MAX].strip("-")
 
 
 @dataclass(frozen=True)
@@ -165,8 +174,10 @@ def resolve(
     if spool.colour_slug:
         parts.append(spool.colour_slug)
     if "batch" in applied:
-        parts.append(f"b:{spool.batch}")
+        token = batch_token(spool.batch or "")
+        if token:
+            parts.append(f"b-{token}")
     if "spool" in applied:
         parts.append(f"#{spool.id}")
     parts.append(f"@{model} {nozzle}")
-    return Resolution(" ".join(parts), base, replaced, values, tuple(notes))
+    return Resolution(_UNSAFE.sub("-", " ".join(parts)), base, replaced, values, tuple(notes))

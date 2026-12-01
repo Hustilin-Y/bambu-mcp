@@ -208,7 +208,7 @@ def test_preset_name_with_batch_and_spool_layers():
     s = spool(colour_slug="black", batch="B12")
     cals = [cal("batch", "B12", nozzle="0.6"), cal("spool", "7", {"pressure_advance": 0.03}, nozzle="0.6")]
     r = run(s, cals, nozzle="0.6")
-    assert r.preset_name == "BMCP ACME PETG black b:B12 #7 @P2S 0.6"
+    assert r.preset_name == "BMCP ACME PETG black b-B12 #7 @P2S 0.6"
     # batch text without a batch calibration stays out of the name
     assert run(s).preset_name == "BMCP ACME PETG black @P2S 0.4"
 
@@ -223,3 +223,21 @@ def test_notes_have_no_em_dash_or_semicolon():
     assert len(notes) >= 4
     for text in notes + tuple(v.source for v in run(cals=[cal()]).values.values()):
         assert "—" not in text and ";" not in text
+
+
+@pytest.mark.parametrize(
+    ("batch", "token"),
+    [("A/B:C*?", " b-A-B-C"), ("  lot 2026/12  ", " b-lot-2026-12"), ("/:*?", ""), ("x" * 40, " b-" + "x" * 24)],
+)
+def test_batch_token_is_file_name_safe(batch, token):
+    s = spool(colour_slug="black", batch=batch)
+    r = run(s, [cal("batch", batch)])
+    assert r.preset_name == f"BMCP ACME PETG black{token} @P2S 0.4"
+
+
+def test_preset_name_has_no_windows_unsafe_characters():
+    line = replace(LINE, brand='A<C>"ME', name="PETG/HF: x|y\\z")
+    s = spool(colour_slug="black", batch="A/B:C*?")
+    r = run(s, [cal("batch", "A/B:C*?"), cal("spool", "7")], cat=Catalogue({LINE.id: line}))
+    assert not any(ch in r.preset_name for ch in '<>:"/\\|?*')
+    assert r.preset_name.startswith("BMCP ")
