@@ -14,7 +14,7 @@ filaments = ["Generic PETG @BBL P2S"]
 plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Smooth PEI Plate"]
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]  # PREPARE: heating and levelling
-unverified = ["ams_drying"]  # drying: from Bambu Studio's sources, not sent yet. multi_filament checked live 2026-12-01 (docs/multicolor-golden-test.md)
+unverified = []  # all checked live 2026-12-01: multi_filament (docs/multicolor-golden-test.md), ams_drying (D1-D4, docs/miniapp-spool-inventory-check.md)
 
 [ams_drying]  # AMS 2 Pro (design 2026-11-28, 17.2)
 temp_min = 45

@@ -1640,7 +1640,7 @@ def test_reset_settings_tool(jh):
 
 def test_printer_status_names_profile(h):
     status = h.call("printer_status")
-    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": ["ams_drying"]}
+    assert status["printer"] == {"model": "Bambu Lab P2S", "profile": "p2s", "unverified": []}
 
 
 def test_instructions_name_the_model(h):
