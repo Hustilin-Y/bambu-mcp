@@ -36,6 +36,7 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
+from bambu_mcp.catalogue import load_builtin
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
     CostBreakdown,
@@ -4507,6 +4508,7 @@ def extra_coroutines(
 
 
 async def _amain(secrets: Secrets, settings: Settings) -> None:
+    load_builtin()  # an invalid catalogue fails the start, naming the file and the line
     store = Store(Path(settings.data_dir) / DB_NAME)
     store.migrate()
     settings = with_country(settings, store.country())  # its timezone, unless config.toml has one

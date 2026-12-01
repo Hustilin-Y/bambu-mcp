@@ -4821,3 +4821,19 @@ async def test_one_filament_that_is_not_the_first_is_mapped(tmp_path):
     assert set(plan.choices) == {3}
     assert plan.presets == (PRESET,) * 4
     store.close()
+
+
+def test_an_invalid_catalogue_fails_the_start_before_anything_opens(monkeypatch, tmp_path):
+    from bambu_mcp import service as service_module
+    from bambu_mcp.catalogue import CatalogueError
+
+    def bad_catalogue():
+        raise CatalogueError("sunlu.toml: sunlu-petg: missing key 'brand'")
+
+    def no_store(*args, **kwargs):
+        raise AssertionError("the store opened before the catalogue was checked")
+
+    monkeypatch.setattr(service_module, "load_builtin", bad_catalogue)
+    monkeypatch.setattr(service_module, "Store", no_store)
+    with pytest.raises(CatalogueError, match="sunlu.toml: sunlu-petg"):
+        asyncio.run(service_module._amain(Secrets(access_code="x", serial="y", host="z"), Settings(data_dir=str(tmp_path))))
