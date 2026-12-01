@@ -4463,14 +4463,16 @@ def _proposal(
 
 
 def _source_lines(plan: SlicePlan) -> list[str]:
-    """Where each filament's preset and values come from. Nothing for a job of unlinked spools:
-    its proposal reads as before the knowledge base."""
-    if not any(r is not None for r in plan.resolutions):
-        return []
+    """Where each filament's preset and values come from. An unlinked spool is marked as a
+    hand-made preset, so the missing calibration is visible. No spool: no line."""
     if not plan.choices:
+        if not plan.resolutions:
+            return []
         return filament_source_lines(plan.resolutions[0], plan.filament or "")
     lines: list[str] = []
     for i in sorted(plan.choices):
+        if i > len(plan.resolutions):
+            continue
         lines += filament_source_lines(plan.resolutions[i - 1], plan.presets[i - 1], f"Цвет {i}: ")
     return lines
 

@@ -1124,7 +1124,7 @@ async def test_propose_sends_the_summary_with_slice_and_change_buttons(tmp_path)
                         currency="UAH")
     assert notifier.sent[0]["text"] == render_proposal(
         job, OVERRIDES, choice, "Textured PEI Plate", None, cost, goal=FALLBACK_GOAL
-    )
+    ) + f"\nРучной пресет {PRESET}, без калибровки из базы"
     goals = [f"job:{job.id}:goal:{key}" for key in GOALS]
     assert notifier.button_ids(0) == [
         f"job:{job.id}:slice", f"job:{job.id}:change", f"job:{job.id}:slot:1", *goals, f"job:{job.id}:eval"
@@ -5284,8 +5284,9 @@ async def test_unlinked_proposal_text_is_unchanged(tmp_path):
     plan = service._plan(job, None, "standard")
     assert plan.resolutions == (None,)
     text, rows = service._proposal(job, plan)
-    assert (text, rows) == service._proposal(job, replace(plan, resolutions=()))
-    assert "пресет" not in text.lower()
+    today, today_rows = service._proposal(job, replace(plan, resolutions=()))
+    assert rows == today_rows
+    assert text == f"{today}\nРучной пресет {PRESET}, без калибровки из базы"
 
 
 async def test_multi_proposal_mixes_linked_and_manual_presets(tmp_path):
