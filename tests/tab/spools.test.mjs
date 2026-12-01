@@ -479,3 +479,45 @@ test("weighView before any weighing shows the tare", () => {
   assert.equal(v.disabled, false);
   assert.equal(v.line, "");
 });
+
+test("«Взвесить» is off while its weighing runs, a second tap sends nothing", async () => {
+  const { api, root } = fakeApi();
+  let answer;
+  api.request = function (action, values) {
+    this.requests.push([action, values]);
+    return action === "weigh" ? new Promise((resolve) => { answer = resolve; }) : Promise.resolve({ text: "ok" });
+  };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [], inv([spool(3, { tare_g: 250, tare_source: "measured" })])));
+  await button(root, "Склад").props.onclick();
+  find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  const gross = find(root, (n) => n.tag === "input" && n.props.placeholder === "0")[0];
+  const weighButton = button(root, "Взвесить");
+  gross.props.oninput({ target: { value: "890" } });
+  const first = weighButton.props.onclick();
+  assert.equal(weighButton.disabled, true);
+  gross.props.oninput({ target: { value: "900" } });  // a changed reading is not a new weighing either
+  await weighButton.props.onclick();
+  assert.equal(api.requests.filter(([a]) => a === "weigh").length, 1);
+  answer({ weigh: { spool: { id: 3, remaining_g: 640, tare_g: 250 }, warn: false, note: "" } });
+  await first;
+  assert.equal(Boolean(button(root, "Взвесить").disabled), false);
+});
+
+test("a refused weighing turns «Взвесить» back on", async () => {
+  const { api, root } = fakeApi();
+  api.request = async function (action, values) {
+    this.requests.push([action, values]);
+    return action === "weigh" ? { error: "Вес 100 г меньше тары катушки 250 г. Проверь вес и тару." } : { text: "ok" };
+  };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [], inv([spool(3, { tare_g: 250, tare_source: "measured" })])));
+  await button(root, "Склад").props.onclick();
+  find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  find(root, (n) => n.tag === "input" && n.props.placeholder === "0")[0].props.oninput({ target: { value: "100" } });
+  const weighButton = button(root, "Взвесить");
+  await weighButton.props.onclick();
+  assert.equal(weighButton.disabled, false);
+  assert.ok(texts(root).includes("Вес 100 г меньше тары катушки 250 г. Проверь вес и тару.") ||
+    find(root, (n) => n.textContent === "Вес 100 г меньше тары катушки 250 г. Проверь вес и тару.").length === 1);
+});

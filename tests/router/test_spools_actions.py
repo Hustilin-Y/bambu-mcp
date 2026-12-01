@@ -161,6 +161,6 @@ def test_weigh_refusals(mc):
     assert "error" in mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "x", "gross_g": "800"})
     assert "error" in mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "много"})
     assert mc.client.posts == []
-    mc.client.answers["/v1/spools/4/weigh"] = (409, {"error": "Вес на весах меньше тары катушки."})
+    mc.client.answers["/v1/spools/4/weigh"] = (409, {"error": "Вес 150 г меньше тары катушки 189 г. Проверь вес и тару."})
     assert mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "100"}) == {
-        "error": "Вес на весах меньше тары катушки."}
+        "error": "Вес 150 г меньше тары катушки 189 г. Проверь вес и тару."}

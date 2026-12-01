@@ -26,7 +26,6 @@ from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
 from bambu_mcp.weighing import WeighRefused, weigh
-from bambu_mcp.weighing import RU as WEIGH_RU
 
 TEXT_MAX = 40
 NET_MIN = 1.0
@@ -228,7 +227,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         except KeyError:
             return _refused(404, "нет такой катушки")
         except WeighRefused as exc:
-            return _refused(409, WEIGH_RU.get(exc.code, exc.reason))
+            return _refused(409, exc.ru or exc.reason)
         return JSONResponse({"spool": entry(spool_id), "warn": result.warn, "note": result.note_ru})
 
     def position(number: int) -> tuple[int, int] | None:

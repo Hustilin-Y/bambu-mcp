@@ -251,10 +251,20 @@ export function spoolsUi(host) {
     const gross = el("input", { className: "sp-input", inputMode: "decimal", placeholder: "0", disabled: v.disabled,
       oninput: (e) => { mine.gross = e.target.value; } });
     const line = el("div", { className: `sub${v.warn ? " pt-reason" : ""}` }, v.line);
+    let send = null;
     const press = async () => {
+      if (mine.weighing) return;  // one weighing at a time: a double tap is not a second reading
       const value = Number(String(mine.gross ?? "").replace(",", "."));
       if (!(value > 0)) { line.textContent = "Введи вес с катушкой в граммах."; return; }
-      const answer = await host.ask("weigh", { id: String(mine.spool.id), gross_g: String(value) });
+      mine.weighing = true;
+      send.disabled = true;
+      let answer;
+      try {
+        answer = await host.ask("weigh", { id: String(mine.spool.id), gross_g: String(value) });
+      } finally {
+        mine.weighing = false;
+        send.disabled = false;
+      }
       if (form !== mine) return;
       if (answer?.weigh) {
         mine.spool = { ...mine.spool, ...(answer.weigh.spool || {}) };
@@ -267,7 +277,7 @@ export function spoolsUi(host) {
     return el("div", { className: "sp-field" },
       el("span", { className: "sub" }, "Вес с катушкой, г"),
       el("div", { className: "pt-row sp-fill-row" }, gross,
-        el("button", { className: "pt-button", disabled: v.disabled, onclick: press }, "Взвесить")),
+        send = el("button", { className: "pt-button", disabled: v.disabled || Boolean(mine.weighing), onclick: press }, "Взвесить")),
       line);
   }
 

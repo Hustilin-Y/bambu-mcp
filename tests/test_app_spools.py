@@ -308,13 +308,13 @@ def test_weigh_below_tare_409_russian(api):
     _with_tare(api, spool_id)
     r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 100})
     assert r.status_code == 409
-    assert r.json()["error"] == "Вес на весах меньше тары катушки. Проверь вес и тару."
+    assert r.json()["error"] == "Вес 100 г меньше тары катушки 250 г. Проверь вес и тару."
 
 
 def test_weigh_without_tare_409(api):
     spool_id = create(api)["id"]
     r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 800})
-    assert r.status_code == 409 and r.json()["error"].startswith("У катушки нет тары")
+    assert r.status_code == 409 and r.json()["error"].startswith(f"У катушки №{spool_id} нет тары")
 
 
 @pytest.mark.parametrize("body", [{"gross_g": "890"}, {"gross_g": True}, {}, {"gross_g": None}, [1]])
