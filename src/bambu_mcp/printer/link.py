@@ -44,7 +44,7 @@ READ_COMMANDS: Final = (GET_VERSION, PUSH_ALL)
 
 # The one write: field set of ha-bambulab's AMS_FILAMENT_SETTING_TEMPLATE.
 AMS_FILAMENT_SETTING: Final = "ams_filament_setting"
-AMS_FILAMENT_DRYING: Final = "ams_filament_drying"  # Bambu Studio DevDryer.cpp, not sent on the P2S yet
+AMS_FILAMENT_DRYING: Final = "ams_filament_drying"  # Bambu Studio DevDryer.cpp, checked live on the P2S 2026-12-01
 DRY_COOLING_MIN: Final = 45  # a lower cooling_temp makes the printer ignore the command (ha-bambulab #1448)
 # Not a dryer temperature (the profile's ams_drying range): Studio's presets go up to PA's 150.
 DRY_COOLING_MAX: Final = 150
