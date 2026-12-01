@@ -374,3 +374,16 @@ def test_weigh_and_edit_check_low_stock(api):
     assert api.service.low_checks == before + 2
     api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1})  # refused: nothing changed
     assert api.service.low_checks == before + 2
+
+
+def test_put_still_places_and_answers_when_the_tips_fail(api, monkeypatch):
+    idle(api)
+    spool = create(api)
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.app_spools.catalogue_for", broken)
+    r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
+    assert r.status_code == 200 and r.json()["sent"] is True and r.json()["tips"] == []
+    assert api.store.slot_spool(0, 1).id == spool["id"]

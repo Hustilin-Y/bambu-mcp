@@ -201,6 +201,28 @@ test("a put that answers with tips shows the first one under the slot", async ()
   assert.ok(!line.children.join("").match(/[;—]/));
 });
 
+test("a duplicate tap while a put runs does not wipe the shown tip", async () => {
+  const { api, root } = fakeApi();
+  let slow = false;
+  api.request = async function (action, values) { this.requests.push([action, values]);
+    if (slow) await new Promise((r) => setTimeout(r, 20));
+    return action === "slot" ? { text: "ok", tips: ["Совет один."] } : { text: "ok" }; };
+  mount(root, api);
+  api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })], inv([spool(7)])));
+  find(root, (n) => n.props?.className?.startsWith?.("pt-chip"))[0].props.onclick();
+  await button(root, "Поставить катушку").props.onclick();
+  await find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 1);
+  slow = true;
+  const again = button(root, "Поставить катушку");
+  await again.props.onclick();
+  const pick = find(root, (n) => n.props?.className === "sp-row")[0];
+  const first = pick.props.onclick();
+  await pick.props.onclick();  // the same press again while the first runs: ask answers undefined
+  assert.equal(find(root, (n) => n.props?.className === "sp-tip").length, 1);
+  await first;
+});
+
 test("a put without tips shows no tip line", async () => {
   const { api, root } = fakeApi();
   api.request = async function (action, values) { this.requests.push([action, values]);

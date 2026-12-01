@@ -5651,3 +5651,18 @@ async def test_multi_proposal_tips_only_for_filaments_with_a_line(tmp_path):
     job = add_multi_job(store, service._settings)
     text, _rows = service._proposal(job, service._plan(job, None, "standard"))
     assert text.count("Совет:") == 1
+
+
+async def test_proposal_goes_out_without_tips_when_the_catalogue_fails(tmp_path, monkeypatch, caplog):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.service.catalogue_for", broken)
+    text, rows = service._proposal(job, plan)
+    assert "Совет" not in text and rows
+    assert "tips failed" in caplog.text

@@ -337,6 +337,7 @@ export function spoolsUi(host) {
   /* Puts a spool into a slot. The answer's first tip shows under the slot while that spool stays there. */
   async function putSpool(num, id) {
     const answer = await host.ask("slot", { slot: num, spool_id: String(id) });
+    if (answer === undefined) return;  // a duplicate tap while the action runs: the first one's answer decides
     const tip = Array.isArray(answer?.tips) ? answer.tips.find((t) => typeof t === "string" && t) : null;
     if (tip) placedTips.set(Number(num), { id, tip }); else placedTips.delete(Number(num));
     host.draw();

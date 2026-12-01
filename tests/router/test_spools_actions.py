@@ -172,3 +172,11 @@ def test_weigh_refusals(mc):
     mc.client.answers["/v1/spools/4/weigh"] = (409, {"error": "Вес 150 г меньше тары катушки 189 г. Проверь вес и тару."})
     assert mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "100"}) == {
         "error": "Вес 150 г меньше тары катушки 189 г. Проверь вес и тару."}
+
+
+def test_slot_answer_ignores_tips_that_are_not_a_list(mc):
+    serve(mc)
+    for bad in ("Совет", 5, {"a": 1}):
+        mc.client.answers["/v1/slots/2"] = (200, {"slot": 2, "spool_id": 12, "sent": True, "why": None, "tips": bad})
+        assert mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "2", "spool_id": "12"}) == {
+            "text": "Слот 2: №12, отправил на принтер."}

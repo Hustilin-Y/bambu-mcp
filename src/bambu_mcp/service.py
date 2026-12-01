@@ -2194,7 +2194,11 @@ class Service:
             log.exception("job %d: the proposal's cost failed, sent without it", job.id)
             cost = None
         code, symbol = self._store.currency()
-        tips = _tips(plan, catalogue_for(self._store))
+        try:
+            tips = _tips(plan, catalogue_for(self._store))
+        except Exception:
+            log.exception("job %d: the proposal's tips failed, sent without them", job.id)
+            tips = []
         return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:

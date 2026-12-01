@@ -8,6 +8,7 @@ Russian for the tab.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,8 @@ from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
 from bambu_mcp.weighing import WeighRefused, weigh
+
+log = logging.getLogger(__name__)
 
 TEXT_MAX = 40
 NET_MIN = 1.0
@@ -241,6 +244,14 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return None
         return ams, slot
 
+    def tips_of(spool: Spool) -> list[str]:
+        """The spool line's tips, read after the placement: optional, never fails the put."""
+        try:
+            return list(catalogue_for(store).tips(spool.line_id))
+        except Exception:
+            log.exception("slot put: the tips of spool %d failed, answered without them", spool.id)
+            return []
+
     async def put(request: Request) -> Response:
         number = request.path_params["slot"]
         where = position(number)
@@ -263,22 +274,21 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(404, "нет такой катушки")
         if not spool.active:
             return _refused(422, "катушка убрана со склада, сначала верни её")
-        answer["tips"] = list(catalogue_for(store).tips(spool.line_id))
         feeding = slot_in_use(service.state, settings)
         if feeding is not None and feeding in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
             where = "с внешней катушки" if feeding == 0 else f"из слота {feeding}"
             return _refused(409, f"№{spool_id} сейчас печатает {where}")
         if service.state.gcode_state not in profile.idle_states:
             store.place_spool(*where, spool_id)
-            return JSONResponse({**answer, "why": RU["busy"]})
+            return JSONResponse({**answer, "why": RU["busy"], "tips": tips_of(spool)})
         try:
             load_tray(service, store, profile, spool, *where, place=True)
         except SpoolRefused as exc:
             if exc.code == "no_unit":  # no such unit installed: nothing to map
                 return _refused(409, RU["no_unit"])
             store.place_spool(*where, spool_id)
-            return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason)})
-        return JSONResponse({**answer, "sent": True})
+            return JSONResponse({**answer, "why": RU.get(exc.code, exc.reason), "tips": tips_of(spool)})
+        return JSONResponse({**answer, "sent": True, "tips": tips_of(spool)})
 
     async def send(request: Request) -> Response:
         where = position(request.path_params["slot"])

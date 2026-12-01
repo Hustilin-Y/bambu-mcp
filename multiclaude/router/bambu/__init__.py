@@ -592,7 +592,8 @@ def _spool_action(user, action, values):
         text = f"{name}: №{spool_id}, отправил на принтер."
     else:
         text = " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))
-    tips = [t for t in answer.get("tips") or [] if isinstance(t, str)]
+    raw = answer.get("tips")
+    tips = [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
     return {"text": text, "tips": tips} if tips else {"text": text}
 
 
