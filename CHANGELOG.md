@@ -4,35 +4,33 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## 2026-12-01
+
 ### Added
-- Jobs from a ready 3MF (MakerWorld, Printables): MCP `create_job_from_3mf(path, name?)` inside the new `ready_3mf_root`, and `bambu-mcp upload --3mf FILE`. The author's print settings are dropped, geometry, filament assignments and colour paint kept; a file that changes colour by layer or by height range is refused. Manifests gain an optional `filaments` list (root and per plate) for multi-colour jobs; schema stays 1.
-- Multi-colour jobs get a slot per filament: picked by material, then nearest colour, never two filaments in one slot unless the owner says so. `propose_job` and `slice_job` take `slots` {"<filament>": slot}; the proposal lists each colour with its slot and a «Цвет N: сменить слот» button. The Print tab's job shows `filaments` read-only. Single-colour jobs are unchanged.
-- Multi-colour slicing: the service sends a preset and a colour per declared filament (`filaments`, `colors`); slice-agent loads copies of the presets with the slot colours, a prime tower on and supports in the current filament. An older slice-agent is named in the failure text («обнови slice-agent на ПК»). Update slice-agent on the PC before slicing a multi-colour job.
-- Multi-colour starts: `project_file` maps each declared filament (`ams_mapping` per filament, -1 and 255/255 for unused ones), and the publish guard rebuilds and checks such payloads too. The slice result records each filament's slot; pre-flight checks each slot («Цвет N: …»), sums grams per spool and refuses the external spool; the gate hash binds the whole mapping (single-slot hashes unchanged). The confirmation lists «🎨 Цвет N → слот» and warns while `multi_filament` is unverified in the profile (docs/multicolor-golden-test.md).
-- Multi-colour prints in the journal: grams, plastic cost and deduction per filament and its spool (`print_spools`, migration 18); the print row keeps the totals and the first filament's spool. A failed print keeps each filament's share; without a percent every spool gets its plastic back. `print_history` rows list `spools`, and `update_print(filament_index=…)` corrects one filament.
-
-### Fixed (multi-colour review)
-- A multi-colour print ending without a percent no longer deducts its total from the feeding slot's spool; `update_print` on a multi-colour print needs `filament_index` for grams or spool.
-- Pre-flight checks only the filaments the plate prints with (kits, unused filaments at 0 g), and keeps the «нить внешней катушки в голове» stop.
-- Ready 3MF: per-layer G-code other than a pause is refused; a file using one filament other than its first prints through the slot mapping.
-
-### Changed
-- Toolpath file format CWTP v2: each layer carries its real G-code layer number, so "слой N из M" stays right after thinning. Thinning always keeps a plate's top layer and gives up rather than keep layer 0 only. The tab still reads v1 files. Deploy the tab before slice-agent.
-- Spool cards list every place a spool is in (`slots`), for example «Слот 3, Внешняя». Retire and busy texts follow the spec form: «Убрать №12? Она уйдёт из слота 2», «№12 сейчас печатает из слота 2».
+- Jobs from a ready 3MF (MakerWorld, Printables): MCP `create_job_from_3mf(path, name?)` inside the new `ready_3mf_root`, and `bambu-mcp upload --3mf FILE`. The author's print settings are dropped, geometry, filament assignments and colour paint kept; a file that changes colour by layer or by height range is refused. Manifests gain an optional `filaments` list (root and per plate) for multi-colour jobs; schema stays 1 (#37).
+- Multi-colour jobs get a slot per filament: picked by material, then nearest colour, never two filaments in one slot unless the owner says so. `propose_job` and `slice_job` take `slots` {"<filament>": slot}; the proposal lists each colour with its slot and a «Цвет N: сменить слот» button. The Print tab's job shows `filaments` read-only. Single-colour jobs are unchanged (#38).
+- Multi-colour slicing: the service sends a preset and a colour per declared filament (`filaments`, `colors`); slice-agent loads copies of the presets with the slot colours, a prime tower on and supports in the current filament. An older slice-agent is named in the failure text («обнови slice-agent на ПК»). Update slice-agent on the PC before slicing a multi-colour job (#39).
+- Multi-colour starts: `project_file` maps each declared filament (`ams_mapping` per filament, -1 and 255/255 for unused ones), and the publish guard rebuilds and checks such payloads too. The slice result records each filament's slot; pre-flight checks each slot («Цвет N: …»), sums grams per spool and refuses the external spool; the gate hash binds the whole mapping (single-slot hashes unchanged). The confirmation lists «🎨 Цвет N → слот» and warns while `multi_filament` is unverified in the profile (docs/multicolor-golden-test.md) (#40).
+- Multi-colour prints in the journal: grams, plastic cost and deduction per filament and its spool (`print_spools`, migration 18); the print row keeps the totals and the first filament's spool. A failed print keeps each filament's share; without a percent every spool gets its plastic back. `print_history` rows list `spools`, and `update_print(filament_index=…)` corrects one filament (#41).
 
 ### Fixed
-- Toolpaths: a kit plate left out for a too-big G-code says so instead of showing another plate. A slice whose toolpaths could not be fetched says there are none (`toolpath_failed`) instead of "появятся после новой нарезки". A lost 3D context offers to open the toolpaths again. `/v1/jobs/<id>/toolpath.bin` needs a job with a sliced file. `G91` makes E relative in the toolpath reader.
-- Spools: `net_g` below 1 g is refused, as the error text says. A new-spool refusal names the missing fields. A put into an AMS unit the printer does not see keeps no mapping.
-- Print tab: a focused input (Склад search, spool card fields) keeps focus and caret through a poll redraw.
-- AMS drying: the end text goes once per run when the status flaps. `cooling_temp` has an upper bound (150). Only the profile's AMS units get a drying card. Offline and UNKNOWN show their own reason. Stop is refused while stopping and is off while the service is down. «Останавливается» instead of «Останавливает». More tests for restarts, reports without dryer data and a stop while starting.
+- A multi-colour print ending without a percent no longer deducts its total from the feeding slot's spool; `update_print` on a multi-colour print needs `filament_index` for grams or spool (#42).
+- Pre-flight checks only the filaments the plate prints with (kits, unused filaments at 0 g), and keeps the «нить внешней катушки в голове» stop (#42).
+- Ready 3MF: per-layer G-code other than a pause is refused; a file using one filament other than its first prints through the slot mapping (#42).
 
 ## 2026-11-30
 
 ### Changed
 - Every MCP tool declares all four hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as explicit booleans. `openWorldHint` is false for all tools, and `idempotentHint` is true only where a repeated call changes nothing more. Raised by the M8ven Trust Index scan, and required by OpenAI's MCP directory (#32).
+- Toolpath file format CWTP v2: each layer carries its real G-code layer number, so "слой N из M" stays right after thinning. Thinning always keeps a plate's top layer and gives up rather than keep layer 0 only. The tab still reads v1 files. Deploy the tab before slice-agent (#34).
+- Spool cards list every place a spool is in (`slots`), for example «Слот 3, Внешняя». Retire and busy texts follow the spec form: «Убрать №12? Она уйдёт из слота 2», «№12 сейчас печатает из слота 2» (#34).
 
 ### Fixed
 - Print tab: after a cancelled or failed print (the printer in FAILED) the plate rows' print buttons and the print bar were disabled, though the service starts from FAILED. They now follow `printBlocked`, which uses the service's start states (#31).
+- Toolpaths: a kit plate left out for a too-big G-code says so instead of showing another plate. A slice whose toolpaths could not be fetched says there are none (`toolpath_failed`) instead of "появятся после новой нарезки". A lost 3D context offers to open the toolpaths again. `/v1/jobs/<id>/toolpath.bin` needs a job with a sliced file. `G91` makes E relative in the toolpath reader (#34).
+- Spools: `net_g` below 1 g is refused, as the error text says. A new-spool refusal names the missing fields. A put into an AMS unit the printer does not see keeps no mapping (#34).
+- Print tab: a focused input (Склад search, spool card fields) keeps focus and caret through a poll redraw (#34).
+- AMS drying: the end text goes once per run when the status flaps. `cooling_temp` has an upper bound (150). Only the profile's AMS units get a drying card. Offline and UNKNOWN show their own reason. Stop is refused while stopping and is off while the service is down. «Останавливается» instead of «Останавливает». More tests for restarts, reports without dryer data and a stop while starting (#34).
 
 ## 2026-11-29
 
