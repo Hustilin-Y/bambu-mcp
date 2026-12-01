@@ -151,6 +151,7 @@ from bambu_mcp.proposal import (
     job_hints,
     job_material,
     last_settings,
+    layer_lock,
     pick_slot,
     pick_slots,
     predict_cost,
@@ -1983,6 +1984,7 @@ class Service:
             variant=variant,
             checks=manifest.checks,
             nozzle=nozzle,
+            locked=layer_lock(manifest),
         )
         wanted, _reason = job_material(manifest)
         trays = self._state.trays
@@ -2708,9 +2710,11 @@ class Service:
             job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False, base_goal=DEFAULT_GOAL
         )
         primary, nozzle = plan.goal[0], plan.nozzle
-        settings = candidates(primary, fixed, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
+        # The part's locked layer holds in every variant, as the owner's words do (but is not stored as theirs).
+        held = {**layer_lock(plan.manifest), **fixed}
+        settings = candidates(primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
         try:
-            target = base_variant(primary, fixed, plan.settings, nozzle)
+            target = base_variant(primary, held, plan.settings, nozzle)
         except ValueError:
             target = None
         base_index = settings.index(target) if target in settings else None
@@ -4574,7 +4578,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
-    text = "\n".join([text, *_source_lines(plan), *tip_lines(tips)])
+    text = "\n".join([text, *_source_lines(plan), *_layer_lock_lines(plan), *tip_lines(tips)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4612,6 +4616,19 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _layer_lock_lines(plan: SlicePlan) -> list[str]:
+    """A line when the CAD part needs its layer height: kept, or the owner chose another."""
+    m = plan.manifest
+    if not m.layer_locked or m.layer_mm is None:
+        return []
+    why = "; ".join(m.layer_locked)
+    layer = plan.settings.get("layer_height")
+    if isinstance(layer, int | float) and abs(float(layer) - m.layer_mm) < 1e-6:
+        return [f"📐 слой {m.layer_mm:g} мм задан моделью: {why}"]
+    return [f"⚠️ модель построена под слой {m.layer_mm:g} мм ({why}), а выбран {layer} мм: "
+            "карманы и мостики лягут не по слоям"]
 
 
 def _tips(plan: SlicePlan, catalogue: Catalogue) -> list[str]:

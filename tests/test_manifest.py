@@ -250,3 +250,37 @@ def test_filaments_rejected(filaments, plate_list):
         raw["plates"][0]["filaments"] = plate_list
     with pytest.raises(ManifestError):
         parse_manifest(raw)
+
+
+# --- the CAD part's layer and its lock ---------------------------------------------------------
+
+def _profile(tmp_path: Path, **profile_changes) -> Path:
+    data = json.loads((FIX / "part.print.json").read_text(encoding="utf-8"))
+    data["profile"].update(profile_changes)
+    path = tmp_path / "part.print.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_layer_fields_are_optional_and_read():
+    old = load_manifest(FIX / "part.print.json")
+    assert old.layer_mm is None and old.layer_locked == ()
+
+
+def test_layer_lock_is_read(tmp_path):
+    m = load_manifest(_profile(tmp_path, layer_mm=0.2, layer_locked=["magnet pocket depth on 0.2 mm layers"]))
+    assert m.layer_mm == 0.2 and m.layer_locked == ("magnet pocket depth on 0.2 mm layers",)
+    m = load_manifest(_profile(tmp_path, layer_mm=0.2, layer_locked=[]))
+    assert m.layer_mm == 0.2 and m.layer_locked == ()
+
+
+@pytest.mark.parametrize("changes, match", [
+    ({"layer_mm": 0}, "layer_mm"),
+    ({"layer_mm": "0.2"}, "layer_mm"),
+    ({"layer_mm": 0.2, "layer_locked": "magnets"}, "layer_locked"),
+    ({"layer_mm": 0.2, "layer_locked": [""]}, "layer_locked"),
+    ({"layer_locked": ["magnets"]}, "layer_mm"),
+])
+def test_bad_layer_fields_are_refused(tmp_path, changes, match):
+    with pytest.raises(ManifestError, match=match):
+        load_manifest(_profile(tmp_path, **changes))

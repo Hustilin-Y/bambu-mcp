@@ -82,6 +82,13 @@ def _valid_entries(settings: Mapping | None, nozzle: str) -> dict[str, object]:
     return out
 
 
+def layer_lock(manifest: Manifest) -> dict[str, object]:
+    """{"layer_height": the CAD part's layer} when its geometry needs that layer, else {}."""
+    if manifest.layer_locked and manifest.layer_mm is not None:
+        return {"layer_height": manifest.layer_mm}
+    return {}
+
+
 def resolve_settings(
     explicit: Mapping,
     last_job: Mapping | None,
@@ -92,8 +99,13 @@ def resolve_settings(
     variant: Mapping | None = None,
     checks: Mapping | None = None,
     nozzle: str = DEFAULT_NOZZLE,
+    locked: Mapping | None = None,
 ) -> dict[str, object]:
-    """Overrides for a slice: explicit > variant > goal base point > last job > hints > named set.
+    """Overrides for a slice: explicit > the part's locked layer > variant > goal base point >
+    last job > hints > named set.
+
+    ``locked`` (``layer_lock``) is what the CAD part's geometry needs: it wins over every
+    layer but the owner's own words.
 
     ``explicit`` is the owner's request: anything outside the whitelist raises ``ValueError``
     (the message names the key). Only explicit fixes a setting (ruling R2). ``variant`` is the
@@ -112,6 +124,7 @@ def resolve_settings(
         **_valid_entries(last_job, nozzle),
         **_valid_entries(goal_base, nozzle),
         **_valid_entries(variant, nozzle),
+        **(locked or {}),
         **explicit,
     }
     for key, value in NAMED_SETS[named_set].items():
