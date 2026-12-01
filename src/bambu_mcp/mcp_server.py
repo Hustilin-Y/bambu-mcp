@@ -904,8 +904,8 @@ def build_mcp(
         """Add a full spool (remaining = net_g). price_uah is the whole spool's price in the
         current currency (see set_currency), whatever the parameter's name says.
 
-        line_id (see catalogue_lines) fills brand, material, net_g and the empty-spool tare from the
-        catalogue; spool_kind picks plastic, cardboard or refill when the line sells several. Values
+        line_id (see catalogue_lines) fills brand, material, net_g, the empty-spool tare,
+        tray_info_idx and nozzle_temp_min/max (the line's nozzle_c) from the catalogue; spool_kind picks plastic, cardboard or refill when the line sells several. Values
         you pass win. Without line_id, brand, material and net_g are required.
 
         tray_info_idx (the preset's filament_id) and nozzle_temp_min/max (°C) are what
@@ -921,12 +921,18 @@ def build_mcp(
                 raise ToolError(f"{', '.join(missing)} required without line_id")
         else:
             with _tool_errors():
-                defaults = spool_defaults(catalogue_for(store).get(line_id), spool_kind)
+                line = catalogue_for(store).get(line_id)
+                defaults = spool_defaults(line, spool_kind)
             brand = brand if brand is not None else defaults["brand"]
             material = material if material is not None else defaults["material"]
             net_g = net_g if net_g is not None else defaults["net_g"]
             spool_kind = defaults["spool_kind"]
             tare = {"tare_g": defaults["tare_g"], "tare_source": defaults["tare_source"]}
+            # What load_spool sends, from the line unless given (checked below like a given value).
+            tray_info_idx = tray_info_idx if tray_info_idx is not None else line.tray_info_idx
+            low, high = line.nozzle_c if line.nozzle_c is not None else (None, None)
+            nozzle_temp_min = nozzle_temp_min if nozzle_temp_min is not None else low
+            nozzle_temp_max = nozzle_temp_max if nozzle_temp_max is not None else high
         assert brand is not None and material is not None and net_g is not None
         if net_g <= 0 or price_uah < 0:
             raise ToolError("net_g must be positive and price_uah non-negative")

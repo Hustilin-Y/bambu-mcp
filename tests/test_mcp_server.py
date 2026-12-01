@@ -1884,3 +1884,20 @@ def test_add_catalogue_line_repairs_a_malformed_entry(h):
     assert h.call("catalogue_lines")["broken"] == {}
     h.store.put_local_line("sunlu-pla", ["not", "a", "table"])
     assert h.call("add_catalogue_line", line_id="sunlu-pla", data={"dry_c": 45})["dry_c"] == 45
+
+
+def test_add_spool_from_line_fills_tray_metadata(h):
+    spool = _line_spool(h)
+    assert (spool["tray_info_idx"], spool["nozzle_temp_min"], spool["nozzle_temp_max"]) == ("GFSNL08", 240, 260)
+    own = _line_spool(h, tray_info_idx="GFG99", nozzle_temp_max=250)
+    assert (own["tray_info_idx"], own["nozzle_temp_min"], own["nozzle_temp_max"]) == ("GFG99", 240, 250)
+    bad = h.call_raw("add_spool", line_id="sunlu-petg", color_name="X", color_hex="#000000", price_uah=1.0,
+                     nozzle_temp_max=230)  # below the line's minimum 240
+    assert bad["isError"] is True and "nozzle_temp_min" in bad["content"][0]["text"]
+
+
+def test_add_spool_from_line_can_be_loaded(h):
+    h.service.state = replace(h.service.state, gcode_state="IDLE")
+    spool = _line_spool(h)
+    r = h.call_raw("load_spool", spool_id=spool["id"], ams=0, slot=1)
+    assert r["isError"] is False, r["content"][0]["text"]
