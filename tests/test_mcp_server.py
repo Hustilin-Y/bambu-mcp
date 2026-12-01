@@ -2011,7 +2011,11 @@ def test_calibration_add_checks_the_scope_key(h):
     own = _line_spool(h)
     assert _cal(h, scope="spool", scope_key=str(own["id"]))["scope_key"] == str(own["id"])
     assert _cal(h, scope="colour", scope_key="jet-black")["scope_key"] == "jet-black"
-    assert _cal(h, scope="batch", scope_key="L 2311")["scope_key"] == "L 2311"
+    assert _cal(h, scope="batch", scope_key=" L 2311 ")["scope_key"] == "L 2311"
+    assert _line_spool(h, batch=" L 2311 ")["batch"] == "L 2311"
+    high = _cal(h, nozzle_type="high-flow")
+    assert high["nozzle_type"] == "high-flow" and "not applied yet" in high["note"]
+    assert "note" not in _cal(h)
 
 
 def test_spool_colour_slug_is_checked(h):
@@ -2037,8 +2041,11 @@ def test_calibration_resolve_shows_layers_and_sources(h):
         "value": 0.96, "layer": "spool", "source": "калибровка 02.12, flow spool"}
     assert got["values"]["pressure_advance"]["layer"] == "line"
 
+    assert got["bases_known"] is False and "vendor base is assumed" in got["note"]
+
     h.service.slicer.bases_answer = frozenset({"Generic PETG @BBL P2S"})
     line = h.call("calibration_resolve", line_id="sunlu-petg", colour_slug="black", nozzle_diameter="0.4")
+    assert line["bases_known"] is True and "note" not in line
     assert line["preset_name"] == "BMCP SUNLU PETG black @P2S 0.4"
     assert line["base"] == "Generic PETG @BBL P2S" and line["base_fallback"] == "SUNLU PETG @BBL P2S"
     assert line["values"]["filament_flow_ratio"]["layer"] == "line"
@@ -2077,7 +2084,10 @@ def test_studio_preset_import_stores_the_registry_values(h):
     assert cal["values"] == {"filament_flow_ratio": 1.0189, "filament_max_volumetric_speed": 16.25}
     assert cal["test"] == "imported from Studio: Elegoo PLA Black P2S"
     assert (cal["line_id"], cal["scope"], cal["scope_key"]) == ("elegoo-pla", "colour", "black")
-    assert got["not_imported"] == ["filament_start_gcode", "filament_notes"]
+    assert got["not_imported"] == ["filament_start_gcode", "filament_notes"] and "warning" not in got
+    petg = h.call("studio_preset_import", name="Elegoo PLA Black P2S", line_id="sunlu-petg", nozzle_diameter="0.4")
+    assert "not a PETG preset" in petg["warning"]
+    h.call("calibration_set_active", calibration_id=petg["calibration"]["id"], active=False)
     stored = h.call("calibrations", line_id="elegoo-pla")["calibrations"]
     assert [c["values"] for c in stored] == [cal["values"]]
 
@@ -2085,7 +2095,7 @@ def test_studio_preset_import_stores_the_registry_values(h):
         "studio_preset_import", name="Empty", line_id="elegoo-pla", nozzle_diameter="0.4"))
     assert "no Studio preset" in _err(h.call_raw(
         "studio_preset_import", name="elegoo pla black p2s", line_id="elegoo-pla", nozzle_diameter="0.4"))
-    assert len(h.call("calibrations", include_inactive=True)["calibrations"]) == 1
+    assert len(h.call("calibrations", include_inactive=True)["calibrations"]) == 2
 
 
 def test_export_presets_sends_the_bmcp_name_and_overrides(h):
@@ -2106,6 +2116,7 @@ def test_export_presets_sends_the_bmcp_name_and_overrides(h):
     names = sorted(e[0] for e in h.service.slicer.exports)
     assert names == ["BMCP SUNLU PETG @P2S 0.4", "BMCP SUNLU PETG black @P2S 0.4"]
     assert "not both" in _err(h.call_raw("export_presets", spool_id=spool["id"], line_id="sunlu-petg"))
+    assert _err(h.call_raw("export_presets")).endswith("give spool_id or line_id")
     h.service.state = replace(h.service.state, nozzle_diameter=None)
     assert "nozzle" in _err(h.call_raw("export_presets", spool_id=spool["id"]))
 
@@ -2114,6 +2125,13 @@ def test_export_presets_sends_the_bmcp_name_and_overrides(h):
     refused = h.call("export_presets", spool_id=spool["id"])
     assert refused["exported"] == [] and refused["refused"] == [
         {"name": "BMCP SUNLU PETG black @P2S 0.4", "error": h.service.slicer.refuse}]
+
+    from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT
+
+    h.service.slicer.exports.clear()
+    h.service.slicer.refuse = OLD_AGENT_STUDIO_TEXT  # an old agent: one error, no list of refusals
+    assert OLD_AGENT_STUDIO_TEXT in _err(h.call_raw("export_presets", line_id="sunlu-petg"))
+    assert len(h.service.slicer.exports) == 1
 
 
 def test_studio_tools_on_the_real_service_wake_the_pc(jh):

@@ -84,7 +84,7 @@ from bambu_mcp.printer.link import (
 )
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
-from bambu_mcp.slicer import FetchError
+from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
@@ -127,6 +127,11 @@ _SPOOL_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)  # a spool's color_hex,
 _COLOUR_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)  # spools.colour_slug, colour scope keys
 NOZZLE_TYPES = (NOZZLE_TYPE, "high-flow")
 IMPORT_TEST = "imported from Studio: {name}"
+HIGH_FLOW_NOTE = "high-flow calibrations are stored but not applied yet: slicing uses the standard nozzle ones"
+BASES_UNKNOWN_NOTE = (
+    "slice-agent has not reported its filament bases since it started: the vendor base is assumed. "
+    "A slice or export_presets asks the agent and may fall back to the Generic one."
+)
 LOAD_SPOOL_NOTE = (
     "Sent once, not retried. Check the AMS slot on the printer screen; "
     "ams_status shows the printer's next report."
@@ -801,7 +806,9 @@ def _scope_key(store: Store, line_id: str, scope: str, scope_key: str | None) ->
         return ""
     if not scope_key or not scope_key.strip():
         raise ToolError(f"scope_key is required for scope {scope}")
-    if scope == "colour":
+    if scope == "batch":
+        scope_key = scope_key.strip()  # as a spool's batch is stored
+    elif scope == "colour":
         _check_colour_slug(scope_key, "scope_key")
     elif scope == "spool":
         if not scope_key.isascii() or not scope_key.isdigit():
@@ -1032,7 +1039,7 @@ def build_mcp(
             nozzle_temp_max=nozzle_temp_max,
             line_id=line_id,
             spool_kind=spool_kind,
-            batch=batch,
+            batch=(batch.strip() or None) if batch is not None else None,
             seller=seller,
             bought_on=bought_on,
             colour_slug=colour_slug,
@@ -1087,7 +1094,7 @@ def build_mcp(
                 "nozzle_temp_max": nozzle_temp_max,
                 "line_id": line_id,
                 "spool_kind": spool_kind,
-                "batch": batch,
+                "batch": batch.strip() if batch is not None else None,
                 "seller": seller,
                 "bought_on": bought_on,
                 "colour_slug": colour_slug,
@@ -1810,11 +1817,15 @@ def build_mcp(
         "pressure_advance": 0.025}, checked against the registry (unknown key or out of range: refused).
         scope: line (no scope_key), colour (the spool colour_slug), batch (the spool batch text, exact)
         or spool (a spool id of this line). Slices of linked spools layer them line < colour < batch <
-        spool. measured_on is an ISO date, today by default.
+        spool. measured_on is an ISO date, today by default. nozzle_type high-flow calibrations are
+        stored but not applied yet: slicing uses the standard nozzle ones.
         """
         fields = checked_calibration(line_id, nozzle_diameter, values, test, scope, scope_key, nozzle_type,
                                      measured_on)
-        return _calibration(add_calibration(fields, notes))
+        answer = _calibration(add_calibration(fields, notes))
+        if nozzle_type != NOZZLE_TYPE:
+            answer["note"] = HIGH_FLOW_NOTE
+        return answer
 
     @mcp.tool(annotations=READ)
     async def calibrations(line_id: str | None = None, include_inactive: bool = False) -> dict[str, Any]:
@@ -1841,13 +1852,13 @@ def build_mcp(
         colour_slug and batch (line_id). The BMCP preset name, the Studio base, each value over the base
         with its layer (catalogue, line, colour, batch, spool) and source, and Russian notes. The nozzle
         is the printer's current one unless given. The base fallback follows the bases the slice-agent
-        last reported, without waking the PC.
+        last reported, without waking the PC: `bases_known` false says the vendor base is assumed.
         """
         if (spool_id is None) == (line_id is None):
             raise ToolError("give spool_id or line_id, not both" if spool_id is not None
                             else "give spool_id or line_id")
         nozzle = _nozzle(nozzle_diameter, profile, service.state)
-        catalogue, rows = catalogue_for(store), store.calibrations()
+        catalogue, rows, bases = catalogue_for(store), store.calibrations(), known_bases()
         with _tool_errors():
             if spool_id is not None:
                 if colour_slug is not None or batch is not None:
@@ -1855,16 +1866,20 @@ def build_mcp(
                 spool = _spool_by_id(store, spool_id)
                 if not spool.line_id:
                     raise ToolError(f"spool {spool_id} is not linked to a catalogue line")
-                result = resolve(spool, catalogue, rows, profile, nozzle, known_bases())
+                result = resolve(spool, catalogue, rows, profile, nozzle, bases)
                 missing = spool.line_id
             else:
                 assert line_id is not None
                 _check_colour_slug(colour_slug)
-                result = resolve_line(line_id, catalogue, rows, profile, nozzle, known_bases(), colour_slug, batch)
+                batch = (batch.strip() or None) if batch is not None else None
+                result = resolve_line(line_id, catalogue, rows, profile, nozzle, bases, colour_slug, batch)
                 missing = line_id
         if result is None:
             raise ToolError(f"no catalogue line {missing!r}")
-        return _resolution(result, nozzle)
+        answer = {**_resolution(result, nozzle), "bases_known": bases is not None}
+        if bases is None:
+            answer["note"] = BASES_UNKNOWN_NOTE
+        return answer
 
     @mcp.tool(annotations=READ)
     async def studio_presets_scan() -> dict[str, Any]:
@@ -1898,21 +1913,29 @@ def build_mcp(
             raise ToolError(f"Studio preset {name!r} sets no registry values: nothing to import")
         with _tool_errors():
             fields["values"] = check_values(preset["values"])
-        return {
+        answer = {
             "calibration": _calibration(add_calibration(fields, None)),
             "inherits": preset["inherits"],
             "not_imported": list(preset["other_keys"]),
         }
+        family = catalogue_for(store).get(line_id).material.upper().split("-")[0]
+        if family not in re.split(r"[^A-Z0-9]+", preset["inherits"].split(" @")[0].upper()):
+            answer["warning"] = (
+                f"the preset inherits {preset['inherits']!r}, not a {family} preset like line {line_id}: "
+                "check that the values fit this filament"
+            )
+        return answer
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def export_presets(spool_id: int | None = None, line_id: str | None = None) -> dict[str, Any]:
         """Write the generated BMCP presets into Bambu Studio on the PC (wakes it), for the printer's
-        current nozzle: of one spool, of a line (its line preset and each active spool of it), or of
-        every active linked spool when neither is given. Only `BMCP *` presets are written, an existing
-        one of the same name is replaced. Returns the written names and the refused ones with the reason.
+        current nozzle: of one spool (spool_id) or of a line (line_id: its line preset and each active
+        spool of it). Only `BMCP *` presets are written, an existing one of the same name is replaced.
+        Returns the written names and the refused ones with the reason.
         """
-        if spool_id is not None and line_id is not None:
-            raise ToolError("give spool_id or line_id, not both")
+        if (spool_id is None) == (line_id is None):
+            raise ToolError("give spool_id or line_id, not both" if spool_id is not None
+                            else "give spool_id or line_id")
         nozzle = _nozzle(None, profile, service.state)
         catalogue = catalogue_for(store)
         if spool_id is not None:
@@ -1921,12 +1944,9 @@ def build_mcp(
                 raise ToolError(f"spool {spool_id} is not linked to a catalogue line")
             spools = [spool]
         else:
-            if line_id is not None:
-                with _tool_errors():
-                    catalogue.get(line_id)
-            spools = [s for s in store.spools() if s.line_id and (line_id is None or s.line_id == line_id)]
-        if not spools and line_id is None:
-            raise ToolError("nothing to export: no active spool is linked to a catalogue line")
+            with _tool_errors():
+                catalogue.get(line_id)
+            spools = [s for s in store.spools() if s.line_id == line_id]
         slicer = await awake_slicer()
         available = await slicer.bases()
         rows = store.calibrations()
@@ -1939,6 +1959,8 @@ def build_mcp(
             try:
                 exported.append(await slicer.export_preset(r.preset_name, r.base, r.overrides()))
             except FetchError as exc:
+                if exc.text == OLD_AGENT_STUDIO_TEXT:  # every other preset would meet the same
+                    raise ToolError(str(exc)) from None
                 refused.append({"name": r.preset_name, "error": str(exc)})
         return {"nozzle": nozzle, "exported": exported, "refused": refused}
 
