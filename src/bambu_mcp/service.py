@@ -172,7 +172,7 @@ from bambu_mcp.slicer import (
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
-from bambu_mcp.materials import dry_preset
+from bambu_mcp.materials import dry_settings
 
 log = logging.getLogger(__name__)
 
@@ -780,6 +780,11 @@ class Service:
                     out.append(tray.tray_type)
         return out
 
+    def dry_defaults(self, ams: int) -> tuple[Any, int, int]:
+        """The AMS type and cooling (preset), temperature and hours a start without values uses:
+        the loaded spools' catalogue lines, else the material presets, clamped to the profile's range."""
+        return dry_settings(self.unit_spools(ams), catalogue_for(self._store), self._settings.profile.ams_drying)
+
     def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit: idle printer, no reason from the unit, not drying already. Sent
         once. The next reports show whether the printer took it (``drying_watch``)."""
@@ -797,9 +802,9 @@ class Service:
         if dryer.reasons:
             raise DryRefused("reason", f"the printer says AMS unit {ams} can't dry now: {list(dryer.reasons)}",
                              reason_text(dryer.reasons))
-        preset = dry_preset(self.unit_spools(ams))
-        temp = min(max(preset.temp, rng.temp_min), rng.temp_max) if temp is None else temp
-        hours = preset.hours if hours is None else hours
+        preset, default_temp, default_hours = self.dry_defaults(ams)
+        temp = default_temp if temp is None else temp
+        hours = default_hours if hours is None else hours
         try:
             sent = self._running_link().dry(ams=ams, filament=preset.type, temp=temp, hours=hours,
                                             cooling_temp=preset.cooling)
@@ -861,8 +866,15 @@ class Service:
                     continue
                 if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
                     self._dry_ended[dryer.ams] = old.minutes_left or 0
+                    self._mark_unit_dried(dryer.ams, at)
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
+
+    def _mark_unit_dried(self, ams: int, at: datetime) -> None:
+        """A run that ended by itself: every active spool mapped to the unit's slots was dried today."""
+        ids = [s.id for s in self.unit_spools(ams) if isinstance(s, Spool)]
+        if ids:
+            self._store.mark_dried(ids, at.astimezone(self._tz).date())
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()

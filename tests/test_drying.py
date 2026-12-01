@@ -310,3 +310,121 @@ async def test_stop_while_stopping_is_refused(svc):
         service.stop_drying(0)
     assert refused.value.code == "stopping" and refused.value.text == "AMS уже останавливается."
     assert h.links[-1].dries == []
+
+
+# -- defaults from catalogue lines, dried-on dates (filament KB stage 4, task 3) ---------------
+
+import dataclasses  # noqa: E402
+from datetime import date  # noqa: E402
+
+from bambu_mcp.catalogue import Catalogue, load_builtin  # noqa: E402
+from bambu_mcp.config import Settings  # noqa: E402
+from bambu_mcp.materials import dry_settings  # noqa: E402
+
+RNG = Settings().profile.ams_drying
+
+
+def lined(id, material, line_id):
+    return dataclasses.replace(spool(id, material), line_id=line_id)
+
+
+def cat(**lines):
+    base = load_builtin().get("sunlu-petg")
+    return Catalogue({k: dataclasses.replace(base, id=k, **v) for k, v in lines.items()})
+
+
+def test_settings_lowest_temp_longest_hours_of_linked_lines():
+    c = cat(a={"dry_c": 50, "dry_h": 8}, b={"dry_c": 65, "dry_h": 12})
+    preset, temp, hours = dry_settings([lined(1, "PETG", "a"), lined(2, "PETG", "b")], c, RNG)
+    assert (preset.type, temp, hours) == ("PETG", 50, 12)
+
+
+def test_settings_unlinked_spool_keeps_material_preset():
+    c = cat(a={"dry_c": 60, "dry_h": 6})
+    _, temp, hours = dry_settings([lined(1, "PETG", "a"), spool(2, "PLA"), "PLA"], c, RNG)
+    assert (temp, hours) == (45, 6)  # the PLA preset 45 is the lowest, hours from the line
+    assert dry_settings([spool(1, "PETG"), "PLA"], c, RNG)[1:] == (45, 12)  # nothing linked: as before
+    assert dry_settings([lined(1, "PETG", "gone")], c, RNG)[1:] == (65, 12)  # unknown line id: unlinked
+
+
+def test_settings_line_without_dry_values_counts_as_unlinked():
+    c = cat(a={"dry_c": None, "dry_h": None})
+    assert dry_settings([lined(1, "PETG", "a")], c, RNG)[1:] == (65, 12)
+
+
+def test_settings_clamped_to_the_profile_range():
+    c = cat(a={"dry_c": 150, "dry_h": 99})
+    _, temp, hours = dry_settings([lined(1, "PETG", "a")], c, RNG)
+    assert (temp, hours) == (RNG.temp_max, RNG.hours_max)
+    c = cat(a={"dry_c": 5, "dry_h": 0.2})
+    _, temp, hours = dry_settings([lined(1, "PETG", "a")], c, RNG)
+    assert (temp, hours) == (RNG.temp_min, 1)
+
+
+def line_local(h, line_id, **values):
+    h.store.put_local_line(line_id, values)
+
+
+async def test_start_uses_lines_and_explicit_values_win(svc):
+    h, service = svc
+    line_local(h, "sunlu-petg", dry_c=50, dry_h=8)
+    s = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000, line_id="sunlu-petg")
+    h.store.map_slot(0, 0, s)
+    service.start_drying(0)
+    assert (h.links[-1].dries[0]["temp"], h.links[-1].dries[0]["duration"]) == (50, 8)
+    assert h.links[-1].dries[0]["filament"] == "PETG"
+    service._dry_watch.clear()
+    service.start_drying(0, temp=60)
+    assert (h.links[-1].dries[1]["temp"], h.links[-1].dries[1]["duration"]) == (60, 8)
+
+
+def _today(service):
+    return service._clock().astimezone(service._tz).date().isoformat()
+
+
+def _dried(h):
+    return {s.id: s.last_dried_on for s in h.store.spools(active_only=False)}
+
+
+async def test_natural_end_marks_every_active_mapped_spool(svc):
+    h, service = svc
+    a = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    b = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    gone = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    other_unit = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    h.store.map_slot(0, 0, a)
+    h.store.map_slot(0, 1, b)
+    h.store.map_slot(0, 2, gone)
+    h.store.map_slot(1, 0, other_unit)
+    h.store.update_spool(gone, active=False)
+    await h.feed_report(unit(info=DRYING, dry_time=10))
+    await h.feed_report(unit(info=COOLING, dry_time=0))
+    await h.feed_report(unit())  # slot 3 has no spool: nothing breaks
+    assert _dried(h) == {a: _today(service), b: _today(service), gone: None, other_unit: None}
+
+
+async def test_owner_stop_marks_nobody(svc):
+    h, service = svc
+    s = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    h.store.map_slot(0, 0, s)
+    await h.feed_report(unit(info=DRYING, dry_time=400))
+    service.stop_drying(0)
+    await h.feed_report(unit())
+    assert _dried(h) == {s: None}
+
+
+def test_mcp_mark_dried(h):
+    s = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    out = h.call("mark_dried", spool_id=s, dried_on="2026-11-30")
+    assert out["last_dried_on"] == "2026-11-30"
+    out = h.call("mark_dried", spool_id=s)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    assert out["last_dried_on"] == datetime.now(ZoneInfo(h.settings.timezone)).date().isoformat()
+
+
+def test_mcp_mark_dried_validates(h):
+    s = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    assert h.call_raw("mark_dried", spool_id=s, dried_on="30.11.2026").get("isError")
+    assert h.call_raw("mark_dried", spool_id=999).get("isError")
+    assert h.store.spools()[0].last_dried_on is None

@@ -83,6 +83,7 @@ TOOL_NAMES = {
     "request_stop",
     "dry_ams",
     "stop_drying",
+    "mark_dried",
     "calibration_add",
     "calibrations",
     "calibration_set_active",
@@ -305,7 +306,7 @@ def test_lists_exact_tool_names(h):
 IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
-    "reset_settings", "pause_print", "stop_drying", "add_catalogue_line", "set_spool_tare",
+    "reset_settings", "pause_print", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")

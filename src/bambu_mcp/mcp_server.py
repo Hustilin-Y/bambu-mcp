@@ -329,6 +329,7 @@ def _spool(s: Spool, catalogue: Catalogue) -> dict[str, Any]:
         "seller": s.seller,
         "bought_on": s.bought_on,
         "colour_slug": s.colour_slug,
+        "last_dried_on": s.last_dried_on,
     }
 
 
@@ -820,12 +821,16 @@ def _scope_key(store: Store, line_id: str, scope: str, scope_key: str | None) ->
     return scope_key
 
 
-def _check_bought_on(bought_on: str | None) -> None:
-    if bought_on is not None:
+def _check_date(name: str, value: str | None) -> None:
+    if value is not None:
         try:
-            date.fromisoformat(bought_on)
+            date.fromisoformat(value)
         except ValueError:
-            raise ToolError(f"bought_on must be an ISO date (YYYY-MM-DD), got {bought_on!r}") from None
+            raise ToolError(f"{name} must be an ISO date (YYYY-MM-DD), got {value!r}") from None
+
+
+def _check_bought_on(bought_on: str | None) -> None:
+    _check_date("bought_on", bought_on)
 
 
 def _tray_fields(spool: Spool) -> dict[str, Any]:
@@ -1716,15 +1721,31 @@ def build_mcp(
     async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit (ams 0 is the first). Runs the AMS heater: only when the owner asks.
 
-        Needs an idle printer and a unit that reports no reason against drying. Without temp the
-        lowest preset among the unit's loaded slots (safe for all of them), without hours 12. Sent
-        once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
+        Needs an idle printer and a unit that reports no reason against drying. Without temp or
+        hours the defaults come from the loaded spools' catalogue lines (dry_c, dry_h): the lowest
+        temperature among them (safe for all) and the longest time. A loaded spool without a line
+        or without drying values uses its material preset (12 h). Both stay inside the printer's
+        range. When the run ends by itself, every active spool mapped to the unit gets last_dried_on
+        = today (a run you stop does not count). Sent once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
         """
         try:
             sent = service.start_drying(ams, temp=temp, hours=hours)
         except DryRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def mark_dried(spool_id: int, dried_on: str | None = None) -> dict[str, Any]:
+        """Record that a spool was dried outside the AMS (oven, dryer box): sets its last_dried_on.
+
+        dried_on is an ISO date (YYYY-MM-DD), default today in the owner's timezone.
+        """
+        _check_date("dried_on", dried_on)
+        _spool_by_id(store, spool_id)
+        day = date.fromisoformat(dried_on) if dried_on else datetime.now(tz).date()
+        with _tool_errors():
+            store.mark_dried([spool_id], day)
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def stop_drying(ams: int) -> dict[str, Any]:
