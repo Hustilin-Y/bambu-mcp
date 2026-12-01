@@ -51,7 +51,7 @@ from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
-from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, resolve, resolve_line
+from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, catalogue_reference, resolve, resolve_line
 from bambu_mcp.foreign import note_text
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
@@ -1853,6 +1853,7 @@ def build_mcp(
         with its layer (catalogue, line, colour, batch, spool) and source, and Russian notes. The nozzle
         is the printer's current one unless given. The base fallback follows the bases the slice-agent
         last reported, without waking the PC: `bases_known` false says the vendor base is assumed.
+        `catalogue_reference`: an unverified line's catalogue values, for reference only (never applied).
         """
         if (spool_id is None) == (line_id is None):
             raise ToolError("give spool_id or line_id, not both" if spool_id is not None
@@ -1877,6 +1878,9 @@ def build_mcp(
         if result is None:
             raise ToolError(f"no catalogue line {missing!r}")
         answer = {**_resolution(result, nozzle), "bases_known": bases is not None}
+        reference = catalogue_reference(catalogue.get(missing))
+        if reference:
+            answer["catalogue_reference"] = reference
         if bases is None:
             answer["note"] = BASES_UNKNOWN_NOTE
         return answer

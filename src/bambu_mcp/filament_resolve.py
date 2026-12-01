@@ -23,6 +23,7 @@ from bambu_profiles.filament_keys import FilamentKeyError, check_values
 SCOPES: tuple[str, ...] = ("line", "colour", "batch", "spool")  # lowest first
 NOZZLE_TYPE = "standard"
 CATALOGUE_SOURCE = "каталог"
+UNKNOWN_BASES_NOTE = "ПК ещё не сообщил свои пресеты, база может смениться на Generic"
 _BATCH_DROP = re.compile(r"[^A-Za-z0-9._-]+")
 _UNSAFE = re.compile(r'[<>:"/\\|?*]')  # not allowed in a Windows file name (Task 7 export)
 BATCH_TOKEN_MAX = 24
@@ -97,7 +98,9 @@ def _base(line: Line, suffix: str, model: str, available: frozenset[str] | None)
         base = fallback_base(line, suffix)
         return base, None, f"в каталоге нет базового пресета, беру {_plain(base)}"
     vendor = line.base_preset + suffix
-    if available is None or vendor in available:
+    if available is None:  # the slice-agent may still swap a missing vendor base for a Generic one
+        return vendor, None, None if vendor.startswith("Generic ") else UNKNOWN_BASES_NOTE
+    if vendor in available:
         return vendor, None, None
     base = fallback_base(line, suffix)
     if base == vendor:
@@ -119,6 +122,22 @@ def _source(c: Calibration) -> str:
     return f"калибровка {c.measured_on.strftime('%d.%m')}, {c.test}"
 
 
+def _catalogue_values(line: Line) -> dict[str, float | int]:
+    out: dict[str, float | int] = {}
+    if line.nozzle_c is not None:
+        out["nozzle_temperature_range_low"] = line.nozzle_c[0]
+        out["nozzle_temperature_range_high"] = line.nozzle_c[1]
+    if line.density is not None:
+        out["filament_density"] = line.density
+    return out
+
+
+def catalogue_reference(line: Line) -> dict[str, float | int]:
+    """The catalogue values of an unverified line, shown as reference only: they never reach a
+    preset (spec section 3). Empty for a verified line, whose values are the catalogue layer."""
+    return {} if line.verified else _catalogue_values(line)
+
+
 def resolve(
     spool: Spool,
     catalogue: Catalogue,
@@ -128,8 +147,9 @@ def resolve(
     available_bases: frozenset[str] | None,
 ) -> Resolution | None:
     """The preset of a linked spool for this printer and nozzle, None for an unlinked spool or an
-    unknown line. ``available_bases=None``: the slice-agent can't say, the vendor base is used.
-    ValueError naming the calibration when a stored calibration's values fail the registry."""
+    unknown line. ``available_bases=None``: the slice-agent can't say, the vendor base is used with
+    a note that it may change. ValueError naming the calibration, or the catalogue line for its
+    verified values, when stored values fail the registry."""
     if not spool.line_id:
         return None
     try:
@@ -146,11 +166,12 @@ def resolve(
 
     values: dict[str, Value] = {}
     if line.verified:
-        if line.nozzle_c is not None:
-            values["nozzle_temperature_range_low"] = Value(line.nozzle_c[0], "catalogue", CATALOGUE_SOURCE)
-            values["nozzle_temperature_range_high"] = Value(line.nozzle_c[1], "catalogue", CATALOGUE_SOURCE)
-        if line.density is not None:
-            values["filament_density"] = Value(line.density, "catalogue", CATALOGUE_SOURCE)
+        try:
+            checked_catalogue = check_values(_catalogue_values(line))
+        except FilamentKeyError as e:
+            raise ValueError(f"catalogue line {line.id}: {e}") from e
+        for name, v in checked_catalogue.items():
+            values[name] = Value(v, "catalogue", CATALOGUE_SOURCE)
 
     relevant = [
         c for c in calibrations

@@ -5273,7 +5273,7 @@ async def test_linked_proposal_names_the_fallback_base(tmp_path):
     job = add_job(store, service._settings)
     plan = service._resolved(service._plan(job, None, "standard"), lambda: frozenset({GENERIC}))
     text, _rows = service._proposal(job, plan)
-    assert "остальное из Generic PETG" in text
+    assert "всё из Generic PETG" in text
     assert "Базового пресета SUNLU для P2S нет, беру Generic PETG" in text
 
 

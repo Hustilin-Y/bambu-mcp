@@ -1021,7 +1021,7 @@ def filament_source_lines(resolution, manual_preset: str, prefix: str = "") -> l
         return [f"{prefix}{'ручной' if prefix else 'Ручной'} пресет {plain}, без калибровки из базы"]
     parts = [f"{_and(words)} {src}" for src, words in _value_phrases(resolution.values).items()]
     rest = md_literal(resolution.base.split(" @")[0])
-    parts.append(f"остальное из {rest}")
+    parts.append(f"{'остальное' if parts else 'всё'} из {rest}")
     head = f"{prefix}{'пресет' if prefix else 'Пресет'} {md_literal(resolution.preset_name)}"
     lines = [f"{head}: {', '.join(parts)}"]
     if resolution.notes_ru:

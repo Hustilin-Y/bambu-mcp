@@ -872,3 +872,8 @@ def test_source_lines_have_no_em_dash_or_semicolon():
     )
     text = "\n".join(filament_source_lines(res, "") + filament_source_lines(None, "Generic PETG @BBL P2S", "Цвет 1: "))
     assert "—" not in text and ";" not in text
+
+
+def test_source_line_without_values_takes_everything_from_the_base():
+    (line,) = filament_source_lines(_res({}, base="Generic PETG @BBL P2S", name="BMCP X @P2S 0.4"), "")
+    assert line == "Пресет BMCP X @P2S 0.4: всё из Generic PETG"

@@ -7,7 +7,14 @@ from datetime import date, datetime
 import pytest
 
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
-from bambu_mcp.filament_resolve import Resolution, Value, batch_token, fallback_base, resolve
+from bambu_mcp.filament_resolve import (
+    Resolution,
+    Value,
+    batch_token,
+    catalogue_reference,
+    fallback_base,
+    resolve,
+)
 from bambu_mcp.materials import BUILT_IN
 from bambu_mcp.store.models import Calibration, Spool
 from bambu_profiles import load_profile
@@ -271,3 +278,28 @@ def test_preset_name_has_no_windows_unsafe_characters():
     r = run(s, [cal("batch", "A/B:C*?"), cal("spool", "7")], cat=Catalogue({LINE.id: line}))
     assert not any(ch in r.preset_name for ch in '<>:"/\\|?*')
     assert r.preset_name.startswith("BMCP ")
+
+
+UNKNOWN_BASES_NOTE = "ПК ещё не сообщил свои пресеты, база может смениться на Generic"
+
+
+def test_vendor_base_with_unknown_bases_warns_it_may_change():
+    cat = load_builtin()
+    s = spool(line_id="sunlu-petg", brand="SUNLU")
+    assert UNKNOWN_BASES_NOTE in run(s, bases=None, cat=cat).notes_ru
+    assert UNKNOWN_BASES_NOTE not in run(s, bases=frozenset({"SUNLU PETG @BBL P2S"}), cat=cat).notes_ru
+    assert UNKNOWN_BASES_NOTE not in run(bases=None).notes_ru  # a Generic base never changes
+
+
+def test_invalid_verified_catalogue_values_raise_naming_the_line():
+    for bad in (replace(LINE, density=99.0), replace(LINE, nozzle_c=(5, 900))):
+        with pytest.raises(ValueError, match="line acme-petg"):
+            run(cat=Catalogue({LINE.id: bad}))
+
+
+def test_catalogue_reference_lists_only_unverified_values():
+    assert catalogue_reference(LINE) == {}  # verified: applied as the catalogue layer instead
+    assert catalogue_reference(replace(LINE, verified=False)) == {
+        "nozzle_temperature_range_low": 230, "nozzle_temperature_range_high": 250, "filament_density": 1.27,
+    }
+    assert catalogue_reference(replace(LINE, verified=False, nozzle_c=None, density=None)) == {}

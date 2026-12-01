@@ -2042,6 +2042,11 @@ def test_calibration_resolve_shows_layers_and_sources(h):
     assert got["values"]["pressure_advance"]["layer"] == "line"
 
     assert got["bases_known"] is False and "vendor base is assumed" in got["note"]
+    # sunlu-petg is not verified: its catalogue values are shown, never applied (spec section 3)
+    assert got["catalogue_reference"] == {
+        "nozzle_temperature_range_low": 240, "nozzle_temperature_range_high": 260, "filament_density": 1.27,
+    }
+    assert "filament_density" not in got["values"]
 
     h.service.slicer.bases_answer = frozenset({"Generic PETG @BBL P2S"})
     line = h.call("calibration_resolve", line_id="sunlu-petg", colour_slug="black", nozzle_diameter="0.4")
