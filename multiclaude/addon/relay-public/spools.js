@@ -106,6 +106,15 @@ export function draftOf(s) {
     remaining_g: s.remaining_g != null ? String(Math.round(s.remaining_g)) : "" };
 }
 
+/* The weighing line of a spool's card. result: the service's {warn, note} after a weighing, else null.
+ * A spool without a tare cannot be weighed: the field is off and the line says what to do. */
+export function weighView(spool, result) {
+  if (spool?.tare_g == null) return { line: "Нет тары: укажи линейку или взвесь пустую катушку", warn: false, disabled: true };
+  if (!result) return { line: "", warn: false, disabled: false };
+  const left = `Осталось ${g(spool.remaining_g)} г`;
+  return { line: result.warn && result.note ? `${left}. ${result.note}` : left, warn: Boolean(result.warn), disabled: false };
+}
+
 /* ---- AMS drying (design 17.5) ----------------------------------------------------------------- */
 
 function hoursLeft(m) {
@@ -225,6 +234,7 @@ export function spoolsUi(host) {
     const field = (label, ...nodes) => el("label", { className: "sp-field" }, el("span", { className: "sub" }, label), ...nodes);
     return el("div", { className: "pt-card" },
       el("div", { className: "pt-title" }, form.spool ? `Катушка №${form.spool.id}` : "Новая катушка"),
+      form.spool?.active ? weighBlock() : null,
       field("Материал", select),
       field("Цвет", el("div", { className: "sp-palette" }, ...palette), el("div", { className: "pt-row sp-fill-row" }, custom, name)),
       field("Бренд", brand),
@@ -232,6 +242,43 @@ export function spoolsUi(host) {
         el("button", { className: "pt-button", onclick: () => { Object.assign(d, fullSpool(d)); left.value = d.remaining_g; } }, "Полная катушка"))) : null,
       field(`Цена${host.symbol ? `, ${host.symbol}` : ""}`, price),
       field("Вес нетто, г", net));
+  }
+
+  /* «Вес с катушкой, г» and «Взвесить»: the scale reading goes to the service, the answer's line shows under it. */
+  function weighBlock() {
+    const mine = form;
+    const v = weighView(mine.spool, mine.weighed || null);
+    const gross = el("input", { className: "sp-input", inputMode: "decimal", placeholder: "0", disabled: v.disabled,
+      oninput: (e) => { mine.gross = e.target.value; } });
+    const line = el("div", { className: `sub${v.warn ? " pt-reason" : ""}` }, v.line);
+    let send = null;
+    const press = async () => {
+      if (mine.weighing) return;  // one weighing at a time: a double tap is not a second reading
+      const value = Number(String(mine.gross ?? "").replace(",", "."));
+      if (!(value > 0)) { line.textContent = "Введи вес с катушкой в граммах."; return; }
+      mine.weighing = true;
+      send.disabled = true;
+      let answer;
+      try {
+        answer = await host.ask("weigh", { id: String(mine.spool.id), gross_g: String(value) });
+      } finally {
+        mine.weighing = false;
+        send.disabled = false;
+      }
+      if (form !== mine) return;
+      if (answer?.weigh) {
+        mine.spool = { ...mine.spool, ...(answer.weigh.spool || {}) };
+        mine.weighed = answer.weigh;
+        mine.draft.remaining_g = draftOf(mine.spool).remaining_g;  // the field above follows the new book
+        form.node = buildForm(inventoryView(inv()));
+        host.draw();
+      } else if (answer?.error) line.textContent = answer.error;
+    };
+    return el("div", { className: "sp-field" },
+      el("span", { className: "sub" }, "Вес с катушкой, г"),
+      el("div", { className: "pt-row sp-fill-row" }, gross,
+        send = el("button", { className: "pt-button", disabled: v.disabled || Boolean(mine.weighing), onclick: press }, "Взвесить")),
+      line);
   }
 
   async function save() {

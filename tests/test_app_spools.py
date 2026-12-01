@@ -277,3 +277,72 @@ def test_put_of_the_spool_feeding_the_print_names_it(api):
     api.store.map_slot(255, 254, spool["id"])
     r = api.post("/v1/slots/3", headers=APP, json={"spool_id": spool["id"]})
     assert r.status_code == 409 and r.json()["error"] == f"№{spool['id']} сейчас печатает с внешней катушки"
+
+
+def _with_tare(api, spool_id, tare=250.0):
+    api.store.update_spool(spool_id, tare_g=tare, tare_source="measured")
+
+
+def test_weigh_happy_path(api):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    api.store.update_spool(spool_id, remaining_g=640.0)
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 890})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["spool"]["remaining_g"] == 640.0
+    assert body["spool"]["tare_g"] == 250.0 and body["spool"]["tare_source"] == "measured"
+    assert body["warn"] is False and body["note"] == ""
+
+
+def test_weigh_warns_on_drift(api):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 700})
+    assert r.status_code == 200
+    assert r.json()["warn"] is True and "меньше" in r.json()["note"]
+
+
+def test_weigh_below_tare_409_russian(api):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 100})
+    assert r.status_code == 409
+    assert r.json()["error"] == "Вес 100 г меньше тары катушки 250 г. Проверь вес и тару."
+
+
+def test_weigh_without_tare_409(api):
+    spool_id = create(api)["id"]
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 800})
+    assert r.status_code == 409 and r.json()["error"].startswith(f"У катушки №{spool_id} нет тары")
+
+
+@pytest.mark.parametrize("body", [{"gross_g": "890"}, {"gross_g": True}, {}, {"gross_g": None}, [1]])
+def test_weigh_bad_body_400(api, body):
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json=body)
+    assert r.status_code == 400
+
+
+def test_weigh_unknown_spool_404(api):
+    assert api.post("/v1/spools/999/weigh", headers=APP, json={"gross_g": 800}).status_code == 404
+
+
+def test_spool_entry_tare_fields(api):
+    spool_id = create(api)["id"]
+    assert api.get("/v1/spools", headers=APP).json()["spools"][0]["tare_g"] is None
+    _with_tare(api, spool_id)
+    first = api.get("/v1/spools", headers=APP).json()["spools"][0]
+    assert first["tare_g"] == 250.0 and first["tare_source"] == "measured" and first["line_id"] is None
+
+
+def test_a_broken_local_catalogue_entry_does_not_break_the_tab(api):
+    spool_id = create(api)["id"]
+    api.store.update_spool(spool_id, line_id="sunlu-petg", spool_kind="plastic")
+    api.store.put_local_line("sunlu-petg", {"material": "Unobtainium"})
+    r = api.get("/v1/spools", headers=APP)
+    assert r.status_code == 200, r.text
+    assert r.json()["spools"][0]["tare_g"] == 180  # the built-in line's tare
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 1100})
+    assert r.status_code == 200, r.text

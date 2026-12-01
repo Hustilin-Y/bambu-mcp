@@ -1,0 +1,245 @@
+# Filament knowledge base: catalogue, own calibrations, presets, K, weighing
+
+Date 2026-12-01. Intent decided by the owner in Claude Code. Safety rules of
+`2026-11-22-bambu-mcp-design.md` sections 9 and 16 hold unchanged: nothing here starts, resumes or
+stops a print.
+
+## Why
+
+The owner wants every print (from Telegram or Claude Code) to use the right filament preset and the
+right pressure advance (K) for the spool actually loaded, and wants a spool's remaining plastic to come
+from weighing it. System presets (Bambu Studio's own, vendor ones) are not trusted to be good enough:
+the owner calibrates each filament and keeps the result. Brands first: SUNLU and ELEGOO, their whole
+catalogue.
+
+Today a spool row has brand, material, colour, an optional `filament_preset` name, price, net and
+remaining grams. There is no empty-spool weight, no calibration, no K. The owner's calibrated values
+live scattered in ~85 Bambu Studio user presets, most of them junk (owner: "там очень много хлама"),
+a few with real values (e.g. `Elegoo PLA Black P2S`: flow 1.0189, max volumetric speed 16.25).
+
+## Goals
+
+1. **Catalogue** of SUNLU and ELEGOO product lines (every line both brands sell, exotic ones included:
+   CF, GF, Wood, Marble, Silk, Matte, HS, TPU, PA, PC, PP, PEEK...), each with maker's settings
+   (nozzle and bed temperatures, density, diameter), empty-spool weight per spool kind, drying
+   settings, AMS/plate compatibility notes, and the Bambu base preset it maps to.
+2. **Own calibrations** with history: per catalogue line, optionally narrowed to a colour or a batch,
+   per nozzle (diameter + type). Values: flow ratio, K, max volumetric speed, nozzle/bed temperatures,
+   retraction, fan, anything else a preset key holds. Each record carries date, test used, notes.
+   Diameter 0.4 is the only one calibrated now; the model is keyed by nozzle from day one.
+3. **Two levels**: line settings, then colour/batch overrides on top (black and white PLA of the same
+   line already differ in flow).
+4. **Presets generated** from base preset → line → calibration → override, named predictably, used by
+   the slice-agent; also exportable to Bambu Studio so the owner sees them in the GUI. The owner can
+   create a preset (a new line, colour or override) by command, not only by editing files.
+5. **Selective import** of existing Studio user presets: the tool lists candidates, the owner picks;
+   nothing is imported wholesale.
+6. **K on the printer**: when a spool is loaded into a slot, the service selects (or writes, then
+   selects) the calibrated K for that filament and nozzle in the printer's calibration table.
+7. **Weighing**: the owner sends a gross weight; remaining = gross − tare. Tare comes from the spool,
+   which defaults from the catalogue line's spool kind and can be measured once on an empty spool.
+8. **Drift check**: after a weighing, compare with the remaining computed from print history; warn
+   when they differ by more than a threshold (flow wrong, density wrong, or an unrecorded print).
+9. **Drying**: per material temperature and time (for AMS drying, already a feature), last drying date
+   per spool, reminder for hygroscopic materials left long undried.
+10. **Compatibility notes** shown when loading or proposing: cardboard spools shed dust in the AMS,
+    Silk/TPU quirks, which plate and glue suit the material.
+11. **Low stock**: Telegram notification when a spool's remaining falls below a threshold, with the
+    last purchase price and seller if recorded.
+12. **Calibration plates**: test models in cad-workshop (temperature tower, retraction, tolerance /
+    fit, and whatever flow/PA test can't be done by the printer or Studio), sliced with the variable
+    under test, printed through the normal gate.
+
+## Non-goals
+
+- Brands beyond SUNLU and ELEGOO now (the schema must not prevent them: the owner's AMS already holds
+  a "555" PETG).
+- Nozzles other than 0.4 calibrated now.
+- Replacing Bambu Studio's GUI calibration wizards. Where Studio or the printer measures a value
+  better, we store its result, not reimplement it.
+- Cloud sync of presets, Bambu Handy, RFID.
+- A shared catalogue service for other users. The friend's A1 add-in may read the same catalogue
+  file later, not in scope.
+
+## Anti-goals (a failure even if it works)
+
+- A print silently uses a preset or K other than the one calibrated for the loaded spool and nozzle,
+  with no message saying so. Fallbacks are allowed only when shown in the proposal ("нет калибровки
+  для 0.4, беру базовый пресет линейки").
+- Owner's measured data (calibrations, weights, prices) or any Bambu/Orca preset JSON (AGPL) lands in
+  the public repo.
+- A preset saved by hand in Studio GUI silently changes what the agent prints with.
+- Editing the catalogue or calibrations needs the owner to hand-edit JSON or SQL.
+- Importing the owner's 85 Studio presets wholesale.
+
+## Approaches considered
+
+- **A. Catalogue in the repo, own data in the service DB, presets generated by the slice-agent
+  (chosen by the owner).** Catalogue as TOML in the repo (planner's call: stdlib tomllib) (sources: SpoolmanDB, MIT, plus our own
+  research; Studio/Orca presets as reference only). Measurements, overrides, tare, weighings, drying
+  and K live in SQLite on workshop. Presets are built on the PC and written where the slice-agent and,
+  on request, Studio read them. Most work, covers every goal, keeps private data private.
+- B. Everything in the DB, overrides applied per slice job, no preset files: simpler, but gives no
+  presets to see or create, and a catalogue without git history is hard to review. Rejected.
+- C. Studio user presets as the source of truth, the base only indexes them: least work, but no
+  catalogue, no history, and a GUI save changes agent prints (anti-goal). Rejected.
+
+Delivered in stages (owner's choice), each its own PR, each usable on its own:
+
+1. Catalogue, tare, weighing, drift check.
+2. Calibrations with history, overrides, selective import, preset generation.
+3. K on the printer.
+4. Drying, compatibility notes, low stock.
+5. Calibration plates in cad-workshop.
+
+## Design
+
+### 1. Catalogue (stage 1)
+
+- File(s) under `src/bambu_mcp/catalogue/` (TOML, one per brand), loaded and validated at start;
+  invalid catalogue fails the service start with a clear error, not a half-loaded table.
+- A **line**: `id` (stable slug, e.g. `sunlu-petg`, `elegoo-rapid-petg`), brand, name, material
+  (one of `TRAY_TYPES`), variant tags (silk, matte, hs, cf...), diameter, density, maker's nozzle and
+  bed temperature ranges, `base_preset` (Bambu Studio base name to inherit, e.g. `Generic PETG`, or a
+  vendor system preset when Studio ships one, e.g. `SUNLU PETG`), `tray_info_idx`, spool kinds sold
+  (`plastic`, `cardboard`, `refill`, with net grams and default tare per kind), drying (temp, hours),
+  `hygroscopic` level, compatibility notes, `sources` (URL list), `verified` flag (false until the owner
+  or a calibration confirms the maker values).
+- Colours are not enumerated in the catalogue (SpoolmanDB lists hundreds); a spool names its colour
+  as today. A colour only appears where a calibration override needs it.
+- An importer script (dev tool, not runtime) pulls SpoolmanDB `filaments/sunlu.json` and
+  `elegoo.json`, maps them to lines, and writes TOML for review. Its tare values are a start only:
+  SpoolmanDB gives 189 g for nearly every SUNLU line regardless of spool kind, 154 g for ELEGOO.
+  Researched values (maker pages, community weighings) and the owner's own weighings replace them;
+  each value says where it came from.
+- `materials.py` keeps serving the AMS material list; the catalogue adds lines on top, it does not
+  replace the Generic table.
+- **Two layers** (builder's call, answers builder check Q1): the repo TOML is the public layer; lines
+  the owner creates by command (the "555" PETG, a line not yet in the repo) and the owner's changes to
+  a repo line's defaults (measured tare per spool kind) live in SQLite as a local layer. `line_id`
+  refers to either; a local line with the same id as a repo line overrides it field by field. The
+  service never writes the TOML. Moving a local line into the repo is a manual PR with facts only.
+- **Done for stage 1** (owner's answer): every SpoolmanDB line of both brands imported with
+  `verified: false` and its source; the lines the owner uses or will soon (PETG, PLA, PLA+, Silk,
+  Matte, HS of both brands) fully researched: tare per spool kind, drying, notes, `base_preset`, each
+  with sources. The rest are filled in as needed.
+
+### 2. Spools, tare, weighing, drift (stage 1)
+
+- Spool gets `line_id` (nullable, existing spools stay valid), `spool_kind`, `tare_g` (copied from the
+  line's default at creation, `tare_source` = `catalogue` | `measured`), `batch` (free text), purchase
+  info (`seller`, `bought_on`).
+- `weigh_spool(spool_id, gross_g)`: stores a weighing row (date, gross, tare used, computed remaining,
+  computed-from-history remaining), sets `remaining_g`. `set_spool_weight` keeps working.
+- `set_spool_tare(spool_id, empty_g)`: owner weighs an empty spool; optionally updates the line's
+  default for that kind (asked, not automatic).
+- Drift: after each weighing, compare with the history estimate since the previous weighing; when the
+  difference exceeds `drift_warn_g` (config, default 15 g) or 5 %, the reply says so with the likely
+  causes. Stored for later trend.
+- Telegram: "взвесил катушку 2: 812" works through the assistant as today via the MCP tool; Mini App
+  spool card gets a "Взвесить" field.
+
+### 3. Calibrations and overrides (stage 2)
+
+- Table `calibrations`: `line_id`, scope (`line` | `colour` | `batch` | `spool`) with its key,
+  `printer_profile` (p2s), `nozzle_diameter`, `nozzle_type` (standard | high-flow, as Studio's
+  `filament_extruder_variant`), `values` (JSON map of Studio filament keys → value, plus `k`),
+  `test` (what measured it), `measured_on`, `notes`, `active`. History: a new record supersedes, the
+  old one stays inactive.
+- Resolution for a spool + nozzle: base preset → line catalogue values → active line calibration →
+  colour → batch → spool. The result reports which layer gave each value, so the proposal can say
+  "flow из калибровки 2026-12-03, температура из каталога".
+- Colour key (builder's call, Q6): a colour override is keyed by a canonical colour slug on the line
+  (`black`, `white`...). A spool linked to a line picks its colour slug from the line's colour list
+  (seeded from SpoolmanDB, extendable by command); `color_name` stays a free display name. A spool
+  with no slug gets no colour override, and the resolution says so.
+- Catalogue values with `verified: false` never reach a preset (builder's call, Q4): the base preset
+  keeps its values, the catalogue value is shown as reference. Verified temperature ranges set the
+  range keys; the single printing temperature comes only from a calibration or the base preset.
+- MCP tools: `calibration_add`, `calibrations` (list/history), `calibration_resolve` (show the merged
+  result for a spool or line+colour+nozzle). Values are validated against a list of allowed preset
+  keys with numeric ranges.
+
+### 4. Presets (stage 2)
+
+- Name: `BMCP <Brand> <Line>[ <Colour/batch>] @<printer> <nozzle>` (e.g.
+  `BMCP SUNLU PETG Black @P2S 0.4`). Prefix marks generated presets; the agent never uses a preset it
+  did not generate unless the owner maps it explicitly.
+- The slice-agent builds the preset on demand from the resolved values (it already flattens presets,
+  `slice_agent/profiles.py`), into its own folder (`profiles_dir/filament`), which it adds to its lookup
+  roots. Content hash in the file; rebuilt when the resolution changes.
+- Export to Studio is a separate, explicit command: writes into the owner's Studio user folder
+  (`%APPDATA%\BambuStudio\user\<id>\filament`), only `BMCP *` files, never touching others. The slice
+  never reads back from there, so a GUI edit does not change agent prints (anti-goal). Studio may try
+  to cloud-sync them (200-filament cap): export is opt-in for that reason.
+- Spool's `filament_preset` becomes derived when `line_id` is set; spools without a line keep the
+  hand-set preset as today, and the proposal marks it "ручной пресет, без калибровки из базы" so the
+  anti-goal holds by being visible (builder's call, Q2). Linking a legacy spool to a line is a command.
+- Lookup order in the slice-agent (Q2): `profiles_dir` (generated `BMCP *`) first, then Studio system,
+  then Studio user folders, then install resources. A generated name always resolves to the generated
+  file, never to an exported copy edited in the GUI.
+- K before stage 3 (builder's call, Q3): the generated preset carries the calibrated K as
+  `enable_pressure_advance` = 1 and `pressure_advance` = K, so it reaches the print from stage 2 on.
+  Stage 3 then decides, from the spike, whether to keep K in the preset or move it to the printer
+  table; both never set it at once.
+- **Selective import**: `studio_presets_scan` lists user presets with what they override vs their
+  parent; the owner picks; `studio_preset_import(name, line_id, scope)` turns the picked one's
+  overrides into a calibration record (`test` = `imported from Studio`). Run on the PC side
+  (slice-agent endpoint), since the files are there.
+
+### 5. K on the printer (stage 3)
+
+- Starts with a spike: the exact MQTT commands and payloads for the printer's per-nozzle calibration
+  table on P2S fw 01.03 (`extrusion_cali_get`, `extrusion_cali_set`, `extrusion_cali_sel` in older
+  firmware; tray reports already carry `k` and `cali_idx`). Source: capture Bambu Studio's traffic
+  while selecting a K in the Device tab, plus ha-bambulab (MIT) as reference. The spike report goes in
+  `docs/` before any code.
+- Then: `load_spool` (and the start pre-flight) select the K record for the spool's resolution on the
+  current nozzle; if the printer table lacks it, write it, then select. Where the printer cannot be
+  driven (spike says no), fallback is `M900 K<value>` in the generated preset's start G-code, shown
+  in the proposal.
+- Table rights (owner's answer "Полный контроль"): the service manages the whole per-nozzle table,
+  may overwrite or evict any record, including ones made in Studio, when it needs room. Every change
+  is logged in the journal (what was evicted, its K). Never while a print runs or prepares: a
+  `load_spool` during a print stores the intent and applies it when the printer is idle.
+- The printer's own auto flow dynamics calibration result (reported K) can be saved as a calibration
+  record by command.
+
+### 6. Drying, notes, low stock (stage 4)
+
+- Drying settings come from the line; `dry_ams` defaults to them. Spool gets `last_dried_on`;
+  a daily check reminds about hygroscopic spools in the AMS undried for more than N days (config).
+- Notes from the line appear in the `load_spool` reply and the print proposal when relevant.
+- Low stock: after any deduction or weighing, crossing `low_stock_g` (config, default 150 g, per spool
+  overridable) sends one Telegram message with last price and seller.
+
+### 7. Calibration plates (stage 5, cad-workshop repo)
+
+- Parametric models: temperature tower (range and step from the line), retraction test, fit/tolerance
+  set; flow/PA test only if stage 3 shows the printer or Studio can't do it.
+- Each writes a print manifest naming the variable per section; bambu-mcp slices with per-section
+  overrides (or per-plate variants) and records the plan; after printing, the owner says the winner
+  and it becomes a calibration record.
+
+## Constraints
+
+- Python, existing stack. Slice-agent runs on Windows: pathlib, no POSIX-only calls; files it writes
+  must be written by the slice-agent process, not by Claude (MSIX virtual AppData gotcha).
+- No Bambu/Orca preset JSON or HMS data in the repo (AGPL). Catalogue values are facts with sources.
+- Owner data (calibrations, weighings, prices) only in the service DB on workshop.
+- DB changes are forward-only migrations in `store/db.py` (now version 17), existing rows untouched.
+- workshop RAM: the catalogue is small; no new long-running process.
+- Owner-facing text Russian; code, docs, commits English. Every PR adds a CHANGELOG entry. Every new
+  MCP tool declares all four hints.
+- Deploy per stage: workshop service and, from stage 2, the PC slice-agent (hand update, restart steps
+  written for the owner).
+
+## Left to the builder
+
+- Exact TOML schema and file split; validation library (pydantic is already a dependency if present,
+  else dataclasses).
+- Which catalogue lines map to which Studio base preset when Studio has no vendor preset.
+- Allowed preset key list and ranges for calibration values.
+- Mini App layout for weighing, calibration list and preset view, within the existing tab style.
+- Drift threshold defaults after the first real weighings.
+- How stage 5 passes per-section overrides to the slicer (modifiers in 3MF vs one plate per value).
