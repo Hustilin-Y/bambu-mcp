@@ -873,9 +873,12 @@ class Service:
                     continue
                 if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
                     self._dry_ended[dryer.ams] = old.minutes_left or 0
-                    self._mark_unit_dried(dryer.ams, at)
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
+                    try:
+                        self._mark_unit_dried(dryer.ams, at)
+                    except Exception:
+                        log.exception("marking the spools of AMS %d as dried failed", dryer.ams + 1)
 
     def _mark_unit_dried(self, ams: int, at: datetime) -> None:
         """A run that ended by itself: every active spool mapped to the unit's slots was dried today."""
@@ -985,7 +988,10 @@ class Service:
         limits = {"high": self._settings.dry_remind_days_high, "medium": self._settings.dry_remind_days_medium}
         catalogue = catalogue_for(self._store)
         out: dict[int, list[tuple[Spool, int | None]]] = {}
+        drying = {d.ams for d in self._state.dryers if d.status in ACTIVE}
         for ams in sorted({tray.ams for tray in self._state.trays}):
+            if not 0 <= ams < self._settings.profile.ams_units or ams in drying:
+                continue  # the external spool, an AMS HT, or a unit that is drying right now
             for spool in self.unit_spools(ams):
                 if isinstance(spool, str):
                     continue
@@ -1694,11 +1700,11 @@ class Service:
         except Exception:
             log.exception("journal update for a %s event failed", event.kind)
             print_id = cost = duration = None
-        self.check_low_stock()  # the booking above may have taken a spool under its threshold
 
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
         if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
+            self.check_low_stock()
             return
         buttons = ref = expires_at = None
         keep = False
@@ -1727,6 +1733,7 @@ class Service:
         # No questions for a print interrupted unseen: there is no finished part to ask about.
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
+        self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer

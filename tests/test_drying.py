@@ -549,3 +549,51 @@ async def test_reminder_text_has_no_em_dash_or_semicolon(svc):
     _slot(h, 1, "PA", None)
     text = await _fire(h, service)
     assert "—" not in text and ";" not in text
+
+
+async def test_reminder_skips_the_external_spool_and_an_ams_ht(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30, color="inside")
+    _slot(h, 254, "PA", None, ams=255, color="outside")
+    _slot(h, 0, "PA", None, ams=128, color="ht")
+    rep = unit()
+    rep["print"]["vt_tray"] = {"id": "254", "tray_type": "PA"}
+    rep["print"]["ams"]["ams"].append({"id": "128", "info": "10001003", "dry_time": 0, "dry_sf_reason": [],
+                                       "tray": [{"id": "0", "tray_type": "PA"}]})
+    await h.feed_report(rep)
+    assert {t.ams for t in service.state.trays} >= {0, 255}
+    text = await _fire(h, service)
+    assert "inside" in text and "outside" not in text and "ht" not in text.replace("AMS", "")
+    assert "AMS 256" not in text and "AMS 129" not in text
+
+
+async def test_reminder_skips_a_unit_that_is_drying_now(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30, color="busy")
+    await h.feed_report(unit(info=DRYING, dry_time=100))
+    assert await _fire(h, service) is None
+    assert h.store.get_meta("dry_remind_on") is None
+
+
+async def test_done_text_is_queued_even_when_marking_fails(svc, monkeypatch):
+    h, service = svc
+
+    def boom(*a, **k):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(h.store, "mark_dried", boom)
+    _slot(h, 0, "PETG")
+    await h.feed_report(unit(info=DRYING, dry_time=10))
+    await h.feed_report(unit(info=COOLING, dry_time=0))
+    await h.feed_report(unit())
+    assert ends(h) == ["🌬 Сушка AMS 1 закончилась."]
+
+
+def test_mcp_mark_dried_refuses_a_future_date(h):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    s = h.store.add_spool("x", "PETG", "c", "#FFFFFF", "p", 1, 1000)
+    today = datetime.now(ZoneInfo(h.settings.timezone)).date()
+    assert h.call_raw("mark_dried", spool_id=s, dried_on=(today + timedelta(days=1)).isoformat()).get("isError")
+    assert h.store.spools()[0].last_dried_on is None
+    assert h.call("mark_dried", spool_id=s, dried_on=today.isoformat())["last_dried_on"] == today.isoformat()

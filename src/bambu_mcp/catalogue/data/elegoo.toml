@@ -53,8 +53,8 @@ researched = true
 # No maker statement of moisture sensitivity: the level is the material default.
 hygroscopic = "medium"
 tips = [
-  "Производитель обещает печать до 600 мм/с.",
   "ELEGOO: AMS трёт бумажный край картонной катушки до расслоения. У них есть печатное кольцо для таких катушек.",
+  "Производитель обещает печать до 600 мм/с.",
 ]
 
 [[line.spool]]
@@ -92,8 +92,8 @@ researched = true
 # No maker statement of moisture sensitivity: the level is the material default.
 hygroscopic = "medium"
 tips = [
-  "Скорость печати по данным производителя 40-100 мм/с.",
   "ELEGOO: AMS трёт бумажный край картонной катушки до расслоения. У них есть печатное кольцо для таких катушек.",
+  "Скорость печати по данным производителя 40-100 мм/с.",
 ]
 
 [[line.spool]]

@@ -1096,7 +1096,8 @@ def build_mcp(
         line_id and spool_kind link the spool to a catalogue line and kind (checked against the
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
-        colour_slug, low_stock_g: see add_spool.
+        colour_slug, low_stock_g: see add_spool. low_stock_g: omitted leaves it unchanged, 0 turns
+        the notice off, and there is no way back to the service default yet.
         """
         _check_low_stock_g(low_stock_g)
         fields = {
@@ -1764,11 +1765,14 @@ def build_mcp(
     async def mark_dried(spool_id: int, dried_on: str | None = None) -> dict[str, Any]:
         """Record that a spool was dried outside the AMS (oven, dryer box): sets its last_dried_on.
 
-        dried_on is an ISO date (YYYY-MM-DD), default today in the owner's timezone.
+        dried_on is an ISO date (YYYY-MM-DD), default today in the owner's timezone, never later than today.
         """
         _check_date("dried_on", dried_on)
         _spool_by_id(store, spool_id)
-        day = date.fromisoformat(dried_on) if dried_on else datetime.now(tz).date()
+        today = datetime.now(tz).date()
+        day = date.fromisoformat(dried_on) if dried_on else today
+        if day > today:
+            raise ToolError("dried_on is in the future: a drying date cannot be after today")
         with _tool_errors():
             store.mark_dried([spool_id], day)
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))

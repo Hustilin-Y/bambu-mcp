@@ -5569,6 +5569,24 @@ async def test_low_stock_multicolour_print_booking_notifies_each_crossing_spool_
     assert len([m for m in harness.notifier.sent if m["text"].startswith("Катушка №")]) == 2
 
 
+async def test_low_stock_notice_comes_after_the_event_message(harness):
+    from bambu_mcp.events import EventKind
+
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    store = harness.store
+    a = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    b = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    store.update_spool(a, remaining_g=170.0)
+    store.update_spool(b, remaining_g=160.0)
+    job_id = _multi_job(store, a, b)
+    service._process(_job_event(EventKind.STARTED, f"paw-{job_id}-p1", T0))
+    await until(lambda: store.outbox_count() == 0)
+    order = [m["text"].startswith("Катушка №") for m in harness.notifier.sent]
+    assert True in order and False in order
+    assert order.index(False) < order.index(True)
+
+
 async def test_low_stock_weigh_above_then_print_below_notifies_again(harness):
     from bambu_mcp.events import EventKind
 

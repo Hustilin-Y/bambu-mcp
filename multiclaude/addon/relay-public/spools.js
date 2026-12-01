@@ -318,7 +318,7 @@ export function spoolsUi(host) {
     if (sv.question) parts.push(el("p", { className: "sp-question" }, `❓ ${sv.question}`));
     if (sv.note) parts.push(el("p", { className: "sub" }, sv.note));
     const placed = placedTips.get(slot.number);
-    if (placed && (slot.spoolId == null || placed.id === slot.spoolId)) parts.push(el("p", { className: "sp-tip" }, `Совет: ${placed.tip}`));
+    if (placed && placed.id === slot.spoolId) parts.push(el("p", { className: "sp-tip" }, `Совет: ${placed.tip}`));
     const off = Boolean(v.down);
     const buttons = {
       same: () => el("button", { className: "pt-button primary", disabled: off,
