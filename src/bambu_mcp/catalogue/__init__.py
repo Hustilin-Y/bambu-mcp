@@ -117,7 +117,23 @@ class Catalogue:
 
 def effective_hygroscopic(line: Line) -> str:
     """The line's own level, else the default of its material (``low`` for the PLA family)."""
-    return line.hygroscopic or _HYGROSCOPIC_BY_MATERIAL.get(line.material, "low")
+    return line.hygroscopic or _material_hygroscopic(line.material)
+
+
+def _material_hygroscopic(material: str) -> str:
+    """A material's default level. A composite or a variant takes its base polymer's level
+    (PA-CF, PAHT-CF, PA12 → high, PET-CF, PETG-HF → medium), so it is never silently ``low``."""
+    kind = (material or "").strip().upper()
+    if kind in _HYGROSCOPIC_BY_MATERIAL:
+        return _HYGROSCOPIC_BY_MATERIAL[kind]
+    base = kind.split("-", 1)[0]
+    if base in _HYGROSCOPIC_BY_MATERIAL:
+        return _HYGROSCOPIC_BY_MATERIAL[base]
+    if base.startswith(("PA", "PPA")):  # the nylon family: PA6, PA12, PAHT, PPA
+        return "high"
+    if base.startswith("PET"):  # PET and the PETG variants
+        return "medium"
+    return "low"
 
 
 def _is_int(v: Any) -> bool:

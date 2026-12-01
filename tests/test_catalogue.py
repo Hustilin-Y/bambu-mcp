@@ -211,3 +211,14 @@ def test_effective_hygroscopic_explicit_wins():
 def test_effective_hygroscopic_material_default(material, level):
     line = Line(id="x", brand="B", name="N", material=material)
     assert effective_hygroscopic(line) == level
+
+
+@pytest.mark.parametrize(
+    ("material", "level"),
+    [("PA-CF", "high"), ("PAHT-CF", "high"), ("PA12", "high"), ("PPA-CF", "high"), ("PC-ABS", "high"),
+     ("PET-CF", "medium"), ("PETG-HF", "medium"), ("ASA-CF", "medium"), ("pa-cf", "high"),
+     ("PLA-CF", "low"), ("PLA+", "low"), ("", "low")],
+)
+def test_effective_hygroscopic_composites_take_the_base(material, level):
+    line = Line(id="x", brand="B", name="N", material=material)
+    assert effective_hygroscopic(line) == level
