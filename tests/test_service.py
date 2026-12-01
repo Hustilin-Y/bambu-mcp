@@ -5245,6 +5245,29 @@ async def test_multi_picks_a_linked_spool_without_its_own_preset(tmp_path):
     store.close()
 
 
+async def test_multi_slice_of_a_linked_spool_without_its_own_preset_sends_its_copy(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, filament_preset=None)
+    link_spool(store, blue, "blue")
+    calibrate(store, "colour", "blue", filament_flow_ratio=0.99, pressure_advance=0.03)
+    job = add_multi_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    (req,) = slicer.requests
+    assert req.filaments == (PRESET, PRESET, SUNLU, PRESET)
+    assert req.filament_overrides == (None, None, {"filament_flow_ratio": 0.99, "pressure_advance": 0.03}, None)
+    assert req.filament_names == (None, None, "BMCP SUNLU PETG blue @P2S 0.4", None)
+    assert req.has_copy
+    body = json.loads(req.to_json())
+    assert body["filaments"] == [PRESET, PRESET, SUNLU, PRESET]
+    assert body["filament_overrides"] == [None, None, {"filament_flow_ratio": 0.99, "pressure_advance": 0.03}, None]
+    assert body["filament_names"] == [None, None, "BMCP SUNLU PETG blue @P2S 0.4", None]
+    store.close()
+
+
 # -- the proposal says where each filament's settings come from (Task 6) -------------------
 
 async def test_linked_proposal_says_where_values_come_from(tmp_path):
