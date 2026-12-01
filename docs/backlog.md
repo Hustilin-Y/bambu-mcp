@@ -6,13 +6,7 @@ Open checks and deferred work, newest first. Each item names where its details l
 
 Spec: `docs/superpowers/specs/2026-11-30-multicolor-prints-design.md`, plan: `docs/superpowers/plans/2026-11-30-multicolor-prints.md`, live check: `docs/multicolor-golden-test.md`.
 
-### Owner steps, not done yet
-
-- [ ] Restart `bambu-service` after #42: the code is in `/srv/bambu/app`, but the 22:17 restart picked up only #37–#41. The assistant cannot restart it (its sudo covers only the bot's units); a sudoers line for `systemctl restart bambu-service` alone would let it.
-- [ ] Update slice-agent on the PC: `git pull`, `uv sync`, `filaments` in `slice-agent.toml` lists PLA, PLA Silk and PETG (`flatten` after a change), restart the task. Instructions for Claude on the PC: `~/workspaces/shiba/outbox/pc-slice-agent-update.md`.
-- [ ] Test slice of the Чукі paw (plan, task 7): `create_job_from_3mf` on `~/workspaces/shiba/prints/paw-names/single/Чукі.3mf`, `propose_job(slots={"3": 4, "1": 3})`, `slice_job`. Filaments 1 and 3 have grams, the plate picture shows the name in the top colour, there is a prime tower. If only one filament has grams, the CLI dropped the paint: stop. Record the result in `docs/multicolor-golden-test.md`.
-- [ ] First multi-colour print, supervised (task 10): `prepare_print`, the owner presses «Стол чистый, печатать» and watches the first layers: base from slot 4, top from slot 3, unused filaments never loaded. If it works, a separate PR takes `multi_filament` out of `unverified` in `p2s.toml` and `a1.toml` (and the tests that pin it).
-- [ ] Note: slot 3 holds wood-colour PLA, not white, so the paw's top would print brown.
+Checked live 2026-12-01: the Чукі paw sliced and printed in two colours (print 27). `multi_filament` is out of `unverified` in `p2s.toml`; `a1.toml` keeps it.
 
 ### Deferred from the final review
 

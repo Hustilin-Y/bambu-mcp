@@ -271,7 +271,7 @@ def project_file(
     ``feeds`` (a multi-colour file): the (ams, slot) of each filament the file declares, in
     index order, None for one it does not use. ``ams_mapping`` then has an entry per declared
     filament, -1 for an unused one, and ``ams_mapping2`` {"ams_id": 255, "slot_id": 255} there,
-    as Bambu Studio sends it; AMS slots only. Unverified on the P2S (``multi_filament``).
+    as Bambu Studio sends it; AMS slots only. Checked live on the P2S (``multi_filament``, 2026-12-01).
 
     As verified on the P2S in phase 0 (docs/phase0-report.md, row 4), one AMS slot, with the
     profile's flags (default P2S). From the external spool (ams 255, slot 254): ``use_ams``

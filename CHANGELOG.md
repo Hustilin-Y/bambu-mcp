@@ -13,6 +13,9 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
   - Склад tab: a spool card has «Вес с катушкой, г» and «Взвесить», with a result line and the drift note. The button is off while its weighing runs. `POST /v1/spools/{id}/weigh` takes `{gross_g}` and answers `{spool, warn, note}` (409 with the Russian refusal, 400 for a bad number, 404 unknown spool). The router add-in has a `weigh` action. Assistant rules (`multiclaude/addon/rules.md`) cover weighing and adding spools from a line. Acceptance steps: `docs/filament-kb-stage1-check.md`.
   - Deploy: restart `bambu-service` (migrates the store to v19, only while the printer does not print). Run `multiclaude/install.sh` to copy the router module, the rules and `relay-public/`, then `assistant relay deploy` for the tab (`spools.js`), which restarts the router.
 
+### Changed
+- Multi-colour printing is checked live on the P2S (the Чукі paw, print 27): `multi_filament` is out of `unverified` in `p2s.toml`, and the start confirmation no longer warns «Многоцветная печать ещё не проверена». The A1 profile keeps it unverified.
+
 ## 2026-12-01
 
 ### Added
