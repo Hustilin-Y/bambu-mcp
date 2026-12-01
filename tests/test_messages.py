@@ -343,3 +343,24 @@ def test_cost_line_says_why_plastic_is_unknown():
 
     cost = CostBreakdown(None, Money(1.0, "UAH"), None, Money(1.0, "UAH"), "UAH", plastic_note="в принтере нет флешки")
     assert render_cost(cost, "грн")[0] == "🧵 пластик: граммы неизвестны, в принтере нет флешки"
+
+
+def _confirmation(filaments=()):
+    from bambu_mcp.messages import render_start_confirmation
+    from bambu_mcp.proposal import SlotChoice
+
+    return render_start_confirmation(
+        "paw", plate=None, slot_choice=SlotChoice(0, 2, 5, None, color_name="древесный", tray_type="PLA"),
+        minutes=35, grams=10.1, plate_type="Textured PEI Plate", warnings=(), filaments=filaments,
+    ).split("\n")
+
+
+def test_single_colour_confirmation_names_the_slot():
+    assert _confirmation()[1].startswith("слот 3")
+
+
+def test_multi_colour_confirmation_has_no_single_slot_line():
+    lines = _confirmation(("🎨 Цвет 1 (#FFFFFF): слот 3", "🎨 Цвет 3 (#792B36): слот 4"))
+    assert lines[1] == "Всего \~35 мин, 10 г"
+    assert lines[2:4] == ["🎨 Цвет 1 (#FFFFFF): слот 3", "🎨 Цвет 3 (#792B36): слот 4"]
+    assert not any(line.startswith("слот ") for line in lines)

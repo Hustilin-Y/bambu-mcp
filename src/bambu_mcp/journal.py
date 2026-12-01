@@ -140,6 +140,25 @@ class Journal:
             print_id, index, spool.id if spool else None, grams, cost.amount if cost else None
         )
 
+    def _repick_spools(self, row: PrintRow, plate: int) -> None:
+        """A multi-colour kit print booked with plate 1's grams (its plate unknown at the start)
+        takes the grams of the plate learnt now, per filament; a filament the plate does not
+        use gives its plastic back."""
+        if not self._store.print_spools(row.id):
+            return
+        job = self._store.job(row.job_id) if row.job_id is not None else None
+        if job is None or job.kind != "kit":
+            return
+        per_filament = _result_filaments(job, plate)
+        if not per_filament:
+            return
+        self._store.set_print_fields(row.id, plate=plate)
+        self._book_spools(row.id, per_filament)
+        used = {index for index, _g, _s in per_filament}
+        for r in self._store.print_spools(row.id):
+            if r.filament_index not in used:
+                self._rebook_spool(row.id, r.filament_index, self._spool_by_id(r.spool_id), 0.0, row.currency)
+
     def _settle_spools(self, row: PrintRow, event: Event) -> bool:
         """The end of a multi-colour print: each filament keeps the share printed. Without a
         percent the plastic goes back to every spool (the planned grams stay, without a spool)."""
@@ -175,10 +194,12 @@ class Journal:
         Runs once per row: the caller only gets here for a row it is closing.
         """
         assert row.job_id is not None
+        plate = event.state.plate
+        if row.plate is None and plate is not None:
+            self._repick_spools(row, plate)
         if self._settle_spools(row, event):
             return False
         grams = row.grams
-        plate = event.state.plate
         if row.plate is None and plate is not None:
             job = self._store.job(row.job_id)
             found = _result_plate(job, plate) if job is not None and job.kind == "kit" else None

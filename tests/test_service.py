@@ -4715,6 +4715,87 @@ async def test_fpick_and_fslot_presses_change_one_colour(harness):
     await until(lambda: len(harness.notifier.sent) >= 2 or harness.notifier.edits)
 
 
+@pytest.mark.parametrize("bad", ["синий", "#1E4FC", "1E4FC8"])
+async def test_multi_plan_refuses_a_spool_colour_that_is_not_hex(tmp_path, bad):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, color_hex=bad)
+    job = add_multi_job(store, service._settings)
+    with pytest.raises(ValueError) as e:
+        service._plan(job, None, "standard")
+    assert f"№{blue}" in str(e.value) and "update_spool" in str(e.value) and "#RRGGBB" in str(e.value)
+    store.close()
+
+
+async def test_multi_plan_takes_a_lower_case_spool_colour(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, color_hex="#1e4fc8")
+    job = add_multi_job(store, service._settings)
+    assert service._plan(job, None, "standard").colors[2] == "#1E4FC8"
+    store.close()
+
+
+async def test_multi_proposal_keeps_within_max_buttons(tmp_path):
+    from bambu_mcp.service import MAX_BUTTONS
+
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    many = {i: plan.choices[1] for i in range(1, 17)}  # MAX_FILAMENTS colours
+    _text, rows = service._proposal(job, replace(plan, choices=many))
+    ids = [b.id for row in rows for b in row]
+    assert len(ids) <= MAX_BUTTONS
+    assert [i for i in ids if ":fpick:" in i] == [f"job:{job.id}:fpick:{n}" for n in range(1, 17)]
+    store.close()
+
+
+async def test_multi_proposal_with_two_colours_keeps_the_goal_rows(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    _text, rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert len([b for row in rows for b in row if ":goal:" in b.id]) == 8
+    store.close()
+
+
+async def _multi_press_harness(harness):
+    harness.slicer, harness.waker = FakeSlicer(), FakeWaker()
+    harness.settings = job_settings(harness.settings.data_dir)
+    service = await harness.start()
+    service._state = replace(PrinterState.empty(), trays=TRAYS)
+    add_spool(harness.store)
+    add_blue_spool(harness.store)
+    return service, add_multi_job(harness.store, harness.settings)
+
+
+@pytest.mark.parametrize("button", ["fpick:3", "fslot:3:1"])
+async def test_a_refused_colour_press_tells_the_owner(harness, button):
+    service, job = await _multi_press_harness(harness)
+
+    def refuse(*_a, **_k):
+        raise ValueError("job manifest is broken")
+
+    service._plan = refuse
+    await harness.notifier.press_queue.put(Press(1, "m4", f"job:{job.id}:{button}", T0))
+    await until(lambda: harness.notifier.sent)
+    text = harness.notifier.sent[0]["text"]
+    assert "Не получилось выбрать слот для цвета 3" in text and "job manifest is broken" in text
+    assert harness.store.job(job.id).slots_json is None
+
+
+async def test_a_press_for_a_colour_the_job_does_not_use_tells_the_owner(harness):
+    _service, job = await _multi_press_harness(harness)
+    await harness.notifier.press_queue.put(Press(1, "m4", f"job:{job.id}:fpick:2", T0))
+    await until(lambda: harness.notifier.sent)
+    assert "Цвет 2 в «" in harness.notifier.sent[0]["text"] and "не печатается" in harness.notifier.sent[0]["text"]
+
+
 async def test_multi_slice_sends_a_preset_and_colour_per_declared_filament(tmp_path):
     service, store, _notifier = job_service(tmp_path)
     add_spool(store)

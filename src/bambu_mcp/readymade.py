@@ -4,8 +4,9 @@ A ready file becomes an ordinary job (design 2026-11-30, approach A). From the f
 geometry, which part prints with which filament, and the colour paint; the author's process
 settings are dropped (``clean_3mf``), since the job prints with our sets and goals.
 
-The file is data from the internet: zip members are size-capped before reading, and any XML
-member with a DOCTYPE or ENTITY is refused before parsing.
+The file is data from the internet: the member count, each member's size and the total are
+capped before reading, every text member must be UTF-8 without NUL bytes, and any XML member
+with a DOCTYPE or ENTITY is refused before parsing.
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ from dataclasses import dataclass
 from bambu_mcp.manifest import FilamentInfo
 
 MAX_MEMBER_BYTES = 64 * 1024 * 1024  # uncompressed, per zip member
+MAX_TOTAL_BYTES = 256 * 1024 * 1024  # uncompressed, all members together
+MAX_MEMBERS = 2000
+_TEXT_SUFFIXES = (".model", ".config", ".xml", ".rels", ".json", ".txt")
 MAX_FILAMENTS = 16
 NOZZLE_MM = 0.4
 
@@ -131,7 +135,38 @@ def _member(z: zipfile.ZipFile, name: str, required: bool = True) -> bytes | Non
     return data
 
 
+def _text(data: bytes, name: str) -> str:
+    """A text member as UTF-8. Anything else (UTF-16 with or without a BOM, NUL bytes) is refused,
+    so the DOCTYPE check below cannot be dodged by an encoding the parser would accept."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or "\x00" in text:
+        raise ReadyError(f"{name} is not UTF-8", f"{name} не в UTF-8: такие файлы не принимаю")
+    return text
+
+
+def _check_members(z: zipfile.ZipFile) -> None:
+    infos = z.infolist()
+    if len(infos) > MAX_MEMBERS:
+        raise ReadyError("too many members", f"в архиве больше {MAX_MEMBERS} файлов: такие файлы не принимаю")
+    total = 0
+    for info in infos:
+        if info.file_size > MAX_MEMBER_BYTES:
+            raise ReadyError(f"{info.filename} too big", f"файл слишком большой: {info.filename} больше 64 МБ в распакованном виде")
+        total += info.file_size
+        if total > MAX_TOTAL_BYTES:
+            raise ReadyError("too big in total", "файл слишком большой: больше 256 МБ в распакованном виде")
+    for info in infos:
+        if info.filename.lower().endswith(_TEXT_SUFFIXES):
+            text = _text(_member(z, info.filename) or b"", info.filename)
+            if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                raise ReadyError(f"{info.filename} has a DOCTYPE", f"в {info.filename} есть DOCTYPE: такие файлы не принимаю")
+
+
 def _xml(data: bytes, name: str) -> ET.Element:
+    _text(data, name)
     if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise ReadyError(f"{name} has a DOCTYPE", f"в {name} есть DOCTYPE: такие файлы не принимаю")
     try:
@@ -238,9 +273,7 @@ def _check_layer_changes(z: zipfile.ZipFile) -> None:
 def read_3mf(data: bytes) -> ReadyInfo:
     """Plates, objects and the filaments a Bambu Studio project uses. ``ReadyError`` when unusable."""
     z = _open(data)
-    for info in z.infolist():
-        if info.file_size > MAX_MEMBER_BYTES:
-            raise ReadyError(f"{info.filename} too big", f"файл слишком большой: {info.filename} больше 64 МБ в распакованном виде")
+    _check_members(z)
     _check_layer_changes(z)
     try:
         project = json.loads(_member(z, _PROJECT) or b"{}")

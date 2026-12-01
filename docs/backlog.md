@@ -8,17 +8,6 @@ Spec: `docs/superpowers/specs/2026-11-30-multicolor-prints-design.md`, plan: `do
 
 Checked live 2026-12-01: the Чукі paw sliced and printed in two colours (print 27). `multi_filament` is out of `unverified` in `p2s.toml`; `a1.toml` keeps it.
 
-### Deferred from the final review
-
-- [ ] A failed «Цвет N: сменить слот» press (`fpick`/`fslot`) is only logged; the owner sees nothing. The single slot press answers with a message.
-- [ ] The multi-colour proposal ignores `MAX_BUTTONS`: with ~8 colours plus variants and reset it can go over.
-- [ ] The start confirmation keeps the single-slot line (the first colour's) above the «🎨 Цвет N» lines, so it reads as one slot.
-- [ ] A legacy spool colour that is not `#RRGGBB` goes to slice-agent as is and gives a generic slice failure. Check it in `_multi_plan` and say «исправь через update_spool».
-- [ ] `readymade`'s DOCTYPE/ENTITY check can be bypassed by a UTF-16 member; `clean_3mf` `.decode("utf-8")`s `.model` files without catching errors. Refuse any non-UTF-8 member.
-- [ ] No cap on the number of zip members or the total uncompressed size of a 3MF (only 64 MB per member).
-- [ ] A kit whose plate is unknown at the start books plate 1's grams for a multi-colour print and never re-picks the plate (the single path does).
-- [ ] Ruling 12: only `flush_volumes_*` are removed from the author's project settings; the other keys stay and are overridden by `--load-settings`. Confirm on the test slice.
-
 ### Executor rulings (check when convenient)
 
 Full list with the cost if wrong in `.superpowers/sdd/2026-11-30-multicolor-prints/progress.md` (local, not in git). In short:
