@@ -187,6 +187,19 @@ Delivered in stages (owner's choice), each its own PR, each usable on its own:
   overrides into a calibration record (`test` = `imported from Studio`). Run on the PC side
   (slice-agent endpoint), since the files are there.
 
+**Stage 2 decisions (sections 3 and 4, supersede the text above where they differ)**
+
+1. Colour key: a spool gets `colour_slug` (`^[a-z0-9]+(-[a-z0-9]+)*$`, set by `add_spool`/`update_spool`). No per-line colour list is seeded. A colour calibration matches `line_id` + slug exactly. A spool without a slug gets no colour layer, and the resolution says so.
+2. Base preset: `<line.base_preset><suffix>` (suffix from `materials.preset_suffix`, e.g. ` @BBL P2S`). slice-agent reports resolvable bases (`GET /filament-bases`). A missing vendor base falls back to the Generic preset of the line's `tray_info_idx` family from `materials.BUILT_IN` (same `tray_type`, silk -> Generic PLA Silk, hs + PETG -> Generic PETG HF, hs + PLA -> Generic PLA High Speed, else plain Generic), and the proposal says so.
+3. Layering: base preset < verified catalogue values (`nozzle_temperature_range_low/high` from `nozzle_c`, `filament_density`) < line calibration < colour < batch < spool calibration. Unverified catalogue values never apply.
+4. Scope keys: `line` (none), `colour` (slug), `batch` (spool.batch, exact match), `spool` (spool id as text). One active record per (line, scope, key, printer profile, nozzle diameter, nozzle type), a new one deactivates the previous, history kept.
+5. K: a calibration value `pressure_advance` makes the preset carry `enable_pressure_advance = ["1"]` and `pressure_advance = [K]`.
+6. Preset name: `BMCP <Brand> <Line name>[ <slug>][ b:<batch>][ #<spool id>] @<printer model short> <nozzle>`, e.g. `BMCP SUNLU PETG black @P2S 0.4`. Set in the copy (`name`, `filament_settings_id`), `inherits` stays the base.
+7. Export to Studio writes `BMCP *.json` into `<studio_data>/user/<account>/filament/`. `<account>` is `studio_user_dir` from the slice-agent config, else the only numeric folder (two or more: refuse with the list). `inherits` = base, `from` = `User`, `name`, `filament_settings_id`, `version` from the base, plus override keys only. Never writes or deletes a non-`BMCP *` file, no `.info` file.
+8. Studio import scan lists user presets (any account) whose `inherits` is a filament preset: name, inherits, registry keys set (numbers), other keys by name only. Import never copies non-registry keys.
+
+The registry of allowed keys and ranges lives in `bambu_profiles.filament_keys`, shared by the service and the slice-agent.
+
 ### 5. K on the printer (stage 3)
 
 - Starts with a spike: the exact MQTT commands and payloads for the printer's per-nozzle calibration

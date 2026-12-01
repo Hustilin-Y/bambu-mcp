@@ -8,6 +8,20 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null. Each plate:
   {index, minutes, grams, features?, layer_height?}, features = extruded mm³ per role (output.FEATURES),
   left out when the gcode could not be measured, layer_height in mm, left out when unknown.
+  `filament`/`filaments` name a configured preset or any filament preset ending with the printer's
+  suffix (flattened on demand, 400 naming it when it does not resolve). Optional `filament_overrides`
+  (an object, or for `filaments` a list of objects or nulls) and `filament_names` (a string, or a list
+  of strings or nulls) give a filament registry values (bambu_profiles.filament_keys) and a preset
+  name, 400 {"error": "bad filament override: <key>..."} when invalid, before any slicing.
+- GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
+  that resolve.
+- GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
+  string `inherits`: {name, inherits, account, values: {registry key: number}, other_keys: [names]}.
+- POST /studio-presets/export: JSON {name, base, values} writes the Studio user preset
+  `<account>/filament/<name>.json` (studio_presets.export). 200 {name, account, file}, 400
+  {"error": "bad filament override: <key>..."} for a bad value, 409 {"error": "export_refused", detail}
+  when the name is not `BMCP *`, the account folder is ambiguous or missing, the target is not an own
+  BMCP preset or the base does not resolve, 422 for a malformed body. Nothing is written on a refusal.
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
@@ -44,13 +58,23 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from bambu_mcp.manifest import NAME_RE
+from bambu_profiles.filament_keys import FilamentKeyError, check_values
 from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
 from slice_agent.models import ModelFile, read_manifest, scan_models
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
-from slice_agent.profiles import filament_tray_info, flatten_all
-from slice_agent.runner import OUT_SUFFIX, Overrides, build_command, check_out_name, slice_isolated
+from slice_agent.profiles import UnknownFilament, filament_bases, filament_tray_info, flatten_all
+from slice_agent import studio_presets
+from slice_agent.runner import (
+    OUT_SUFFIX,
+    Overrides,
+    base_path,
+    build_command,
+    check_out_name,
+    has_copy,
+    slice_isolated,
+)
 from slice_agent.toolpath import build_toolpaths
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -64,7 +88,8 @@ ZIP_MAGIC = b"PK\x03\x04"
 _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
-_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors"}
+_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names"}
+_FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
 TOOLPATH_SUFFIX = ".toolpath.bin"
@@ -78,6 +103,12 @@ Slicer = Callable[..., tuple]
 
 class BadRequest(Exception):
     """A request problem reported to the client as 422 with a short detail."""
+
+
+class BadFilament(Exception):
+    """A filament override, name or base problem, reported as 400 {"error": text, "detail": text}.
+
+    A distinct status from 422: an agent of the previous release refuses the new fields with 422."""
 
 
 def _detail(text: str) -> str:
@@ -101,10 +132,59 @@ class Job:
     overrides: Overrides
     filaments: tuple[str, ...] = ()  # a multi-filament slice: a preset per declared filament
     colors: tuple[str, ...] = ()
+    # One entry per sliced filament (None: the plain base), both empty when no filament has one.
+    filament_overrides: tuple[dict | None, ...] = ()
+    filament_names: tuple[str | None, ...] = ()
 
     @property
     def out_name(self) -> str:
         return f"{self.name}-{self.job_id}-{'kit' if self.kit else 'p1'}"
+
+    @property
+    def bases(self) -> tuple[str, ...]:
+        """The filament presets the slice loads."""
+        return self.filaments if len(self.filaments) > 1 else (self.filament,)
+
+    def filament_kwargs(self) -> dict:
+        """The runner's per-filament fields, none when the job has none (today's call)."""
+        if not self.filament_overrides:
+            return {}
+        return {"filament_overrides": self.filament_overrides, "filament_names": self.filament_names}
+
+
+def _bad_filament(text: str) -> BadFilament:
+    return BadFilament(_detail(f"bad filament override: {text}"))
+
+
+def _filament_fields(data: dict, count: int) -> tuple[tuple, tuple]:
+    """``filament_overrides`` and ``filament_names`` as one entry per sliced filament, values checked
+    against the registry. Both empty when no filament gets one. Raises BadFilament."""
+    raw_overrides = data.get("filament_overrides")
+    raw_names = data.get("filament_names")
+    if count > 1:
+        for key, raw in (("filament_overrides", raw_overrides), ("filament_names", raw_names)):
+            if raw is not None and (not isinstance(raw, list) or len(raw) != count):
+                raise _bad_filament(f"{key} must be a list with one entry per filament")
+        overrides = raw_overrides or [None] * count
+        names = raw_names or [None] * count
+    else:
+        overrides, names = [raw_overrides], [raw_names]
+    checked: list[dict | None] = []
+    for raw in overrides:
+        if raw is not None and not isinstance(raw, dict):
+            raise _bad_filament("filament_overrides must be an object or null per filament")
+        try:
+            checked.append(None if raw is None else check_values(raw) or None)  # {} is no override
+        except FilamentKeyError as e:
+            raise _bad_filament(str(e)) from None
+    for name in names:
+        if name is not None and (
+            not isinstance(name, str) or not 0 < len(name) <= _FILAMENT_NAME_MAX or not name.isprintable()
+        ):
+            raise _bad_filament(f"filament_names must be 1..{_FILAMENT_NAME_MAX} printable characters or null")
+    if not has_copy(checked, names):
+        return (), ()
+    return tuple(checked), tuple(names)
 
 
 def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
@@ -162,16 +242,18 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
         raise BadRequest("filaments must be a list of preset names")
     if not isinstance(colors, list) or not all(isinstance(c, str) for c in colors):
         raise BadRequest("colors must be a list of #RRGGBB")
+    filament_overrides, filament_names = _filament_fields(data, len(filaments) if len(filaments) > 1 else 1)
     try:
         overrides = Overrides.parse(raw_overrides, names["nozzle"], cfg.profile)
         job = Job(
             job_id, name, kit, tuple(plates), overrides=overrides,
-            filaments=tuple(filaments), colors=tuple(colors), **names,
+            filaments=tuple(filaments), colors=tuple(colors),
+            filament_overrides=filament_overrides, filament_names=filament_names, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
             cfg, input_3mf=Path("upload.3mf"), out_name=job.out_name, kit=kit, overrides=overrides,
-            filaments=job.filaments, colors=job.colors, **names,
+            filaments=job.filaments, colors=job.colors, **job.filament_kwargs(), **names,
         )
     except ValueError as e:
         raise BadRequest(_detail(str(e))) from None
@@ -439,6 +521,10 @@ class SliceAgent:
             upload = await self._read_upload(request)
             raw_job, path = upload.finish()
             job = parse_job(raw_job, self.cfg)
+        except BadFilament as e:
+            upload.discard()
+            log.info("slice request refused: %s", e)
+            return _error(400, str(e), detail=str(e))
         except BadRequest as e:
             if upload is not None:
                 upload.discard()
@@ -450,6 +536,12 @@ class SliceAgent:
             log.exception("slice upload failed unexpectedly")
             return _error(500, "slice_failed", detail="internal error in slice-agent", log_tail="")
         try:
+            try:
+                await anyio.to_thread.run_sync(self._prepare_bases, job)
+            except UnknownFilament as e:
+                text = _detail(str(e))
+                log.info("slice job %s refused: %s", job.job_id, text)
+                return _error(400, text, detail=text)
             t0 = time.monotonic()
             log.info("slice job %s -> %s started (%d bytes)", job.job_id, job.out_name, upload.size)
             async with Lease(self.pc_agent, self.cfg.pc_agent_token, renew_s=self.lease_renew_s):
@@ -464,6 +556,45 @@ class SliceAgent:
             return _error(500, "slice_failed", detail="internal error in slice-agent", log_tail="")
         finally:
             upload.discard()
+
+    def _prepare_bases(self, job: Job) -> None:
+        """Flatten the job's bases that are not configured ones (cached). ``UnknownFilament``."""
+        for name in dict.fromkeys(job.bases):
+            base_path(self.cfg, name)
+
+    async def bases(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        return JSONResponse({"bases": await anyio.to_thread.run_sync(filament_bases, self.cfg)})
+
+    async def studio_presets(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        return JSONResponse({"presets": await anyio.to_thread.run_sync(studio_presets.scan, self.cfg)})
+
+    async def studio_export(self, request: Request) -> Response:
+        if not self.authorized(request):
+            return self.unauthorized()
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, UnicodeDecodeError):
+            return _error(422, "bad_request", detail="body must be JSON")
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("name"), str)
+            or not isinstance(body.get("base"), str)
+            or not isinstance(body.get("values", {}), dict)
+        ):
+            return _error(422, "bad_request", detail="expected {name: str, base: str, values: object}")
+        try:
+            path = await anyio.to_thread.run_sync(
+                studio_presets.export, self.cfg, body["name"], body["base"], body.get("values", {})
+            )
+        except FilamentKeyError as e:
+            return _error(400, _detail(f"bad filament override: {e}"), detail=_detail(str(e)))
+        except ValueError as e:
+            return _error(409, "export_refused", detail=_detail(self.redact(str(e))))
+        return JSONResponse({"name": body["name"], "account": path.parent.parent.name, "file": path.name})
 
     def _failed(self, detail: str, log_tail: str) -> dict:
         return {"error": "slice_failed", "detail": _detail(self.redact(detail)), "log_tail": self.redact(log_tail)}
@@ -498,6 +629,7 @@ class SliceAgent:
             kit=job.kit,
             overrides=job.overrides,
             **({"filaments": job.filaments, "colors": job.colors} if len(job.filaments) > 1 else {}),
+            **job.filament_kwargs(),
         )
         if final is None:
             if run.error_string and run.error_string.lower() != "success":
@@ -688,6 +820,9 @@ def create_app(
         routes=[
             Route("/health", agent.health, methods=["GET"]),
             Route("/slice", agent.slice, methods=["POST"]),
+            Route("/filament-bases", agent.bases, methods=["GET"]),
+            Route("/studio-presets", agent.studio_presets, methods=["GET"]),
+            Route("/studio-presets/export", agent.studio_export, methods=["POST"]),
             Route("/sliced/{name}", agent.sliced, methods=["GET"]),
             Route("/sliced/{name}/plate/{n:int}.png", agent.plate_png, methods=["GET"]),
             Route("/toolpaths/{name}", agent.toolpaths, methods=["GET"]),
@@ -736,7 +871,7 @@ def flatten(cfg: AgentConfig) -> int:
     for path in paths:
         if not path.name.startswith("filament-"):
             continue
-        preset = json.loads(path.read_text(encoding="utf-8"))
+        preset = json.loads(path.read_text(encoding="utf-8-sig"))
         info = filament_tray_info(preset)
         fields = " ".join(f"{k}={'?' if v is None else v}" for k, v in info.items())
         print(f"filament {preset.get('name')}: {fields}")

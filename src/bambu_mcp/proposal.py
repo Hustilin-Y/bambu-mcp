@@ -249,11 +249,12 @@ def _loaded(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spoo
 
 
 def usable_slots(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spool]) -> list[UsableSlot]:
-    """Loaded slots mapped to an active spool with a filament preset, in slot order."""
+    """Loaded slots mapped to an active spool with a filament preset, in slot order. A spool linked
+    to a catalogue line counts as having one: its preset comes from the line (filament_resolve)."""
     out = []
     for tray in _loaded(trays, spools_by_slot):
         spool = spools_by_slot.get((tray.ams, tray.slot))
-        if spool is None or not spool.active or not (spool.filament_preset or "").strip():
+        if spool is None or not spool.active or not ((spool.filament_preset or "").strip() or spool.line_id):
             continue
         out.append(UsableSlot(slot_number(tray.ams, tray.slot), tray.ams, tray.slot, spool))
     return out

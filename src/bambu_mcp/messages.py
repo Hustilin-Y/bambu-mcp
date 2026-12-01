@@ -960,3 +960,71 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
     {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},
 )
+
+
+# -- where a filament's settings come from (filament KB stage 2) -----------------------------
+
+_VALUE_WORDS = {
+    "filament_flow_ratio": "поток",
+    "pressure_advance": "K",
+    "filament_max_volumetric_speed": "макс. расход",
+    "nozzle_temperature": "температура сопла",
+    "nozzle_temperature_initial_layer": "температура сопла",
+    "nozzle_temperature_range_low": "диапазон сопла",
+    "nozzle_temperature_range_high": "диапазон сопла",
+    "filament_retraction_length": "ретракт",
+    "filament_retraction_speed": "ретракт",
+    "fan_min_speed": "обдув",
+    "fan_max_speed": "обдув",
+    "overhang_fan_speed": "обдув",
+    "filament_density": "плотность",
+    "slow_down_layer_time": "время слоя",
+}
+_CALIBRATION_PREFIX = "калибровка "
+
+
+def _value_word(key: str) -> str:
+    if key.endswith("_plate_temp") or key.endswith("_plate_temp_initial_layer"):
+        return "стол"
+    return _VALUE_WORDS.get(key, key)
+
+
+def _source_words(source: str) -> str:
+    """«из калибровки 03.12» for a calibration source, «из каталога» for the catalogue's."""
+    if source.startswith(_CALIBRATION_PREFIX):
+        return "из калибровки " + source[len(_CALIBRATION_PREFIX):].split(",")[0]
+    return "из каталога" if source == "каталог" else f"из {source}"
+
+
+def _and(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " и " + items[-1]
+
+
+def _value_phrases(values: Mapping[str, object]) -> dict[str, list[str]]:
+    """The source words of each group, with its values: «поток 0.98», «K 0.025», «стол»."""
+    groups: dict[str, dict[str, list[object]]] = {}
+    for key, v in values.items():
+        words = _source_words(v.source)  # type: ignore[attr-defined]
+        groups.setdefault(words, {}).setdefault(_value_word(key), []).append(v.value)  # type: ignore[attr-defined]
+    out: dict[str, list[str]] = {}
+    for words, by_word in groups.items():
+        out[words] = [f"{w} {vs[0]:g}" if len(vs) == 1 else w for w, vs in by_word.items()]
+    return out
+
+
+def filament_source_lines(resolution, manual_preset: str, prefix: str = "") -> list[str]:
+    """The proposal's lines for one filament: its preset and where the values come from, then the
+    resolver's notes. ``resolution`` None: a hand-made preset (``manual_preset``), no calibration.
+    ``prefix``: «Цвет 2: » in a multi-colour job."""
+    if resolution is None:
+        plain = md_literal(manual_preset) if manual_preset else "не задан"
+        return [f"{prefix}{'ручной' if prefix else 'Ручной'} пресет {plain}, без калибровки из базы"]
+    parts = [f"{_and(words)} {src}" for src, words in _value_phrases(resolution.values).items()]
+    rest = md_literal(resolution.base.split(" @")[0])
+    parts.append(f"{'остальное' if parts else 'всё'} из {rest}")
+    head = f"{prefix}{'пресет' if prefix else 'Пресет'} {md_literal(resolution.preset_name)}"
+    lines = [f"{head}: {', '.join(parts)}"]
+    if resolution.notes_ru:
+        notes = ". ".join(n[:1].upper() + n[1:] for n in resolution.notes_ru)
+        lines.append(md_literal(notes))
+    return lines

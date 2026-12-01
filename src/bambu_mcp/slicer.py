@@ -1,7 +1,8 @@
 """Clients for slicing on the owner's PC: wake it through orchestra-gateway, then talk to slice-agent.
 
 slice-agent API (``slice_agent.app``): ``POST /slice`` (multipart ``file`` + ``job``),
-``GET /sliced/<file>``, ``GET /sliced/<file>/plate/<n>.png`` and ``GET /health``, bearer token on all but /health.
+``GET /sliced/<file>``, ``GET /sliced/<file>/plate/<n>.png``, ``GET /filament-bases``,
+``GET /studio-presets``, ``POST /studio-presets/export`` and ``GET /health``, bearer token on all but /health.
 Outcome details are safe to show to the owner: they never carry a token or a server path
 (the agent redacts its own paths before answering).
 """
@@ -191,6 +192,24 @@ class SliceRequest:
     # A multi-filament slice: a preset and a colour per declared filament, in index order.
     filaments: tuple[str, ...] = ()
     colors: tuple[str, ...] = ()
+    # Generated presets of linked spools (filament KB stage 2): one entry per sliced filament
+    # (one for a single-filament job, else aligned with ``filaments``), None for a plain preset.
+    # Left out of the JSON when no entry has a copy, so an older agent slices unlinked spools.
+    filament_overrides: tuple[Mapping[str, float | int] | None, ...] = ()
+    filament_names: tuple[str | None, ...] = ()
+
+    @property
+    def has_copy(self) -> bool:
+        return any(o is not None for o in self.filament_overrides) or any(n is not None for n in self.filament_names)
+
+    def _copy_fields(self) -> dict[str, object]:
+        if not self.has_copy:
+            return {}
+        overrides = [None if o is None else dict(o) for o in self.filament_overrides]
+        names = list(self.filament_names)
+        if len(self.filaments) > 1:
+            return {"filament_overrides": overrides, "filament_names": names}
+        return {"filament_overrides": overrides[0] if overrides else None, "filament_names": names[0] if names else None}
 
     @property
     def out_file(self) -> str:
@@ -214,6 +233,7 @@ class SliceRequest:
                     if len(self.filaments) > 1
                     else {}
                 ),
+                **self._copy_fields(),
             }
         ).encode("utf-8")
 
@@ -295,6 +315,20 @@ def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
     return tuple(out)
 
 
+_OLD_AGENT_STUDIO = "slice-agent has no Studio preset routes: update slice-agent on the PC"
+OLD_AGENT_STUDIO_TEXT = "обнови slice-agent на ПК: он не знает пресеты Studio"
+
+
+def _scanned(entry: object) -> bool:
+    """A ``/studio-presets`` entry of the documented shape."""
+    return (
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(k), str) for k in ("name", "inherits", "account"))
+        and isinstance(entry.get("values"), dict)
+        and isinstance(entry.get("other_keys"), list)
+    )
+
+
 def _error_detail(status: int, body: object) -> str:
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, str) and detail.strip():
@@ -309,8 +343,95 @@ class SliceClient:
         self._url = url.rstrip("/")
         self._token = token
         self._http = http
+        self._bases: frozenset[str] | None = None
+
+    def known_bases(self) -> frozenset[str] | None:
+        """The cached ``/filament-bases`` answer, without asking: None when not known (yet)."""
+        return self._bases
+
+    def forget_bases(self) -> None:
+        """Drop the cached bases: the next ``bases()`` asks the agent again (a slice met an unknown base)."""
+        self._bases = None
+
+    async def bases(self) -> frozenset[str] | None:
+        """The filament bases slice-agent can resolve (``GET /filament-bases``), asked once and kept
+        until ``forget_bases`` (or the agent is seen down). None when it has no such route (an older
+        agent) or did not answer usably: never kept, so an updated agent is asked next time."""
+        if self._bases is not None:
+            return self._bases
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/filament-bases", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                status = resp.status_code
+                data = await _read_capped(resp, MAX_JSON_BYTES * 4) if status == 200 else b""
+        except (httpx.HTTPError, _TooLarge) as exc:
+            log.warning("slice-agent /filament-bases failed: %s", type(exc).__name__)
+            return None
+        if status == 404:
+            log.info("slice-agent has no /filament-bases: an older agent")
+            return None
+        body = _json(data) if status == 200 else None
+        bases = body.get("bases") if isinstance(body, dict) else None
+        if not isinstance(bases, list) or not all(isinstance(b, str) for b in bases):
+            log.warning("slice-agent /filament-bases answered HTTP %d without a list", status)
+            return None
+        self._bases = frozenset(bases)
+        return self._bases
+
+    async def studio_presets(self) -> list[dict]:
+        """The owner's Bambu Studio user filament presets (``GET /studio-presets``): each
+        ``{name, inherits, account, values, other_keys}``, malformed entries left out.
+        ``FetchError`` when the agent refuses, is too old or does not answer."""
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/studio-presets", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                status = resp.status_code
+                data = await _read_capped(resp, MAX_JSON_BYTES * 4) if status == 200 else b""
+        except _TooLarge:
+            raise FetchError(OVERSIZED, "ПК прислал слишком большой список пресетов") from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"slice-agent did not answer ({type(exc).__name__})", "слайсер на ПК не ответил") from None
+        if status == 404:
+            raise FetchError(_OLD_AGENT_STUDIO, OLD_AGENT_STUDIO_TEXT)
+        body = _json(data) if status == 200 else None
+        presets = body.get("presets") if isinstance(body, dict) else None
+        if not isinstance(presets, list):
+            raise FetchError(f"slice-agent answered HTTP {status} without a preset list", "ПК не отдал пресеты Studio")
+        return [p for p in presets if _scanned(p)]
+
+    async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict:
+        """Write the generated preset into Studio (``POST /studio-presets/export``): its
+        ``{name, account, file}``. ``FetchError`` with the agent's reason (paths redacted) otherwise."""
+        payload = {"name": name, "base": base, "values": dict(values)}
+        try:
+            resp = await self._http.post(
+                f"{self._url}/studio-presets/export", json=payload, headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            )
+        except httpx.HTTPError as exc:
+            raise FetchError(f"slice-agent did not answer ({type(exc).__name__})", "слайсер на ПК не ответил") from None
+        if resp.status_code == 404:
+            raise FetchError(_OLD_AGENT_STUDIO, OLD_AGENT_STUDIO_TEXT)
+        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
+        if resp.status_code == 200 and isinstance(body, dict) and all(
+            isinstance(body.get(k), str) for k in ("name", "account", "file")
+        ):
+            return {k: body[k] for k in ("name", "account", "file")}
+        if resp.status_code == 200:
+            raise FetchError(UNEXPECTED, "ПК ответил непонятно")
+        detail = _error_detail(resp.status_code, body)
+        raise FetchError(detail, detail)
 
     async def health(self) -> bool:
+        """True when slice-agent answers. False drops the cached bases: the agent that comes back
+        may be another version (the cache lives for one agent start)."""
+        up = await self._health()
+        if not up:
+            self.forget_bases()
+        return up
+
+    async def _health(self) -> bool:
         try:
             async with self._http.stream("GET", f"{self._url}/health", timeout=HEALTH_TIMEOUT) as resp:
                 if resp.status_code != 200:

@@ -37,6 +37,7 @@ from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
 from bambu_mcp.catalogue import load_builtin
+from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
     CostBreakdown,
@@ -60,6 +61,7 @@ from bambu_mcp.evaluation import (
     score,
     strength_proxy,
 )
+from bambu_mcp.filament_resolve import Resolution, resolve
 from bambu_mcp.foreign import Plan, file_picker, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
@@ -83,6 +85,7 @@ from bambu_mcp.messages import (
     eval_buttons,
     fit_question,
     filament_lines,
+    filament_source_lines,
     filament_pick_buttons,
     filament_slot_buttons,
     goal_buttons,
@@ -355,6 +358,16 @@ class Slicer(Protocol):
 
     async def fetch_toolpath(self, name: str, dest: Path) -> None: ...
 
+    def known_bases(self) -> frozenset[str] | None: ...
+
+    def forget_bases(self) -> None: ...
+
+    async def bases(self) -> frozenset[str] | None: ...
+
+    async def studio_presets(self) -> list[dict]: ...
+
+    async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict: ...
+
 
 class Waker(Protocol):
     """``slicer.GatewayWaker``."""
@@ -394,6 +407,9 @@ class SlicePlan:
     presets: tuple[str, ...] = ()
     colors: tuple[str, ...] = ()
     spools_by_filament: Mapping[int, Spool | None] = field(default_factory=dict)
+    # The generated preset of each linked spool (filament_resolve), None for an unlinked one:
+    # one entry for a single-filament job with a spool, else aligned with ``presets``.
+    resolutions: tuple[Resolution | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1867,7 +1883,7 @@ class Service:
         spool = spools.get(where) if choice.ams is not None else None
         tray = next((t for t in trays if (t.ams, t.slot) == where), None)
         color = choice.color_name or ((tray.color_rgba or "")[:6] if tray else "") or None
-        return SlicePlan(
+        plan = SlicePlan(
             manifest=manifest,
             settings=settings,
             choice=choice,
@@ -1881,6 +1897,7 @@ class Service:
             usable=tuple(usable_slots(trays, spools)),
             goal=goal_now,
         )
+        return self._resolved(plan, self._known_bases)
 
     def _multi_plan(
         self,
@@ -1931,7 +1948,7 @@ class Service:
                 if spool else colour_of.get(i, first.color)
             )
         choice = choices[first.index]
-        return SlicePlan(
+        plan = SlicePlan(
             manifest=manifest,
             settings=settings,
             choice=choice,
@@ -1949,6 +1966,70 @@ class Service:
             colors=tuple(colors),
             spools_by_filament=by_filament,
         )
+        return self._resolved(plan, self._known_bases)
+
+    def _known_bases(self) -> frozenset[str] | None:
+        return self._slicer.known_bases() if self._slicer is not None else None
+
+    def known_bases(self) -> frozenset[str] | None:
+        """The filament bases slice-agent last reported, without waking the PC: None when not known."""
+        return self._known_bases()
+
+    async def awake_slicer(self) -> Slicer:
+        """The slice-agent client once the PC is awake (the Studio preset tools).
+        ``ValueError`` naming the reason when it is not configured or the PC does not wake."""
+        if self._slicer is None:
+            raise ValueError("slice-agent is not configured: slice_agent_url and SLICE_AGENT_TOKEN are needed")
+        try:
+            awake = await (self._waker.wake_and_wait(WAKE_BUDGET_S) if self._waker else self._slicer.health())
+        except WakeError as exc:
+            raise ValueError(f"the PC did not wake: {exc}") from None
+        if not awake:
+            raise ValueError("the PC did not wake within 2 minutes")
+        return self._slicer
+
+    def _resolved(self, plan: SlicePlan, bases: Callable[[], frozenset[str] | None]) -> SlicePlan:
+        """The plan with each linked spool's generated preset: its base replaces the spool's own
+        preset. A plan of unlinked spools only comes back with no resolutions and the same presets.
+        ``bases`` is called only when a spool is linked: a plan of unlinked spools never asks the agent."""
+        if plan.choices:
+            first = used_filaments(plan.manifest)[0].index  # as _multi_plan: its first filament
+            spools = {i: plan.spools_by_filament.get(i) for i in range(1, len(plan.presets) + 1)}
+        else:
+            first = 1
+            spools = {1: plan.spool} if plan.spool is not None else {}
+        linked = [s for s in spools.values() if s is not None and s.line_id]
+        if linked:
+            catalogue, calibrations = catalogue_for(self._store), self._store.calibrations()
+            profile, available = self._settings.profile, bases()
+            res = {
+                i: resolve(s, catalogue, calibrations, profile, plan.nozzle, available)
+                if s is not None and s.line_id else None
+                for i, s in spools.items()
+            }
+        else:
+            res = dict.fromkeys(spools)
+
+        def preset(i: int) -> str:
+            spool = spools.get(i)
+            r = res.get(i)
+            return r.base if r is not None else ((spool.filament_preset or "") if spool else "")
+
+        filament = preset(first) or None
+        if not plan.choices:
+            return replace(plan, filament=filament, resolutions=tuple(res.values()))
+        presets = tuple(preset(i) if spools[i] is not None else (filament or "") for i in spools)
+        return replace(plan, filament=filament, presets=presets, resolutions=tuple(res.values()))
+
+    async def _with_bases(self, plan: SlicePlan, slicer: Slicer) -> SlicePlan:
+        """The plan again with the bases the awake slice-agent can resolve, when a spool is linked."""
+        if not any(r is not None for r in plan.resolutions):
+            return plan
+        available = await slicer.bases()
+        try:
+            return self._resolved(plan, lambda: available)
+        except ValueError as e:  # no Generic base for the line, a calibration row the registry refuses
+            raise _SliceFailed(str(e), md_literal(str(e))) from None
 
     def _predict(
         self, grams: float | None, minutes: float | None, spool: Spool | None, material: str
@@ -2046,6 +2127,7 @@ class Service:
         toolpath.unlink(missing_ok=True)  # an older slice's toolpaths never pass for this one
         toolpath.with_name(jobs_module.TOOLPATH_FAILED).unlink(missing_ok=True)
         data = await self._ready_to_slice(job, plan)
+        plan = await self._with_bases(plan, slicer)
         outcome = await self._slice_once(job, plan, slicer, data)
         # Before the job turns sliced: a re-slice claimed after that never meets this fetch still running.
         await self._keep_toolpath(slicer, job.id, outcome, toolpath)
@@ -2121,6 +2203,8 @@ class Service:
             overrides=plan.settings,
             filaments=plan.presets,
             colors=plan.colors,
+            filament_overrides=tuple(None if r is None else r.overrides() for r in plan.resolutions),
+            filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
         )
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
@@ -2138,6 +2222,11 @@ class Service:
             detail = outcome.detail or "slice failed"
             if plan.presets and re.search(r"unknown job field: (?:colors|filaments)", detail):
                 raise _SliceFailed(detail, OLD_AGENT_TEXT)
+            if request.has_copy and re.search(r"unknown job field: filament_(?:overrides|names)", detail):
+                slicer.forget_bases()  # asked again once the agent is updated
+                raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
+            if request.has_copy and re.search(r"unknown filament", detail):
+                slicer.forget_bases()  # the cached list named a base the agent no longer resolves
             raise _SliceFailed(detail, md_literal(detail))
         return outcome
 
@@ -2562,6 +2651,7 @@ class Service:
         job, plan = run.job, run.plan
         slicer = self._require_slicer()
         data = await self._ready_to_slice(job, plan)
+        plan = await self._with_bases(plan, slicer)
         entries: list[dict[str, Any]] = []
         progress = {"done": 0, "total": len(run.settings), "variants": []}
         self._eval_progress[job.id] = progress
@@ -4353,6 +4443,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
+    text = "\n".join([text, *_source_lines(plan)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4390,6 +4481,21 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _source_lines(plan: SlicePlan) -> list[str]:
+    """Where each filament's preset and values come from. An unlinked spool is marked as a
+    hand-made preset, so the missing calibration is visible. No spool: no line."""
+    if not plan.choices:
+        if not plan.resolutions:
+            return []
+        return filament_source_lines(plan.resolutions[0], plan.filament or "")
+    lines: list[str] = []
+    for i in sorted(plan.choices):
+        if i > len(plan.resolutions):
+            continue
+        lines += filament_source_lines(plan.resolutions[i - 1], plan.presets[i - 1], f"Цвет {i}: ")
+    return lines
 
 
 def _without_one_goal(rows: list[list[Button]], current: str) -> list[list[Button]]:
@@ -4455,6 +4561,7 @@ def _last_color(history: list[Job], name: str) -> str | None:
 
 
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
+OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
 
 
 def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
@@ -4462,7 +4569,8 @@ def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
     if plan.choices:
         for index, choice in sorted(plan.choices.items()):
             spool = plan.spools_by_filament.get(index)
-            if choice.ams is None or spool is None or not (spool.filament_preset or "").strip():
+            preset = plan.presets[index - 1] if 0 < index <= len(plan.presets) else ""
+            if choice.ams is None or spool is None or not preset.strip():
                 return (
                     f"filament {index} has no slot with a filament preset",
                     f"для цвета {index} нет слота с катушкой и пресетом филамента",
