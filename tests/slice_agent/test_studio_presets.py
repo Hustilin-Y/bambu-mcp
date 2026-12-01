@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from slice_agent import studio_presets
+from slice_agent import profiles, studio_presets
 from slice_agent.app import create_app
 from slice_agent.config import AgentConfig, load_config
 
@@ -318,3 +318,112 @@ def test_export_route_refusals(tmp_path):
                 json.dumps({"name": NAME, "values": {}})):
         r = c.post("/studio-presets/export", content=bad, headers={**AUTH, "content-type": "application/json"})
         assert r.status_code == 422, bad
+
+
+# ---- robustness (review fix round 1, ruling R9)
+
+
+def _strays(cfg: AgentConfig) -> None:
+    """Valid JSON that is not an object and a directory named like a preset, in every kind folder."""
+    for kind in ("filament", "machine", "process"):
+        folder = cfg.studio_data / "user" / "111" / kind
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "list.json").write_text("[1, 2]", encoding="utf-8")
+        (folder / "dir.json").mkdir()
+
+
+def test_stray_entries_never_break_scan_or_export(tmp_path):
+    cfg = make_cfg(tmp_path)
+    _strays(cfg)
+    put(user_dir(cfg, "111"), "Inherited", {"name": "Inherited", "inherits": PLA,
+                                            "filament_flow_ratio": ["0.97", "nil", "nil"]})
+    c = client(cfg)
+    r = c.get("/studio-presets", headers=AUTH)
+    assert r.status_code == 200
+    assert [p["name"] for p in r.json()["presets"]] == ["Inherited"]
+    r = c.post("/studio-presets/export", json={"name": NAME, "base": PLA, "values": {}}, headers=AUTH)
+    assert r.status_code == 200
+
+
+def test_resolve_failures_fall_back_in_scan_and_refuse_export(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    put(user_dir(cfg, "111"), "Inherited", {"name": "Inherited", "inherits": PLA,
+                                            "nozzle_temperature": ["230", "215", "nil"]})
+
+    def broken(*a, **kw):
+        raise TypeError("include is not a list")
+
+    monkeypatch.setattr(studio_presets, "_resolve", broken)
+    monkeypatch.setattr(profiles, "_resolve", broken)
+    c = client(cfg)
+    r = c.get("/studio-presets", headers=AUTH)
+    assert r.status_code == 200 and r.json()["presets"][0]["values"] == {"nozzle_temperature": 230}
+    before = snapshot(cfg.studio_data)
+    r = c.post("/studio-presets/export", json={"name": NAME, "base": PLA, "values": {}}, headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"] == "export_refused"
+    assert snapshot(cfg.studio_data) == before
+
+
+def test_export_refuses_a_directory_target(tmp_path):
+    cfg = make_cfg(tmp_path)
+    _strays(cfg)
+    (user_dir(cfg, "111") / f"{NAME}.json").mkdir()
+    _refused(cfg, NAME, PETG, {}, "not a BMCP preset")
+
+
+def test_export_refuses_a_base_that_is_not_an_object(tmp_path):
+    cfg = make_cfg(tmp_path)
+    user_dir(cfg, "111").mkdir(parents=True)
+    (cfg.studio_data / "system" / "BBL" / "filament" / "Broken @BBL P2S.json").write_text("[1]", encoding="utf-8")
+    _refused(cfg, NAME, "Broken @BBL P2S", {}, "base")
+
+
+def test_export_refuses_when_the_machine_preset_is_missing(tmp_path):
+    cfg = dataclasses.replace(make_cfg(tmp_path), machine={"0.4": "Missing machine"})
+    user_dir(cfg, "111").mkdir(parents=True)
+    _refused(cfg, NAME, PLA, {}, "base")
+
+
+def test_export_write_failure_is_a_refusal_without_paths(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    user_dir(cfg, "111").mkdir(parents=True)
+    profiles.flatten_filament(cfg, PETG)  # cached before os.replace (global) is broken
+
+    def denied(src, dst):
+        raise PermissionError(13, "Access is denied", str(dst))
+
+    monkeypatch.setattr(studio_presets.os, "replace", denied)
+    r = client(cfg).post("/studio-presets/export", json={"name": NAME, "base": PETG, "values": {}}, headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"] == "export_refused"
+    assert "Access is denied" in r.json()["detail"] and str(tmp_path) not in r.json()["detail"]
+    assert list(user_dir(cfg, "111").iterdir()) == []
+
+
+def test_bom_files_are_read(tmp_path):
+    cfg = make_cfg(tmp_path)
+    folder = user_dir(cfg, "111")
+    folder.mkdir(parents=True)
+    (folder / "A.json").write_text(json.dumps({"name": "A", "inherits": PETG, "filament_flow_ratio": ["0.97"]}),
+                                   encoding="utf-8-sig")
+    (folder / f"{NAME}.json").write_text(json.dumps({"name": NAME, "inherits": PETG}), encoding="utf-8-sig")
+    assert studio_presets.scan(cfg)[0]["values"] == {"filament_flow_ratio": 0.97}
+    studio_presets.export(cfg, NAME, PETG, {"filament_flow_ratio": 0.96})
+    assert json.loads((folder / f"{NAME}.json").read_text(encoding="utf-8"))["filament_flow_ratio"] == ["0.96"]
+
+
+def test_files_over_1mb_are_skipped(tmp_path):
+    cfg = make_cfg(tmp_path)
+    folder = user_dir(cfg, "111")
+    big = {"name": "Big", "inherits": PETG, "filament_notes": "x" * (1024 * 1024)}
+    put(folder, "Big", big)
+    assert studio_presets.scan(cfg) == []
+    put(folder, "other", {**big, "name": NAME})  # a big duplicate is not read
+    assert studio_presets.export(cfg, NAME, PETG, {}).exists()
+    put(folder, NAME, {**big, "name": NAME})  # a big target is not an own preset
+    _refused(cfg, NAME, PETG, {}, "not a BMCP preset")
+
+
+def test_duplicate_name_check_ignores_case(tmp_path):
+    cfg = make_cfg(tmp_path)
+    put(user_dir(cfg, "111"), "mine", {"name": NAME.upper(), "inherits": PETG})
+    _refused(cfg, NAME, PETG, {}, "mine.json")

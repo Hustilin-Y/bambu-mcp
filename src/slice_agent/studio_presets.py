@@ -32,6 +32,9 @@ IDENTITY_KEYS = frozenset({
 })
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ACCOUNT_RE = re.compile(r"[0-9]+")
+READ_MAX = 1024 * 1024  # a preset file larger than this is not read (Studio's are a few KB)
+# What resolving a damaged preset tree can raise (a missing preset, a loop, odd JSON shapes).
+_RESOLVE_ERRORS = (KeyError, ValueError, OSError, TypeError, AttributeError, RecursionError)
 
 
 def _variant_index(variants: object) -> int:
@@ -66,8 +69,11 @@ def _number(key: str, value: object) -> float | int | None:
 
 
 def _read(path: Path) -> dict | None:
+    """A preset file as an object, None when it is not a regular file up to READ_MAX, or not an object."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if not path.is_file() or path.stat().st_size > READ_MAX:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
@@ -91,10 +97,10 @@ def scan(cfg: AgentConfig) -> list[dict]:
     def inherited_variants(name: str) -> object:
         nonlocal idx
         if name not in base_variants:
-            idx = idx if idx is not None else _index(preset_roots(cfg))
-            try:
+            try:  # any failure: no inherited variant list, index 0
+                idx = idx if idx is not None else _index(preset_roots(cfg))
                 base_variants[name] = _resolve("filament", name, idx).get(VARIANT_KEY)
-            except (KeyError, ValueError, OSError, RecursionError):
+            except _RESOLVE_ERRORS:
                 base_variants[name] = None
         return base_variants[name]
 
@@ -194,7 +200,8 @@ def _check_target(folder: Path, name: str, target: Path) -> None:
         if os.path.normcase(other.name) == os.path.normcase(target.name):
             continue
         data = _read(other)
-        if data is not None and data.get("name") == name:
+        other_name = data.get("name") if data is not None else None
+        if isinstance(other_name, str) and other_name.casefold() == name.casefold():
             raise ValueError(f"{other.name} already holds a preset named {name!r}, left as it is")
 
 
@@ -217,20 +224,26 @@ def export(cfg: AgentConfig, name: str, base: str, values: dict) -> Path:
         _check_target(folder, name, target)
     try:
         check_filament_name(cfg, base)
-        flat = json.loads(flatten_filament(cfg, base).read_text(encoding="utf-8"))
-    except (UnknownFilament, OSError) as e:
-        raise ValueError(f"base preset does not resolve: {base!r}") from e
     except ValueError as e:
         raise ValueError(f"unknown base preset: {base!r}") from e
+    try:
+        flat = json.loads(flatten_filament(cfg, base).read_text(encoding="utf-8-sig"))
+    except (UnknownFilament, UnicodeDecodeError, *_RESOLVE_ERRORS) as e:
+        raise ValueError(f"base preset does not resolve: {base!r}") from e
+    if not isinstance(flat, dict):
+        raise ValueError(f"base preset does not resolve: {base!r}")
     preset: dict = {"name": name, "inherits": base, "from": "User", "filament_settings_id": [name]}
     if isinstance(flat.get("version"), str):
         preset["version"] = flat["version"]
     preset.update(_studio_values(flat, values))
-    folder.mkdir(exist_ok=True)
     tmp = folder / f"{name}.json.tmp"
     try:
-        tmp.write_text(json.dumps(preset, indent=4), encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
-    finally:
-        tmp.unlink(missing_ok=True)
+        folder.mkdir(exist_ok=True)
+        try:
+            tmp.write_text(json.dumps(preset, indent=4), encoding="utf-8", newline="\n")
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as e:  # the reason only: no paths of other files
+        raise ValueError(f"could not write the preset file: {e.strerror or type(e).__name__}") from e
     return target

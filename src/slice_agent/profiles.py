@@ -37,11 +37,15 @@ def _index(roots: list[Path]) -> Index:
     for kind in KINDS:
         for root in roots:
             for f in sorted((root / kind).glob("*.json")):
-                try:
-                    name = json.loads(f.read_text(encoding="utf-8")).get("name", f.stem)
-                except (ValueError, UnicodeDecodeError):
+                try:  # skip what is not a readable preset object (a stray directory, a JSON list)
+                    data = json.loads(f.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError, UnicodeDecodeError):
                     continue
-                idx[kind].setdefault(name, f)  # earlier roots win
+                if not isinstance(data, dict):
+                    continue
+                name = data.get("name", f.stem)
+                if isinstance(name, str):
+                    idx[kind].setdefault(name, f)  # earlier roots win
     return idx
 
 
