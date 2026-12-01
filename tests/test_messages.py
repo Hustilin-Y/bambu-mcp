@@ -361,7 +361,7 @@ def test_single_colour_confirmation_names_the_slot():
 
 def test_multi_colour_confirmation_has_no_single_slot_line():
     lines = _confirmation(("🎨 Цвет 1 (#FFFFFF): слот 3", "🎨 Цвет 3 (#792B36): слот 4"))
-    assert lines[1] == "Всего \~35 мин, 10 г"
+    assert lines[1] == r"Всего \~35 мин, 10 г"
     assert lines[2:4] == ["🎨 Цвет 1 (#FFFFFF): слот 3", "🎨 Цвет 3 (#792B36): слот 4"]
     assert not any(line.startswith("слот ") for line in lines)
 

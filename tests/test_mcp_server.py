@@ -2226,3 +2226,12 @@ def test_a_locked_layer_holds_in_every_variant_and_slice(jh):
     jh.call("slice_job", job_id=job_id, settings={"layer_height": 0.12})  # the owner's word wins
     jh.wait_status(job_id, "sliced")
     assert dict(jh.slicer.requests[-1].overrides)["layer_height"] == 0.12
+
+
+def test_update_spool_low_stock_default_drops_the_own_threshold(h):
+    spool = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
+                   price_uah=1.0, net_g=1000, low_stock_g=200)
+    back = h.call("update_spool", spool_id=spool["id"], low_stock_default=True)
+    assert back["low_stock_g"] is None
+    assert h.call_raw("update_spool", spool_id=spool["id"], low_stock_g=100,
+                      low_stock_default=True)["isError"] is True

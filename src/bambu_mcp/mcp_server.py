@@ -1087,6 +1087,7 @@ def build_mcp(
         bought_on: str | None = None,
         colour_slug: str | None = None,
         low_stock_g: float | None = None,
+        low_stock_default: bool = False,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
 
@@ -1097,9 +1098,12 @@ def build_mcp(
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
         colour_slug, low_stock_g: see add_spool. low_stock_g: omitted leaves it unchanged, 0 turns
-        the notice off, and there is no way back to the service default yet.
+        the notice off. low_stock_default=true drops the spool's own threshold, so the service
+        default applies again (not together with low_stock_g).
         """
         _check_low_stock_g(low_stock_g)
+        if low_stock_default and low_stock_g is not None:
+            raise ToolError("give low_stock_g or low_stock_default, not both")
         fields = {
             k: v
             for k, v in {
@@ -1124,6 +1128,8 @@ def build_mcp(
             }.items()
             if v is not None
         }
+        if low_stock_default:
+            fields["low_stock_g"] = None  # back to the service default
         if net_g is not None and net_g <= 0:
             raise ToolError("net_g must be positive")
         current = _spool_by_id(store, spool_id)
