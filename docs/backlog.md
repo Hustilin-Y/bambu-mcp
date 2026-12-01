@@ -1,6 +1,6 @@
 # Backlog
 
-Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it.
+Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it. Planned stages and their order: `docs/roadmap.md`.
 
 ## Multi-colour printing (PR #37–#42, 2026-11-30)
 
