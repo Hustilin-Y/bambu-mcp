@@ -93,12 +93,37 @@ def test_scan_unwraps_values_and_splits_keys(tmp_path):
     assert preset["inherits"] == PLA
     assert preset["account"] == "2689387375"
     assert preset["values"] == {
-        "filament_flow_ratio": 1.0189, "filament_max_volumetric_speed": 16.25,
-        "nozzle_temperature": 215, "filament_density": 1.24,
+        "filament_flow_ratio": 1.0189, "filament_max_volumetric_speed": 16.25, "filament_density": 1.24,
     }
-    assert isinstance(preset["values"]["nozzle_temperature"], int)
-    # Unparsable or out-of-range registry values and every non-registry setting by name, identity keys left out.
-    assert preset["other_keys"] == ["filament_start_gcode", "hot_plate_temp", "pressure_advance"]
+    # Unparsable or out-of-range registry values, values of another variant only, and every non-registry
+    # setting by name. Identity keys left out.
+    assert preset["other_keys"] == [
+        "filament_start_gcode", "hot_plate_temp", "nozzle_temperature (other variant)", "pressure_advance",
+    ]
+
+
+def test_scan_reads_the_standard_variant_by_index(tmp_path):
+    cfg = make_cfg(tmp_path)
+    order = ["Direct Drive High Flow", "Direct Drive Standard", "Direct Drive E3D High Flow"]
+    sysroot = cfg.studio_data / "system" / "BBL" / "filament"
+    put(sysroot, "Odd base @BBL P2S", {"name": "Odd base @BBL P2S", "inherits": "fdm_filament_pla",
+                                        "filament_extruder_variant": order})
+    # Own variant list.
+    put(user_dir(cfg, "111"), "Own", {"name": "Own", "inherits": PLA, "filament_extruder_variant": order,
+                                      "nozzle_temperature": ["230", "215", "nil"],
+                                      "filament_flow_ratio": ["0.97", "nil", "nil"]})
+    # Variant list inherited from the base.
+    put(user_dir(cfg, "111"), "Inherited", {"name": "Inherited", "inherits": "Odd base @BBL P2S",
+                                            "nozzle_temperature": ["230", "215", "nil"]})
+    # Base that does not resolve: index 0.
+    put(user_dir(cfg, "111"), "Lost", {"name": "Lost", "inherits": "Missing @BBL P2S",
+                                       "nozzle_temperature": ["230", "215", "nil"]})
+    got = {p["name"]: p for p in studio_presets.scan(cfg)}
+    assert got["Own"]["values"] == {"nozzle_temperature": 215}
+    assert isinstance(got["Own"]["values"]["nozzle_temperature"], int)
+    assert got["Own"]["other_keys"] == ["filament_flow_ratio (other variant)"]
+    assert got["Inherited"]["values"] == {"nozzle_temperature": 215}
+    assert got["Lost"]["values"] == {"nozzle_temperature": 230}
 
 
 def test_scan_lists_every_account_and_skips_non_presets(tmp_path):

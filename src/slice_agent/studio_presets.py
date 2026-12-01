@@ -17,13 +17,14 @@ from pathlib import Path
 
 from bambu_profiles.filament_keys import KEYS, FilamentKeyError, check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import UnknownFilament, flatten_filament
+from slice_agent.profiles import UnknownFilament, _index, _resolve, flatten_filament, preset_roots
 from slice_agent.runner import check_filament_name
 
 PREFIX = "BMCP "
 NAME_MAX = 120
 NIL = "nil"
 VARIANT_KEY = "filament_extruder_variant"
+STANDARD = "Direct Drive Standard"
 # Preset identity and bookkeeping, not settings: neither imported nor listed as other keys.
 IDENTITY_KEYS = frozenset({
     "name", "inherits", "from", "version", "filament_settings_id", "is_custom_defined", VARIANT_KEY,
@@ -33,11 +34,24 @@ _FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ACCOUNT_RE = re.compile(r"[0-9]+")
 
 
-def _first_value(value: object) -> object:
-    """The first non-``nil`` entry of a list value (None when there is none), else the value."""
-    if isinstance(value, list):
-        return next((v for v in value if v != NIL), None)
-    return value
+def _variant_index(variants: object) -> int:
+    """Index of the standard nozzle's variant (calibrations are for nozzle_type "standard"), 0 without one."""
+    if isinstance(variants, list) and STANDARD in variants:
+        return variants.index(STANDARD)
+    return 0
+
+
+def _pick(value: object, index: int) -> tuple[object, bool]:
+    """``(value, other_variant)``: the Standard variant's entry of a list value (None when ``nil``),
+    and whether only another variant sets it. A single-element list or a plain value is taken as is."""
+    if not isinstance(value, list):
+        return value, False
+    if len(value) <= 1:
+        return (value[0] if value and value[0] != NIL else None), False
+    picked = value[index] if index < len(value) else value[0]
+    if picked != NIL:
+        return picked, False
+    return None, any(v != NIL for v in value)
 
 
 def _number(key: str, value: object) -> float | int | None:
@@ -63,22 +77,49 @@ def scan(cfg: AgentConfig) -> list[dict]:
     """Every user filament preset with a string ``inherits``, sorted by account and name.
 
     Each: ``{name, inherits, account, values, other_keys}``. ``values`` holds the registry keys it
-    sets as numbers (first non-``nil`` entry of a list). A registry value that does not parse or is
-    out of range, and every key outside the registry, is listed by name in ``other_keys``. Keys set
-    only to ``nil`` are left out. Import never copies other keys (planner's call 8).
+    sets as numbers. Only the Standard variant counts (controller ruling R8): a multi-variant list
+    gives its entry at the index of "Direct Drive Standard" in the preset's own, else the inherited
+    base's, ``filament_extruder_variant`` (index 0 without one). A registry key set only for another
+    variant is listed as ``"<key> (other variant)"``. A registry value that does not parse or is out
+    of range, and every key outside the registry, is listed by name in ``other_keys``. Keys set only
+    to ``nil`` are left out. Import never copies other keys (planner's call 8).
     """
     out = []
+    idx = None
+    base_variants: dict[str, object] = {}
+
+    def inherited_variants(name: str) -> object:
+        nonlocal idx
+        if name not in base_variants:
+            idx = idx if idx is not None else _index(preset_roots(cfg))
+            try:
+                base_variants[name] = _resolve("filament", name, idx).get(VARIANT_KEY)
+            except (KeyError, ValueError, OSError, RecursionError):
+                base_variants[name] = None
+        return base_variants[name]
+
     for path in sorted((cfg.studio_data / "user").glob("*/filament/*.json")):
         data = _read(path)
         if data is None or not isinstance(data.get("inherits"), str) or not data["inherits"]:
             continue
+        variants = data.get(VARIANT_KEY)
+        if not isinstance(variants, list) and any(
+            isinstance(v, list) and len(v) > 1 for k, v in data.items() if k in KEYS
+        ):
+            variants = inherited_variants(data["inherits"])
+        index = _variant_index(variants)
         values: dict[str, float | int] = {}
         other: list[str] = []
         for key, raw in data.items():
             if key in IDENTITY_KEYS:
                 continue
-            value = _first_value(raw)
+            value, other_variant = _pick(raw, index)
+            if other_variant and key in KEYS:
+                other.append(f"{key} (other variant)")
+                continue
             if value is None:
+                if other_variant:
+                    other.append(key)
                 continue
             num = _number(key, value) if key in KEYS else None
             if num is None:
