@@ -157,6 +157,7 @@ export function spoolsUi(host) {
   let material = "";
   let form = null;  // {id: number | "new", draft, node, actions, number}
   const armed = new Map();  // a press that asks once: key -> until
+  const placedTips = new Map();  // slot number -> {id, tip}: the first tip of the spool just put there
   const searchInput = el("input", { type: "search", className: "sp-input", placeholder: "Поиск: №, бренд, цвет",
     oninput: (e) => { search = e.target.value; host.draw(); } });
 
@@ -316,19 +317,29 @@ export function spoolsUi(host) {
     const parts = [];
     if (sv.question) parts.push(el("p", { className: "sp-question" }, `❓ ${sv.question}`));
     if (sv.note) parts.push(el("p", { className: "sub" }, sv.note));
+    const placed = placedTips.get(slot.number);
+    if (placed && (slot.spoolId == null || placed.id === slot.spoolId)) parts.push(el("p", { className: "sp-tip" }, `Совет: ${placed.tip}`));
     const off = Boolean(v.down);
     const buttons = {
       same: () => el("button", { className: "pt-button primary", disabled: off,
-        onclick: () => host.ask("slot", { slot: num, spool_id: String(slot.spoolId) }) }, "Да, она"),
+        onclick: () => putSpool(num, slot.spoolId) }, "Да, она"),
       put: () => el("button", { className: `pt-button${sv.question && slot.spoolId == null ? " primary" : ""}`, disabled: off,
         onclick: () => { setPicking(!picking); if (!picking) host.ask("spools", {}); } },
       sv.question && slot.spoolId != null ? "Другая катушка" : "Поставить катушку"),
-      empty: () => twice(`empty:${num}`, "Слот пуст", "Точно пуст?", () => host.ask("slot", { slot: num, spool_id: "" })),
+      empty: () => twice(`empty:${num}`, "Слот пуст", "Точно пуст?", () => { placedTips.delete(slot.number); host.ask("slot", { slot: num, spool_id: "" }); }),
       send: () => el("button", { className: "pt-button", disabled: off, onclick: () => host.ask("slotsend", { slot: num }) }, "Отправить на принтер"),
     };
     parts.push(el("div", { className: "pt-row" }, ...sv.actions.map((a) => buttons[a]())));
     if (picking && !sv.note?.startsWith("Слот печатает")) parts.push(picker(slot, num, () => setPicking(false)));
     return parts;
+  }
+
+  /* Puts a spool into a slot. The answer's first tip shows under the slot while that spool stays there. */
+  async function putSpool(num, id) {
+    const answer = await host.ask("slot", { slot: num, spool_id: String(id) });
+    const tip = Array.isArray(answer?.tips) ? answer.tips.find((t) => typeof t === "string" && t) : null;
+    if (tip) placedTips.set(Number(num), { id, tip }); else placedTips.delete(Number(num));
+    host.draw();
   }
 
   function picker(slot, num, done) {
@@ -337,7 +348,7 @@ export function spoolsUi(host) {
     const rows = pickerView(data, slot);
     if (!rows.length) return el("p", { className: "sub" }, "На складе нет свободных катушек. Добавь на странице «Склад».");
     return el("div", { className: "sp-picker" }, ...rows.map((r) => el("button", { className: "sp-row",
-      onclick: async () => { done(); await host.ask("slot", { slot: num, spool_id: String(r.id) }); } },
+      onclick: async () => { done(); await putSpool(num, r.id); } },
     el("span", { className: "pt-swatch", style: r.color ? `background:${r.color}` : "" }),
     el("span", { className: "sp-text" }, el("span", { className: "sp-line" }, el("b", {}, r.number), ` ${r.title}`),
       el("span", { className: "sub" }, [r.brand, r.left, r.from].filter(Boolean).join(" · "))))));
@@ -401,6 +412,7 @@ export const SPOOL_CSS = `
 .sp-color { width: 52px; min-height: 44px; padding: 2px; flex: none; }
 .sp-armed { border-color: #e5484d; color: #e5484d; }
 .sp-question { font-weight: 600; margin: 6px 0; }
+.sp-tip { margin: 6px 0; font-size: 13px; color: var(--hint, var(--text)); }
 .sp-dry { margin-top: 8px; border-top: 1px solid var(--separator); padding-top: 8px; }
 .sp-picker { margin-top: 6px; }
 .sp-number { font-size: 48px; font-weight: 700; text-align: center; }

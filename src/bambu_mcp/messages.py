@@ -403,6 +403,11 @@ def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]
     return lines
 
 
+def tip_lines(tips: Sequence[str]) -> list[str]:
+    """«Совет: <tip>» per tip, escaped like the other proposal lines."""
+    return [f"Совет: {md_literal(tip)}" for tip in tips]
+
+
 def filament_pick_buttons(job_id: int, indexes: Sequence[int]) -> list[list[Button]]:
     """«Цвет N: сменить слот» per used filament: ``job:<id>:fpick:<n>``, two per row."""
     buttons = [Button(f"job:{job_id}:fpick:{i}", f"🎨 Цвет {i}: сменить слот") for i in indexes]

@@ -36,7 +36,7 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
-from bambu_mcp.catalogue import Line, effective_hygroscopic, load_builtin
+from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
@@ -112,6 +112,7 @@ from bambu_mcp.messages import (
     spool_buttons,
     spool_question,
     start_buttons,
+    tip_lines,
     control_buttons,
     snap_buttons,
     stop_buttons,
@@ -2193,7 +2194,8 @@ class Service:
             log.exception("job %d: the proposal's cost failed, sent without it", job.id)
             cost = None
         code, symbol = self._store.currency()
-        return _proposal(job, plan, cost, symbol, code=code, stale=stale)
+        tips = _tips(plan, catalogue_for(self._store))
+        return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:
         """The material whose power draw prices the plate: the slot spool's, else the file's."""
@@ -4546,11 +4548,13 @@ def _proposal(
     *,
     code: str | None = None,
     stale: bool = False,
+    tips: Sequence[str] = (),
 ) -> tuple[str, list[list[Button]]]:
     """The proposal's text and buttons: slice and change, the slot rows, the goal rows and,
     for a part, «Подобрать», then the variant row after an evaluation. At most
     ``MAX_BUTTONS``: the slot rows give way, and the goal rows to the variant row.
-    ``stale``: the cost's time is from a slice made with other settings."""
+    ``stale``: the cost's time is from a slice made with other settings. ``tips``: one
+    owner tip per filament, each a «Совет:» line after the source lines."""
     explicit = _explicit(job)
     text = render_proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
@@ -4559,7 +4563,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
-    text = "\n".join([text, *_source_lines(plan)])
+    text = "\n".join([text, *_source_lines(plan), *tip_lines(tips)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4597,6 +4601,22 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _tips(plan: SlicePlan, catalogue: Catalogue) -> list[str]:
+    """The first tip of each filament's spool line, in filament order. A line shows once
+    (two filaments on one line), a spool without a line or with an unknown one shows none."""
+    spools = (
+        [plan.spools_by_filament.get(i) for i in sorted(plan.choices)] if plan.choices else [plan.spool]
+    )
+    tips: list[str] = []
+    seen: set[str] = set()
+    for spool in spools:
+        if spool is None or not spool.line_id or spool.line_id in seen:
+            continue
+        seen.add(spool.line_id)
+        tips += catalogue.tips(spool.line_id)[:1]
+    return tips
 
 
 def _source_lines(plan: SlicePlan) -> list[str]:

@@ -114,10 +114,26 @@ def test_put_while_idle_sends_once(api):
     idle(api)
     spool = create(api)
     r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
-    assert r.json() == {"slot": 2, "spool_id": spool["id"], "sent": True, "why": None}
+    assert r.json() == {"slot": 2, "spool_id": spool["id"], "sent": True, "why": None, "tips": []}
     assert api.service.trays_sent == [dict(ams=0, slot=1, tray_info_idx="GFG99", tray_type="PETG",
                                            color_rgba="1E4FC8FF", nozzle_temp_min=220, nozzle_temp_max=270)]
     assert api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_put_of_a_linked_spool_answers_with_its_tips(api):
+    idle(api)
+    spool = create(api)
+    api.store.update_spool(spool["id"], line_id="sunlu-petg", spool_kind="plastic")
+    tips = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["tips"]
+    assert 1 <= len(tips) <= 3 and tips[0].startswith("Если открыта дольше 48 часов")
+    assert all("—" not in t and ";" not in t for t in tips)
+
+
+def test_put_without_a_line_or_into_nothing_has_no_tips(api):
+    idle(api)
+    spool = create(api)
+    assert api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]}).json()["tips"] == []
+    assert api.post("/v1/slots/2", headers=APP, json={"spool_id": None}).json()["tips"] == []
 
 
 def test_put_while_printing_maps_only(api):
@@ -169,7 +185,7 @@ def test_empty_slot_answers_question(api):
     api.store.record_presence(0, 3, False, 1.0)
     api.store.record_presence(0, 3, True, 2.0)
     r = api.post("/v1/slots/4", headers=APP, json={"spool_id": None})
-    assert r.json() == {"slot": 4, "spool_id": None, "sent": False, "why": None}
+    assert r.json() == {"slot": 4, "spool_id": None, "sent": False, "why": None, "tips": []}
     assert api.store.slot_questions() == {}
 
 

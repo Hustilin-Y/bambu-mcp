@@ -20,7 +20,7 @@ from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.evaluation import GOALS
-from bambu_mcp.messages import render_cost, render_proposal, render_sliced
+from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotifyClient
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
@@ -5597,3 +5597,57 @@ async def test_low_stock_weigh_above_then_print_below_notifies_again(harness):
     await until(lambda: store.outbox_count() == 0)
     low = [m["text"] for m in harness.notifier.sent if m["text"].startswith("Катушка №")]
     assert len(low) == 2 and low[1].startswith(f"Катушка №{sid} Elegoo PLA White: осталось 130 г.")
+
+
+# -- owner tips in the proposal (stage 4, Task 6) ------------------------------------------
+
+SUNLU_PETG_TIP = "Если открыта дольше 48 часов, посуши 4-6 часов перед печатью."
+
+
+async def test_proposal_adds_the_first_tip_of_the_spools_line(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1
+    assert f"Совет: {md_literal(SUNLU_PETG_TIP)}" in text.split("\n")
+    assert "посуши" in text and "дольше 48" in text and "проскальзывает" not in text  # only the first tip
+    mine = next(line for line in text.split("\n") if line.startswith("Совет:"))
+    assert "—" not in mine and ";" not in mine
+
+
+async def test_proposal_has_no_tip_for_an_unlinked_spool(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет" not in text
+
+
+async def test_proposal_has_no_tip_for_a_line_that_left_the_catalogue(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    link_spool(store, spool)
+    store.update_spool(spool, line_id="gone-line")
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет" not in text
+
+
+async def test_multi_proposal_shows_a_line_s_tip_once(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    blue = add_blue_spool(store)
+    link_spool(store, blue, "blue")  # the same line as the first spool
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1
+
+
+async def test_multi_proposal_tips_only_for_filaments_with_a_line(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)  # unlinked, filaments 1, 2 and 4
+    link_spool(store, add_blue_spool(store), "blue")  # filament 3
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1

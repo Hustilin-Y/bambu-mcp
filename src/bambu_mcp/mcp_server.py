@@ -1286,18 +1286,22 @@ def build_mcp(
 
         Needs an idle printer (IDLE, FINISH or FAILED), ams and slot 0..3 of a reported
         AMS unit (or ams 255, slot 254: the external spool, unverified on the printer), and a spool with material, color_hex, tray_info_idx and nozzle_temp_min/max.
-        Sent once: check the printer screen afterwards.
+        Sent once: check the printer screen afterwards. The answer's `tips` are the spool's
+        catalogue line tips (short Russian hints for the owner, empty without a line): relay them.
         """
         spool = _spool_by_id(store, spool_id)
         try:
             sent = load_tray(service, store, profile, spool, ams, slot, place=False)
         except SpoolRefused as exc:
             raise ToolError(exc.reason) from None
+        catalogue = catalogue_for(store)
+        loaded = _spool_by_id(store, spool_id)
         return {
             "sent": sent,
             "ams": ams,
             "slot": slot,
-            "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
+            "spool": _spool(loaded, catalogue),
+            "tips": list(catalogue.tips(loaded.line_id)),
             "note": LOAD_SPOOL_NOTE,
         }
 

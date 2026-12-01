@@ -474,6 +474,7 @@ def test_catalogue_lines_filters_case_insensitively(h):
 def test_catalogue_line_full_and_unknown(h):
     line = h.call("catalogue_line", line_id="sunlu-petg")
     assert line["brand"] == "SUNLU" and line["nozzle_c"] == [240, 260] and line["notes"]
+    assert line["tips"] and all(isinstance(t, str) for t in line["tips"])
     missing = h.call_raw("catalogue_line", line_id="nope")
     assert missing["isError"] is True and "nope" in missing["content"][0]["text"]
 
@@ -632,6 +633,21 @@ def _loadable_spool(h, **changes) -> dict:
 
 def _idle(h, gcode_state: str = "IDLE") -> None:
     h.service.state = replace(h.service.state, gcode_state=gcode_state)
+
+
+def test_load_spool_lists_the_tips_of_a_linked_spool(h):
+    _idle(h)
+    spool = _loadable_spool(h, line_id="sunlu-petg", spool_kind="plastic")
+    out = h.call("load_spool", spool_id=spool["id"], ams=0, slot=0)
+    tips = h.call("catalogue_line", line_id="sunlu-petg")["tips"]
+    assert out["tips"] == tips and 1 <= len(tips) <= 3
+    assert all("—" not in t and ";" not in t for t in out["tips"])
+
+
+def test_load_spool_of_an_unlinked_spool_has_no_tips(h):
+    _idle(h)
+    spool = _loadable_spool(h)
+    assert h.call("load_spool", spool_id=spool["id"], ams=0, slot=0)["tips"] == []
 
 
 def test_load_spool_maps_slot_and_sends_once(h):

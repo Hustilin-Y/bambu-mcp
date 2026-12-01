@@ -254,7 +254,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(422, "не понял, какую катушку")
         if slot_in_use(service.state, settings) == number:
             return _refused(409, "слот печатает сейчас")
-        answer = {"slot": number, "spool_id": spool_id, "sent": False, "why": None}
+        answer = {"slot": number, "spool_id": spool_id, "sent": False, "why": None, "tips": []}
         if spool_id is None:
             store.place_spool(*where, None)
             return JSONResponse(answer)
@@ -263,6 +263,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             return _refused(404, "нет такой катушки")
         if not spool.active:
             return _refused(422, "катушка убрана со склада, сначала верни её")
+        answer["tips"] = list(catalogue_for(store).tips(spool.line_id))
         feeding = slot_in_use(service.state, settings)
         if feeding is not None and feeding in {slot_number(a, s) for a, s in store.spool_slots(spool_id)}:
             where = "с внешней катушки" if feeding == 0 else f"из слота {feeding}"

@@ -93,6 +93,11 @@ class Catalogue:
         """The line with this id, KeyError when there is none."""
         return self.lines[id]
 
+    def tips(self, line_id: str | None) -> tuple[str, ...]:
+        """The owner tips of a line: none for no line id or a line the catalogue no longer has."""
+        line = self.lines.get(line_id) if line_id else None
+        return line.tips if line is not None else ()
+
     def find(self, brand: str | None = None, material: str | None = None, text: str | None = None) -> list[Line]:
         """Lines matching every given filter: brand and material compare case-insensitively,
         ``text`` is a case-insensitive substring of the name or of a tag."""

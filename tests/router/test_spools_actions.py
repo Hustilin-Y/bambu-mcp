@@ -86,6 +86,14 @@ def test_slot_answer_texts(mc):
     assert "error" in mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "-1", "spool_id": ""})
 
 
+def test_slot_answer_passes_the_tips_on(mc):
+    serve(mc)
+    mc.client.answers["/v1/slots/2"] = (200, {"slot": 2, "spool_id": 12, "sent": True, "why": None,
+                                              "tips": ["Совет один.", "Совет два."]})
+    got = mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "2", "spool_id": "12"})
+    assert got == {"text": "Слот 2: №12, отправил на принтер.", "tips": ["Совет один.", "Совет два."]}
+
+
 def test_state_carries_inventory_or_catalog(mc):
     serve(mc, inventory(300, retired=40))
     mc.chat.open = {"alice"}
