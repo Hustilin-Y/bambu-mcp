@@ -20,5 +20,5 @@ filaments 2 and 4 are declared but unused.
 
 ## Results
 
-- Slice (step 3): pending.
-- Print (step 5): pending.
+- Slice (step 3): passed 2026-12-01, checked by the owner.
+- Print (step 5): passed 2026-12-01, checked by the owner. Print 27 (`chuki-15-p1`), finished in 35 min: filament 1 took 3.69 g from spool 5 (древесный), filament 3 took 6.42 g from spool 8 (ruby red).

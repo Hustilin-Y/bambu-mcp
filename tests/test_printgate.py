@@ -633,8 +633,15 @@ def test_print_file_info_lists_each_filament(tmp_path: Path):
     assert info.filament_count == 2
 
 
-def test_multi_all_good_warns_it_is_unverified():
+def test_multi_all_good_has_no_warning_on_the_p2s():
     result = _multi()
+    assert result.blocking == []
+    assert result.warnings == []
+
+
+def test_multi_warns_while_the_profile_lists_it_unverified():
+    from dataclasses import replace
+    result = _multi(profile=replace(P2S, unverified=frozenset({"multi_filament"})))
     assert result.blocking == []
     assert any("Многоцветная печать ещё не проверена" in w for w in result.warnings)
 
