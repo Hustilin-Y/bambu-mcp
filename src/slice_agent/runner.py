@@ -15,8 +15,9 @@ from pathlib import Path
 
 from bambu_mcp.manifest import INFILL_PATTERNS
 from bambu_profiles import PrinterProfile, load_profile
+from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import _slug
+from slice_agent.profiles import base_file, flatten_filament, preset_suffix
 
 DEFAULT_TIMEOUT_S = 300
 OUT_SUFFIX = ".gcode.3mf"
@@ -140,6 +141,21 @@ _COLOUR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
 MULTI_PROCESS_KEYS = {"enable_prime_tower": "1", "support_filament": "0", "support_interface_filament": "0"}
 
 
+def check_filament_name(cfg: AgentConfig, name: str) -> None:
+    """A configured preset, or any name ending with the printer's suffix (flattened on demand).
+
+    Whether such a name resolves is checked when it is flattened (``UnknownFilament``).
+    """
+    suffix = preset_suffix(cfg.profile)
+    if name not in cfg.filaments and not (suffix and name.endswith(suffix) and len(name) > len(suffix)):
+        raise ValueError(f"unknown filament: {name!r}")
+
+
+def base_path(cfg: AgentConfig, name: str) -> Path:
+    """The flattened base: a configured one as ``slice-agent flatten`` wrote it, others on demand."""
+    return base_file(cfg, name) if name in cfg.filaments else flatten_filament(cfg, name)
+
+
 def check_filaments(cfg: AgentConfig, filaments: Sequence[str], colors: Sequence[str]) -> None:
     """A multi-filament list: 2..16 known presets and as many #RRGGBB colours. ``ValueError``."""
     if not 1 < len(filaments) <= MAX_FILAMENTS:
@@ -147,8 +163,7 @@ def check_filaments(cfg: AgentConfig, filaments: Sequence[str], colors: Sequence
     if len(colors) != len(filaments):
         raise ValueError("colors must have one colour per filament")
     for name in filaments:
-        if name not in cfg.filaments:
-            raise ValueError(f"unknown filament: {name!r}")
+        check_filament_name(cfg, name)
     for colour in colors:
         if not isinstance(colour, str) or not _COLOUR_RE.fullmatch(colour):
             raise ValueError("colors must be #RRGGBB")
@@ -159,6 +174,42 @@ def multi_files(out_dir: Path, count: int) -> tuple[list[Path], Path]:
     return [out_dir / f"filament-{i}.json" for i in range(1, count + 1)], out_dir / MULTI_PROCESS
 
 
+def has_copy(overrides: Sequence[Mapping | None], names: Sequence[str | None]) -> bool:
+    """Whether any filament gets an override or a name (else today's plain base is sliced)."""
+    return any(overrides) or any(names)
+
+
+def write_filament_copies(
+    cfg: AgentConfig,
+    bases: Sequence[str],
+    overrides: Sequence[Mapping[str, object] | None],
+    names: Sequence[str | None],
+    colors: Sequence[str],
+    out_dir: Path,
+) -> list[Path]:
+    """One filament preset copy per base in ``out_dir`` (``multi_files``): the flattened base, the
+    override values in Studio form (registry-checked, ``ValueError`` naming the key), ``name`` and
+    ``filament_settings_id`` set to the given name, ``filament_colour`` when colours are given.
+    An empty override or name leaves that part of the base as it is. ``inherits`` stays the base."""
+    count = len(bases)
+    overrides = list(overrides) or [None] * count
+    names = list(names) or [None] * count
+    if len(overrides) != count or len(names) != count or (colors and len(colors) != count):
+        raise ValueError("filament_overrides and filament_names must have one entry per filament")
+    values = [preset_values(check_values(o)) if o else {} for o in overrides]  # all checked before any write
+    paths, _ = multi_files(out_dir, count)
+    for i, (path, base) in enumerate(zip(paths, bases, strict=True)):
+        data = json.loads(base_path(cfg, base).read_text(encoding="utf-8"))
+        data.update(values[i])
+        if names[i]:
+            data["name"] = names[i]
+            data["filament_settings_id"] = [names[i]]
+        if colors:
+            data["filament_colour"] = [colors[i].upper()]
+        path.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    return paths
+
+
 def write_multi_profiles(
     cfg: AgentConfig,
     *,
@@ -167,16 +218,16 @@ def write_multi_profiles(
     filaments: Sequence[str],
     colors: Sequence[str],
     out_dir: Path,
+    filament_overrides: Sequence[Mapping[str, object] | None] = (),
+    filament_names: Sequence[str | None] = (),
 ) -> None:
     """Copies of the flattened presets for one multi-filament slice: each filament with its slot's
-    colour (Studio computes the flush volumes from them), the process with MULTI_PROCESS_KEYS."""
+    colour (Studio computes the flush volumes from them) and its own overrides and name, the
+    process with MULTI_PROCESS_KEYS."""
     check_filaments(cfg, filaments, colors)
+    write_filament_copies(cfg, filaments, filament_overrides, filament_names, colors, out_dir)
     prof = cfg.profiles_dir
-    paths, process_path = multi_files(out_dir, len(filaments))
-    for path, name, colour in zip(paths, filaments, colors, strict=True):
-        data = json.loads((prof / f"filament-{_slug(name)}.json").read_text(encoding="utf-8"))
-        data["filament_colour"] = [colour.upper()]
-        path.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _, process_path = multi_files(out_dir, len(filaments))
     process = nozzle_process_set(cfg, process_set, nozzle)
     data = json.loads((prof / f"process-{process}.json").read_text(encoding="utf-8"))
     data.update(MULTI_PROCESS_KEYS)
@@ -197,30 +248,36 @@ def build_command(
     out_dir: Path | None = None,
     filaments: Sequence[str] = (),
     colors: Sequence[str] = (),
+    filament_overrides: Sequence[Mapping[str, object] | None] = (),
+    filament_names: Sequence[str | None] = (),
 ) -> list[str]:
     """argv for the Studio CLI. Names are checked against the config before they reach a path.
 
     ``filaments`` (2..16, one per declared filament, with ``colors``) slice with the copies
-    ``write_multi_profiles`` puts in ``out_dir``; one filament or none is today's command.
+    ``write_multi_profiles`` puts in ``out_dir``; one filament or none is today's command, unless
+    ``filament_overrides``/``filament_names`` (one entry per filament) give it an override or a
+    name: then it slices with the ``write_filament_copies`` copy in ``out_dir``.
     """
     check_out_name(out_name)
     if nozzle not in cfg.machine:
         raise ValueError(f"unknown nozzle: {nozzle!r}")
     if process_set not in cfg.process_sets:
         raise ValueError(f"unknown process_set: {process_set!r}")
-    if filament not in cfg.filaments:
-        raise ValueError(f"unknown filament: {filament!r}")
+    check_filament_name(cfg, filament)
     plate_type = str(overrides.values.get("curr_bed_type", plate_type))
     if plate_type not in cfg.profile.plate_types:
         raise ValueError(f"unknown plate_type: {plate_type!r}")
     process = nozzle_process_set(cfg, process_set, nozzle)
     prof = cfg.profiles_dir
     process_file = prof / f"process-{process}.json"
-    filament_files = str(prof / f"filament-{_slug(filament)}.json")
+    filament_files = str(base_file(cfg, filament))
+    work = out_dir or cfg.sliced_dir / f".work-{out_name}"
     if len(filaments) > 1:
         check_filaments(cfg, filaments, colors)
-        paths, process_file = multi_files(out_dir or cfg.sliced_dir / f".work-{out_name}", len(filaments))
+        paths, process_file = multi_files(work, len(filaments))
         filament_files = ";".join(str(p) for p in paths)
+    elif has_copy(filament_overrides, filament_names):
+        filament_files = str(multi_files(work, 1)[0][0])
     return [
         str(cfg.studio_exe),
         "--slice", "0",
@@ -350,6 +407,8 @@ def slice_isolated(
         if work.exists():
             shutil.rmtree(work)  # a leftover from a crashed run; failure propagates (OSError)
         work.mkdir(parents=True)
+        filament_overrides = build_kwargs.get("filament_overrides") or ()
+        filament_names = build_kwargs.get("filament_names") or ()
         if len(build_kwargs.get("filaments") or ()) > 1:
             write_multi_profiles(
                 cfg,
@@ -358,7 +417,11 @@ def slice_isolated(
                 filaments=build_kwargs["filaments"],
                 colors=build_kwargs.get("colors") or (),
                 out_dir=work,
+                filament_overrides=filament_overrides,
+                filament_names=filament_names,
             )
+        elif has_copy(filament_overrides, filament_names):
+            write_filament_copies(cfg, [build_kwargs["filament"]], filament_overrides, filament_names, (), work)
         run = run_slice(cmd, work, timeout_s, popen, killer)
         produced = work / f"{out_name}{OUT_SUFFIX}"
         if run.return_code != 0 or not produced.is_file():
