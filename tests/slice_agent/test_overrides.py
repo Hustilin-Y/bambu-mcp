@@ -325,3 +325,56 @@ def test_without_the_new_fields_the_slicer_call_is_todays(tmp_path):
                             filament_overrides=[None, None], filament_names=[None, None]), headers=AUTH)
     (call,) = multi.calls
     assert "filament_overrides" not in call and "filament_names" not in call
+
+
+# -- multi-variant bases (final review finding 1) ------------------------------------------
+
+VARIANTS = ["Direct Drive Standard", "Direct Drive High Flow", "Direct Drive E3D High Flow"]
+PLA = "Generic PLA @BBL P2S"
+
+
+def add_multi_variant_base(cfg: AgentConfig, variants: list[str] = VARIANTS) -> None:
+    """A base shaped like Studio 02.x P2S Generic presets: per-variant keys are 3-element lists."""
+    sysroot = cfg.studio_data / "system" / "BBL"
+    put(sysroot, "filament", "fdm_filament_pla", type="filament", filament_type=["PLA"],
+        filament_extruder_variant=variants, filament_flow_ratio=["0.98", "0.97", "0.96"],
+        filament_max_volumetric_speed=["21", "40", "35"], nozzle_temperature=["220", "230", "225"],
+        pressure_advance=["0.02", "0.03", "0.04"], enable_pressure_advance=["0", "0", "1"],
+        filament_density=["1.26"])
+    put(sysroot, "filament", PLA, inherits="fdm_filament_pla")
+
+
+def test_copy_over_multi_variant_base_puts_the_override_at_standard(tmp_path):
+    cfg = make_cfg(tmp_path)
+    add_multi_variant_base(cfg)
+    work = tmp_path / "work"
+    work.mkdir()
+    (path,) = runner.write_filament_copies(
+        cfg, [PLA], [{"filament_flow_ratio": 1.0189, "pressure_advance": 0.025, "filament_density": 1.24}],
+        ["BMCP PLA"], [], work,
+    )
+    data = load(path)
+    assert data["filament_extruder_variant"] == VARIANTS
+    assert data["filament_flow_ratio"] == ["1.0189", "0.97", "0.96"]
+    assert data["pressure_advance"] == ["0.025", "0.03", "0.04"]
+    assert data["enable_pressure_advance"] == ["1", "0", "1"]
+    assert data["filament_max_volumetric_speed"] == ["21", "40", "35"]  # not overridden: the base's
+    assert data["filament_density"] == ["1.24"]  # one value in the base: not per variant
+
+
+def test_multi_colour_copies_over_multi_variant_bases(tmp_path):
+    cfg = make_cfg(tmp_path)
+    order = ["Direct Drive High Flow", "Direct Drive Standard", "Direct Drive E3D High Flow"]
+    add_multi_variant_base(cfg, order)
+    profiles.flatten_all(cfg)
+    work = tmp_path / "work"
+    work.mkdir()
+    one, two = runner.write_filament_copies(
+        cfg, [PLA, PETG], [{"filament_flow_ratio": 1.01, "nozzle_temperature": 215}, {"filament_flow_ratio": 0.9}],
+        ["BMCP A", "BMCP B"], ["#ffffff", "#000000"], work,
+    )
+    first = load(one)
+    assert first["filament_flow_ratio"] == ["0.98", "1.01", "0.96"]  # Standard is index 1 here
+    assert first["nozzle_temperature"] == ["220", "215", "225"]
+    assert first["filament_colour"] == ["#FFFFFF"]
+    assert load(two)["filament_flow_ratio"] == ["0.9"]  # a single-variant base stays one element

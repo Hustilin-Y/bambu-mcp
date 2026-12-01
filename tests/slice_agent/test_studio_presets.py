@@ -176,6 +176,20 @@ def test_export_multi_variant_base_keeps_studio_shape(tmp_path):
     }
 
 
+def test_export_puts_the_override_at_the_standard_index(tmp_path):
+    data = build_tree(tmp_path)
+    order = ["Direct Drive High Flow", "Direct Drive Standard", "Direct Drive E3D High Flow"]
+    base = data / "system" / "BBL" / "filament" / "fdm_filament_pla.json"
+    tree = json.loads(base.read_text(encoding="utf-8"))
+    base.write_text(json.dumps({**tree, "filament_extruder_variant": order}), encoding="utf-8")
+    cfg = make_cfg(tmp_path, data)
+    user_dir(cfg, "2689387375").mkdir(parents=True)
+    path = studio_presets.export(cfg, "BMCP X", PLA, {"filament_flow_ratio": 1.0189})
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["filament_extruder_variant"] == order
+    assert written["filament_flow_ratio"] == ["nil", "1.0189", "nil"]
+
+
 def test_export_uses_configured_account_folder(tmp_path):
     cfg = make_cfg(tmp_path, studio_user_dir="default")
     user_dir(cfg, "111").mkdir(parents=True)

@@ -24,6 +24,36 @@ _MACHINE_KEEP = {"name", "inherits", "compatible_printers", "from", "type", "set
 _ID_KEY = {"machine": "printer_settings_id", "process": "print_settings_id", "filament": "filament_settings_id"}
 
 Index = dict[str, dict[str, Path]]
+# Studio's per-extruder-variant lists: one entry per filament_extruder_variant, "nil" = inherit.
+VARIANT_KEY = "filament_extruder_variant"
+STANDARD = "Direct Drive Standard"
+NIL = "nil"
+
+
+def variant_index(variants: object) -> int:
+    """Index of the standard nozzle's variant (calibrations are for nozzle_type "standard"), 0 without one."""
+    if isinstance(variants, list) and STANDARD in variants:
+        return variants.index(STANDARD)
+    return 0
+
+
+def variant_values(base: dict, values: dict[str, list[str]], fill: str | None = None) -> dict[str, list[str]]:
+    """One-element Studio values shaped like ``base``: a key the base holds per variant (a list as
+    long as its ``filament_extruder_variant``, 2 or more) gets the value at the Standard variant's
+    index and, elsewhere, the base's own entries (``fill`` None, a full preset for the CLI) or
+    ``fill`` (``"nil"`` in a user preset that inherits the base). Other keys stay one element."""
+    variants = base.get(VARIANT_KEY)
+    count = len(variants) if isinstance(variants, list) and len(variants) > 1 else 1
+    index = variant_index(variants)
+    out: dict[str, list[str]] = {}
+    for key, value in values.items():
+        base_value = base.get(key)
+        if count > 1 and isinstance(base_value, list) and len(base_value) == count and len(value) == 1:
+            full = list(base_value) if fill is None else [fill] * count
+            full[index] = value[0]
+            value = full
+        out[key] = value
+    return out
 
 
 def preset_roots(cfg: AgentConfig) -> list[Path]:

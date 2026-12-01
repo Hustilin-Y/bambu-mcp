@@ -17,7 +17,7 @@ from bambu_mcp.manifest import INFILL_PATTERNS
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import base_file, flatten_filament, preset_suffix
+from slice_agent.profiles import base_file, flatten_filament, preset_suffix, variant_values
 
 DEFAULT_TIMEOUT_S = 300
 OUT_SUFFIX = ".gcode.3mf"
@@ -188,7 +188,8 @@ def write_filament_copies(
     out_dir: Path,
 ) -> list[Path]:
     """One filament preset copy per base in ``out_dir`` (``multi_files``): the flattened base, the
-    override values in Studio form (registry-checked, ``ValueError`` naming the key), ``name`` and
+    override values in Studio form (registry-checked, ``ValueError`` naming the key, a multi-variant
+    base key keeps the base's other variants and gets the value at the Standard one), ``name`` and
     ``filament_settings_id`` set to the given name, ``filament_colour`` when colours are given.
     An empty override or name leaves that part of the base as it is. ``inherits`` stays the base."""
     count = len(bases)
@@ -200,7 +201,7 @@ def write_filament_copies(
     paths, _ = multi_files(out_dir, count)
     for i, (path, base) in enumerate(zip(paths, bases, strict=True)):
         data = json.loads(base_path(cfg, base).read_text(encoding="utf-8"))
-        data.update(values[i])
+        data.update(variant_values(data, values[i]))  # the override at the Standard variant
         if names[i]:
             data["name"] = names[i]
             data["filament_settings_id"] = [names[i]]

@@ -17,14 +17,21 @@ from pathlib import Path
 
 from bambu_profiles.filament_keys import KEYS, FilamentKeyError, check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import UnknownFilament, _index, _resolve, flatten_filament, preset_roots
+from slice_agent.profiles import (
+    NIL,
+    VARIANT_KEY,
+    UnknownFilament,
+    _index,
+    _resolve,
+    flatten_filament,
+    preset_roots,
+    variant_index,
+    variant_values,
+)
 from slice_agent.runner import check_filament_name
 
 PREFIX = "BMCP "
 NAME_MAX = 120
-NIL = "nil"
-VARIANT_KEY = "filament_extruder_variant"
-STANDARD = "Direct Drive Standard"
 # Preset identity and bookkeeping, not settings: neither imported nor listed as other keys.
 IDENTITY_KEYS = frozenset({
     "name", "inherits", "from", "version", "filament_settings_id", "is_custom_defined", VARIANT_KEY,
@@ -35,13 +42,6 @@ _ACCOUNT_RE = re.compile(r"[0-9]+")
 READ_MAX = 1024 * 1024  # a preset file larger than this is not read (Studio's are a few KB)
 # What resolving a damaged preset tree can raise (a missing preset, a loop, odd JSON shapes).
 _RESOLVE_ERRORS = (KeyError, ValueError, OSError, TypeError, AttributeError, RecursionError)
-
-
-def _variant_index(variants: object) -> int:
-    """Index of the standard nozzle's variant (calibrations are for nozzle_type "standard"), 0 without one."""
-    if isinstance(variants, list) and STANDARD in variants:
-        return variants.index(STANDARD)
-    return 0
 
 
 def _pick(value: object, index: int) -> tuple[object, bool]:
@@ -113,7 +113,7 @@ def scan(cfg: AgentConfig) -> list[dict]:
             isinstance(v, list) and len(v) > 1 for k, v in data.items() if k in KEYS
         ):
             variants = inherited_variants(data["inherits"])
-        index = _variant_index(variants)
+        index = variant_index(variants)
         values: dict[str, float | int] = {}
         other: list[str] = []
         for key, raw in data.items():
@@ -175,17 +175,11 @@ def account_dir(cfg: AgentConfig) -> Path:
 
 
 def _studio_values(base: dict, values: dict) -> dict[str, list[str]]:
-    """Override values in Studio form, multi-variant where the base key is: ``[v, "nil", ...]``."""
-    variants = base.get(VARIANT_KEY)
-    count = len(variants) if isinstance(variants, list) and len(variants) > 1 else 1
-    out: dict[str, list[str]] = {}
-    for key, value in preset_values(values).items():
-        base_value = base.get(key)
-        if count > 1 and isinstance(base_value, list) and len(base_value) == count:
-            value = value + [NIL] * (count - 1)
-        out[key] = value
+    """Override values in Studio form, multi-variant where the base key is: the value at the
+    Standard variant's index, ``"nil"`` elsewhere."""
+    out = variant_values(base, preset_values(values), fill=NIL)
     if any(len(v) > 1 for v in out.values()):
-        out = {VARIANT_KEY: list(variants), **out}
+        out = {VARIANT_KEY: list(base[VARIANT_KEY]), **out}
     return out
 
 
