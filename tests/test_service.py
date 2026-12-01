@@ -4777,7 +4777,7 @@ async def test_multi_prepare_binds_the_mapping_and_the_start_maps_each_filament(
     job = multi_sliced(harness, blue)
     link = harness.links[-1]
     result = await service.prepare_print(job.id)
-    assert any("Многоцветная печать ещё не проверена" in w for w in result.warnings)
+    assert not any("Многоцветная печать ещё не проверена" in w for w in result.warnings)
     assert "🎨 Цвет 1" in result.text and "🎨 Цвет 3" in result.text and "слот 2" in result.text
     assert "⚠️ ⚠️" not in result.text
     conf = harness.store.confirmation(result.confirm_id)
