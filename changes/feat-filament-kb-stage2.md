@@ -10,3 +10,12 @@
 ### Changed
 - A slice-agent older than this release fails a linked spool with «обнови slice-agent на ПК: он не знает пресеты из базы», unlinked spools still slice. Update the agent on the PC (a restart must also kill the old python child on port 11436, see `deploy/slice-agent/README.md`).
 - Calibrations for high-flow nozzles are stored but not applied yet: slicing uses the standard nozzle ones.
+- A spool linked to a catalogue line in stage 1 now slices on its line's base with the generated preset, its hand `filament_preset` no longer applies to slicing.
+- `calibration_resolve` lists an unverified line's catalogue values as `catalogue_reference` (shown, never applied).
+- The proposal reads «всё из <base>» when a filament has no value over its base.
+
+### Fixed
+- Preset copies sent to the Studio CLI over a multi-variant base (Studio 02.x P2S Generic presets) keep a full-length list per variant key: the override at the `Direct Drive Standard` position, the base's own values elsewhere. Before, a one-element list replaced the three variants. Export to Studio puts the override at the Standard index too.
+- Before the PC has reported its bases, a proposal on a vendor base notes that the base may change to Generic.
+- Verified catalogue values (nozzle range, density) are checked against the registry, a bad one names the line.
+- slice-agent: `GET /filament-bases` skips a damaged preset instead of failing with 500, and every preset JSON is read with a BOM allowed.
