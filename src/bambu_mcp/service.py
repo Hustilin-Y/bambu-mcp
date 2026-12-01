@@ -85,6 +85,7 @@ from bambu_mcp.messages import (
     eval_buttons,
     fit_question,
     filament_lines,
+    filament_source_lines,
     filament_pick_buttons,
     filament_slot_buttons,
     goal_buttons,
@@ -4421,6 +4422,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
+    text = "\n".join([text, *_source_lines(plan)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4458,6 +4460,19 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _source_lines(plan: SlicePlan) -> list[str]:
+    """Where each filament's preset and values come from. Nothing for a job of unlinked spools:
+    its proposal reads as before the knowledge base."""
+    if not any(r is not None for r in plan.resolutions):
+        return []
+    if not plan.choices:
+        return filament_source_lines(plan.resolutions[0], plan.filament or "")
+    lines: list[str] = []
+    for i in sorted(plan.choices):
+        lines += filament_source_lines(plan.resolutions[i - 1], plan.presets[i - 1], f"Цвет {i}: ")
+    return lines
 
 
 def _without_one_goal(rows: list[list[Button]], current: str) -> list[list[Button]]:

@@ -793,3 +793,82 @@ def test_slots_json_round_trip():
             slots_to_json(bad)
     with pytest.raises(ValueError):
         slots_from_json('{"1": 99}')
+
+
+# -- where a filament's settings come from (filament KB stage 2) ----------------------------
+
+from bambu_mcp.filament_resolve import Resolution, Value  # noqa: E402
+from bambu_mcp.messages import filament_source_lines  # noqa: E402
+
+
+def _res(values, notes=(), base="SUNLU PETG @BBL P2S", fallback=None, name="BMCP SUNLU PETG @P2S 0.4"):
+    return Resolution(name, base, fallback, values, tuple(notes))
+
+
+CAL = "калибровка 03.12, flow"
+
+
+def test_source_line_groups_values_by_source():
+    res = _res({
+        "filament_flow_ratio": Value(0.98, "line", CAL),
+        "pressure_advance": Value(0.025, "line", CAL),
+        "nozzle_temperature_range_low": Value(230, "catalogue", "каталог"),
+        "nozzle_temperature_range_high": Value(250, "catalogue", "каталог"),
+    })
+    (line,) = filament_source_lines(res, "")
+    assert line == (
+        r"Пресет BMCP SUNLU PETG @P2S 0.4: поток 0.98 и K 0.025 из калибровки 03.12, "
+        r"диапазон сопла из каталога, остальное из SUNLU PETG"
+    )
+
+
+def test_source_line_without_calibration_says_so_in_the_note():
+    res = _res({"filament_density": Value(1.27, "catalogue", "каталог")}, ["калибровки для сопла 0.4 нет"])
+    line, note = filament_source_lines(res, "")
+    assert line.endswith("плотность 1.27 из каталога, остальное из SUNLU PETG")
+    assert note == "Калибровки для сопла 0.4 нет"
+
+
+def test_source_line_with_fallback_base_and_note():
+    res = _res(
+        {"filament_flow_ratio": Value(0.97, "spool", "калибровка 04.12, flow")},
+        ["базового пресета SUNLU для P2S нет, беру Generic PETG"], base="Generic PETG @BBL P2S", fallback="SUNLU PETG @BBL P2S",
+    )
+    line, note = filament_source_lines(res, "")
+    assert line.endswith("поток 0.97 из калибровки 04.12, остальное из Generic PETG")
+    assert note == "Базового пресета SUNLU для P2S нет, беру Generic PETG"
+
+
+def test_source_line_names_plate_and_multi_key_values_without_numbers():
+    res = _res({
+        "hot_plate_temp": Value(80, "line", CAL),
+        "textured_plate_temp": Value(80, "line", CAL),
+        "fan_min_speed": Value(10, "line", CAL),
+        "fan_max_speed": Value(40, "line", CAL),
+        "filament_retraction_length": Value(0.8, "line", CAL),
+    })
+    (line,) = filament_source_lines(res, "")
+    assert "стол, обдув и ретракт 0.8 из калибровки 03.12" in line
+
+
+def test_source_line_of_an_unlinked_spool():
+    assert filament_source_lines(None, "Generic PETG @BBL P2S") == [
+        "Ручной пресет Generic PETG @BBL P2S, без калибровки из базы"
+    ]
+    assert filament_source_lines(None, "Generic PETG @BBL P2S", "Цвет 2: ") == [
+        "Цвет 2: ручной пресет Generic PETG @BBL P2S, без калибровки из базы"
+    ]
+
+
+def test_source_line_prefix_for_a_multi_colour_job():
+    (line,) = filament_source_lines(_res({}), "", "Цвет 3: ")
+    assert line.startswith("Цвет 3: пресет BMCP")
+
+
+def test_source_lines_have_no_em_dash_or_semicolon():
+    res = _res(
+        {"filament_flow_ratio": Value(0.98, "line", CAL), "pressure_advance": Value(0.02, "spool", CAL)},
+        ["базового пресета SUNLU для P2S нет, беру Generic PETG", "калибровки для сопла 0.4 нет"],
+    )
+    text = "\n".join(filament_source_lines(res, "") + filament_source_lines(None, "Generic PETG @BBL P2S", "Цвет 1: "))
+    assert "—" not in text and ";" not in text

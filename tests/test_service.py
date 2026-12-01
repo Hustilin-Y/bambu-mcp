@@ -5243,3 +5243,58 @@ async def test_multi_picks_a_linked_spool_without_its_own_preset(tmp_path):
     assert plan.presets == (PRESET, PRESET, SUNLU, PRESET)
     assert plan.resolutions[2] is not None
     store.close()
+
+
+# -- the proposal says where each filament's settings come from (Task 6) -------------------
+
+async def test_linked_proposal_says_where_values_come_from(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer(bases=frozenset({SUNLU, GENERIC})))
+    link_spool(store, add_spool(store))
+    calibrate(store, filament_flow_ratio=0.98, pressure_advance=0.025)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    text, _rows = service._proposal(job, plan)
+    assert "Пресет BMCP SUNLU PETG black @P2S 0.4: поток 0.98 и K 0.025 из калибровки 03.12" in text
+    mine = text.split("Пресет BMCP", 1)[1].split("\n")[0]
+    assert "—" not in mine and ";" not in mine
+
+
+async def test_linked_proposal_without_nozzle_calibration_says_so(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Калибровки для сопла 0.4 нет" in text
+
+
+async def test_linked_proposal_names_the_fallback_base(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._resolved(service._plan(job, None, "standard"), lambda: frozenset({GENERIC}))
+    text, _rows = service._proposal(job, plan)
+    assert "остальное из Generic PETG" in text
+    assert "Базового пресета SUNLU для P2S нет, беру Generic PETG" in text
+
+
+async def test_unlinked_proposal_text_is_unchanged(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None,)
+    text, rows = service._proposal(job, plan)
+    assert (text, rows) == service._proposal(job, replace(plan, resolutions=()))
+    assert "пресет" not in text.lower()
+
+
+async def test_multi_proposal_mixes_linked_and_manual_presets(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    link_spool(store, blue, "blue")
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Цвет 3: пресет BMCP SUNLU PETG blue @P2S 0.4" in text
+    assert "Цвет 1: ручной пресет Generic PETG @BBL P2S, без калибровки из базы" in text
+    store.close()
