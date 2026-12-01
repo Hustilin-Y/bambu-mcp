@@ -428,3 +428,124 @@ def test_mcp_mark_dried_validates(h):
     assert h.call_raw("mark_dried", spool_id=s, dried_on="30.11.2026").get("isError")
     assert h.call_raw("mark_dried", spool_id=999).get("isError")
     assert h.store.spools()[0].last_dried_on is None
+
+
+# -- daily drying reminder (filament KB stage 4, task 4) ----------------------------------------
+
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+from bambu_mcp.service import Service  # noqa: E402
+
+from test_service import T0, until  # noqa: E402
+
+CLOSING = "Сушить: попроси ассистента или нажми в Складе."
+
+
+def _ago(days):
+    return (T0.date() - timedelta(days=days)).isoformat()
+
+
+def _slot(h, slot, material, dried_days=None, ams=0, line_id=None, color="c"):
+    s = h.store.add_spool("x", material, color, "#FFFFFF", "p", 1, 1000, line_id=line_id)
+    if dried_days is not None:
+        h.store.update_spool(s, last_dried_on=_ago(dried_days))
+    h.store.map_slot(ams, slot, s)
+    return s
+
+
+async def _fire(h, service, now=T0):
+    """Run the check, let the outbox deliver, return the reminder text sent (None when none)."""
+    before = len(h.notifier.sent)
+    queued = service.check_drying_reminder(now)
+    await until(lambda: h.store.outbox_count() == 0)
+    sent = [m["text"] for m in h.notifier.sent[before:]]
+    assert queued == bool(sent)
+    return sent[0] if sent else None
+
+
+async def test_reminder_waits_for_the_hour(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30)
+    assert await _fire(h, service, T0.replace(hour=7)) is None  # 09:00 in Kyiv, the hour is 10
+    assert h.store.get_meta("dry_remind_on") is None
+    assert await _fire(h, service, T0.replace(hour=8)) is not None  # 10:00 sharp
+
+
+async def test_reminder_high_limit_is_seven_days(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 8, color="old")
+    _slot(h, 1, "PA", 6, color="fresh")
+    text = await _fire(h, service)
+    assert "old" in text and "fresh" not in text and "8 дн." in text
+
+
+async def test_reminder_medium_limit_is_twenty_one_days(svc):
+    h, service = svc
+    _slot(h, 0, "PETG", 22, color="old")
+    _slot(h, 1, "PETG", 20, color="fresh")
+    text = await _fire(h, service)
+    assert "old" in text and "fresh" not in text and "22 дн." in text
+
+
+async def test_reminder_unknown_date_and_exact_wording(svc):
+    h, service = svc
+    _slot(h, 0, "PA", None, color="mystery")
+    text = await _fire(h, service)
+    assert "mystery" in text and "когда сушилась, неизвестно" in text
+    assert text.rstrip().endswith(CLOSING)
+
+
+async def test_reminder_never_lists_low_or_spools_outside_slots(svc):
+    h, service = svc
+    _slot(h, 0, "PLA", 400, color="plain")
+    h.store.add_spool("x", "PA", "shelf", "#FFFFFF", "p", 1, 1000)  # not in a slot
+    off = _slot(h, 1, "PA", 400, color="retired")
+    h.store.update_spool(off, active=False)
+    assert await _fire(h, service) is None
+    assert h.store.get_meta("dry_remind_on") is None
+
+
+async def test_reminder_uses_the_catalogue_line_level(svc):
+    h, service = svc
+    line_local(h, "sunlu-petg", hygroscopic="high")
+    _slot(h, 0, "PETG", 8, line_id="sunlu-petg", color="linked")  # medium by material, high by the line
+    assert "linked" in await _fire(h, service)
+
+
+async def test_reminder_groups_by_unit(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30, color="first")
+    _slot(h, 0, "PA", 30, ams=1, color="second")
+    report = unit(bits="FF")
+    report["print"]["ams"]["ams"].append({"id": "1", "info": "10001003", "dry_time": 0, "dry_sf_reason": [],
+                                          "tray": [{"id": str(i), "tray_type": "PA"} for i in range(4)]})
+    await h.feed_report(report)
+    text = await _fire(h, service)
+    assert text.index("AMS 1") < text.index("first") < text.index("AMS 2") < text.index("second")
+
+
+async def test_reminder_once_a_day_and_across_a_restart(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30)
+    assert await _fire(h, service) is not None
+    assert await _fire(h, service, T0 + timedelta(hours=1)) is None  # same day
+    assert h.store.get_meta("dry_remind_on") == T0.astimezone(service._tz).date().isoformat()
+    fresh = Service(service._secrets, h.settings, h.store, h.notifier, h._factory, service._camera, clock=h.clock)
+    fresh._state = service._state  # the restarted service already heard the printer
+    assert fresh.check_drying_reminder(T0 + timedelta(hours=2)) is False  # the message left the outbox, still no duplicate
+    assert h.store.outbox_count() == 0
+    assert await _fire(h, service, T0 + timedelta(days=1)) is not None  # next day: a new one
+
+
+async def test_reminder_empty_list_sends_nothing(svc):
+    h, service = svc
+    assert await _fire(h, service) is None
+    assert h.store.get_meta("dry_remind_on") is None
+
+
+async def test_reminder_text_has_no_em_dash_or_semicolon(svc):
+    h, service = svc
+    _slot(h, 0, "PA", 30)
+    _slot(h, 1, "PA", None)
+    text = await _fire(h, service)
+    assert "—" not in text and ";" not in text

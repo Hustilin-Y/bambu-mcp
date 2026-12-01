@@ -36,7 +36,7 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
-from bambu_mcp.catalogue import load_builtin
+from bambu_mcp.catalogue import Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
@@ -81,6 +81,7 @@ from bambu_mcp.messages import (
     UNLOAD_ASK_TEXT,
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
+    drying_reminder,
     unload_buttons,
     eval_buttons,
     fit_question,
@@ -189,6 +190,8 @@ ACTIVE_STATES = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 AUTH_FAILED_TEXT = "Принтер отклонил код доступа: проверь, не сменился ли он"
 TARIFF_META_KEY = "tariff_reminded_on"
 TARIFF_CHECK_INTERVAL_S = 24 * 3600
+DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
+DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
 MAX_SPOOL_BUTTONS = MAX_BUTTONS - 1  # plus "не списывать"
@@ -904,6 +907,7 @@ class Service:
             asyncio.create_task(self._send_outbox(), name="bambu-outbox"),
             asyncio.create_task(self._consume_presses(), name="bambu-presses"),
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
+            asyncio.create_task(self._drying_reminder_loop(), name="bambu-dry-remind"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         link.start()
@@ -949,6 +953,50 @@ class Service:
             self._enqueue("tariff", text, f"tariff-reminder|{today.isoformat()}")
             self._store.set_meta(TARIFF_META_KEY, today.isoformat())
         return True
+
+    def check_drying_reminder(self, now: datetime) -> bool:
+        """Queue the daily drying reminder when due. Returns True when it was queued.
+
+        At or after ``dry_remind_hour`` (owner's time), once a day: hygroscopic spools in AMS slots
+        (line level high or medium) whose last drying is older than the limit or unknown. The sent
+        date is kept in meta because the outbox forgets a message once it is delivered.
+        """
+        local = now.astimezone(self._tz)
+        if local.hour < self._settings.dry_remind_hour:
+            return False
+        today = local.date()
+        if self._store.get_meta(DRY_REMIND_META_KEY) == today.isoformat():
+            return False
+        units = self._dry_due(today)
+        if not units:
+            return False
+        with self._store.transaction():
+            self._enqueue("drying", drying_reminder(units), f"dry-remind|{today.isoformat()}")
+            self._store.set_meta(DRY_REMIND_META_KEY, today.isoformat())
+        return True
+
+    def _dry_due(self, today: date) -> dict[int, list[tuple[Spool, int | None]]]:
+        """Per AMS unit: the loaded spools that are hygroscopic enough and not dried recently."""
+        limits = {"high": self._settings.dry_remind_days_high, "medium": self._settings.dry_remind_days_medium}
+        catalogue = catalogue_for(self._store)
+        out: dict[int, list[tuple[Spool, int | None]]] = {}
+        for ams in sorted({tray.ams for tray in self._state.trays}):
+            for spool in self.unit_spools(ams):
+                if isinstance(spool, str):
+                    continue
+                line = catalogue.lines.get(spool.line_id) if spool.line_id else None
+                if line is None:  # no line: the material's default level
+                    line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
+                limit = limits.get(effective_hygroscopic(line))
+                if limit is None:
+                    continue
+                days = None
+                if spool.last_dried_on:
+                    days = (today - date.fromisoformat(spool.last_dried_on)).days
+                    if days <= limit:
+                        continue
+                out.setdefault(ams, []).append((spool, days))
+        return out
 
     async def send_next(self) -> float | None:
         """Try the oldest outbox message once.
@@ -1248,6 +1296,14 @@ class Service:
             except Exception:
                 log.exception("tariff reminder check failed")
             await asyncio.sleep(TARIFF_CHECK_INTERVAL_S)
+
+    async def _drying_reminder_loop(self) -> None:
+        while True:
+            try:
+                self.check_drying_reminder(self._clock())
+            except Exception:
+                log.exception("drying reminder check failed")
+            await asyncio.sleep(DRY_REMIND_CHECK_INTERVAL_S)
 
     # -- outbox ----------------------------------------------------------------
 

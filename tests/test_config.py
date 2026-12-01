@@ -263,3 +263,17 @@ def _empty(tmp_path):
     path = tmp_path / "empty.toml"
     path.write_text("")
     return path
+
+
+def test_drying_reminder_settings(tmp_path):
+    s = Settings()
+    assert (s.dry_remind_days_high, s.dry_remind_days_medium, s.dry_remind_hour) == (7, 21, 10)
+    toml = tmp_path / "config.toml"
+    toml.write_text("dry_remind_days_high = 5\ndry_remind_days_medium = 14\ndry_remind_hour = 9\n")
+    s = Settings.load(toml)
+    assert (s.dry_remind_days_high, s.dry_remind_days_medium, s.dry_remind_hour) == (5, 14, 9)
+    for bad in ("dry_remind_days_high = -1", "dry_remind_days_medium = 1.5", "dry_remind_hour = 24",
+                "dry_remind_hour = true", 'dry_remind_days_high = "7"'):
+        toml.write_text(bad + "\n")
+        with pytest.raises(ValueError):
+            Settings.load(toml)

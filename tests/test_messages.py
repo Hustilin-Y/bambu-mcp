@@ -364,3 +364,17 @@ def test_multi_colour_confirmation_has_no_single_slot_line():
     assert lines[1] == "Всего \~35 мин, 10 г"
     assert lines[2:4] == ["🎨 Цвет 1 (#FFFFFF): слот 3", "🎨 Цвет 3 (#792B36): слот 4"]
     assert not any(line.startswith("слот ") for line in lines)
+
+
+def test_drying_reminder_text():
+    from bambu_mcp.messages import drying_reminder
+
+    a = Spool(id=7, brand="SUNLU", material="PETG", color_name="белый", color_hex="#FFFFFF", filament_preset=None,
+              price_uah=1, net_g=1000, remaining_g=900, active=True)
+    b = replace(a, id=3, material="PA", color_name="чёрный")
+    text = drying_reminder({0: [(a, 25)], 1: [(b, None)]})
+    assert "AMS 1" in text and "AMS 2" in text
+    assert "№7 SUNLU PETG белый" in text and "25 дн. назад" in text
+    assert "№3 SUNLU PA чёрный: когда сушилась, неизвестно" in text
+    assert text.endswith("Сушить: попроси ассистента или нажми в Складе.")
+    assert "—" not in text and ";" not in text
