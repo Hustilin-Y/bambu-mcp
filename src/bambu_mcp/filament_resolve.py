@@ -112,7 +112,7 @@ def _scope_key(scope: str, spool: Spool) -> str | None:
         return spool.colour_slug or None
     if scope == "batch":
         return spool.batch or None
-    return str(spool.id)
+    return str(spool.id) if spool.id else None  # a line probe (resolve_line) has no spool layer
 
 
 def _source(c: Calibration) -> str:
@@ -186,3 +186,22 @@ def resolve(
         parts.append(f"#{spool.id}")
     parts.append(f"@{model} {nozzle}")
     return Resolution(_UNSAFE.sub("-", " ".join(parts)), base, replaced, values, tuple(notes))
+
+
+def resolve_line(
+    line_id: str,
+    catalogue: Catalogue,
+    calibrations: Sequence[Calibration],
+    profile: PrinterProfile,
+    nozzle: str,
+    available_bases: frozenset[str] | None,
+    colour_slug: str | None = None,
+    batch: str | None = None,
+) -> Resolution | None:
+    """``resolve`` for a line, optionally one colour and batch of it, without a spool: what a new
+    spool of it would get (no spool layer). None for an unknown line."""
+    probe = Spool(
+        id=0, brand="", material="", color_name="", color_hex="", filament_preset=None, price_uah=0.0,
+        net_g=1.0, remaining_g=0.0, active=True, line_id=line_id, batch=batch, colour_slug=colour_slug,
+    )
+    return resolve(probe, catalogue, calibrations, profile, nozzle, available_bases)

@@ -83,6 +83,13 @@ TOOL_NAMES = {
     "request_stop",
     "dry_ams",
     "stop_drying",
+    "calibration_add",
+    "calibrations",
+    "calibration_set_active",
+    "calibration_resolve",
+    "studio_presets_scan",
+    "studio_preset_import",
+    "export_presets",
 }
 DESTRUCTIVE_TOOLS = {
     "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
@@ -99,7 +106,34 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "catalogue_lines",
     "catalogue_line",
     "spool_weighings",
+    "calibrations",
+    "calibration_resolve",
+    "studio_presets_scan",
 }
+
+
+class FakeStudioSlicer:
+    """The slice-agent calls the Studio preset tools make."""
+
+    def __init__(self) -> None:
+        self.presets: list[dict] = []
+        self.exports: list[tuple] = []
+        self.bases_answer: frozenset[str] | None = None
+        self.refuse: str | None = None  # set: every export is refused with this reason
+
+    async def bases(self):
+        return self.bases_answer
+
+    async def studio_presets(self) -> list[dict]:
+        return self.presets
+
+    async def export_preset(self, name: str, base: str, values: dict) -> dict:
+        self.exports.append((name, base, values))
+        if self.refuse is not None:
+            from bambu_mcp.slicer import FetchError
+
+            raise FetchError(self.refuse, self.refuse)
+        return {"name": name, "account": "1234", "file": f"{name}.json"}
 
 
 class FakeService:
@@ -123,6 +157,15 @@ class FakeService:
         self.state_fresh = True
         self.control_error: Exception | None = None
         self.calls: list[tuple] = []
+        self.slicer = FakeStudioSlicer()
+        self.wakes = 0
+
+    async def awake_slicer(self):
+        self.wakes += 1
+        return self.slicer
+
+    def known_bases(self):
+        return self.slicer.bases_answer
 
     async def prepare_print(self, job_id: int, plate: int = 1) -> PrepareResult:
         self.calls.append(("prepare_print", job_id, plate))
@@ -263,7 +306,7 @@ IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
     "reset_settings", "pause_print", "stop_drying", "add_catalogue_line", "set_spool_tare",
-    "remove_catalogue_line",
+    "remove_catalogue_line", "calibration_set_active", "export_presets",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 
@@ -1901,3 +1944,190 @@ def test_add_spool_from_line_can_be_loaded(h):
     spool = _line_spool(h)
     r = h.call_raw("load_spool", spool_id=spool["id"], ams=0, slot=1)
     assert r["isError"] is False, r["content"][0]["text"]
+
+
+# -- calibrations and Studio presets (filament KB stage 2, Task 8) ---------------------
+
+
+def _err(result: dict) -> str:
+    assert result.get("isError") is True, result
+    return result["content"][0]["text"]
+
+
+def _cal(h, **arguments):
+    base = {"line_id": "sunlu-petg", "nozzle_diameter": "0.4", "values": {"filament_flow_ratio": 0.98},
+            "test": "flow rate"}
+    return h.call("calibration_add", **{**base, **arguments})
+
+
+def test_calibration_add_supersedes_and_lists(h):
+    first = _cal(h, measured_on="2026-12-01")
+    assert first["active"] is True and first["scope"] == "line" and first["scope_key"] == ""
+    assert first["printer_profile"] == h.settings.profile.name and first["nozzle_type"] == "standard"
+    second = _cal(h, values={"filament_flow_ratio": 0.97, "pressure_advance": 0.025}, nozzle_diameter=0.4)
+    assert second["nozzle_diameter"] == "0.4" and second["values"]["pressure_advance"] == 0.025
+    active = h.call("calibrations", line_id="sunlu-petg")["calibrations"]
+    assert [c["id"] for c in active] == [second["id"]]
+    every = h.call("calibrations", include_inactive=True)["calibrations"]
+    assert {c["id"]: c["active"] for c in every} == {first["id"]: False, second["id"]: True}
+
+    back = h.call("calibration_set_active", calibration_id=first["id"], active=True)
+    assert back["active"] is True
+    assert [c["id"] for c in h.call("calibrations")["calibrations"]] == [first["id"]]
+    assert "no calibration 999" in _err(h.call_raw("calibration_set_active", calibration_id=999, active=False))
+
+
+def test_calibration_add_refuses_bad_values_and_keys(h):
+    assert "filament_flow_ratio" in _err(h.call_raw(
+        "calibration_add", line_id="sunlu-petg", nozzle_diameter="0.4", values={"filament_flow_ratio": 2.0},
+        test="flow"))
+    assert "bed_shape" in _err(h.call_raw(
+        "calibration_add", line_id="sunlu-petg", nozzle_diameter="0.4", values={"bed_shape": 1}, test="x"))
+    assert "values" in _err(h.call_raw(
+        "calibration_add", line_id="sunlu-petg", nozzle_diameter="0.4", values={}, test="x"))
+    assert "nope" in _err(h.call_raw("calibration_add", line_id="nope", nozzle_diameter="0.4",
+                                     values={"filament_flow_ratio": 1.0}, test="x"))
+    assert "0.3" in _err(h.call_raw("calibration_add", line_id="sunlu-petg", nozzle_diameter="0.3",
+                                    values={"filament_flow_ratio": 1.0}, test="x"))
+    assert "measured_on" in _err(h.call_raw("calibration_add", line_id="sunlu-petg", nozzle_diameter="0.4",
+                                            values={"filament_flow_ratio": 1.0}, test="x", measured_on="1.12"))
+    assert "test" in _err(h.call_raw("calibration_add", line_id="sunlu-petg", nozzle_diameter="0.4",
+                                     values={"filament_flow_ratio": 1.0}, test=" "))
+    assert h.call("calibrations", include_inactive=True)["calibrations"] == []
+
+
+def test_calibration_add_checks_the_scope_key(h):
+    args = {"line_id": "sunlu-petg", "nozzle_diameter": "0.4", "values": {"filament_flow_ratio": 1.0}, "test": "x"}
+    assert "scope" in _err(h.call_raw("calibration_add", **args, scope="roll"))
+    assert "scope_key" in _err(h.call_raw("calibration_add", **args, scope="line", scope_key="x"))
+    assert "slug" in _err(h.call_raw("calibration_add", **args, scope="colour", scope_key="Jet Black"))
+    assert "scope_key" in _err(h.call_raw("calibration_add", **args, scope="batch", scope_key=""))
+    assert "scope_key" in _err(h.call_raw("calibration_add", **args, scope="batch"))
+    assert "nozzle_type" in _err(h.call_raw("calibration_add", **args, nozzle_type="hardened"))
+    other = h.call("add_spool", line_id="sunlu-pla", color_name="X", color_hex="#000000", price_uah=1.0)
+    assert "sunlu-petg" in _err(h.call_raw("calibration_add", **args, scope="spool", scope_key=str(other["id"])))
+    assert "no spool 999" in _err(h.call_raw("calibration_add", **args, scope="spool", scope_key="999"))
+    assert "spool id" in _err(h.call_raw("calibration_add", **args, scope="spool", scope_key="x1"))
+    own = _line_spool(h)
+    assert _cal(h, scope="spool", scope_key=str(own["id"]))["scope_key"] == str(own["id"])
+    assert _cal(h, scope="colour", scope_key="jet-black")["scope_key"] == "jet-black"
+    assert _cal(h, scope="batch", scope_key="L 2311")["scope_key"] == "L 2311"
+
+
+def test_spool_colour_slug_is_checked(h):
+    spool = _line_spool(h, colour_slug="jet-black")
+    assert spool["colour_slug"] == "jet-black"
+    assert h.call("update_spool", spool_id=spool["id"], colour_slug="black")["colour_slug"] == "black"
+    assert "colour_slug" in _err(h.call_raw("update_spool", spool_id=spool["id"], colour_slug="Black"))
+    bad = h.call_raw("add_spool", line_id="sunlu-petg", color_name="X", color_hex="#000000", price_uah=1.0,
+                     colour_slug="-x")
+    assert "colour_slug" in _err(bad)
+
+
+def test_calibration_resolve_shows_layers_and_sources(h):
+    h.service.state = replace(h.service.state, nozzle_diameter=0.4)
+    spool = _line_spool(h, colour_slug="black")
+    _cal(h, values={"filament_flow_ratio": 0.98, "pressure_advance": 0.02}, measured_on="2026-12-01")
+    _cal(h, scope="spool", scope_key=str(spool["id"]), values={"filament_flow_ratio": 0.96}, test="flow spool",
+         measured_on="2026-12-02")
+    got = h.call("calibration_resolve", spool_id=spool["id"])
+    assert got["preset_name"] == f"BMCP SUNLU PETG black #{spool['id']} @P2S 0.4"
+    assert got["base"] == "SUNLU PETG @BBL P2S" and got["base_fallback"] is None and got["nozzle"] == "0.4"
+    assert got["values"]["filament_flow_ratio"] == {
+        "value": 0.96, "layer": "spool", "source": "калибровка 02.12, flow spool"}
+    assert got["values"]["pressure_advance"]["layer"] == "line"
+
+    h.service.slicer.bases_answer = frozenset({"Generic PETG @BBL P2S"})
+    line = h.call("calibration_resolve", line_id="sunlu-petg", colour_slug="black", nozzle_diameter="0.4")
+    assert line["preset_name"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert line["base"] == "Generic PETG @BBL P2S" and line["base_fallback"] == "SUNLU PETG @BBL P2S"
+    assert line["values"]["filament_flow_ratio"]["layer"] == "line"
+    assert any("Generic PETG" in n for n in line["notes"])
+    none = h.call("calibration_resolve", line_id="sunlu-pla")  # no calibration, the printer's nozzle
+    assert "калибровки для сопла 0.4 нет" in none["notes"]
+
+    assert "spool_id or line_id" in _err(h.call_raw("calibration_resolve"))
+    assert "not both" in _err(h.call_raw("calibration_resolve", spool_id=spool["id"], line_id="sunlu-petg"))
+    unlinked = h.call("add_spool", brand="X", material="PLA", net_g=1000, color_name="X", color_hex="#000000",
+                      price_uah=1.0)
+    assert "not linked" in _err(h.call_raw("calibration_resolve", spool_id=unlinked["id"]))
+    h.service.state = replace(h.service.state, nozzle_diameter=None)
+    assert "nozzle_diameter" in _err(h.call_raw("calibration_resolve", spool_id=spool["id"]))
+
+
+def test_studio_presets_scan_lists_the_agent_answer(h):
+    h.service.slicer.presets = [{"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S",
+                                 "account": "1234", "values": {"filament_flow_ratio": 1.0189},
+                                 "other_keys": ["filament_notes"]}]
+    assert h.call("studio_presets_scan") == {"presets": h.service.slicer.presets}
+    assert h.service.wakes == 1
+
+
+def test_studio_preset_import_stores_the_registry_values(h):
+    h.service.slicer.presets = [
+        {"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S", "account": "1234",
+         "values": {"filament_flow_ratio": 1.0189, "filament_max_volumetric_speed": 16.25},
+         "other_keys": ["filament_start_gcode", "filament_notes"]},
+        {"name": "Empty", "inherits": "Generic PLA @BBL P2S", "account": "1234", "values": {},
+         "other_keys": ["filament_notes"]},
+    ]
+    got = h.call("studio_preset_import", name="Elegoo PLA Black P2S", line_id="elegoo-pla", nozzle_diameter="0.4",
+                 scope="colour", scope_key="black")
+    cal = got["calibration"]
+    assert cal["values"] == {"filament_flow_ratio": 1.0189, "filament_max_volumetric_speed": 16.25}
+    assert cal["test"] == "imported from Studio: Elegoo PLA Black P2S"
+    assert (cal["line_id"], cal["scope"], cal["scope_key"]) == ("elegoo-pla", "colour", "black")
+    assert got["not_imported"] == ["filament_start_gcode", "filament_notes"]
+    stored = h.call("calibrations", line_id="elegoo-pla")["calibrations"]
+    assert [c["values"] for c in stored] == [cal["values"]]
+
+    assert "no registry values" in _err(h.call_raw(
+        "studio_preset_import", name="Empty", line_id="elegoo-pla", nozzle_diameter="0.4"))
+    assert "no Studio preset" in _err(h.call_raw(
+        "studio_preset_import", name="elegoo pla black p2s", line_id="elegoo-pla", nozzle_diameter="0.4"))
+    assert len(h.call("calibrations", include_inactive=True)["calibrations"]) == 1
+
+
+def test_export_presets_sends_the_bmcp_name_and_overrides(h):
+    h.service.state = replace(h.service.state, nozzle_diameter=0.4)
+    h.service.slicer.bases_answer = frozenset({"SUNLU PETG @BBL P2S", "Generic PETG @BBL P2S"})
+    spool = _line_spool(h, colour_slug="black")
+    _cal(h, values={"filament_flow_ratio": 0.98, "pressure_advance": 0.025})
+    got = h.call("export_presets", spool_id=spool["id"])
+    assert got["exported"] == [{"name": "BMCP SUNLU PETG black @P2S 0.4", "account": "1234",
+                                "file": "BMCP SUNLU PETG black @P2S 0.4.json"}]
+    assert h.service.slicer.exports == [
+        ("BMCP SUNLU PETG black @P2S 0.4", "SUNLU PETG @BBL P2S",
+         {"filament_flow_ratio": 0.98, "pressure_advance": 0.025}),
+    ]
+
+    h.service.slicer.exports.clear()
+    h.call("export_presets", line_id="sunlu-petg")
+    names = sorted(e[0] for e in h.service.slicer.exports)
+    assert names == ["BMCP SUNLU PETG @P2S 0.4", "BMCP SUNLU PETG black @P2S 0.4"]
+    assert "not both" in _err(h.call_raw("export_presets", spool_id=spool["id"], line_id="sunlu-petg"))
+    h.service.state = replace(h.service.state, nozzle_diameter=None)
+    assert "nozzle" in _err(h.call_raw("export_presets", spool_id=spool["id"]))
+
+    h.service.state = replace(h.service.state, nozzle_diameter=0.4)
+    h.service.slicer.refuse = "BMCP SUNLU PETG black @P2S 0.4.json is not an own BMCP preset"
+    refused = h.call("export_presets", spool_id=spool["id"])
+    assert refused["exported"] == [] and refused["refused"] == [
+        {"name": "BMCP SUNLU PETG black @P2S 0.4", "error": h.service.slicer.refuse}]
+
+
+def test_studio_tools_on_the_real_service_wake_the_pc(jh):
+    jh.service._slicer = None
+    assert "not configured" in _err(jh.call_raw("studio_presets_scan"))
+
+    preset = {"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S", "account": "1234",
+              "values": {"filament_flow_ratio": 1.0189}, "other_keys": []}
+
+    def agent(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"presets": [preset]})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(agent))
+    jh.service._slicer = SliceClient("http://192.0.2.20:11436", "slice-token", http)
+    assert jh.call("studio_presets_scan") == {"presets": [preset]}
+    assert jh.waker.calls == 1
+    asyncio.run(http.aclose())

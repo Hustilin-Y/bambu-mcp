@@ -364,6 +364,10 @@ class Slicer(Protocol):
 
     async def bases(self) -> frozenset[str] | None: ...
 
+    async def studio_presets(self) -> list[dict]: ...
+
+    async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict: ...
+
 
 class Waker(Protocol):
     """``slicer.GatewayWaker``."""
@@ -1966,6 +1970,23 @@ class Service:
 
     def _known_bases(self) -> frozenset[str] | None:
         return self._slicer.known_bases() if self._slicer is not None else None
+
+    def known_bases(self) -> frozenset[str] | None:
+        """The filament bases slice-agent last reported, without waking the PC: None when not known."""
+        return self._known_bases()
+
+    async def awake_slicer(self) -> Slicer:
+        """The slice-agent client once the PC is awake (the Studio preset tools).
+        ``ValueError`` naming the reason when it is not configured or the PC does not wake."""
+        if self._slicer is None:
+            raise ValueError("slice-agent is not configured: slice_agent_url and SLICE_AGENT_TOKEN are needed")
+        try:
+            awake = await (self._waker.wake_and_wait(WAKE_BUDGET_S) if self._waker else self._slicer.health())
+        except WakeError as exc:
+            raise ValueError(f"the PC did not wake: {exc}") from None
+        if not awake:
+            raise ValueError("the PC did not wake within 2 minutes")
+        return self._slicer
 
     def _resolved(self, plan: SlicePlan, bases: Callable[[], frozenset[str] | None]) -> SlicePlan:
         """The plan with each linked spool's generated preset: its base replaces the spool's own

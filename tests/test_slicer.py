@@ -959,3 +959,51 @@ async def test_a_preset_copy_reaches_the_agent(tmp_path):
     assert outcome.status == "ok"
     assert studio.calls[0]["filament_overrides"] == ({"filament_flow_ratio": 0.97},)
     assert studio.calls[0]["filament_names"] == ("BMCP ACME PETG @P2S 0.4",)
+
+
+# -- Studio presets (filament KB stage 2, Task 8) ------------------------------------
+
+_SCANNED = {"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S", "account": "1234",
+            "values": {"filament_flow_ratio": 1.0189}, "other_keys": ["filament_notes"]}
+
+
+async def test_studio_presets_are_listed():
+    agent = Bases(httpx.Response(200, json={"presets": [_SCANNED, "junk", {"name": 5}]}))
+    client = agent.client()
+    assert await client.studio_presets() == [_SCANNED]
+    (req,) = agent.requests
+    assert str(req.url) == f"{AGENT}/studio-presets"
+    assert req.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_studio_presets_of_an_old_agent_ask_for_an_update():
+    client = Bases(httpx.Response(404, json={"error": "not_found"})).client()
+    with pytest.raises(FetchError, match="update slice-agent") as e:
+        await client.studio_presets()
+    assert "обнови slice-agent на ПК" in e.value.text
+    with pytest.raises(FetchError, match="HTTP 500"):
+        await Bases(httpx.Response(500)).client().studio_presets()
+    with pytest.raises(FetchError, match="ConnectError"):
+        await Bases(httpx.ConnectError("down")).client().studio_presets()
+
+
+async def test_export_preset_posts_name_base_values():
+    answer = {"name": "BMCP X @P2S 0.4", "account": "1234", "file": "BMCP X @P2S 0.4.json"}
+    agent = Bases(httpx.Response(200, json=answer))
+    client = agent.client()
+    got = await client.export_preset("BMCP X @P2S 0.4", "Generic PLA @BBL P2S", {"filament_flow_ratio": 0.98})
+    assert got == answer
+    (req,) = agent.requests
+    assert str(req.url) == f"{AGENT}/studio-presets/export" and req.method == "POST"
+    assert json.loads(req.content) == {"name": "BMCP X @P2S 0.4", "base": "Generic PLA @BBL P2S",
+                                       "values": {"filament_flow_ratio": 0.98}}
+
+
+async def test_export_preset_refusal_names_the_reason():
+    detail = r"C:\Users\o\AppData\Roaming\BambuStudio\user\1234\filament\x.json already holds a preset named 'BMCP X'"
+    client = Bases(httpx.Response(409, json={"error": "export_refused", "detail": detail})).client()
+    with pytest.raises(FetchError, match="already holds") as e:
+        await client.export_preset("BMCP X", "Generic PLA @BBL P2S", {})
+    assert "AppData" not in str(e.value)
+    with pytest.raises(FetchError, match="update slice-agent"):
+        await Bases(httpx.Response(404)).client().export_preset("BMCP X", "B", {})

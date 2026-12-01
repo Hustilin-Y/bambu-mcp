@@ -1,7 +1,8 @@
 """Clients for slicing on the owner's PC: wake it through orchestra-gateway, then talk to slice-agent.
 
 slice-agent API (``slice_agent.app``): ``POST /slice`` (multipart ``file`` + ``job``),
-``GET /sliced/<file>``, ``GET /sliced/<file>/plate/<n>.png`` and ``GET /health``, bearer token on all but /health.
+``GET /sliced/<file>``, ``GET /sliced/<file>/plate/<n>.png``, ``GET /filament-bases``,
+``GET /studio-presets``, ``POST /studio-presets/export`` and ``GET /health``, bearer token on all but /health.
 Outcome details are safe to show to the owner: they never carry a token or a server path
 (the agent redacts its own paths before answering).
 """
@@ -314,6 +315,20 @@ def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
     return tuple(out)
 
 
+_OLD_AGENT_STUDIO = "slice-agent has no Studio preset routes: update slice-agent on the PC"
+OLD_AGENT_STUDIO_TEXT = "обнови slice-agent на ПК: он не знает пресеты Studio"
+
+
+def _scanned(entry: object) -> bool:
+    """A ``/studio-presets`` entry of the documented shape."""
+    return (
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(k), str) for k in ("name", "inherits", "account"))
+        and isinstance(entry.get("values"), dict)
+        and isinstance(entry.get("other_keys"), list)
+    )
+
+
 def _error_detail(status: int, body: object) -> str:
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, str) and detail.strip():
@@ -363,6 +378,50 @@ class SliceClient:
             return None
         self._bases = frozenset(bases)
         return self._bases
+
+    async def studio_presets(self) -> list[dict]:
+        """The owner's Bambu Studio user filament presets (``GET /studio-presets``): each
+        ``{name, inherits, account, values, other_keys}``, malformed entries left out.
+        ``FetchError`` when the agent refuses, is too old or does not answer."""
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/studio-presets", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                status = resp.status_code
+                data = await _read_capped(resp, MAX_JSON_BYTES * 4) if status == 200 else b""
+        except _TooLarge:
+            raise FetchError(OVERSIZED, "ПК прислал слишком большой список пресетов") from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"slice-agent did not answer ({type(exc).__name__})", "слайсер на ПК не ответил") from None
+        if status == 404:
+            raise FetchError(_OLD_AGENT_STUDIO, OLD_AGENT_STUDIO_TEXT)
+        body = _json(data) if status == 200 else None
+        presets = body.get("presets") if isinstance(body, dict) else None
+        if not isinstance(presets, list):
+            raise FetchError(f"slice-agent answered HTTP {status} without a preset list", "ПК не отдал пресеты Studio")
+        return [p for p in presets if _scanned(p)]
+
+    async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict:
+        """Write the generated preset into Studio (``POST /studio-presets/export``): its
+        ``{name, account, file}``. ``FetchError`` with the agent's reason (paths redacted) otherwise."""
+        payload = {"name": name, "base": base, "values": dict(values)}
+        try:
+            resp = await self._http.post(
+                f"{self._url}/studio-presets/export", json=payload, headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            )
+        except httpx.HTTPError as exc:
+            raise FetchError(f"slice-agent did not answer ({type(exc).__name__})", "слайсер на ПК не ответил") from None
+        if resp.status_code == 404:
+            raise FetchError(_OLD_AGENT_STUDIO, OLD_AGENT_STUDIO_TEXT)
+        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
+        if resp.status_code == 200 and isinstance(body, dict) and all(
+            isinstance(body.get(k), str) for k in ("name", "account", "file")
+        ):
+            return {k: body[k] for k in ("name", "account", "file")}
+        if resp.status_code == 200:
+            raise FetchError(UNEXPECTED, "ПК ответил непонятно")
+        detail = _error_detail(resp.status_code, body)
+        raise FetchError(detail, detail)
 
     async def health(self) -> bool:
         """True when slice-agent answers. False drops the cached bases: the agent that comes back
