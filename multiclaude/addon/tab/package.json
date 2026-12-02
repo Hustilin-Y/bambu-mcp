@@ -1,0 +1,21 @@
+{
+  "name": "bambu-print-tab",
+  "private": true,
+  "description": "The bambu add-in's Mini App tab: builds ../relay-public/print.js",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "preact": "10.29.8"
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.16",
+    "@preact/preset-vite": "2.10.6",
+    "vite": "8.3.8"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

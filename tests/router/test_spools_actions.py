@@ -1,7 +1,5 @@
 """The Print tab's spool and slot actions in the router (design 2026-11-28, 16.6)."""
 
-import json
-
 from bambu import client as bambu_client
 from .test_hooks import MEMBER, OWNER, mc, states  # noqa: F401 - the fake multiclaude fixture
 
@@ -15,26 +13,21 @@ def inventory(n=2, retired=0):
 
 
 def serve(mc, body=None):
-    asked = []
-
-    def spools(all=False):
-        asked.append(all)
-        if mc.client.down:
-            raise bambu_client.ServiceDown("x")
-        return body if body is not None else inventory()
-    mc.client.spools = spools
-    return asked
+    """The list the service answers for any /v1/spools read. Returns the paths asked."""
+    data = body if body is not None else inventory()
+    mc.client.json_answers["/v1/spools"] = data
+    mc.client.json_answers["/v1/spools?all=1"] = data
+    return mc.client.reads
 
 
-def test_spools_action_puts_inventory(mc):
+def test_spools_action_answers_with_data_and_pushes_nothing(mc):
     asked = serve(mc)
     mc.chat.open = {"alice"}
-    assert mc.bambu.chat_tab_action(OWNER, "spools", {})["text"]
-    state = states(mc)[-1]
-    assert [s["id"] for s in state["spools"]["spools"]] == [1, 2]
-    assert state["spools"]["all"] is False and asked == [False]
+    answer = mc.bambu.chat_tab_action(OWNER, "spools", {})
+    assert answer == {"text": "Катушек: 2.", "data": inventory()} and asked == ["/v1/spools"]
     mc.bambu.chat_tab_action(OWNER, "spools", {"all": "1"})
-    assert asked[-1] is True and states(mc)[-1]["spools"]["all"] is True
+    assert asked[-1] == "/v1/spools?all=1"
+    assert states(mc) == []
 
 
 def test_spool_create_converts_strings(mc):
@@ -45,7 +38,9 @@ def test_spool_create_converts_strings(mc):
         "price": "700", "net_g": "1000", "remaining_g": "", "id": ""})
     assert mc.client.posts[-1] == ("/v1/spools", {"brand": "SUNLU", "material": "Generic PETG", "color_name": "синий",
                                                   "color_hex": "#1E4FC8", "price": 700.0, "net_g": 1000.0})
-    assert answer == {"text": "Катушка №13 добавлена. Напиши №13 на катушке."}
+    assert answer["text"] == "Катушка №13 добавлена. Напиши №13 на катушке."
+    assert answer["data"] == {"spool": None, "spools": inventory()}  # №13 is not in the fresh list
+    assert mc.client.reads == ["/v1/spools?all=1"]
 
 
 def test_spool_edit_sends_only_given_fields(mc):
@@ -53,7 +48,8 @@ def test_spool_edit_sends_only_given_fields(mc):
     mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
     answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "remaining_g": "640,5", "active": "0"})
     assert mc.client.posts[-1] == ("/v1/spools/4", {"remaining_g": 640.5, "active": False})
-    assert answer == {"text": "Катушка №4 сохранена."}
+    assert answer["text"] == "Катушка №4 сохранена."
+    assert answer["data"]["spool"] is None and answer["data"]["spools"] == inventory()
 
 
 def test_spool_refusals(mc):
@@ -91,25 +87,20 @@ def test_slot_answer_passes_the_tips_on(mc):
     mc.client.answers["/v1/slots/2"] = (200, {"slot": 2, "spool_id": 12, "sent": True, "why": None,
                                               "tips": ["Совет один.", "Совет два."]})
     got = mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "2", "spool_id": "12"})
-    assert got == {"text": "Слот 2: №12, отправил на принтер.", "tips": ["Совет один.", "Совет два."]}
+    # the chat host passes only text, error and data of an answer to the page: the tips ride in data
+    assert got == {"text": "Слот 2: №12, отправил на принтер.", "data": {"tips": ["Совет один.", "Совет два."]}}
 
 
-def test_state_carries_inventory_or_catalog(mc):
-    serve(mc, inventory(300, retired=40))
+def test_state_carries_the_catalog_and_no_inventory(mc):
+    serve(mc)
     mc.chat.open = {"alice"}
     mc.bambu.chat_tab_action(OWNER, "models", {})
     assert "models" in states(mc)[-1]
     mc.bambu.chat_tab_action(OWNER, "spools", {"all": "1"})
-    state = states(mc)[-1]
-    assert "models" not in state and "spools" in state
-    assert len(json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
-    kept = state["spools"]["spools"]
-    active_kept = sum(1 for s in kept if s["active"])
-    if any(not s["active"] for s in kept):  # retired ones give way first: no active one is gone then
-        assert active_kept == 260
-    assert state["spools"]["materials"] and state["spools"]["defaults"]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
-    assert "spools" not in states(mc)[-1]
+    mc.client.answers["/v1/spools/1"] = (200, {"id": 1})
+    mc.bambu.chat_tab_action(OWNER, "spool", {"id": "1", "remaining_g": "5"})
+    assert all("spools" not in x for x in states(mc))
+    assert "models" in states(mc)[-1]
 
 
 def test_non_owner_refused_spool_actions(mc):
@@ -119,17 +110,30 @@ def test_non_owner_refused_spool_actions(mc):
     assert mc.client.posts == []
 
 
-def test_trimmed_inventory_keeps_the_newest_and_slotted(mc):
-    data = inventory(300)
-    data["spools"][0]["slot"] = 1  # №1 sits in slot 1
-    serve(mc, data)
-    mc.chat.open = {"alice"}
-    mc.bambu.chat_tab_action(OWNER, "spools", {})
-    inv = states(mc)[-1]["spools"]
-    ids = [s["id"] for s in inv["spools"]]
-    assert 300 in ids and 1 in ids and 2 not in ids
-    assert inv["total"] == 300 and len(ids) < 300
-    assert len(json.dumps(states(mc)[-1], ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
+def test_spool_answer_picks_its_entry_from_the_fresh_list(mc):
+    serve(mc)
+    mc.client.answers["/v1/spools/2"] = (200, {"id": 2})
+    answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "2", "remaining_g": "5"})
+    assert answer["data"] == {"spool": inventory()["spools"][1], "spools": inventory()}
+
+
+def test_slot_actions_read_no_inventory(mc):
+    serve(mc)
+    mc.client.answers["/v1/slots/2"] = (200, {"slot": 2, "spool_id": 12, "sent": True, "why": None})
+    mc.client.answers["/v1/slots/3/send"] = (200, {"sent": True})
+    mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "2", "spool_id": "12"})
+    mc.bambu.chat_tab_action(OWNER, "slotsend", {"slot": "3"})
+    assert mc.client.reads == []
+
+
+def test_write_succeeds_without_the_list_when_the_list_read_fails(mc):
+    mc.client.answers["/v1/spools/4/weigh"] = (200, {"spool": {"id": 4}, "warn": False, "note": ""})
+    mc.client.down = True
+    answer = mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "800"})
+    assert answer == {"text": "Катушка №4 взвешена.", "data": {"weigh": {"spool": {"id": 4}, "warn": False, "note": ""}}}
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "remaining_g": "5"})
+    assert answer["text"] == "Катушка №4 сохранена." and "data" not in answer
 
 
 def test_router_dry_actions_convert_strings(mc):
@@ -156,12 +160,15 @@ def test_poll_fast_while_drying_starts():
 
 
 def test_weigh_posts_gross_and_returns_the_result(mc):
-    serve(mc)
+    serve(mc, inventory(4))
     entry = {"id": 4, "remaining_g": 640.0, "tare_g": 250.0}
     mc.client.answers["/v1/spools/4/weigh"] = (200, {"spool": entry, "warn": True, "note": "Вес меньше."})
     answer = mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "890,5"})
     assert mc.client.posts[-1] == ("/v1/spools/4/weigh", {"gross_g": 890.5})
-    assert answer["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
+    assert set(answer) == {"text", "data"}  # the chat host drops any other key on its way to the page
+    assert answer["data"]["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
+    assert set(answer["data"]) == {"spool", "spools", "weigh"} and answer["data"]["spool"]["id"] == 4
+    assert [x["id"] for x in answer["data"]["spools"]["spools"]] == [1, 2, 3, 4]
 
 
 def test_weigh_refusals(mc):
