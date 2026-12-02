@@ -3,6 +3,7 @@
  * for, the viewer's handle, plates, the toolpaths' slider and toggles, and the errors. viewer.js and toolpath.js stay
  * files of their own beside print.js, loaded at runtime (toolpath.js only when Траектории opens). */
 import { NB } from "../format.js";
+import { clearPathsFile, loadPathsFile } from "./pathsFile.js";
 
 /* global __VIEWER_URL__, __TOOLPATH_URL__ */
 const VIEWER_URL = typeof __VIEWER_URL__ !== "undefined" ? __VIEWER_URL__ : "../../../relay-public/viewer.js";
@@ -16,6 +17,12 @@ let hooks = {
 };
 export function setViewerHooks(next) {
   hooks = { ...hooks, ...next };
+  clearPathsFile();
+}
+
+/* The hooks now, for the status card's stage: the same viewer and toolpath modules and the same fetch. */
+export function viewerHooks() {
+  return hooks;
 }
 
 const TEXTS = {
@@ -85,9 +92,11 @@ export function createViewer({ request, file, release = () => {}, changed = () =
     (async () => {
       try {
         const url = await file(f.key);
-        const [buffer, viewer, tp] = await Promise.all([hooks.bytes(url), hooks.module(), paths ? hooks.toolpath() : null]);
+        // toolpaths through the parse cache the stage shares: the running job's file is read once
+        const [buffer, viewer, loaded] = await Promise.all([paths ? null : hooks.bytes(url), hooks.module(),
+          paths ? loadPathsFile(key, url, hooks) : null]);
         const model = paths ? { groups: [], plates: [] } : viewer.parse(buffer);
-        const read = paths ? tp.parse(buffer) : null;
+        const { tp, read } = loaded || {};
         if (o !== mine || mine.key !== key) return;  // closed, or a newer file of the same model is loading
         mine.handle?.destroy?.();
         if (paths) {

@@ -21,11 +21,12 @@ test("the built print.js exports mount", async () => {
 test("the built print.js loads legacy-print.js beside itself, not bundled", () => {
   const source = readFileSync(BUNDLE, "utf8");
   // A dynamic import resolves against the importing module: "./legacy-print.js" is the one beside print.js.
-  assert.match(source, /\bimport\(\s*"\.\/legacy-print\.js"\s*\)/);
+  // the build is minified: any quote, backticks included
+  assert.match(source, /\bimport\(\s*["'`]\.\/legacy-print\.js["'`]\s*\)/);
   assert.ok(!source.includes("pt-root"), "legacy code must stay out of the bundle");
   // The 3D viewer and the toolpath reader load the same way, only when a detail opens.
-  assert.match(source, /"\.\/viewer\.js"/);
-  assert.match(source, /"\.\/toolpath\.js"/);
+  assert.match(source, /["'`]\.\/viewer\.js["'`]/);
+  assert.match(source, /["'`]\.\/toolpath\.js["'`]/);
   assert.ok(!source.includes("/@fs/") && !/[A-Z]:[\\/]/.test(source), "no local paths in the output");
 });
 

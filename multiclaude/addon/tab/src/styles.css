@@ -244,6 +244,12 @@
 }
 .bambu-tab .bt-stage-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .bambu-tab .bt-stage-frame:disabled { cursor: default; }
+.bambu-tab .bt-stage-3d { position: absolute; inset: 0; }
+.bambu-tab .bt-stage-canvas { display: block; width: 100%; height: 100%; }
+.bambu-tab .bt-chip-big {
+  appearance: none; left: 12px; bottom: 12px; min-height: 36px; margin: 0; border: 0; color: var(--bt-accent-ink);
+  font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+}
 .bambu-tab .bt-stage-note { position: absolute; left: 0; right: 0; bottom: 12px; color: var(--bt-hint); font-size: 12px; text-align: center; }
 /* The empty plate: a slanted square with its grid */
 .bambu-tab .bt-plate { perspective: 420px; }

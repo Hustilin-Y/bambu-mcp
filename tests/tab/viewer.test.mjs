@@ -122,3 +122,99 @@ test("the opening spin respects reduced motion", async () => {
   assert.equal(spinWanted({ matchMedia: () => ({ matches: false }) }), true);
   assert.equal(spinWanted({}), true);
 });
+
+
+// -- the status card's stage (plan 2026-12-03-print-tab-visual, Task 10) -------------------------
+
+/* A WebGL stand-in: records every call, attribute and uniform locations by name. */
+function fakeGl() {
+  const calls = [];
+  const known = {
+    getAttribLocation: (_, name) => ({ p: 0, n: 1, c: 2 })[name] ?? -1,
+    getUniformLocation: (_, name) => name,
+    getExtension: () => null,
+    createBuffer: () => ({ buffer: calls.length }),
+  };
+  const gl = new Proxy({}, {
+    get(_, prop) {
+      if (typeof prop !== "string") return undefined;
+      if (/^[A-Z_0-9]+$/.test(prop)) return prop;
+      return (...args) => { calls.push([prop, ...args]); return known[prop] ? known[prop](...args) : {}; };
+    },
+  });
+  return { gl, calls };
+}
+
+function stageCanvas(gl) {
+  return { clientWidth: 100, clientHeight: 50, width: 0, height: 0, style: {}, getContext: () => gl,
+    addEventListener() {}, removeEventListener() {} };
+}
+
+async function mounted(opts = {}, model = { groups: [], plates: [] }) {
+  const frames = [];
+  globalThis.window = { devicePixelRatio: 3, addEventListener() {}, removeEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { frames.push(fn); return frames.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  const { mount } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const { gl, calls } = fakeGl();
+  const canvas = stageCanvas(gl);
+  const handle = mount(canvas, model, { spin: false, ...opts });
+  const flush = () => { while (frames.length) frames.shift()(0); };
+  flush();
+  return { handle, calls, canvas, flush };
+}
+
+test("the marker is a cross on the point and a stem up z", async () => {
+  const { markerVertices } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const v = markerVertices([10, 20, 5]);
+  assert.equal(v.length, 18);
+  assert.deepEqual([...v.slice(12)], [10, 20, 5, 10, 20, 15]);
+  assert.deepEqual([...v.slice(0, 6)], [7, 20, 5, 13, 20, 5]);
+});
+
+test("maxDpr caps the canvas's pixel ratio, the detail keeps the device's", async () => {
+  const capped = await mounted({ maxDpr: 2 });
+  assert.deepEqual([capped.canvas.width, capped.canvas.height], [200, 100]);
+  const full = await mounted();
+  assert.deepEqual([full.canvas.width, full.canvas.height], [300, 150]);
+});
+
+test("setMarker draws one more LINES call, null deletes its buffer and the call", async () => {
+  const s = await mounted();
+  const lines = () => s.calls.filter(([w, mode]) => w === "drawArrays" && mode === "LINES").length;
+  s.calls.length = 0;
+  s.handle.setMarker([1, 2, 3], [0, 0, 1]);
+  s.flush();
+  const withMarker = lines();
+  s.calls.length = 0;
+  s.handle.setMarker(null);
+  s.flush();
+  assert.equal(s.calls.filter(([w]) => w === "deleteBuffer").length, 2);
+  assert.equal(lines(), withMarker - 1);
+});
+
+test("setClip passes the cut to the shader and draws the ghost, null restores the full draw", async () => {
+  const box = parse(fixture("box.preview.bin"));
+  const s = await mounted({}, box);
+  const clips = () => s.calls.filter(([w, name]) => w === "uniform2f" && name === "clip").map(([, , lo, hi]) => [lo, hi]);
+  const triangles = () => s.calls.filter(([w, mode]) => w === "drawArrays" && mode === "TRIANGLES").length;
+  s.calls.length = 0;
+  s.handle.setClip(4, [0.5, 0.5, 0.5]);
+  s.flush();
+  assert.deepEqual(clips(), [[-1e4, 4], [4, 1e4], [-1e4, 1e4]]);
+  assert.equal(triangles(), 2, "the cut model, then its ghost");
+  assert.ok(s.calls.some(([w, name, r, , , a]) => w === "uniform4f" && name === "tint" && r === 0.5 && a === 0.5));
+  s.calls.length = 0;
+  s.handle.setClip(null);
+  s.flush();
+  assert.deepEqual(clips(), [[-1e4, 1e4], [-1e4, 1e4]]);
+  assert.equal(triangles(), 1);
+});
+
+test("pose sets the first view, a fixed one with no opening spin", async () => {
+  const box = parse(fixture("box.preview.bin"));
+  const turned = await mounted({ pose: { yaw: 0, pitch: 0 } }, box);
+  const plain = await mounted({}, box);
+  const matrix = (s) => s.calls.find(([w]) => w === "uniformMatrix4fv")[3].join();
+  assert.notEqual(matrix(turned), matrix(plain));
+});

@@ -39,7 +39,8 @@ export function printerView(state, now = Date.now() / 1000) {
       : gcode === "PAUSE" ? "Принтер на паузе"
         : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят";
   const hero = heroOf(snap, state, buttons, now);
-  const running = { jobId: whole(status.job_id), plate: whole(status.job_plate) ?? whole(status.plate) };
+  const running = { jobId: whole(status.job_id), plate: whole(status.job_plate) ?? whole(status.plate),
+    layer: whole(status.layer), total: whole(status.total_layers) };
   return {
     loading: false,
     down,
@@ -55,7 +56,7 @@ export function printerView(state, now = Date.now() / 1000) {
       id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
       plates: j.plates || [], model_id: j.model_id || null,
       slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
-      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, toolpathFailed: Boolean(j.toolpath_failed),
+      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, toolpathKb: j.toolpath_kb ?? null, toolpathFailed: Boolean(j.toolpath_failed),
       canSlice: CLAIMABLE.includes(j.status), canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit", kind: j.kind || "part",
       printBlocked,
     })),
