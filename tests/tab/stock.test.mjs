@@ -362,5 +362,5 @@ test("the tab's CSS is scoped and takes its colours from the theme", () => {
     }
   }
   assert.ok(!/^\s*\.bambu-tab\s*\{[^}]*\bfont\s*:/m.test(css), "the tab root keeps the host's font for legacy");
-  assert.match(css, /background: rgba\(0, 0, 0, 0\.35\);\s*background: color-mix\(/, "color-mix has a fallback before it");
+  assert.match(css, /background: rgba\(0, 0, 0, 0\.35\);\s*background: var\(--bt-scrim\)/, "the scrim has a fallback before it");
 });

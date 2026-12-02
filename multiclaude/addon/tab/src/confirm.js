@@ -39,6 +39,19 @@ export function checklistOf(sheet, files, symbol, now) {
   };
 }
 
+/* The v3 sheet: the line under its buttons, the chip over the bed frame, and the buttons with the service's first
+ * one (the start or the stop itself) last, on the right, primary. Each keeps its own index for the press. */
+export const CONFIRM_FOOTER = "Кнопки те же, что в Telegram. Старт только по нажатию.";
+
+export function frameChip(age) {
+  return age ? `Стол пуст? ${age.charAt(0).toUpperCase()}${age.slice(1)}` : "Стол пуст?";
+}
+
+export function confirmButtons(labels) {
+  const all = (labels || []).map((label, index) => ({ label, index, primary: index === 0 }));
+  return [...all.slice(1), ...all.slice(0, 1)];
+}
+
 /* The answer of "capabilities" (JSON text) as the sheet lists it, else null. */
 export function capabilitiesOf(text) {
   let caps;

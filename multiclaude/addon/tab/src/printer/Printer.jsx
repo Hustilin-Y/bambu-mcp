@@ -6,13 +6,17 @@ import { Button } from "../ui/Button.jsx";
 import { SubTabs } from "../ui/SubTabs.jsx";
 import { Dry } from "./Dry.jsx";
 import { Hero } from "./Hero.jsx";
+import { JobCard } from "./JobCard.jsx";
 import { JobRow } from "./JobRow.jsx";
-import { printerView } from "./printer.js";
+import { jobsLayout, printerView } from "./printer.js";
 import { Slots } from "./Slots.jsx";
+import { StatusStrip } from "./StatusStrip.jsx";
 import { loadSubtab, saveSubtab, subtabItems } from "./subtabs.js";
+import { Tiles } from "./Tiles.jsx";
 
-/* «Принтер» (print tab v2, step 4, layout variant B): the outage and the service's notes, the status card always on
- * top, then «Задания», «Слоты» or «История» under a quiet tab row. Texts and actions as the legacy page had them. */
+/* «Принтер» (print tab v2, step 4, layout variant B, v3 look): the service's notes, the sub-tab row, then on
+ * «Задания» the full status card (stage, task, buttons) with the telemetry tiles and the jobs, on «Слоты» and
+ * «История» a compact status strip (owner, 2026-12-02). The outage banner is the shell's. */
 export function Printer() {
   const { state, go } = useContext(Tab);
   const [tab, setTab] = useState(loadSubtab);
@@ -26,13 +30,9 @@ export function Printer() {
     setPicked(null);  // a picked slot and its picker reset with the tab
   }
 
-  const head = [
-    v.down ? <p class="bt-banner" key="down">{v.down}</p> : null,
-  ];
   if (v.loading) {
     return (
       <div class="bt-printer">
-        {head}
         <div class="bt-card bt-skeleton" aria-hidden="true" />
         <div class="bt-subtabs bt-skeleton-row" aria-hidden="true" />
         <div class="bt-card bt-skeleton" aria-hidden="true" />
@@ -41,11 +41,15 @@ export function Printer() {
   }
   return (
     <div class="bt-printer">
-      {head}
-      <Hero v={v} />
       {v.notes.map((n, i) => <p class="bt-card bt-pre" key={i}>{n}</p>)}
       <SubTabs items={subtabItems(v)} value={tab} onChange={choose} label="Принтер" />
-      {tab === "jobs" ? <Jobs v={v} go={go} /> : null}
+      {tab === "jobs" ? (
+        <>
+          <Hero v={v} />
+          <Tiles v={v} />
+          <Jobs v={v} go={go} />
+        </>
+      ) : <StatusStrip v={v} />}
       {tab === "slots" ? (
         <>
           <Slots v={v} picked={picked} setPicked={setPicked} />
@@ -66,13 +70,12 @@ function Jobs({ v, go }) {
       </div>
     );
   }
-  const ready = v.jobs.filter((j) => j.status === "sliced");
-  const working = v.jobs.filter((j) => j.status !== "sliced");
+  const { lead, rest } = jobsLayout(v.jobs);
   return (
-    <>
-      {ready.length ? <Section title="Готово к печати">{ready.map((j) => <JobRow key={j.id} j={j} v={v} />)}</Section> : null}
-      {working.length ? <Section title="В работе">{working.map((j) => <JobRow key={j.id} j={j} v={v} />)}</Section> : null}
-    </>
+    <div class="bt-group">
+      {lead ? <JobCard j={lead} v={v} /> : null}
+      {rest.map((j) => <JobRow key={j.id} j={j} v={v} />)}
+    </div>
   );
 }
 
@@ -94,14 +97,5 @@ function History({ v, all, onAll }) {
       {v.truncated ? <p class="bt-note">Старые задания не поместились.</p> : null}
       <Capabilities />
     </>
-  );
-}
-
-function Section({ title, children }) {
-  return (
-    <div class="bt-group">
-      <div class="bt-section-head">{title}</div>
-      {children}
-    </div>
   );
 }

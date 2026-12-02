@@ -2,6 +2,7 @@ import { useContext } from "preact/hooks";
 import { NB } from "../format.js";
 import { Tab, usePageState } from "../tab.js";
 import { Button } from "../ui/Button.jsx";
+import { Icon } from "../ui/Icon.jsx";
 import { Twice } from "../ui/Twice.jsx";
 import { dryValues, dryView, stepDry } from "./slots.js";
 
@@ -23,9 +24,11 @@ function DryCard({ a, v, pick, setPick }) {
   );
   const open = pick && d.actions.includes("open");
   return (
-    <div class="bt-card bt-group">
-      <div class="bt-title">Сушка AMS {a.unit}</div>
-      <div>{d.word}</div>
+    <div class="bt-card bt-group bt-dry">
+      <div class="bt-dry-head">
+        <span class="bt-dry-icon"><Icon name="drop" /></span>
+        <span class="bt-row-text"><span class="bt-title">Сушка AMS {a.unit}</span><span class="bt-sub">{d.word}</span></span>
+      </div>
       {d.line ? <div class="bt-sub">{d.line}</div> : null}
       {d.note ? <div class="bt-note">{d.note}</div> : null}
       {d.actions.includes("open") && !pick ? (

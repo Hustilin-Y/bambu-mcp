@@ -115,3 +115,48 @@ export function stepDry(pick, key, by, range) {
 export function dryValues(unit, pick) {
   return { unit: String(unit), temp: String(pick.temp), hours: String(pick.hours) };
 }
+
+/* ---- the visual step: spool circles and the slot sheet (plan 2026-12-03-print-tab-visual) ------------- */
+
+const SLOTS_PER_UNIT = 4;
+
+/* printerView's slots as AMS cards of four (slot 1 to 4 unit 1, …) and the external holder apart. */
+export function amsGroups(slots) {
+  const units = new Map();
+  let external = null;
+  for (const s of slots || []) {
+    if (s.number === 0) { external = s; continue; }
+    const unit = Math.ceil(s.number / SLOTS_PER_UNIT);
+    if (!units.has(unit)) units.set(unit, { unit, label: `AMS ${unit}`, slots: [] });
+    units.get(unit).slots.push(s);
+  }
+  return { units: [...units.values()].sort((a, b) => a.unit - b.unit), external };
+}
+
+/* What is left of the spool, 0..1, null when its net weight is unknown. */
+export function spoolFill(slot) {
+  const net = Number(slot?.net);
+  if (slot?.remaining == null || slot?.net == null || !(net > 0)) return null;
+  return Math.max(0, Math.min(1, Number(slot.remaining) / net));
+}
+
+/* The radius of the remaining disc in the 56 px spool (hub 9, rim 26): full when the fill is unknown. */
+export function spoolRadius(fill) {
+  return fill == null ? 26 : 9 + 17 * fill;
+}
+
+const temps = (v) => (Array.isArray(v) ? v.filter((x) => x != null) : v != null ? [v] : []);
+
+/* The slot sheet's info boxes from the spool's card (`view spool`): the nozzle temperature the preset prints
+ * with (else the line's), the last drying. A box without a value is left out. */
+export function sheetInfo(card) {
+  if (!card || typeof card !== "object") return [];
+  const row = (card.print_as?.rows || []).find((r) => r.key === "nozzle_temperature");
+  const lineValues = card.line ? (card.line.verified ? card.line.values : card.line.reference) || {} : {};
+  const nozzle = temps(row?.value).length ? temps(row.value) : temps(lineValues.nozzle_c);
+  const dried = /^\d{4}-(\d{2})-(\d{2})/.exec(card.spool?.last_dried_on || "");
+  return [
+    nozzle.length ? { label: "Сопло", value: `${nozzle.join("–")}°C` } : null,
+    dried ? { label: "Последняя сушка", value: `${dried[2]}.${dried[1]}` } : null,
+  ].filter(Boolean);
+}

@@ -1,7 +1,9 @@
 <!doctype html>
 <!-- Local preview of the tab (not shipped): `npx vite` in multiclaude/addon/tab, then open /dev.html.
      A fake host api stands in for the chat page: canned answers, a sample snapshot, a stock the «Склад» actions
-     change (view spools, spool, weigh), a light/dark theme toggle and a service outage toggle. -->
+     change (view spools, spool, weigh), a light/dark theme toggle, a service outage toggle, the printer's state
+     (running, paused, idle, error, down), the logo, a start confirmation and Telegram's back button. Pictures are
+     drawn here as SVG data URLs (host.file). -->
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -10,12 +12,16 @@
   <style>
     body { margin: 0; padding: 12px; font: 16px/1.35 -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", Roboto, sans-serif;
       background: #efeff3; }
-    .dev-bar { display: flex; gap: 8px; margin-bottom: 12px; }
+    .dev-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
   </style>
 </head>
 <body>
   <div class="dev-bar"><button id="theme" type="button">Тема: светлая</button>
-    <button id="down" type="button">Сервис: работает</button></div>
+    <button id="down" type="button">Сервис: работает</button>
+    <select id="printer"><option>running</option><option>paused</option><option>idle</option><option>error</option><option>down</option></select>
+    <button id="logo" type="button">Логотип: есть</button>
+    <button id="confirm" type="button">Подтверждение: нет</button>
+    <button id="back" type="button">Назад (Telegram)</button></div>
   <div id="root"></div>
   <script type="module">
     import { mount } from "/src/main.jsx";
@@ -26,8 +32,9 @@
       dark: { bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", link_color: "#6ab3f3", button_color: "#5288c1",
         button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" },
     };
+    if (new URLSearchParams(location.search).get("theme") === "dark") document.body.dataset.dark = "1";
     const handlers = { themeChanged: [] };
-    window.Telegram = { WebApp: { themeParams: THEMES.light,
+    window.Telegram = { WebApp: { themeParams: THEMES.light, colorScheme: "light",
       onEvent: (name, fn) => handlers[name]?.push(fn),
       offEvent: (name, fn) => { handlers[name] = (handlers[name] || []).filter((f) => f !== fn); } } };
     let dark = false;
@@ -53,26 +60,85 @@
       return node;
     }
 
+    const svg = (body, w = 320, h = 220) => `data:image/svg+xml,${encodeURIComponent(
+      `<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}'>${body}</svg>`)}`;
+    const PICTURES = {
+      cam: svg("<rect width='320' height='220' fill='#2b2f36'/><rect x='40' y='150' width='240' height='40' fill='#555b66'/>"
+        + "<rect x='130' y='95' width='60' height='55' fill='#d23b3b'/><text x='12' y='24' fill='#ddd' font-size='14' font-family='sans-serif'>камера</text>"),
+      bed: svg("<rect width='320' height='220' fill='#30343b'/><rect x='30' y='140' width='260' height='50' fill='#5a606b'/>"
+        + "<text x='12' y='24' fill='#ddd' font-size='14' font-family='sans-serif'>стол</text>"),
+      thumb7: svg("<rect width='120' height='120' fill='#e8eaee'/><path d='M30 85h60v-15H70V40H50v30H30z' fill='#d23b3b'/>", 120, 120),
+      thumb9: svg("<rect width='120' height='120' fill='#e8eaee'/><circle cx='60' cy='62' r='28' fill='#1e4fc8'/>", 120, 120),
+      logo: svg("<rect x='4' y='4' width='52' height='64' rx='10' fill='#2481cc'/><text x='30' y='46' fill='#fff' font-size='28' text-anchor='middle' font-family='sans-serif'>B</text>", 60, 72),
+    };
     const now = Math.floor(Date.now() / 1000);
+    const TELEMETRY = { nozzle: 220.4, nozzle_target: 220, bed: 60.2, bed_target: 60, chamber: 34, fan_part: 90, fan_aux: 50,
+      fan_chamber: 30, speed_level: 2, speed_percent: 100 };
+    const STATUSES = {
+      running: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], slot_in_use: 1, telemetry: TELEMETRY },
+      paused: { gcode_state: "PAUSE", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], slot_in_use: 1, telemetry: { ...TELEMETRY, fan_part: 0 } },
+      idle: { gcode_state: "IDLE", hms: [], telemetry: { nozzle: 27, nozzle_target: 0, bed: 25, bed_target: 0, chamber: 24, fan_part: 0,
+        fan_aux: 0, speed_level: 2, speed_percent: 100 } },
+      error: { gcode_state: "FAILED", job_name: "bracket", hms: [{ code: "0300-1A00-0002-0001", severity: "serious",
+        text: "Сопло засорилось или нить не подаётся" }] },
+      down: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], telemetry: TELEMETRY },
+    };
+    let logoOn = true;
+    let confirmOn = false;
+    let printerState = "running";
     let state = {
       snapshot: {
-        status: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", layer: 30, total_layers: 120, remaining_min: 72, hms: [] },
+        status: STATUSES.running,
         printer: { model: "P2S", stoppable_states: ["PAUSE", "PREPARE", "RUNNING"], ams_units: 1 },
+        ams: [{ unit: 1, status: "off", preset: { type: "PLA", temp: 55, hours: 8 } }],
         slots: [
           { slot: 1, tray_type: "PLA", color_rgba: "FF0000FF", present: true,
-            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#FF0000", remaining_g: 640, badges: ["dry_due"] } },
+            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#D32F2F", remaining_g: 640, net_g: 1000, badges: ["dry_due"] } },
           { slot: 2, tray_type: "PETG", color_rgba: "1E4FC8FF", present: true,
-            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210, badges: ["low", "no_line"] } },
+            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210, net_g: 1000, badges: ["low", "no_line"] } },
+          { slot: 3, tray_type: "PLA", color_rgba: "FFFFFFFF", present: true, ask: true,
+            spool: { id: 14, material: "PLA", color_name: "белый", color_hex: "#F4F4F4", remaining_g: 1000, badges: [] } },
+          { slot: 4, tray_type: null, color_rgba: null, present: false, spool: null },
           { slot: "external", tray_type: null, color_rgba: null, spool: null },
         ],
-        jobs: [{ id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
-          variants: null, on_server: true, plates: [{ index: 1, minutes: 72, grams: 14.2, cost: 31 }] }],
+        jobs: [
+          { id: 9, name: "cable clip", kind: "part", status: "new", model_id: null, slot: null, goal: null, progress: null,
+            variants: null, on_server: true, plates: [{ index: 1 }] },
+          { id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
+            variants: null, on_server: true, plates: [{ index: 1, minutes: 125, grams: 64, cost: 38.4 }] },
+          { id: 8, name: "knob", kind: "part", status: "sliced", model_id: null, slot: 2, goal: null, progress: null,
+            variants: null, on_server: false, plates: [{ index: 1, minutes: 40, grams: 12, cost: 7.2 }] },
+          { id: 10, name: "lid", kind: "part", status: "slicing", model_id: null, slot: null, goal: null, progress: null,
+            variants: null, on_server: true, plates: [{ index: 1 }] }],
         history: [{ id: 1, name: "hook", outcome: "finished", ended_at: now - 3600, minutes: 40, grams: 8, cost: 12 }],
         pending: [], notes: [], goals: [{ key: "balanced", label: "Обычно" }, { key: "speed", label: "Быстро" }],
         currency: { code: "UAH", symbol: "грн" }, tasks: {},
       },
       files: [], thumbs: {}, models: null, down: null, updated: now,
     };
+    /* The state the router would push for the dev bar's choices. */
+    function build() {
+      const at = Math.floor(Date.now() / 1000);
+      const status = STATUSES[printerState];
+      const pending = [];
+      const files = [{ name: "camera", key: "cam", at: at - 40 }];
+      if (printerState === "paused") pending.push({ kind: "control", message_id: 501, text: "Пауза", labels: ["Продолжить"] });
+      if (confirmOn) {
+        pending.push({ kind: "start", message_id: 502, labels: ["Печатать", "Отмена"],
+          text: "Печать bracket, стол 1?\nПроверь стол и нажми «Печатать».",
+          facts: { name: "bracket", job_id: 7, plate: 1, slot: 2, material: "PETG", color: "синий", color_hex: "#1E4FC8",
+            grams: 64, spool_grams: 210, minutes: 125, cost: 38.4, on_server: true, plate_type: "Textured PEI" } });
+        files.push({ name: "confirm:502", key: "bed", at: at - 12 });
+      }
+      return { ...state, snapshot: { ...state.snapshot, status, pending }, files,
+        thumbs: { "plate:7:1": { key: "thumb7", at }, "plate:8:1": { key: "thumb9", at } },
+        logo: logoOn ? { key: "logo", at } : null,
+        down: printerState === "down" ? "Нет связи с сервисом принтера (12:04)" : null };
+    }
+    const backs = [];
     const MODELS = [
       { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
       { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: now - 7200, has_png: false, synced_at: now - 600, printable: false },
@@ -127,6 +193,12 @@
       return { spool: { ...spool, low_stock_default: 150, filament_preset: hand }, print_as, line: line ? lineFull(line) : null,
         weighings: WEIGHINGS[spool.id] || [] };
     }
+    document.getElementById("printer").onchange = (event) => { printerState = event.target.value; push(build()); };
+    const logoButton = document.getElementById("logo");
+    logoButton.onclick = () => { logoOn = !logoOn; logoButton.textContent = `Логотип: ${logoOn ? "есть" : "нет"}`; push(build()); };
+    const confirmButton = document.getElementById("confirm");
+    confirmButton.onclick = () => { confirmOn = !confirmOn; confirmButton.textContent = `Подтверждение: ${confirmOn ? "старт" : "нет"}`; push(build()); };
+    document.getElementById("back").onclick = () => backs.at(-1)?.();
     let down = false;
     const downButton = document.getElementById("down");
     downButton.onclick = () => { down = !down; downButton.textContent = `Сервис: ${down ? "лежит" : "работает"}`; };
@@ -189,10 +261,13 @@
         return Object.fromEntries(Object.entries({ text, error, data }).filter(([, v]) => v !== undefined));
       },
       toast(text) { console.log("toast", text); },
+      file: async (key) => { await new Promise((r) => setTimeout(r, 150)); return PICTURES[key]; },
+      back(fn) { backs.length = 0; if (fn) backs.push(fn); },
     };
     mount(document.getElementById("root"), api);
-    setTimeout(() => push(state), 400);  // the first push comes a little after the mount, as in the chat page
-    setInterval(() => push(state), 5000);  // polling
+    if (document.body.dataset.dark) themeButton.click();
+    setTimeout(() => push(build()), 400);  // the first push comes a little after the mount, as in the chat page
+    setInterval(() => push(build()), 5000);  // polling
   </script>
 </body>
 </html>

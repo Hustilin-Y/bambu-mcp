@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { money } from "../../multiclaude/addon/tab/src/format.js";
-import { createThumbs, jobNumbers, printable, printerView as view } from "../../multiclaude/addon/tab/src/printer/printer.js";
+import { createThumbs, jobNumbers, jobsLayout, printable, printerView as view, speedName, tilesOf } from "../../multiclaude/addon/tab/src/printer/printer.js";
 import { SUBTAB_KEY, loadSubtab, pickSubtab, saveSubtab, subtabItems } from "../../multiclaude/addon/tab/src/printer/subtabs.js";
 
 const NOW = 1_700_000_000;
@@ -246,4 +246,96 @@ test("Задания counts the jobs, Слоты carries «!» for low, dry_due 
   assert.equal(items({ slots: slot(["dry_due"]) }).slots.alert, true);
   assert.equal(items({ slots: slot([], { ask: true }) }).slots.alert, true);
   assert.equal(items({ slots: slot(["low"]) }).history.alert, false);
+});
+
+// ---- the visual step (plan 2026-12-03-print-tab-visual, Tasks 6 and 8) -----------------------------------
+
+const MID = { nozzle: 255, nozzle_target: 255, bed: 70, bed_target: 70, chamber: 39, fan_part: 90, fan_aux: 50,
+  fan_chamber: 50, speed_level: 2, speed_percent: 100 };
+const withStatus = (gcode, status, extra = {}) => {
+  const s = state(gcode, extra);
+  Object.assign(s.snapshot.status, status);
+  return s;
+};
+
+test("tiles read the telemetry in the owner's order, a target of 0 drops the slash", () => {
+  const v = view(withStatus("RUNNING", { telemetry: MID }));
+  assert.deepEqual(v.tiles.map((t) => [t.label, t.value, t.unit]), [
+    ["Сопло", "255", "/255°C"], ["Стол", "70", "/70°C"], ["Камера", "39", "°C"], ["Обдув детали", "90", "%"],
+    ["Боковой вентилятор", "50", "%"], ["Скорость", "Стандарт", "100%"]]);
+  assert.deepEqual(tilesOf({ ...MID, nozzle_target: 0, bed_target: null }).slice(0, 2).map((t) => t.unit), ["°C", "°C"]);
+  assert.deepEqual([1, 2, 3, 4, 5, null].map(speedName), ["Тихий", "Стандарт", "Спорт", "Турбо", null, null]);
+});
+
+test("without telemetry (an older service) the six tiles say nothing, the chips are gone", () => {
+  for (const t of [undefined, null, {}, { nozzle: "hot" }]) {
+    const v = view(withStatus("IDLE", { telemetry: t }));
+    assert.equal(v.tiles.length, 6);
+    assert.ok(v.tiles.every((x) => x.value === null), JSON.stringify(t));
+    assert.deepEqual(v.chips, { nozzle: null, bed: null });
+  }
+  assert.deepEqual(view(withStatus("RUNNING", { telemetry: MID })).chips.nozzle, { value: "255", unit: "/255°C" });
+});
+
+test("the task row: percent, time left, layer and the end time, the running job's thumbnail", () => {
+  const thumb = { key: "tk", at: 1 };
+  const s = withStatus("RUNNING", { layer: 50, total_layers: 120, job_id: 7, job_plate: 2, plate: 2 });
+  s.thumbs = { "plate:7:2": thumb };
+  const v = view(s, NOW);
+  const until = new Date((NOW + 72 * 60) * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  assert.equal(v.task.percent, 42);
+  assert.equal(plain(v.task.left), "ещё 1 ч 12 мин");
+  assert.equal(plain(v.task.layer), `Слой 50/120 · до ${until}`);
+  assert.equal(v.task.title, "bracket · стол 2");
+  assert.deepEqual(v.task.thumb, thumb);
+  assert.deepEqual(v.running, { jobId: 7, plate: 2 });
+  assert.equal(view(withStatus("RUNNING", { job_id: null })).task.thumb, null);
+});
+
+test("the task row without progress says the state's word and line", () => {
+  const idle = view(state("IDLE"), NOW).task;
+  assert.equal(idle.percent, null);
+  assert.equal(idle.word, "Свободен");
+  const paused = view(withStatus("PAUSE", { hms: [{ code: "0300", severity: "common", text: "Кончился пластик" }] }), NOW).task;
+  assert.equal(paused.percent, 42);
+  assert.equal(paused.word, "На паузе");
+  assert.match(paused.line, /Кончился пластик/);
+  const down = view({ ...state("RUNNING"), down: "Сервис принтера не отвечает" }, NOW).task;
+  assert.equal(down.word, "Нет связи с сервисом принтера");
+});
+
+test("the compact strip on «Слоты» and «История»: the state or what prints, percent and time left", () => {
+  assert.deepEqual({ ...view(state("RUNNING"), NOW).strip, right: plain(view(state("RUNNING"), NOW).strip.right) },
+    { title: "Печатает · bracket", right: "42% · ещё 1 ч 12 мин", percent: 42 });
+  assert.deepEqual(view(state("IDLE"), NOW).strip, { title: "Свободен", right: null, percent: null });
+  assert.equal(view({ ...state("RUNNING"), down: "x" }, NOW).strip.title, "Нет связи с сервисом принтера");
+  assert.equal(view({ ...state("RUNNING"), down: "x" }, NOW).strip.percent, null);
+});
+
+test("no view field renders null or undefined as text", () => {
+  for (const gcode of ["IDLE", "RUNNING", "PAUSE", "FINISH", "FAILED", "UNKNOWN"]) {
+    const v = view(withStatus(gcode, { job_name: null, layer: null, telemetry: { nozzle: 20 } }), NOW);
+    const strings = [];
+    const walk = (x) => (typeof x === "string" ? strings.push(x) : x && typeof x === "object" ? Object.values(x).forEach(walk) : null);
+    walk([v.tiles, v.chips, v.task, v.strip]);
+    for (const text of strings) assert.ok(!/null|undefined|NaN/.test(text), `${gcode}: ${text}`);
+  }
+});
+
+test("the first ready job leads, other ready jobs follow, then the rest, each in snapshot order", () => {
+  const job = (id, status) => ({ id, status });
+  const { lead, rest } = jobsLayout([job(1, "new"), job(2, "sliced"), job(3, "sliced"), job(4, "slicing")]);
+  assert.equal(lead.id, 2);
+  assert.deepEqual(rest.map((j) => j.id), [3, 1, 4]);
+  assert.deepEqual(jobsLayout([job(1, "new")]), { lead: null, rest: [job(1, "new")] });
+  assert.deepEqual(jobsLayout([]), { lead: null, rest: [] });
+});
+
+test("the task row does not repeat «на паузе» under the word, a reason stays", () => {
+  const bare = view(state("PAUSE", { pending: [control(["▶️ Продолжить"])], status: { gcode_state: "PAUSE", percent: 50, hms: [] } }), NOW);
+  assert.equal(bare.hero.line, "на паузе");
+  assert.equal(bare.task.line, null);
+  const why = view(state("PAUSE", { pending: [control(["▶️ Продолжить"])],
+    status: { gcode_state: "PAUSE", percent: 50, hms: [{ code: "1", severity: "serious", text: "Filament runout" }] } }), NOW);
+  assert.equal(why.task.line, "Filament runout");
 });

@@ -4,17 +4,17 @@ import { ConfirmSheet } from "./ConfirmSheet.jsx";
 import { confirmOf } from "./confirm.js";
 import { buildsDone } from "./detail/detail.js";
 import { Detail } from "./detail/Detail.jsx";
-import { createPictures, namedKeys } from "./pictures.js";
+import { createPictures, namedKeys, picturesOf } from "./pictures.js";
 import { Printer } from "./printer/Printer.jsx";
 import { createThumbs, printerView } from "./printer/printer.js";
 import { SEGMENTS, loadSegment, saveSegment } from "./segment.js";
-import { headerLine } from "./status.js";
 import { Stock } from "./stock/Stock.jsx";
 import { Tab } from "./tab.js";
 import { Segments } from "./ui/Segments.jsx";
 import { Toast } from "./ui/Toast.jsx";
 
-/* The tab: a header with the printer's state, the segments, «Принтер» and «Склад» (the shell's own), the legacy
+/* The tab: a header with the owner's logo (when the router has one) and the segments, the outage banner on every
+ * screen, «Принтер» and «Склад» (the shell's own), the legacy
  * «Модели» grid below. Legacy is one instance, mounted once into its box and switched with show(); Preact never
  * renders into that box, it only hides it. A job or a model opens the shell's detail (from «Принтер» or from the
  * legacy grid through open). The start or stop confirmation is the shell's, on every segment. */
@@ -80,16 +80,17 @@ export function Shell({ host, api, loadLegacy }) {
     return () => { live = false; };
   }, []);
 
-  const head = headerLine(state);
+  const logo = picturesOf(null, state?.logo).logo;
+  const down = state?.down || null;
   const context = { api, host, actions, pictures, state, toast, go: choose, open, page };
   return (
     <Tab.Provider value={context}>
       <div class="bt-shell">
         <header class="bt-header">
-          <span class="bt-state">Принтер: {head.label}</span>
-          {head.down ? <span class="bt-down">{head.down}</span> : null}
+          {logo ? <Logo pictures={pictures} file={logo} /> : null}
+          <Segments items={SEGMENTS} value={segment} onChange={choose} label="Разделы" />
         </header>
-        <Segments items={SEGMENTS} value={segment} onChange={choose} label="Разделы" />
+        {down ? <p class="bt-banner" role="status">{down}</p> : null}
         {legacyError ? <p class="bt-error">{legacyError}</p> : null}
         {detail ? <Detail key={`${detail.kind}:${detail.id}`} detail={detail} onClose={() => setDetail(null)} /> : null}
         {!detail && segment === "printer" ? <Printer /> : null}
@@ -100,6 +101,13 @@ export function Shell({ host, api, loadLegacy }) {
       </div>
     </Tab.Provider>
   );
+}
+
+/* The owner's logo in a square, decorative: nothing until its picture is ready, nothing when it fails. */
+function Logo({ pictures, file }) {
+  const got = pictures.get(file.key);
+  if (got.status !== "ready") return null;
+  return <div class="bt-logo" aria-hidden="true"><img src={got.url} alt="" /></div>;
 }
 
 /* The service's prepare in flight (up to 120 s), as the snapshot says. */

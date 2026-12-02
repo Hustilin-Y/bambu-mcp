@@ -1,7 +1,7 @@
 // The start/stop sheet, the capabilities sheet and the picture store (ported from print.test.mjs).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { capabilitiesOf, confirmOf } from "../../multiclaude/addon/tab/src/confirm.js";
+import { CONFIRM_FOOTER, capabilitiesOf, confirmButtons, confirmOf, frameChip } from "../../multiclaude/addon/tab/src/confirm.js";
 import { createPictures, namedKeys, picturesOf } from "../../multiclaude/addon/tab/src/pictures.js";
 
 const plainText = (o) => JSON.parse(JSON.stringify(o).replace(/ /g, " "));
@@ -97,4 +97,20 @@ test("a picture loads once per key, an expired one says so, and one the state le
   store.keep(new Set());
   assert.ok(released.includes("a"));
   assert.ok(!released.includes("never"), "only fetched keys are released");
+});
+
+// ---- the visual step: the v3 confirmation sheet (plan 2026-12-03-print-tab-visual, Task 8) ---------------
+
+test("the bed frame's chip asks whether the bed is empty and says the frame's age", () => {
+  assert.equal(plainText({ x: frameChip("снимок 12 с назад") }).x, "Стол пуст? Снимок 12 с назад");
+  assert.equal(frameChip(null), "Стол пуст?");
+});
+
+test("the sheet's footer and its button order: the service's first button on the right, primary", () => {
+  assert.equal(CONFIRM_FOOTER, "Кнопки те же, что в Telegram. Старт только по нажатию.");
+  assert.deepEqual(confirmButtons(["Стол чистый, печатать", "Отмена"]),
+    [{ label: "Отмена", index: 1, primary: false }, { label: "Стол чистый, печатать", index: 0, primary: true }]);
+  assert.deepEqual(confirmButtons(["Остановить", "Не останавливать", "Ещё"]).map((b) => b.index), [1, 2, 0]);
+  assert.deepEqual(confirmButtons(["Одна"]), [{ label: "Одна", index: 0, primary: true }]);
+  assert.deepEqual(confirmButtons(undefined), []);
 });
