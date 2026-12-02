@@ -1,2 +1,0 @@
-### Added
-- A CAD manifest may carry `profile.layer_mm` (the layer height the part was built for) and `profile.layer_locked` (why its geometry needs exactly that layer: magnet pockets, bridges one layer thick). A locked layer is kept in every slice and in every evaluation variant, over the goal's base point, a chosen variant and the last job; only the owner's own `layer_height` wins. The proposal says "📐 слой 0.2 мм задан моделью: …", or warns when the owner chose another layer. Both fields are optional: older manifests read as before.
