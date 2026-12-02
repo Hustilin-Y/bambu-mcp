@@ -1,9 +1,6 @@
-/* The header's line from the pushed state: legacy's state labels (legacy-print.js STATES), and the outage. */
+/* The header's line from the pushed state: «Принтер»'s state labels (printer.js STATES), and the outage. */
 
-const STATES = {
-  IDLE: "Свободен", RUNNING: "Печатает", PAUSE: "На паузе", PREPARE: "Готовится", FINISH: "Готово",
-  FAILED: "Ошибка", UNKNOWN: "Нет данных",
-};
+import { STATES } from "./printer/printer.js";
 
 export function headerLine(state) {
   const down = state?.down || null;
