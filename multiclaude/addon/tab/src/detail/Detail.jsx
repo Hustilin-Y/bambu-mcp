@@ -52,6 +52,7 @@ export function Detail({ detail, onClose }) {
   const catalog = opened?.mode === "model" ? (models || []).find((m) => m.id === opened.id) || null : null;
   return (
     <div class="bt-detail" ref={top}>
+      {v.down ? <p class="bt-banner">{v.down}</p> : null}
       {!host.back ? <button type="button" class="bt-link" onClick={onClose}>‹ Назад</button> : null}
       <Viewer viewer={viewer} job={job} model={model} v={v}>
         {catalog ? <ModelActions m={catalog} v={v} /> : null}

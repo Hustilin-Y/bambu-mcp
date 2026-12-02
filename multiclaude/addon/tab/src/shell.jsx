@@ -6,6 +6,7 @@ import { buildsDone } from "./detail/detail.js";
 import { Detail } from "./detail/Detail.jsx";
 import { createPictures, namedKeys } from "./pictures.js";
 import { Printer } from "./printer/Printer.jsx";
+import { createThumbs, printerView } from "./printer/printer.js";
 import { SEGMENTS, loadSegment, saveSegment } from "./segment.js";
 import { headerLine } from "./status.js";
 import { Stock } from "./stock/Stock.jsx";
@@ -29,6 +30,7 @@ export function Shell({ host, api, loadLegacy }) {
   const chosen = useRef(segment);  // for a legacy that loads after a switch
   const latest = useRef(null);  // the newest state, for the actions' waits between renders
   const builds = useRef(new Set());  // finished builds the catalog was asked again for
+  const page = useMemo(() => new Map(), []);  // usePageState's values, for the page's life
 
   const toast = (text) => (host.toast ? host.toast(text) : setToast(text));
   const redraw = () => setTick((n) => n + 1);
@@ -40,6 +42,8 @@ export function Shell({ host, api, loadLegacy }) {
     changed: redraw,
   }), []);
   const pictures = useMemo(() => createPictures({ file: host.file, release: (key) => host.file?.release?.(key), changed: redraw }), []);
+  // plate thumbnails, asked once per page life on every push whatever screen is open (the sheet over a detail needs them)
+  const thumbs = useMemo(() => createThumbs((names) => api.request("thumbs", { names: names.join(",") })), []);
 
   function choose(id) {
     chosen.current = id;
@@ -60,6 +64,7 @@ export function Shell({ host, api, loadLegacy }) {
     latest.current = next;
     pictures.keep(namedKeys(next));
     setState(next);
+    if (next?.snapshot) thumbs.ask(printerView(next));
     // a finished build makes its model printable: the catalog is asked again, once per build
     if (Array.isArray(next?.models) && buildsDone(next?.snapshot?.tasks, builds.current).length) api.request("models", {});
   }), []);
@@ -76,7 +81,7 @@ export function Shell({ host, api, loadLegacy }) {
   }, []);
 
   const head = headerLine(state);
-  const context = { api, host, actions, pictures, state, toast, go: choose, open };
+  const context = { api, host, actions, pictures, state, toast, go: choose, open, page };
   return (
     <Tab.Provider value={context}>
       <div class="bt-shell">

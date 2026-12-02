@@ -125,6 +125,24 @@ test("an opened model waits for its file, then the viewer mounts on a kit's firs
   assert.equal(log.filter(([w]) => w === "mount").length, 1, "the same file never mounts twice");
 });
 
+test("a newer file of the open model wins even when the older load answers last", async () => {
+  const gates = {};
+  const s = setup(undefined, (key) => new Promise((resolve) => { gates[key] = () => resolve(`blob:${key}`); }));
+  const mounts = [];
+  const base = stub(s.log);
+  setViewerHooks({ ...base, module: async () => ({ ...(await base.module()), mount: (canvas) => { mounts.push(canvas); return { destroy() {}, size: () => null }; } }) });
+  await s.viewer.openModel("s-1", "lamp", true, {});
+  s.viewer.sync({ "s-1": { key: "a", at: 1 } });
+  s.viewer.sync({ "s-1": { key: "b", at: 2 } });
+  const shown = s.viewer.get().canvas;
+  gates.b();
+  await ticks();
+  gates.a();
+  await ticks();
+  assert.equal(mounts.length, 1, "the older file never mounts");
+  assert.equal(mounts[0], shown, "the newer file mounts on the canvas shown");
+});
+
 test("a preview that won't read, an expired one, a lost context and a refusal each say so", async () => {
   const bad = setup();
   setViewerHooks(stub(bad.log, { parse: () => { throw new Error("bad"); } }));

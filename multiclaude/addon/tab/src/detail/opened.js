@@ -77,9 +77,10 @@ export function createViewer({ request, file, release = () => {}, changed = () =
     const f = modelFiles[o.id];
     if (!f || f.key === o.key || f.key === o.stale) return;
     o.key = f.key;
-    o.canvas = canvas();
+    const target = o.canvas = canvas();  // this load's own canvas: a newer load gets a new one
     changed();
     const mine = o;
+    const key = f.key;
     const paths = mine.mode === "paths";
     (async () => {
       try {
@@ -87,7 +88,7 @@ export function createViewer({ request, file, release = () => {}, changed = () =
         const [buffer, viewer, tp] = await Promise.all([hooks.bytes(url), hooks.module(), paths ? hooks.toolpath() : null]);
         const model = paths ? { groups: [], plates: [] } : viewer.parse(buffer);
         const read = paths ? tp.parse(buffer) : null;
-        if (o !== mine) return;
+        if (o !== mine || mine.key !== key) return;  // closed, or a newer file of the same model is loading
         mine.handle?.destroy?.();
         if (paths) {
           // a kit lists all its plates, the ones the file left out too (they say so, never show another)
@@ -101,7 +102,7 @@ export function createViewer({ request, file, release = () => {}, changed = () =
           mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
         }
         mine.error = null;
-        mine.handle = viewer.mount(mine.canvas, model, { bed: bed || [256, 256], plate: paths ? 0 : mine.plate, inline: !mine.full,
+        mine.handle = viewer.mount(target, model, { bed: bed || [256, 256], plate: paths ? 0 : mine.plate, inline: !mine.full,
           onTouch: () => {
             if (mine.touched) return;
             mine.touched = true;
@@ -116,7 +117,7 @@ export function createViewer({ request, file, release = () => {}, changed = () =
         if (paths) drawLines(mine);
         changed();
       } catch (error) {
-        if (o !== mine) return;
+        if (o !== mine || mine.key !== key) return;
         mine.error = error?.message === "expired" ? TEXTS[mine.mode].expired : TEXTS[mine.mode].bad;
         changed();
       }

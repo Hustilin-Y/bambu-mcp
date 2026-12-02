@@ -1,14 +1,14 @@
-import { useContext, useState } from "preact/hooks";
+import { useContext } from "preact/hooks";
 import { NB } from "../format.js";
-import { Tab } from "../tab.js";
+import { Tab, usePageState } from "../tab.js";
 import { Button } from "../ui/Button.jsx";
 import { Twice } from "../ui/Twice.jsx";
 import { dryValues, dryView, stepDry } from "./slots.js";
 
 /* A card per AMS unit (design 2026-11-28, 17.5), only when the printer can dry and the snapshot lists its units.
- * The panel's values live across state pushes. */
+ * The panel's values live across state pushes and screen switches. */
 export function Dry({ v }) {
-  const [picks, setPicks] = useState({});  // unit -> {temp, hours} while its panel is open
+  const [picks, setPicks] = usePageState("printer.dryPicks", {});  // unit -> {temp, hours} while its panel is open
   if (!v.dryRange || !v.ams.length) return null;
   const setPick = (unit, pick) => setPicks((before) => ({ ...before, [unit]: pick }));
   return v.ams.map((a) => <DryCard key={a.unit} a={a} v={v} pick={picks[a.unit] || null} setPick={(pick) => setPick(a.unit, pick)} />);

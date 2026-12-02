@@ -1,27 +1,24 @@
-import { useContext, useEffect, useMemo, useState } from "preact/hooks";
+import { useContext, useState } from "preact/hooks";
 import { Capabilities } from "../Capabilities.jsx";
 import { grams, money } from "../format.js";
-import { Tab } from "../tab.js";
+import { Tab, usePageState } from "../tab.js";
 import { Button } from "../ui/Button.jsx";
 import { SubTabs } from "../ui/SubTabs.jsx";
 import { Dry } from "./Dry.jsx";
 import { Hero } from "./Hero.jsx";
 import { JobRow } from "./JobRow.jsx";
-import { createThumbs, printerView } from "./printer.js";
+import { printerView } from "./printer.js";
 import { Slots } from "./Slots.jsx";
 import { loadSubtab, saveSubtab, subtabItems } from "./subtabs.js";
 
 /* «Принтер» (print tab v2, step 4, layout variant B): the outage and the service's notes, the status card always on
  * top, then «Задания», «Слоты» or «История» under a quiet tab row. Texts and actions as the legacy page had them. */
 export function Printer() {
-  const { api, state, go } = useContext(Tab);
+  const { state, go } = useContext(Tab);
   const [tab, setTab] = useState(loadSubtab);
   const [picked, setPicked] = useState(null);
-  const [allHistory, setAllHistory] = useState(false);
-  const thumbs = useMemo(() => createThumbs((names) => api.request("thumbs", { names: names.join(",") })), []);
+  const [allHistory, setAllHistory] = usePageState("printer.allHistory", false);
   const v = printerView(state);
-
-  useEffect(() => { if (!v.loading) thumbs.ask(v); }, [state]);
 
   function choose(id) {
     setTab(id);

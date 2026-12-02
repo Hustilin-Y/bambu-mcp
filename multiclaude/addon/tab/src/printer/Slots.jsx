@@ -1,5 +1,5 @@
 import { useContext, useRef, useState } from "preact/hooks";
-import { Tab } from "../tab.js";
+import { Tab, usePageState } from "../tab.js";
 import { Button } from "../ui/Button.jsx";
 import { cls } from "../ui/cls.js";
 import { Twice } from "../ui/Twice.jsx";
@@ -13,7 +13,7 @@ export function Slots({ v, picked, setPicked }) {
   const [picking, setPicking] = useState(false);
   const [stock, setStock] = useState({ data: null, error: null });
   const asked = useRef(0);
-  const [tips, setTips] = useState(() => new Map());
+  const [tips, setTips] = usePageState("printer.tips", () => new Map());  // slot number -> {id, tip}, for the page's life
   const shownTips = keptTips(tips, v.slots);  // an emptied slot, or another spool there, drops its tip
 
   if (!v.slots.length) return <p class="bt-note">Принтер не прислал слоты.</p>;
@@ -63,15 +63,16 @@ export function Slots({ v, picked, setPicked }) {
         ))}
       </div>
       {slot ? (
-        <SlotPanel slot={slot} v={v} tip={shownTips.get(slot.number)} picking={picking} stock={stock}
+        <SlotPanel key={slot.key} slot={slot} v={v} tip={shownTips.get(slot.number)} picking={picking} stock={stock}
           onPicker={() => { const on = !picking; setPicking(on); if (on) loadStock(); }}
-          onRetry={loadStock} put={(id) => { setPicking(false); return put(slot.number, id); }} />
+          onRetry={loadStock} put={(id) => { setPicking(false); return put(slot.number, id); }}
+          dropTip={() => setTips((before) => { const next = new Map(before); next.delete(slot.number); return next; })} />
       ) : null}
     </>
   );
 }
 
-function SlotPanel({ slot, v, tip, picking, stock, onPicker, onRetry, put }) {
+function SlotPanel({ slot, v, tip, picking, stock, onPicker, onRetry, put, dropTip }) {
   const { actions } = useContext(Tab);
   const sv = slotView(slot, v.status.state, v.idleStates);
   const num = String(slot.number);
@@ -83,7 +84,7 @@ function SlotPanel({ slot, v, tip, picking, stock, onPicker, onRetry, put }) {
         {sv.question && slot.spoolId != null ? "Другая катушка" : "Поставить катушку"}
       </Button>
     ),
-    empty: <Twice key="empty" label="Слот пуст" sure="Точно пуст?" off={off} run={() => actions.ask("slot", { slot: num, spool_id: "" })} />,
+    empty: <Twice key="empty" label="Слот пуст" sure="Точно пуст?" off={off} run={() => { dropTip(); actions.ask("slot", { slot: num, spool_id: "" }); }} />,
     send: <Button key="send" kind="plain" disabled={off || actions.waits("slotsend", { slot: num })}
       onClick={() => actions.ask("slotsend", { slot: num })}>Отправить на принтер</Button>,
   };
