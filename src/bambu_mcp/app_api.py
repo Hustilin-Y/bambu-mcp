@@ -9,6 +9,7 @@ access code, a token or a server path.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections.abc import Callable
@@ -51,7 +52,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
     state = service.state
     code, symbol = store.currency()
     snapshot: dict[str, Any] = {
-        "status": _status_extras(_status(state, service.link_status), state, service),
+        "status": _status_extras(_status(state, service.link_status), state, service, store),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings, service),
         "ams": ams_entries(service, settings),
@@ -154,20 +155,58 @@ def _slot(number: int | str, tray: Any, spool: Spool | None, ask: bool,
             "color_name": spool.color_name,
             "color_hex": spool.color_hex,
             "remaining_g": round(spool.remaining_g),
+            "net_g": round(spool.net_g),
             "badges": badges(spool),
         },
     }
 
 
-def _status_extras(status: dict[str, Any], state: Any, service: Any) -> dict[str, Any]:
-    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts."""
+def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Store) -> dict[str, Any]:
+    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts, the
+    read-only telemetry and the job the running print came from."""
     tray = getattr(state, "tray_now", None)
     status["slot_in_use"] = tray + 1 if isinstance(tray, int) and 0 <= tray <= 15 else "external" if tray == 254 else None
     status["plate"] = getattr(state, "plate", None)
     text = getattr(service, "hms_text", None)
     for entry in status.get("hms") or []:
         entry["text"] = text(entry["code"]) if callable(text) else None
+    status["telemetry"] = _telemetry(state)
+    row = _running_print(state, store)
+    status["job_id"] = row.job_id if row else None
+    status["job_plate"] = row.plate if row else None
     return status
+
+
+def _telemetry(state: Any) -> dict[str, Any]:
+    """Nozzle, bed and chamber in whole °C, fans in percent, the speed level: None where the printer has not said."""
+    def degrees(name: str) -> int | None:
+        value = getattr(state, name, None)
+        return round(value) if isinstance(value, int | float) else None
+
+    def plain(name: str) -> int | None:
+        value = getattr(state, name, None)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return {
+        "nozzle": degrees("nozzle_temp"), "nozzle_target": degrees("nozzle_target"),
+        "bed": degrees("bed_temp"), "bed_target": degrees("bed_target"), "chamber": degrees("chamber_temp"),
+        "fan_part": plain("fan_part"), "fan_aux": plain("fan_aux"), "fan_chamber": plain("fan_chamber"),
+        "speed_level": plain("speed_level"), "speed_percent": plain("speed_percent"),
+    }
+
+
+def _running_print(state: Any, store: Store) -> PrintRow | None:
+    """The open journal row of the print the state names, None without one. A print started elsewhere
+    has a row whose job_id is None."""
+    want = _identity_key((getattr(state, "subtask_name", None), getattr(state, "task_id", None),
+                          getattr(state, "gcode_start_time", None)))
+    if want == ("", "", ""):
+        return None
+    return next((r for r in store.open_prints() if _identity_key(r.identity) == want), None)
+
+
+def _identity_key(identity: tuple) -> tuple[str, ...]:
+    return tuple(str(part or "") for part in identity)
 
 
 def _tasks(service: Any) -> dict[str, Any]:
@@ -192,6 +231,14 @@ def _variants_shown(job: Job) -> list[dict[str, Any]] | None:
 
 def _num(value: object, digits: int) -> float | None:
     return round(float(value), digits) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _toolpath_kb(folder: Path) -> int | None:
+    """The kept toolpaths' size in KB rounded up, None without them: the tab's stage loads small ones itself."""
+    try:
+        return math.ceil((folder / TOOLPATH_FILE).stat().st_size / 1024)
+    except OSError:
+        return None
 
 
 def _toolpath_version(folder: Path) -> int | None:
@@ -228,6 +275,7 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
             "model_id": f"j-{job.id}" if model_path.is_file() else None,
             "on_server": sliced_on_server(settings, job), "slot": job.slot,
             "toolpath": toolpath,
+            "toolpath_kb": _toolpath_kb(folder) if toolpath is not None else None,
             "toolpath_failed": bool(job.sliced_file) and toolpath is None and (folder / TOOLPATH_FAILED).is_file(),
             "goal": _loads(job.goal_json).get("primary"),
             "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
