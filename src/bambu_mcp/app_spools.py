@@ -16,15 +16,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from bambu_mcp.catalogue import Catalogue
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Settings
-from bambu_mcp.materials import Material, material_key, material_of, materials, preset_name
+from bambu_mcp.materials import material_key, material_of, materials, preset_name
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
-from bambu_mcp.spool_card import BadgeReader, card
+from bambu_mcp.spool_card import BadgeReader, card, spool_entry
 from bambu_mcp.spool_edit import KbRefused, check_kb_fields
-from bambu_mcp.spool_lines import effective_tare
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
@@ -48,32 +46,12 @@ def slot_in_use(state: Any, settings: Settings) -> int | None:
     return 0 if tray == 254 else None
 
 
-def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
-                listed: list[Material], catalogue: Catalogue | None = None,
-                badges: list[str] | None = None) -> dict[str, Any]:
-    key = material_key(spool, settings.profile)
-    label = next((m.label for m in listed if m.key == key), spool.material)
-    numbers = sorted(slot_number(a, s) for a, s in slots)
-    places = sorted(numbers, key=lambda n: (n == 0, n))  # every place it is in, the external one last
-    tare = effective_tare(spool, catalogue) if catalogue is not None else (
-        (spool.tare_g, spool.tare_source or "measured") if spool.tare_g is not None else None)
-    return {
-        "id": spool.id, "brand": spool.brand, "material": spool.material, "key": key, "label": label,
-        "color_name": spool.color_name, "color_hex": spool.color_hex, "net_g": spool.net_g,
-        "remaining_g": round(spool.remaining_g, 1), "price": round(spool.price_uah, 2),
-        "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
-        "slots": places, "line_id": spool.line_id,
-        "tare_g": tare[0] if tare else None, "tare_source": tare[1] if tare else None,
-        "last_dried_on": spool.last_dried_on, "badges": badges if badges is not None else [],
-    }
-
-
 def inventory(store: Store, settings: Settings, everything: bool, service: Any) -> dict[str, Any]:
     every = store.spools(active_only=False)
     listed = materials(settings.profile, every)
     mappings = store.all_slot_mappings()
     badges = BadgeReader(store, settings, service)
-    catalogue = badges.catalogue
+    catalogue = badges.loaded_catalogue()  # None when the knowledge base is broken: own tares only
     shown = [s for s in every if everything or s.active]
     defaults: dict[str, dict[str, Any]] = {}
     for s in every:  # by id: the newest spool of a material wins, retired ones included
@@ -184,7 +162,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         spool = next(s for s in every if s.id == spool_id)
         badges = BadgeReader(store, settings, service)
         return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every),
-                           badges.catalogue, badges(spool))
+                           badges.loaded_catalogue(), badges(spool))
 
     async def list_spools(request: Request) -> Response:
         return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1", service))

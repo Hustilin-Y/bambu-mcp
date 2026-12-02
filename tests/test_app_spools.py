@@ -475,3 +475,31 @@ def test_snapshot_slot_carries_badges(api):
     slots = {s["slot"]: s for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"]}
     assert "no_line" in slots[3]["spool"]["badges"]
     assert slots[2]["spool"] is None
+
+
+def test_snapshot_list_and_card_survive_a_broken_knowledge_base(api, monkeypatch):
+    import bambu_mcp.spool_card as sc
+
+    spool = create(api)
+    api.store.map_slot(0, 2, spool["id"])
+
+    def broken(_):
+        raise TypeError("odd local data")
+
+    monkeypatch.setattr(sc, "catalogue_for", broken)
+    r = api.get("/v1/snapshot", headers=APP)
+    assert r.status_code == 200, r.text
+    assert {s["slot"]: s for s in r.json()["slots"]}[3]["spool"]["badges"] == []
+    r = api.get("/v1/spools", headers=APP)
+    assert r.status_code == 200 and r.json()["spools"][0]["badges"] == []
+    r = api.get(f"/v1/spools/{spool['id']}", headers=APP)
+    assert r.status_code == 200 and r.json()["print_as"]["notes"] == [sc.KB_BROKEN]
+
+
+def test_snapshot_of_an_empty_ams_reads_no_knowledge_base(api, monkeypatch):
+    import bambu_mcp.spool_card as sc
+
+    reads = []
+    monkeypatch.setattr(sc, "catalogue_for", reads.append)
+    assert all(s["spool"] is None for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"])
+    assert reads == []

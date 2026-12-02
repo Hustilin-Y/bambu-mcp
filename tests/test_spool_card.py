@@ -264,3 +264,61 @@ def test_line_entry_puts_unverified_values_under_reference():
     assert out["spools"] == [{"kind": "plastic", "net_g": 1000.0, "tare_g": 180.0, "tare_source": "community"}]
     for text in out["tips"] + [out["reference_label"]]:
         assert "—" not in text and ";" not in text
+
+
+def test_card_of_an_uncalibrated_linked_spool_says_so(env):  # minor 5
+    store, settings, service = env
+    out = card(_spool(store), store, settings, service)
+    assert "калибровки для сопла 0.4 нет" in out["print_as"]["notes"]
+    assert "no_calibration" in out["spool"]["badges"]
+
+
+def test_badge_reader_reads_nothing_until_asked(env, monkeypatch):
+    store, settings, service = env
+    import bambu_mcp.spool_card as sc
+
+    reads = []
+    monkeypatch.setattr(sc, "catalogue_for", lambda s: reads.append(s) or catalogue_for(s))
+    reader = sc.BadgeReader(store, settings, service)
+    assert reads == []
+    reader(_spool(store))
+    reader(_spool(store))
+    assert len(reads) == 1
+
+
+def test_badge_reader_never_raises(env, monkeypatch):
+    store, settings, service = env
+    import bambu_mcp.spool_card as sc
+
+    spool = _spool(store)
+
+    def broken(_):
+        raise TypeError("odd local data")
+
+    monkeypatch.setattr(sc, "catalogue_for", broken)
+    assert sc.BadgeReader(store, settings, service)(spool) == []
+    monkeypatch.undo()
+
+    def boom(*a, **k):
+        raise RuntimeError("resolve broke")
+
+    monkeypatch.setattr(sc, "resolve", boom)
+    assert sc.BadgeReader(store, settings, service)(spool) == []
+
+
+def test_card_degrades_when_the_knowledge_base_breaks(env, monkeypatch):
+    store, settings, service = env
+    import bambu_mcp.spool_card as sc
+
+    spool = _spool(store)
+
+    def boom(*a, **k):
+        raise RuntimeError("resolve broke")
+
+    monkeypatch.setattr(sc, "resolve", boom)
+    out = card(spool, store, settings, service)
+    assert out["print_as"]["notes"] == [sc.KB_BROKEN] and out["print_as"]["manual"] is True
+    assert out["line"] is None and out["spool"]["badges"] == []
+    monkeypatch.setattr(sc, "catalogue_for", lambda _: (_ for _ in ()).throw(TypeError("bad")))
+    out = card(spool, store, settings, service)
+    assert out["print_as"]["notes"] == [sc.KB_BROKEN] and out["spool"]["tare_g"] is None

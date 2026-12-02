@@ -2,7 +2,8 @@
 
 Read only, and never wakes the PC: ``resolve`` gets the bases the slice-agent last reported
 (``service.known_bases()``, None when not known). A card never fails on the knowledge base: an
-unknown line or stored values the registry refuses become a Russian note in ``print_as``.
+unknown line or stored values the registry refuses become a Russian note in ``print_as``. Badges
+are decoration: a broken knowledge base gives no badges (logged), never a failed snapshot or list.
 """
 
 from __future__ import annotations
@@ -17,7 +18,10 @@ from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Settings
 from bambu_mcp.filament_resolve import SCOPES, Resolution, resolve
+from bambu_mcp.materials import Material, material_key, materials
+from bambu_mcp.proposal import slot_number
 from bambu_mcp.service import default_plate_type, dry_due_days
+from bambu_mcp.spool_lines import effective_tare
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Calibration, Spool, Weighing
 
@@ -55,6 +59,7 @@ EXTRA_LABELS = {  # other overridden keys, shown after ROWS
     "slow_down_layer_time": "мин. время слоя",
 }
 NO_NOZZLE = "принтер ещё не сообщил сопло"
+KB_BROKEN = "база филаментов сейчас не читается, подробности в журнале сервиса"
 BAD_VALUES = ("сохранённые значения не прошли проверку, пресет не собрать. "
               "Исправь калибровку через ассистента")
 REFERENCE_LABEL = "справка, не применяется"
@@ -114,17 +119,41 @@ def badges(spool: Spool, catalogue: Catalogue, calibrations: Sequence[Calibratio
 
 
 class BadgeReader:
-    """Badges of many spools with the catalogue, calibrations, nozzle and date read once."""
+    """Badges of many spools with the catalogue, calibrations, nozzle and date read once, on the
+    first spool asked about (an empty AMS reads nothing). Never raises: when the knowledge base can't
+    be read, or one spool's badges fail, that gives ``[]`` and a logged exception."""
 
     def __init__(self, store: Store, settings: Settings, service: Any) -> None:
-        self.catalogue = catalogue_for(store)
-        self.calibrations = store.calibrations()
-        self.settings = settings
-        self.nozzle = current_nozzle(service, settings)
-        self.today = today_for(settings)
+        self._store, self._service, self.settings = store, service, settings
+        self._loaded = False
+        self.catalogue: Catalogue | None = None
+        self.calibrations: Sequence[Calibration] = ()
+        self.nozzle: str | None = None
+        self.today: date | None = None
+
+    def loaded_catalogue(self) -> Catalogue | None:
+        """The catalogue with the store's local lines, None when the knowledge base can't be read."""
+        if not self._loaded:
+            self._loaded = True
+            try:
+                catalogue, calibrations = catalogue_for(self._store), self._store.calibrations()
+                self.nozzle = current_nozzle(self._service, self.settings)
+                self.today = today_for(self.settings)
+            except Exception:
+                log.exception("spool badges: the knowledge base could not be read, no badges")
+            else:
+                self.catalogue, self.calibrations = catalogue, calibrations
+        return self.catalogue
 
     def __call__(self, spool: Spool) -> list[str]:
-        return badges(spool, self.catalogue, self.calibrations, self.settings, self.nozzle, self.today)
+        catalogue = self.loaded_catalogue()
+        if catalogue is None or self.today is None:
+            return []
+        try:
+            return badges(spool, catalogue, self.calibrations, self.settings, self.nozzle, self.today)
+        except Exception:
+            log.exception("spool badges: spool %d failed, shown without badges", spool.id)
+            return []
 
 
 def _plate_key(store: Store, settings: Settings) -> str:
@@ -165,7 +194,8 @@ def print_as(spool: Spool, store: Store, settings: Settings, service: Any, catal
     except ValueError as exc:
         log.warning("spool card %d: %s", spool.id, exc)
         return {**empty, "notes": [BAD_VALUES]}
-    assert r is not None  # linked to a known line
+    if r is None:  # the line went away between the check and resolve
+        return {**manual, "notes": [f"линейка {spool.line_id} не найдена"]}
     return {"preset": r.preset_name, "base": r.base, "nozzle": nozzle, "manual": False,
             "rows": _rows(r, _plate_key(store, settings)), "notes": list(r.notes_ru)}
 
@@ -218,19 +248,56 @@ def kb_fields(spool: Spool, settings: Settings) -> dict[str, Any]:
             "low_stock_default": settings.low_stock_g, "filament_preset": spool.filament_preset}
 
 
+def _kb_blocks(spool: Spool, store: Store, settings: Settings, service: Any,
+               reader: BadgeReader) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(print_as, line summary). A knowledge base that can't be read gives the manual shape with a
+    Russian note and no summary: the card still opens."""
+    broken = {"preset": spool.filament_preset, "base": None, "nozzle": None, "manual": True, "rows": [],
+              "notes": [KB_BROKEN]}
+    catalogue = reader.loaded_catalogue()
+    if catalogue is None:
+        return broken, None
+    try:
+        line = catalogue.lines.get(spool.line_id) if spool.line_id else None
+        return (print_as(spool, store, settings, service, catalogue, reader.calibrations),
+                line_entry(line) if line is not None else None)
+    except Exception:
+        log.exception("spool card %d: the knowledge-base blocks failed", spool.id)
+        return broken, None
+
+
 def card(spool: Spool, store: Store, settings: Settings, service: Any) -> dict[str, Any]:
     """The spool card: every field, «Печатать будет так», the line summary and the last weighings."""
-    from bambu_mcp.app_spools import spool_entry  # app_spools serves the card: imported here, not at the top
-    from bambu_mcp.materials import materials
-
     reader = BadgeReader(store, settings, service)
     entry = spool_entry(spool, store.spool_slots(spool.id), settings,
-                        materials(settings.profile, store.spools(active_only=False)), reader.catalogue,
+                        materials(settings.profile, store.spools(active_only=False)), reader.loaded_catalogue(),
                         badges=reader(spool))
-    line = reader.catalogue.lines.get(spool.line_id) if spool.line_id else None
+    shown, line = _kb_blocks(spool, store, settings, service, reader)
     return {
         "spool": {**entry, **kb_fields(spool, settings)},
-        "print_as": print_as(spool, store, settings, service, reader.catalogue, reader.calibrations),
-        "line": line_entry(line) if line is not None else None,
+        "print_as": shown,
+        "line": line,
         "weighings": [_weighing(w, settings) for w in store.weighings(spool.id, WEIGHINGS_SHOWN)],
     }
+
+
+def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
+                listed: list[Material], catalogue: Catalogue | None = None,
+                badges: list[str] | None = None) -> dict[str, Any]:
+    """One spool as the tab lists it. ``catalogue`` None: only the spool's own tare."""
+    key = material_key(spool, settings.profile)
+    label = next((m.label for m in listed if m.key == key), spool.material)
+    numbers = sorted(slot_number(a, s) for a, s in slots)
+    places = sorted(numbers, key=lambda n: (n == 0, n))  # every place it is in, the external one last
+    tare = effective_tare(spool, catalogue) if catalogue is not None else (
+        (spool.tare_g, spool.tare_source or "measured") if spool.tare_g is not None else None)
+    return {
+        "id": spool.id, "brand": spool.brand, "material": spool.material, "key": key, "label": label,
+        "color_name": spool.color_name, "color_hex": spool.color_hex, "net_g": spool.net_g,
+        "remaining_g": round(spool.remaining_g, 1), "price": round(spool.price_uah, 2),
+        "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
+        "slots": places, "line_id": spool.line_id,
+        "tare_g": tare[0] if tare else None, "tare_source": tare[1] if tare else None,
+        "last_dried_on": spool.last_dried_on, "badges": badges if badges is not None else [],
+    }
+
