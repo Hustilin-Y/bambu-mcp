@@ -23,14 +23,11 @@ Full list with the cost if wrong in `.superpowers/sdd/2026-11-30-multicolor-prin
 
 ## Owner checks, not done yet
 
-### Print tab v2, step 2 (PR #56, deployed 2026-12-02)
+### Print tab v2, steps 2 and 3 (PR #56, #58, deployed 2026-12-02)
 
-Checked on the phone 2026-12-02 in the dark theme: the three segments open, «Склад» lists the spools with filters, search and the retired toggle, «Новая катушка» is prefilled, «Принтер» (camera, slots, drying card, ready jobs) and «Модели» work as before. The background band under the segments in «Принтер» and «Модели» is fixed in PR fix/print-tab-legacy-bg. Still to press, steps in `docs/print-tab-v2-step2-check.md`:
+Checked on the phone 2026-12-02 in the dark theme: the step 2 list (weigh then save, retire and restore, slot picker) and the step 3 list (badges, line link and unlink, «Печатать будет так», line summary, clearing a field, a future purchase date refused, weighings) all pass. The owner's three remarks are done in PR feat/tab-stock-polish: the slot «!» only for «мало» and «пора сушить», the line sources folded, the retired spools as a list of their own.
 
-- [ ] Open a spool, weigh it, then «Сохранить»: the remaining grams stay as weighed (the final-review bug).
-- [ ] Edit a spool, «Убрать со склада» with its confirm, then restore it from «Показать убранные».
-- [ ] «Принтер»: tap a slot, the picker shows «Загружаю катушки…» and then the list, pick a spool.
-- [ ] Everything above once more in Telegram's light theme.
+- [ ] The same checks once in Telegram's light theme (`docs/print-tab-v2-step2-check.md`, `docs/print-tab-v2-step3-check.md`).
 
 ### Timelapse for prints the service starts (PR #29)
 

@@ -35,7 +35,7 @@ In the dark theme every text must be readable: nothing black on dark, nothing wh
 | S1 | «Склад» | «Загружаю склад…» for a moment, then your spools: slotted ones first, "640 из 1000 г" lines with a bar, "Слот N" or "на складе" |
 | S2 | Search "4", then a brand ("sunlu"), then a colour ("бел") | Only the matching spools. Clear the search |
 | S3 | Tap a material chip, then «Все» | Only that material, then all |
-| S4 | «Показать убранные ▸» | Retired spools appear, faded, with "убрана". «Скрыть убранные» hides them |
+| S4 | «Убранные ▸» | A list of the retired spools only, faded, with "убрана", under «Убранные». «‹ Склад» goes back to the active list |
 | S5 | «+ Новая катушка» | The form starts on the newest spool's material with its brand, price and weight. Pick another material: brand, price and weight change to that material's |
 | S6 | Tap a palette colour, then the own-colour square | The name fills in from the palette, the chosen colour has a ring. The own colour picker opens |
 | S7 | «Добавить» | A large "№N" and "Напиши №N на катушке.". «Готово» goes back to the list, the new spool is in it |
@@ -45,7 +45,7 @@ In the dark theme every text must be readable: nothing black on dark, nothing wh
 | S10a | Right after S10, «Сохранить» without touching any field | Back to the list, the spool keeps the grams from the weighing (not the ones from before it) |
 | S11 | Open a spool without a tare | The weighing field is off: "Нет тары: укажи линейку или взвесь пустую катушку" |
 | S12 | «Убрать со склада» on a slotted spool | The button asks once more ("Убрать №N? Она уйдёт из слота N"). Wait 4 s: it goes back. Press twice: back to the list, the spool is gone |
-| S13 | «Показать убранные ▸», open that spool, «Вернуть на склад» | It is back in the list |
+| S13 | «Убранные ▸», open that spool, «Вернуть на склад» | It is back in the active list |
 | S14 | In a spool's card, Telegram's back button (top left) | Back to the list. On a client without it, «‹ Назад» above the card does the same |
 | S15 | Stop `bambu-service` for a minute (printer idle), open «Склад» or toggle «Показать убранные» | The router's Russian error in red above the list, the last list stays. Start the service again |
 | S16 | Scroll a long «Склад» list to the top, then ask the assistant to start a print (or «Остановить…» for a running one) | The confirmation sheet shows at once at the bottom edge of the screen over the list, its buttons work as on «Принтер» |

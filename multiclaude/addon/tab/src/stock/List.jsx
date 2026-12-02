@@ -22,11 +22,17 @@ function Row({ row, onOpen }) {
  * inv: the last stock view or write answer (null before the first), all: retired ones shown. */
 export function List({ inv, all, query, material, onQuery, onMaterial, onToggle, onOpen, onNew }) {
   const spools = inv?.spools || [];
-  const rows = filterSpools(spools, query, material, { retired: all });
-  const chips = materialChips(spools);
+  const rows = filterSpools(spools, query, all ? "" : material, { retired: all });
+  const chips = all ? [] : materialChips(spools);
+  const empty = query || (material && !all) ? "Ничего не нашлось." : all ? "Убранных катушек нет." : "Катушек пока нет. Добавь первую.";
   return (
     <>
-      <Button onClick={onNew}>+ Новая катушка</Button>
+      {all ? (
+        <>
+          <button type="button" class="bt-link" onClick={onToggle}>‹ Склад</button>
+          <span class="bt-section-title">Убранные</span>
+        </>
+      ) : <Button onClick={onNew}>+ Новая катушка</Button>}
       <input type="search" class="bt-input" placeholder="Поиск: №, бренд, цвет" aria-label="Поиск катушки" value={query}
         onInput={(e) => onQuery(e.currentTarget.value)} />
       {chips.length > 1 ? (
@@ -36,8 +42,8 @@ export function List({ inv, all, query, material, onQuery, onMaterial, onToggle,
         </div>
       ) : null}
       {rows.length ? rows.map((r) => <Row key={r.id} row={r} onOpen={onOpen} />)
-        : <p class="bt-note">{query || material ? "Ничего не нашлось." : "Катушек пока нет. Добавь первую."}</p>}
-      <button type="button" class="bt-link" onClick={onToggle}>{all ? "Скрыть убранные" : "Показать убранные ▸"}</button>
+        : <p class="bt-note">{empty}</p>}
+      {all ? null : <button type="button" class="bt-link" onClick={onToggle}>Убранные ▸</button>}
     </>
   );
 }

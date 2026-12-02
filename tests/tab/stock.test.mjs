@@ -42,10 +42,10 @@ test("a row's number, title, left text and percent", () => {
   assert.equal(filterSpools([spool(2, { color_hex: "red" })], "", "")[0].color, null);
 });
 
-test("retired spools show only when asked, a write's list has them too", () => {
+test("retired spools show only when asked, as a list of their own", () => {
   const list = [spool(1), spool(2, { active: false })];
   assert.deepEqual(ids(filterSpools(list, "", "")), [1]);
-  assert.deepEqual(ids(filterSpools(list, "", "", { retired: true })), [2, 1]);
+  assert.deepEqual(ids(filterSpools(list, "", "", { retired: true })), [2]);
   assert.equal(filterSpools(list, "", "", { retired: true })[0].active, false);
 });
 

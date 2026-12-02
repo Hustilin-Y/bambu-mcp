@@ -88,6 +88,7 @@ export function view(state, now = Date.now() / 1000) {
         ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
         spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
         badges: out ? [] : badgeLabels(s.spool?.badges),
+        alert: !out && needsAction(s.spool?.badges),  // the tile's «!»: only what asks for an action
         inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
       };
     }),
@@ -235,8 +236,14 @@ function clock(seconds) {
 /* The slot's spool badges (print tab v2, step 3), as the tab's «Склад» labels them. Unknown keys are left out. */
 const BADGES = [["low", "мало"], ["dry_due", "пора сушить"], ["no_calibration", "нет калибровки"], ["no_line", "без линейки"]];
 
+const ACTION_BADGES = ["low", "dry_due"];  // buy or dry: the tile's «!». No calibration or no line stay words only
+
 function badgeLabels(badges) {
   return Array.isArray(badges) ? BADGES.filter(([key]) => badges.includes(key)).map(([, label]) => label) : [];
+}
+
+function needsAction(badges) {
+  return Array.isArray(badges) && ACTION_BADGES.some((key) => badges.includes(key));
 }
 
 function colorOf(slot) {
@@ -995,7 +1002,7 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
       title: [`${s.label}: ${s.material}`, s.badges.join(", ")].filter(Boolean).join(". "),
       onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
     el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip,
-    s.badges.length ? el("span", { className: "pt-slot-mark", "aria-hidden": "true" }, "!") : null))),
+    s.alert ? el("span", { className: "pt-slot-mark", "aria-hidden": "true" }, "!") : null))),
     picked ? slotNode(picked) : null,
     ...(picked ? spools.slotPanel(picked, v, picking, (on) => { picking = on; draw(); }) : [])];
   }
