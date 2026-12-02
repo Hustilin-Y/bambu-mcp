@@ -288,7 +288,7 @@ test("the task row: percent, time left, layer and the end time, the running job'
   assert.equal(plain(v.task.layer), `Слой 50/120 · до ${until}`);
   assert.equal(v.task.title, "bracket · стол 2");
   assert.deepEqual(v.task.thumb, thumb);
-  assert.deepEqual(v.running, { jobId: 7, plate: 2 });
+  assert.deepEqual(v.running, { jobId: 7, plate: 2, layer: 50, total: 120 });
   assert.equal(view(withStatus("RUNNING", { job_id: null })).task.thumb, null);
 });
 

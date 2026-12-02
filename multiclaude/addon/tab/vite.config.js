@@ -22,5 +22,8 @@ export default defineConfig(({ command }) => ({
     outDir: "../relay-public",
     emptyOutDir: false,  // the folder holds the hand-written modules too
     lib: { entry: "src/main.jsx", formats: ["es"], fileName: () => "print.js" },
+    // lib mode leaves an ES build's whitespace in (for libraries that others bundle): this file is the app itself,
+    // loaded as is on the phone, so the output is minified whole (the visual step's stage kept it under 48 KB).
+    rolldownOptions: { output: { minify: true } },
   },
 }));

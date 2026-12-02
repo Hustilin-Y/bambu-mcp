@@ -3,7 +3,9 @@
      A fake host api stands in for the chat page: canned answers, a sample snapshot, a stock the «Склад» actions
      change (view spools, spool, weigh), a light/dark theme toggle, a service outage toggle, the printer's state
      (running, paused, idle, error, down), the logo, a start confirmation and Telegram's back button. Pictures are
-     drawn here as SVG data URLs (host.file). -->
+     drawn here as SVG data URLs (host.file). The stage: the running job's toolpaths (a cone made here in the CWTP
+     format), its model (the same cone as a preview v1 file) or toolpaths too big to load at once, the layer
+     stepping up every 3 s while running. -->
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -21,7 +23,9 @@
     <select id="printer"><option>running</option><option>paused</option><option>idle</option><option>error</option><option>down</option></select>
     <button id="logo" type="button">Логотип: есть</button>
     <button id="confirm" type="button">Подтверждение: нет</button>
-    <button id="back" type="button">Назад (Telegram)</button></div>
+    <button id="back" type="button">Назад (Telegram)</button>
+    <select id="stage"><option value="paths">сцена: траектории</option><option value="model">сцена: модель</option>
+      <option value="big">сцена: большие траектории</option><option value="none">сцена: нет 3D</option></select></div>
   <div id="root"></div>
   <script type="module">
     import { mount } from "/src/main.jsx";
@@ -71,6 +75,97 @@
       thumb9: svg("<rect width='120' height='120' fill='#e8eaee'/><circle cx='60' cy='62' r='28' fill='#1e4fc8'/>", 120, 120),
       logo: svg("<rect x='4' y='4' width='52' height='64' rx='10' fill='#2481cc'/><text x='30' y='46' fill='#fff' font-size='28' text-anchor='middle' font-family='sans-serif'>B</text>", 60, 72),
     };
+    const LAYERS = 120;
+    const cone = (z) => 22 - z * 0.45;  // radius at height z, mm
+    function conePaths() {
+      const steps = 48;
+      const layers = [];
+      const segs = [];
+      for (let l = 0; l < LAYERS; l++) {
+        const z = 0.2 * (l + 1);
+        const counts = [0, 0, 0, 0, 0, 0, 0, 0];
+        for (const [feature, r] of [[0, cone(z)], [1, cone(z) - 0.45], [1, cone(z) - 0.9]]) {
+          for (let i = 0; i < steps; i++) {
+            const a0 = (2 * Math.PI * i) / steps;
+            const a1 = (2 * Math.PI * (i + 1)) / steps;
+            segs.push([128 + r * Math.cos(a0), 128 + r * Math.sin(a0), 128 + r * Math.cos(a1), 128 + r * Math.sin(a1)]);
+            counts[feature]++;
+          }
+        }
+        const inner = cone(z) - 1.4;  // a few infill lines, hidden on the stage
+        for (let k = -2; k <= 2; k++) {
+          const y = 128 + k * inner / 3;
+          const half = Math.sqrt(Math.max(0, inner * inner - (y - 128) ** 2));
+          segs.push([128 - half, y, 128 + half, y]);
+          counts[4]++;
+        }
+        if (l < 3 || l >= LAYERS - 3) {
+          for (let k = -6; k <= 6; k++) {
+            const x = 128 + k * inner / 7;
+            const half = Math.sqrt(Math.max(0, inner * inner - (x - 128) ** 2));
+            segs.push([x, 128 - half, x, 128 + half]);
+            counts[l < 3 ? 3 : 2]++;
+          }
+        }
+        layers.push({ z, number: l + 1, counts });
+      }
+      const size = 10 + 6 + LAYERS * 40 + segs.length * 8;
+      const view = new DataView(new ArrayBuffer(size));
+      [..."CWTP"].forEach((c, i) => view.setUint8(i, c.charCodeAt(0)));
+      view.setUint16(4, 2, true);
+      view.setUint16(6, 0, true);
+      view.setUint16(8, 1, true);
+      let o = 10;
+      view.setUint16(o, 1, true);
+      view.setUint32(o + 2, LAYERS, true);
+      o += 6;
+      for (const layer of layers) {
+        view.setFloat32(o, layer.z, true);
+        view.setUint32(o + 4, layer.number, true);
+        layer.counts.forEach((c, f) => view.setUint32(o + 8 + 4 * f, c, true));
+        o += 40;
+      }
+      for (const seg of segs) for (const v of seg) { view.setUint16(o, Math.round(v * 100), true); o += 2; }
+      return view.buffer;
+    }
+    function coneModel() {
+      const steps = 40;
+      const top = 0.2 * LAYERS;
+      const pos = [[128, 128, 0], [128, 128, top]];
+      for (let i = 0; i < steps; i++) {
+        const a = (2 * Math.PI * i) / steps;
+        pos.push([128 + cone(0) * Math.cos(a), 128 + cone(0) * Math.sin(a), 0]);
+        pos.push([128 + cone(top) * Math.cos(a), 128 + cone(top) * Math.sin(a), top]);
+      }
+      const idx = [];
+      for (let i = 0; i < steps; i++) {
+        const [b0, t0, b1, t1] = [2 + 2 * i, 3 + 2 * i, 2 + 2 * ((i + 1) % steps), 3 + 2 * ((i + 1) % steps)];
+        idx.push(b0, b1, t1, b0, t1, t0, 0, b1, b0, 1, t0, t1);
+      }
+      const lo = [128 - cone(0), 128 - cone(0), 0];
+      const hi = [128 + cone(0), 128 + cone(0), top];
+      const posBytes = pos.length * 6;
+      const pad = (4 - ((52 + posBytes) % 4)) % 4;
+      const idxBytes = idx.length * 2;
+      const view = new DataView(new ArrayBuffer(52 + posBytes + pad + idxBytes + ((4 - (idxBytes % 4)) % 4)));
+      [..."CWPV"].forEach((c, i) => view.setUint8(i, c.charCodeAt(0)));
+      view.setUint16(4, 1, true);
+      [...lo, ...hi].forEach((v, i) => view.setFloat32(8 + 4 * i, v, true));
+      view.setUint32(32, 1, true);
+      [230, 90, 60, 255].forEach((v, i) => view.setUint8(36 + i, v));
+      view.setUint16(40, 0, true);
+      view.setUint32(44, pos.length, true);
+      view.setUint32(48, idx.length, true);
+      let o = 52;
+      for (const p of pos) for (let k = 0; k < 3; k++) { view.setUint16(o, Math.round(((p[k] - lo[k]) / (hi[k] - lo[k])) * 65535), true); o += 2; }
+      o += pad;
+      for (const i of idx) { view.setUint16(o, i, true); o += 2; }
+      return view.buffer;
+    }
+    const BLOBS = { tp7: URL.createObjectURL(new Blob([conePaths()])), mdl7: URL.createObjectURL(new Blob([coneModel()])) };
+    let stageMode = "paths";
+    let layerNow = 50;
+    const asked = new Set();
     const now = Math.floor(Date.now() / 1000);
     const TELEMETRY = { nozzle: 220.4, nozzle_target: 220, bed: 60.2, bed_target: 60, chamber: 34, fan_part: 90, fan_aux: 50,
       fan_chamber: 30, speed_level: 2, speed_percent: 100 };
@@ -107,8 +202,8 @@
         jobs: [
           { id: 9, name: "cable clip", kind: "part", status: "new", model_id: null, slot: null, goal: null, progress: null,
             variants: null, on_server: true, plates: [{ index: 1 }] },
-          { id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
-            variants: null, on_server: true, plates: [{ index: 1, minutes: 125, grams: 64, cost: 38.4 }] },
+          { id: 7, name: "bracket", kind: "part", status: "sliced", model_id: "s-0000000000000007", slot: 1, goal: null, progress: null,
+            variants: null, on_server: true, toolpath: 2, toolpath_kb: 70, plates: [{ index: 1, minutes: 125, grams: 64, cost: 38.4 }] },
           { id: 8, name: "knob", kind: "part", status: "sliced", model_id: null, slot: 2, goal: null, progress: null,
             variants: null, on_server: false, plates: [{ index: 1, minutes: 40, grams: 12, cost: 7.2 }] },
           { id: 10, name: "lid", kind: "part", status: "slicing", model_id: null, slot: null, goal: null, progress: null,
@@ -122,7 +217,11 @@
     /* The state the router would push for the dev bar's choices. */
     function build() {
       const at = Math.floor(Date.now() / 1000);
-      const status = STATUSES[printerState];
+      const status = { ...STATUSES[printerState], layer: STATUSES[printerState].layer ? layerNow : undefined,
+        percent: STATUSES[printerState].percent ? Math.round((layerNow / LAYERS) * 100) : undefined };
+      const jobs = state.snapshot.jobs.map((j) => (j.id !== 7 ? j : { ...j,
+        toolpath: stageMode === "paths" || stageMode === "big" ? 2 : null, toolpath_kb: stageMode === "big" ? 3000 : 70,
+        model_id: stageMode === "none" ? null : j.model_id }));
       const pending = [];
       const files = [{ name: "camera", key: "cam", at: at - 40 }];
       if (printerState === "paused") pending.push({ kind: "control", message_id: 501, text: "Пауза", labels: ["Продолжить"] });
@@ -133,7 +232,9 @@
             grams: 64, spool_grams: 210, minutes: 125, cost: 38.4, on_server: true, plate_type: "Textured PEI" } });
         files.push({ name: "confirm:502", key: "bed", at: at - 12 });
       }
-      return { ...state, snapshot: { ...state.snapshot, status, pending }, files,
+      if (asked.has("tp")) files.push({ name: "toolpath:7", key: "tp7", at });
+      if (asked.has("model")) files.push({ name: "model:s-0000000000000007", key: "mdl7", at });
+      return { ...state, snapshot: { ...state.snapshot, status, pending, jobs }, files,
         thumbs: { "plate:7:1": { key: "thumb7", at }, "plate:8:1": { key: "thumb9", at } },
         logo: logoOn ? { key: "logo", at } : null,
         down: printerState === "down" ? "Нет связи с сервисом принтера (12:04)" : null };
@@ -194,6 +295,8 @@
         weighings: WEIGHINGS[spool.id] || [] };
     }
     document.getElementById("printer").onchange = (event) => { printerState = event.target.value; push(build()); };
+    document.getElementById("stage").onchange = (event) => { stageMode = event.target.value; push(build()); };
+    setInterval(() => { if (printerState === "running") { layerNow = layerNow >= LAYERS ? 1 : layerNow + 2; push(build()); } }, 3000);
     const logoButton = document.getElementById("logo");
     logoButton.onclick = () => { logoOn = !logoOn; logoButton.textContent = `Логотип: ${logoOn ? "есть" : "нет"}`; push(build()); };
     const confirmButton = document.getElementById("confirm");
@@ -240,6 +343,8 @@
 
     function answer(action, values) {
       if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
+      if (action === "toolpath") { asked.add("tp"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
+      if (action === "model") { asked.add("model"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
       if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
       if (action === "slot" && values.spool_id) {
         return { text: `Слот ${values.slot}: №${values.spool_id} сохранена.`, data: { tips: ["Если открыта дольше 48 часов, посуши перед печатью."] } };
@@ -261,7 +366,7 @@
         return Object.fromEntries(Object.entries({ text, error, data }).filter(([, v]) => v !== undefined));
       },
       toast(text) { console.log("toast", text); },
-      file: async (key) => { await new Promise((r) => setTimeout(r, 150)); return PICTURES[key]; },
+      file: async (key) => { await new Promise((r) => setTimeout(r, 150)); return PICTURES[key] || BLOBS[key]; },
       back(fn) { backs.length = 0; if (fn) backs.push(fn); },
     };
     mount(document.getElementById("root"), api);
