@@ -26,10 +26,10 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 | Step | What | Repo | Status |
 |---|---|---|---|
 | 1 | Data answers for tab requests (`{text, data}`, up to 4 concurrent) | multiclaude | done (deployed), `plans/2026-12-01-print-tab-v2-step1-data-answers.md` |
-| 2 | Thin router (`view`), Preact shell, «Склад» ported at parity | bambu-mcp | done: PR pending, branch `feat/print-tab-v2-step2`, `plans/2026-12-01-print-tab-v2-step2-shell-and-stock.md` |
-| 3 | KB in «Склад»: link to line, «Печатать будет так», badges, line summary and weighings | bambu-mcp | done: PR pending, branch `feat/print-tab-v2-step3`, `plans/2026-12-01-print-tab-v2-step3-kb-in-stock.md` |
-| 4 | Port «Принтер» (slots, picker, drying cards) to the shell | bambu-mcp | idea |
-| 5 | Port «Модели» to the shell, models leave the pushed state | bambu-mcp | idea |
+| 2 | Thin router (`view`), Preact shell, «Склад» ported at parity | bambu-mcp | done (PR #56, deployed), `plans/2026-12-01-print-tab-v2-step2-shell-and-stock.md` |
+| 3 | KB in «Склад»: link to line, «Печатать будет так», badges, line summary and weighings | bambu-mcp | done (PR #58, deployed), `plans/2026-12-01-print-tab-v2-step3-kb-in-stock.md` |
+| 4 | Port «Принтер» (status, slots, picker, drying cards, jobs, history, job/model detail with 3D) to the shell | bambu-mcp | in progress, `plans/2026-12-02-print-tab-v2-step4-printer.md` |
+| 5 | Port the «Модели» grid to the shell, models leave the pushed state | bambu-mcp | idea |
 | 6 | Stage 5 runs in the tab: run list, pick the winner by button | bambu-mcp | idea, after KB 5B and tab step 3 |
 | 7 | Calibration history per line in the tab (read-only) | bambu-mcp | idea |
 
