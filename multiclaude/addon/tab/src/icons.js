@@ -12,6 +12,10 @@ const ICONS = {
   play: "<path d='M7 5l12 7-12 7z'/>",
   stop: "<rect x='6' y='6' width='12' height='12' rx='2'/>",
   spark: "<path d='M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6'/>",
+  nozzle: "<path d='M7 3h10v6H7zM9 9h6l-2 6h-2zM12 15v3'/><path d='M8 21h8'/>",
+  bed: "<rect x='3' y='12' width='18' height='4' rx='1'/><path d='M7 8c0-2 2-2 2-4M12 8c0-2 2-2 2-4M17 8c0-2 2-2 2-4'/>",
+  cube: "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M4 7.5l8 4.5 8-4.5M12 12v9'/>",
+  drop: "<path d='M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z'/>",
 };
 
 export const ICON_NAMES = Object.keys(ICONS);

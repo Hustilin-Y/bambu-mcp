@@ -16,7 +16,7 @@ const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function printerView(state, now = Date.now() / 1000) {
   const snap = state?.snapshot;
-  const pictures = { ...picturesOf(state?.files), thumbs: state?.thumbs || {}, tasks: snap?.tasks || {} };
+  const pictures = { ...picturesOf(state?.files, state?.logo), thumbs: state?.thumbs || {}, tasks: snap?.tasks || {} };
   if (!snap) {
     return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], ams: [], ...pictures };
   }
@@ -38,6 +38,8 @@ export function printerView(state, now = Date.now() / 1000) {
     : START_FROM.includes(gcode) ? null
       : gcode === "PAUSE" ? "Принтер на паузе"
         : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят";
+  const hero = heroOf(snap, state, buttons, now);
+  const running = { jobId: whole(status.job_id), plate: whole(status.job_plate) ?? whole(status.plate) };
   return {
     loading: false,
     down,
@@ -70,7 +72,12 @@ export function printerView(state, now = Date.now() / 1000) {
     symbol: snap.currency?.symbol || "",
     bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
     truncated: Boolean(snap.truncated),
-    hero: heroOf(snap, state, buttons, now),
+    hero,
+    tiles: tilesOf(status.telemetry),
+    chips: chipsOf(status.telemetry),
+    running,
+    task: taskOf(status, hero, running, pictures.thumbs, now),
+    strip: stripOf(status, hero, now),
     preparing: snap.preparing && typeof snap.preparing === "object" ? snap.preparing : null,
     ...pictures,
   };
@@ -92,6 +99,7 @@ function slotOf(s, inUse) {
     grams: left,
     chip: s.ask ? `❓ ${chip}` : chip,
     ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
+    remaining: out ? null : s.spool?.remaining_g ?? null, net: out ? null : s.spool?.net_g ?? null,
     spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
     badges: out ? [] : badgeLabels(s.spool?.badges),
     alert: !out && needsAction(s.spool?.badges),  // the tile's «!»: only what asks for an action
@@ -144,6 +152,83 @@ export function heroOf(snap, state, buttons, now) {
   const next = (snap.jobs || []).find((j) => j.status === "sliced" && j.kind !== "kit" && (j.plates || []).length);
   return { ...base, tone: gcode === "IDLE" ? "idle" : "unknown", word: STATES[gcode] || gcode,
     print: next ? { job_id: next.id, plate: next.plates[0].index, name: next.name } : null };
+}
+
+/* ---- the visual step (plan 2026-12-03-print-tab-visual): tiles, chips, the task row, the strip, the jobs ---- */
+
+const whole = (x) => (typeof x === "number" && Number.isFinite(x) ? Math.round(x) : null);
+const SPEEDS = { 1: "Тихий", 2: "Стандарт", 3: "Спорт", 4: "Турбо" };
+
+/* The P2S speed level's name, null for anything else. */
+export function speedName(level) {
+  return SPEEDS[level] || null;
+}
+
+/* A temperature as the tiles and chips write it: «220» and «/220°C», or «°C» when the heater is off or unknown. */
+function heat(now, target) {
+  const value = whole(now);
+  if (value == null) return null;
+  const aim = whole(target);
+  return { value: String(value), unit: aim ? `/${aim}°C` : "°C" };
+}
+
+/* The six read-only tiles (owner's order), value null where the printer has not said (an older service too). */
+export function tilesOf(t) {
+  const x = t && typeof t === "object" ? t : {};
+  const plain = (n, unit) => (whole(n) == null ? { value: null, unit } : { value: String(whole(n)), unit });
+  const tile = (label, got, unit) => ({ label, value: got?.value ?? null, unit: got?.unit ?? unit });
+  const speed = speedName(x.speed_level);
+  return [
+    tile("Сопло", heat(x.nozzle, x.nozzle_target), "°C"),
+    tile("Стол", heat(x.bed, x.bed_target), "°C"),
+    tile("Камера", heat(x.chamber, null), "°C"),
+    tile("Обдув детали", plain(x.fan_part, "%"), "%"),
+    tile("Боковой вентилятор", plain(x.fan_aux, "%"), "%"),
+    { label: "Скорость", value: speed, unit: speed && whole(x.speed_percent) != null ? `${whole(x.speed_percent)}%` : "" },
+  ];
+}
+
+/* The nozzle and bed chips over the stage: only with a value. */
+function chipsOf(t) {
+  const x = t && typeof t === "object" ? t : {};
+  return { nozzle: heat(x.nozzle, x.nozzle_target), bed: heat(x.bed, x.bed_target) };
+}
+
+/* The status card's task row: the running job's thumbnail, its name and plate, percent, time left, layer. Without a
+ * percent the state's word (hero) is the big text. */
+function taskOf(status, hero, running, thumbs, now) {
+  const left = hero.progress != null && status.remaining_min != null && status.gcode_state === "RUNNING" ? status.remaining_min : null;
+  const layer = status.layer != null && status.total_layers ? `Слой ${status.layer}/${status.total_layers}` : "";
+  const until = left != null ? `до ${clock(now + left * 60)}` : "";
+  const plate = running.plate;
+  return {
+    thumb: running.jobId != null && plate != null ? thumbs[`plate:${running.jobId}:${plate}`] || null : null,
+    title: [status.job_name, status.job_name && plate ? `стол ${plate}` : ""].filter(Boolean).join(" · ") || null,
+    percent: hero.progress,
+    left: left != null ? `ещё ${minutes(left)}` : null,
+    layer: hero.progress != null ? [layer, until].filter(Boolean).join(" · ") || null : null,
+    word: hero.word, tone: hero.tone, codes: hero.codes,
+    // the word says it already: a pause without a reason does not repeat «на паузе» under «На паузе»
+    line: (hero.progress != null && hero.tone === "run") || hero.line?.toLowerCase() === hero.word.toLowerCase() ? null : hero.line,
+  };
+}
+
+/* The compact strip on «Слоты» and «История»: what prints (or the state's word), percent and time left. */
+function stripOf(status, hero, now) {
+  const printing = hero.tone === "run" && status.gcode_state === "RUNNING" && status.job_name;
+  const percent = hero.tone === "down" ? null : hero.progress;
+  const left = percent != null && status.gcode_state === "RUNNING" && status.remaining_min != null ? `ещё ${minutes(status.remaining_min)}` : null;
+  return {
+    title: printing ? `${hero.word} · ${status.job_name}` : hero.word,
+    right: [percent != null ? `${percent}%` : null, left].filter(Boolean).join(" · ") || null,
+    percent,
+  };
+}
+
+/* «Задания»: the first ready job as the large card, the other ready ones, then the rest, in snapshot order. */
+export function jobsLayout(jobs) {
+  const ready = (jobs || []).filter((j) => j.status === "sliced");
+  return { lead: ready[0] || null, rest: [...ready.slice(1), ...(jobs || []).filter((j) => j.status !== "sliced")] };
 }
 
 /* A job row's numbers: «N стола» for a kit, the total time, grams and money (money left out when no plate has it). */

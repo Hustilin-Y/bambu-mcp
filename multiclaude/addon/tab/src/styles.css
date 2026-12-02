@@ -1,71 +1,104 @@
 /* The shell's styles, injected as a <style> inside the tab. Every selector sits under .bambu-tab, so the chat
  * page's CSS and this one stay apart, and every colour is a --bt-* variable (theme.js). The bt- controls set
  * what a page-wide button or input rule could otherwise give them. The legacy views keep their own CSS, and the
- * host's font: the tab sets none of its own, every bt- control inherits it. */
+ * host's font: the tab sets none of its own, every bt- control inherits it. The v3 look (plan
+ * 2026-12-03-print-tab-visual): big radii, raised cards, tiles in a tint of the card. */
 
 /* No background of its own: the chat page's shows through, the same behind the shell and the legacy views. */
 .bambu-tab {
   color: var(--bt-text);
+  --bt-r-xl: 24px; --bt-r-lg: 22px; --bt-r-md: 18px; --bt-r-sm: 14px; --bt-r-xs: 11px; --bt-r-sheet: 28px;
 }
 
-.bambu-tab .bt-shell { display: flex; flex-direction: column; gap: 10px; }
+.bambu-tab .bt-shell { display: flex; flex-direction: column; gap: 14px; }
 
-.bambu-tab .bt-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 4px 2px 0; }
-.bambu-tab .bt-state { font-weight: 600; }
-.bambu-tab .bt-down { color: var(--bt-danger); font-size: 13px; }
+.bambu-tab .bt-header { display: flex; align-items: center; gap: 10px; }
+.bambu-tab .bt-header .bt-segs { flex: 1; min-width: 0; }
+.bambu-tab .bt-logo {
+  flex: none; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px;
+  border-radius: var(--bt-r-sm); background: var(--bt-card); box-shadow: var(--bt-shadow);
+}
+.bambu-tab .bt-logo img { display: block; max-width: 30px; max-height: 37px; object-fit: contain; }
 .bambu-tab .bt-error { margin: 0; color: var(--bt-danger); }
 
+/* The segments: a track, the chosen one a raised card */
 .bambu-tab .bt-segs {
-  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px;
-  padding: 2px; border-radius: 10px; background: var(--bt-card);
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px;
+  padding: 4px; border-radius: var(--bt-r-sm); background: var(--bt-track);
 }
 
 .bambu-tab .bt-seg,
 .bambu-tab .bt-chip,
 .bambu-tab .bt-button {
   appearance: none; box-sizing: border-box; min-height: 44px; margin: 0; padding: 0 14px;
-  border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--bt-text);
+  border: 1px solid transparent; border-radius: var(--bt-r-sm); background: transparent; color: var(--bt-text);
   font: inherit; text-align: center; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer;
 }
-.bambu-tab .bt-seg-on { background: var(--bt-accent); color: var(--bt-accent-text); font-weight: 600; }
+.bambu-tab .bt-seg { min-height: 38px; padding: 0 6px; border-radius: var(--bt-r-xs); color: var(--bt-hint); font-size: 14px; font-weight: 500; }
+.bambu-tab .bt-seg-on { background: var(--bt-card); color: var(--bt-text); font-weight: 600; box-shadow: var(--bt-shadow); }
 
-.bambu-tab .bt-chip { min-height: 36px; padding: 0 12px; border-color: var(--bt-hint); border-radius: 18px; }
+.bambu-tab .bt-chip { min-height: 36px; padding: 0 12px; border-color: var(--bt-line); border-radius: 999px; }
 .bambu-tab .bt-chip-on { background: var(--bt-accent); border-color: var(--bt-accent); color: var(--bt-accent-text); }
 
+.bambu-tab .bt-button {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 48px;
+  font-size: 15px; font-weight: 600;
+}
 .bambu-tab .bt-button-primary { background: var(--bt-accent); color: var(--bt-accent-text); }
-.bambu-tab .bt-button-plain { border-color: var(--bt-accent); color: var(--bt-accent); }
-.bambu-tab .bt-button-danger { border-color: var(--bt-danger); color: var(--bt-danger); }
+.bambu-tab .bt-button-plain { background: var(--bt-tile); color: var(--bt-accent-ink); }
+.bambu-tab .bt-button-danger { background: var(--bt-danger-bg); color: var(--bt-danger); }
 .bambu-tab .bt-seg:disabled,
 .bambu-tab .bt-chip:disabled,
 .bambu-tab .bt-button:disabled { opacity: 0.5; cursor: default; }
+.bambu-tab .bt-button-primary:disabled { background: var(--bt-tile); color: var(--bt-hint); opacity: 1; }
+.bambu-tab .bt-compact { min-height: 40px; padding: 0 14px; }
 
-.bambu-tab .bt-card { padding: 12px; border-radius: 12px; background: var(--bt-card); color: var(--bt-text); }
+.bambu-tab .bt-card {
+  padding: 14px 16px; border-radius: var(--bt-r-xl); background: var(--bt-card); color: var(--bt-text);
+  box-shadow: var(--bt-shadow);
+}
 
 .bambu-tab .bt-field { display: flex; flex-direction: column; gap: 4px; }
 .bambu-tab .bt-field-label,
 .bambu-tab .bt-field-hint { color: var(--bt-hint); font-size: 13px; }
 .bambu-tab .bt-input {
   appearance: none; box-sizing: border-box; width: 100%; min-height: 44px; margin: 0; padding: 0 12px;
-  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-field); color: var(--bt-text);
+  border: 1px solid var(--bt-line); border-radius: 12px; background: var(--bt-field); color: var(--bt-text);
   font: inherit; box-shadow: none;
 }
 .bambu-tab select.bt-input { appearance: auto; }
 .bambu-tab .bt-input:focus { outline: 2px solid var(--bt-accent); outline-offset: -1px; }
 
+/* Bottom sheets: a handle, the title centred with a close button, safe area under the content */
 .bambu-tab .bt-sheet-back {
   position: fixed; inset: 0; z-index: 20; display: flex; align-items: flex-end;
-  background: rgba(0, 0, 0, 0.35);  /* older Android WebViews have no color-mix() */
-  background: color-mix(in srgb, var(--bt-text) 35%, transparent);
+  background: rgba(0, 0, 0, 0.35);  /* the theme's scrim is set from JS, this is the fallback before it */
+  background: var(--bt-scrim);
 }
 .bambu-tab .bt-sheet {
-  box-sizing: border-box; width: 100%; max-height: 85vh; overflow-y: auto; padding: 16px;
-  border-radius: 16px 16px 0 0; background: var(--bt-bg); color: var(--bt-text);
+  box-sizing: border-box; width: 100%; max-height: 88vh; overflow-y: auto;
+  padding: 10px 20px calc(28px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  border-radius: var(--bt-r-sheet) var(--bt-r-sheet) 0 0; background: var(--bt-card); color: var(--bt-text);
+  box-shadow: var(--bt-sheet-shadow);
 }
-.bambu-tab .bt-sheet-title { margin-bottom: 12px; font-weight: 600; }
+.bambu-tab .bt-handle { width: 40px; height: 5px; margin: 0 auto 6px; border-radius: 999px; background: var(--bt-line); }
+.bambu-tab .bt-sheet-head { display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; margin-bottom: 8px; }
+.bambu-tab .bt-sheet-title { font-size: 16px; font-weight: 600; text-align: center; }
+.bambu-tab .bt-close {
+  appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px;
+  margin: 0; padding: 0; border: 0; border-radius: 50%; background: var(--bt-tile); color: var(--bt-hint);
+  box-shadow: none; cursor: pointer;
+}
 
 .bambu-tab .bt-toast {
-  position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 30; padding: 10px 14px;
-  border-radius: 10px; background: var(--bt-text); color: var(--bt-bg); text-align: center;
+  position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 30; padding: 12px 16px;
+  border-radius: var(--bt-r-sm); background: var(--bt-text); color: var(--bt-card); text-align: center;
+}
+
+/* The outage: one banner under the header on every segment and over the detail */
+.bambu-tab .bt-banner {
+  margin: 0; padding: 12px 16px; border-radius: var(--bt-r-md); background: var(--bt-danger-bg); color: var(--bt-danger);
+  font-size: 14px; font-weight: 600;
 }
 
 /* «Склад» (stock/) */
@@ -87,8 +120,6 @@
 .bambu-tab .bt-swatch {
   flex: none; width: 22px; height: 22px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--bt-hint);
 }
-.bambu-tab .bt-bar { height: 6px; border-radius: 3px; background: var(--bt-bg); overflow: hidden; }
-.bambu-tab .bt-bar-fill { display: block; height: 100%; background: var(--bt-accent); }
 .bambu-tab .bt-title { font-weight: 600; }
 .bambu-tab .bt-group { display: flex; flex-direction: column; gap: 4px; }
 .bambu-tab .bt-line { display: flex; gap: 8px; align-items: center; }
@@ -99,10 +130,10 @@
   appearance: none; min-height: 44px; margin: 0; padding: 0; border: 0; border-radius: 10px;
   box-shadow: inset 0 0 0 1px var(--bt-hint); cursor: pointer;
 }
-.bambu-tab .bt-pick-on { box-shadow: 0 0 0 3px var(--bt-bg), 0 0 0 5px var(--bt-accent); }
+.bambu-tab .bt-pick-on { box-shadow: 0 0 0 3px var(--bt-card), 0 0 0 5px var(--bt-accent); }
 .bambu-tab .bt-color {
   appearance: none; box-sizing: border-box; flex: none; width: 52px; min-height: 44px; margin: 0; padding: 2px;
-  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-bg);
+  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-field);
 }
 .bambu-tab .bt-note { margin: 0; color: var(--bt-hint); }
 .bambu-tab .bt-note-warn { color: var(--bt-danger); }
@@ -119,10 +150,10 @@
 }
 .bambu-tab .bt-badge-warn { border-color: var(--bt-danger); color: var(--bt-danger); }
 .bambu-tab .bt-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.bambu-tab .bt-section { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--bt-bg); }
+.bambu-tab .bt-section { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--bt-line); }
 /* A fieldset disables its controls while a save is in flight. No frame of its own. */
 .bambu-tab .bt-fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-.bambu-tab .bt-fieldset.bt-section { padding-top: 10px; border-top: 1px solid var(--bt-bg); }
+.bambu-tab .bt-fieldset.bt-section { padding-top: 10px; border-top: 1px solid var(--bt-line); }
 .bambu-tab .bt-fieldset:disabled { opacity: 0.6; }
 .bambu-tab .bt-section-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 600; }
 .bambu-tab .bt-preset { overflow-wrap: anywhere; }
@@ -138,103 +169,239 @@
 .bambu-tab a.bt-source { color: var(--bt-accent); }
 .bambu-tab .bt-line-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .bambu-tab .bt-picker { display: flex; flex-direction: column; gap: 6px; max-height: 60vh; overflow-y: auto; }
-.bambu-tab .bt-picker .bt-row { background: var(--bt-bg); }
+.bambu-tab .bt-picker .bt-row { background: var(--bt-tile); }
 
 /* Shared by «Принтер» and the detail (step 4) */
 .bambu-tab .bt-icon { display: inline-block; flex: none; width: 1.1em; height: 1.1em; margin-right: 6px; vertical-align: -0.2em; background: currentColor; }
 .bambu-tab .bt-icon-button { width: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .bambu-tab .bt-icon-button .bt-icon { width: 20px; height: 20px; margin: 0; }
-.bambu-tab .bt-armed { border-color: var(--bt-danger); color: var(--bt-danger); }
+.bambu-tab .bt-armed { background: var(--bt-danger-bg); color: var(--bt-danger); }
 .bambu-tab .bt-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.bambu-tab .bt-placeholder { background: var(--bt-bg); box-shadow: inset 0 0 0 1px var(--bt-hint); }
-.bambu-tab .bt-thumb { flex: none; width: 56px; height: 56px; margin: 0; border-radius: 8px; overflow: hidden; }
-.bambu-tab .bt-thumb img { display: block; width: 56px; height: 56px; object-fit: cover; }
+.bambu-tab .bt-placeholder {
+  display: flex; align-items: center; justify-content: center; background: var(--bt-tile); color: var(--bt-hint);
+}
+.bambu-tab .bt-placeholder .bt-icon { width: 24px; height: 24px; margin: 0; }
+.bambu-tab .bt-thumb { flex: none; width: 56px; height: 56px; margin: 0; border-radius: var(--bt-r-sm); overflow: hidden; background: var(--bt-tile); }
+.bambu-tab .bt-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .bambu-tab .bt-thumb figcaption { display: none; }
+.bambu-tab .bt-thumb-64 { width: 64px; height: 64px; }
 .bambu-tab .bt-picture { margin: 0; }
-.bambu-tab .bt-picture img { display: block; width: 100%; border-radius: 10px; }
+.bambu-tab .bt-picture img { display: block; width: 100%; border-radius: var(--bt-r-sm); }
 .bambu-tab .bt-picture figcaption { margin-top: 4px; }
 .bambu-tab .bt-swatch-square { border-radius: 6px; }
-.bambu-tab .bt-hist { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 4px 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-hist { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 8px 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-hist + .bt-hist { border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-small { color: var(--bt-hint); font-size: 12px; }
+.bambu-tab .bt-dim { opacity: 0.55; }
 
 /* The start or stop confirmation: floats over every screen, the room under the content follows its height */
 .bambu-tab .bt-confirm-room { flex: none; }
 .bambu-tab .bt-confirm {
-  position: fixed; left: 8px; right: 8px; z-index: 25; display: flex; flex-direction: column; gap: 8px;
-  bottom: calc(8px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-  box-sizing: border-box; max-height: 70vh; overflow-y: auto; padding: 12px; border-radius: 14px;
-  background: var(--bt-card); color: var(--bt-text); box-shadow: 0 -2px 12px color-mix(in srgb, var(--bt-text) 25%, transparent);
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 25; display: flex; flex-direction: column; gap: 12px;
+  box-sizing: border-box; max-height: 80vh; overflow-y: auto;
+  padding: 10px 20px calc(20px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  border-radius: var(--bt-r-sheet) var(--bt-r-sheet) 0 0; background: var(--bt-card); color: var(--bt-text);
+  box-shadow: var(--bt-sheet-shadow);
 }
-.bambu-tab .bt-confirm-frame img { max-height: 28vh; object-fit: cover; }
-.bambu-tab .bt-confirm-frame figcaption { display: none; }
+.bambu-tab .bt-confirm .bt-handle { margin-bottom: 0; }
+.bambu-tab .bt-confirm-head { display: flex; align-items: center; gap: 12px; }
+.bambu-tab .bt-confirm-title { font-size: 20px; font-weight: 700; line-height: 1.2; }
+.bambu-tab .bt-confirm-frame {
+  position: relative; display: flex; align-items: center; justify-content: center; height: 170px;
+  border-radius: var(--bt-r-md); overflow: hidden;
+  background: radial-gradient(120% 90% at 50% 20%, var(--bt-stage-in) 0%, var(--bt-stage-out) 75%);
+}
+.bambu-tab .bt-confirm-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.bambu-tab .bt-frame-chip { left: 10px; bottom: 10px; }
+.bambu-tab .bt-checks { display: flex; flex-direction: column; }
+.bambu-tab .bt-check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 0; font-size: 15px; overflow-wrap: anywhere; }
+.bambu-tab .bt-check + .bt-check { border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-check-warn { color: var(--bt-warn); }
+.bambu-tab .bt-dot-28 { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--bt-tile); box-shadow: inset 0 0 0 1px var(--bt-line); }
+.bambu-tab .bt-check-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: var(--bt-hint); }
+.bambu-tab .bt-check-icon .bt-icon { margin: 0; }
+.bambu-tab .bt-confirm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.bambu-tab .bt-confirm-actions .bt-button { min-height: 52px; }
+.bambu-tab .bt-confirm-actions .bt-button:only-child { grid-column: 1 / -1; }
+.bambu-tab .bt-confirm-foot { color: var(--bt-hint); font-size: 12px; text-align: center; }
 
-/* «Принтер» (printer/): the status card on top, the sub-tabs, then the chosen list */
-.bambu-tab .bt-printer { display: flex; flex-direction: column; gap: 10px; }
-.bambu-tab .bt-banner { margin: 0; padding: 10px 12px; border: 1px solid var(--bt-danger); border-radius: 12px; color: var(--bt-danger); }
+/* «Принтер» (printer/): the sub-tabs, then the status card or strip and the chosen list */
+.bambu-tab .bt-printer { display: flex; flex-direction: column; gap: 14px; }
 .bambu-tab .bt-skeleton { min-height: 120px; opacity: 0.6; }
-.bambu-tab .bt-skeleton-row { min-height: 44px; border-radius: 10px; background: var(--bt-card); opacity: 0.6; }
-.bambu-tab .bt-hero { display: flex; flex-direction: column; gap: 8px; }
-.bambu-tab .bt-frame-tap {
-  appearance: none; display: block; width: 100%; margin: 0; padding: 0; border: 0; border-radius: 10px;
-  background: transparent; overflow: hidden; box-shadow: none; cursor: pointer;
+.bambu-tab .bt-skeleton-row { min-height: 44px; border-radius: var(--bt-r-sm); background: var(--bt-track); opacity: 0.6; }
+.bambu-tab .bt-bar { height: 6px; border-radius: 999px; background: var(--bt-track); overflow: hidden; }
+.bambu-tab .bt-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--bt-accent); }
+
+/* The status card: stage, task row, buttons */
+.bambu-tab .bt-status { padding: 0; overflow: hidden; }
+.bambu-tab .bt-stage {
+  position: relative; display: flex; align-items: center; justify-content: center; height: 220px; overflow: hidden;
+  background: radial-gradient(120% 90% at 50% 20%, var(--bt-stage-in) 0%, var(--bt-stage-out) 75%);
 }
-.bambu-tab .bt-frame-tap:disabled { cursor: default; }
-.bambu-tab .bt-hero-head { display: flex; align-items: center; gap: 8px; }
-.bambu-tab .bt-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--bt-hint); }
-.bambu-tab .bt-word { flex: 1; min-width: 0; font-size: 18px; font-weight: 600; }
-.bambu-tab .bt-percent { font-size: 18px; font-weight: 600; }
-.bambu-tab .bt-hero-line,
+.bambu-tab .bt-stage-frame {
+  appearance: none; position: absolute; inset: 0; margin: 0; padding: 0; border: 0; background: transparent;
+  box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-stage-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.bambu-tab .bt-stage-frame:disabled { cursor: default; }
+.bambu-tab .bt-stage-note { position: absolute; left: 0; right: 0; bottom: 12px; color: var(--bt-hint); font-size: 12px; text-align: center; }
+/* The empty plate: a slanted square with its grid */
+.bambu-tab .bt-plate { perspective: 420px; }
+.bambu-tab .bt-plate-top {
+  width: 150px; height: 150px; border-radius: 10px; transform: rotateX(58deg) rotateZ(45deg);
+  background-color: var(--bt-plate); box-shadow: 0 0 0 1px var(--bt-line);
+  background-image: linear-gradient(var(--bt-grid) 1px, transparent 1px), linear-gradient(90deg, var(--bt-grid) 1px, transparent 1px);
+  background-size: 15px 15px;
+}
+.bambu-tab .bt-plate-small .bt-plate-top { width: 110px; height: 110px; }
+.bambu-tab .bt-chip-over {
+  position: absolute; display: inline-flex; align-items: baseline; gap: 3px; padding: 6px 10px; border-radius: 999px;
+  background: var(--bt-chip); color: var(--bt-text); font-size: 13px; box-shadow: var(--bt-shadow);
+}
+.bambu-tab .bt-chip-over .bt-icon { align-self: center; width: 14px; height: 14px; margin: 0 3px 0 0; color: var(--bt-hint); }
+.bambu-tab .bt-chip-over b { font-weight: 600; }
+.bambu-tab .bt-chip-over small { color: var(--bt-hint); font-size: 11px; }
+.bambu-tab .bt-chip-nozzle { top: 12px; left: 12px; }
+.bambu-tab .bt-chip-bed { right: 12px; bottom: 12px; }
+.bambu-tab .bt-stage-cam {
+  appearance: none; position: absolute; top: 10px; right: 10px; display: inline-flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 50%;
+  background: var(--bt-chip); color: var(--bt-text); box-shadow: var(--bt-shadow); cursor: pointer;
+}
+.bambu-tab .bt-stage-cam .bt-icon { width: 20px; height: 20px; margin: 0; }
+.bambu-tab .bt-stage-cam.bt-on { background: var(--bt-accent); color: var(--bt-accent-text); }
+.bambu-tab .bt-stage-cam:disabled { opacity: 0.5; cursor: default; }
+.bambu-tab .bt-task { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; }
+.bambu-tab .bt-task-text { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-task-title { color: var(--bt-hint); font-size: 14px; }
+.bambu-tab .bt-task-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.bambu-tab .bt-percent { font-size: 24px; font-weight: 700; line-height: 1; }
+.bambu-tab .bt-percent small { margin-left: 1px; font-size: 13px; font-weight: 500; }
+.bambu-tab .bt-left { color: var(--bt-accent-ink); font-size: 13px; font-weight: 600; }
+.bambu-tab .bt-word { font-size: 20px; font-weight: 700; line-height: 1.2; }
+.bambu-tab .bt-word-small { font-size: 13px; font-weight: 600; }
 .bambu-tab .bt-codes { overflow-wrap: anywhere; }
-.bambu-tab .bt-hero-actions { display: grid; gap: 8px; }
-.bambu-tab .bt-tone-run .bt-dot,
-.bambu-tab .bt-tone-done .bt-dot { background: var(--bt-accent); }
-.bambu-tab .bt-tone-pause .bt-dot { background: var(--bt-text); }
-.bambu-tab .bt-tone-error .bt-dot,
-.bambu-tab .bt-tone-down .bt-dot { background: var(--bt-danger); }
 .bambu-tab .bt-tone-error .bt-word,
 .bambu-tab .bt-tone-down .bt-word { color: var(--bt-danger); }
+.bambu-tab .bt-tone-pause .bt-word,
+.bambu-tab .bt-tone-pause .bt-word-small { color: var(--bt-warn); }
+.bambu-tab .bt-status .bt-actions { display: grid; gap: 8px; padding: 0 16px 16px; }
+.bambu-tab .bt-status .bt-actions .bt-button { min-width: 0; padding: 0 10px; }
+.bambu-tab .bt-stop { width: auto; }
+
+/* The telemetry tiles */
+.bambu-tab .bt-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bambu-tab .bt-stat {
+  display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border-radius: var(--bt-r-md);
+  background: var(--bt-card); box-shadow: var(--bt-shadow);
+}
+.bambu-tab .bt-stat-label { color: var(--bt-hint); font-size: 13px; }
+.bambu-tab .bt-stat-value { font-size: 20px; font-weight: 600; line-height: 1.2; }
+.bambu-tab .bt-stat-value small { margin-left: 2px; color: var(--bt-hint); font-size: 13px; font-weight: 500; }
+.bambu-tab .bt-stat-none { color: var(--bt-hint); font-size: 13px; line-height: 24px; }
+
+/* The compact status strip on «Слоты» and «История» */
+.bambu-tab .bt-strip { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-radius: var(--bt-r-lg); }
+.bambu-tab .bt-strip-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.bambu-tab .bt-strip-title { min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.bambu-tab .bt-strip-right { flex: none; color: var(--bt-accent-ink); font-size: 13px; font-weight: 600; }
+.bambu-tab .bt-tone-error .bt-strip-title,
+.bambu-tab .bt-tone-down .bt-strip-title { color: var(--bt-danger); }
+.bambu-tab .bt-tone-pause .bt-strip-title { color: var(--bt-warn); }
 
 /* Quiet sub-tabs: an underline, not a second segment control */
-.bambu-tab .bt-subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bt-card); }
+.bambu-tab .bt-subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bt-line); }
 .bambu-tab .bt-subtab {
   appearance: none; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 44px; margin: 0 0 -1px; padding: 0 8px; border: 0; border-bottom: 2px solid transparent;
-  background: transparent; color: var(--bt-hint); font: inherit; box-shadow: none; cursor: pointer;
+  background: transparent; color: var(--bt-hint); font: inherit; font-size: 15px; font-weight: 500; box-shadow: none; cursor: pointer;
 }
 .bambu-tab .bt-subtab-on { border-bottom-color: var(--bt-accent); color: var(--bt-text); font-weight: 600; }
-.bambu-tab .bt-subtab-count { color: var(--bt-hint); font-size: 13px; font-weight: 400; }
-.bambu-tab .bt-subtab-mark,
-.bambu-tab .bt-slot-mark {
-  display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%;
-  background: var(--bt-danger); color: var(--bt-accent-text); font-size: 12px; font-weight: 700;
-}
-.bambu-tab .bt-section-head { margin-top: 4px; color: var(--bt-hint); font-size: 13px; font-weight: 600; }
+.bambu-tab .bt-subtab-count { color: var(--bt-hint); font-size: 12px; font-weight: 400; }
+.bambu-tab .bt-subtab-mark { color: var(--bt-warn); font-weight: 700; }
 
-/* Slots: a tile per slot, the picked one opens its panel */
-.bambu-tab .bt-slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
-.bambu-tab .bt-slot-tile {
-  appearance: none; position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
-  min-height: 72px; margin: 0; padding: 8px 4px; border: 1px solid transparent; border-radius: 12px;
-  background: var(--bt-card); color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
+/* «Слоты»: an AMS card of spools, the external holder as a row, the slot's sheet */
+.bambu-tab .bt-ams { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
+.bambu-tab .bt-ams-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 2px; }
+.bambu-tab .bt-ams-head .bt-title { font-size: 16px; }
+.bambu-tab .bt-spools { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.bambu-tab .bt-spool-button {
+  appearance: none; position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0;
+  margin: 0; padding: 12px 4px 10px; border: 0; border-radius: var(--bt-r-md); background: var(--bt-tile); color: var(--bt-text);
+  font: inherit; box-shadow: none; cursor: pointer;
 }
-.bambu-tab .bt-in-use { border-color: var(--bt-hint); }
-.bambu-tab .bt-picked { border-color: var(--bt-accent); box-shadow: inset 0 0 0 1px var(--bt-accent); }
-.bambu-tab .bt-slot-chip { font-size: 13px; text-align: center; overflow-wrap: anywhere; }
-.bambu-tab .bt-slot-tile .bt-slot-mark { position: absolute; top: 4px; right: 4px; }
-.bambu-tab .bt-slot-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; background: var(--bt-card); }
+.bambu-tab .bt-picked { box-shadow: inset 0 0 0 2px var(--bt-accent); }
+.bambu-tab .bt-spool { display: block; flex: none; color: var(--bt-text); }
+.bambu-tab .bt-spool-rim { stroke: currentColor; stroke-opacity: 0.1; }
+.bambu-tab .bt-spool-hub { fill: var(--bt-card); }
+.bambu-tab .bt-spool-axle { fill: var(--bt-line); }
+.bambu-tab .bt-spool-empty { stroke: var(--bt-hint); }
+.bambu-tab .bt-spool-kind { max-width: 100%; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; text-align: center; }
+.bambu-tab .bt-badge-alert {
+  position: absolute; top: 6px; right: 6px; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 50%; background: var(--bt-warn); color: var(--bt-accent-text); font-size: 12px; font-weight: 700;
+}
+.bambu-tab .bt-badge-print {
+  position: absolute; top: 6px; left: 6px; padding: 1px 5px; border-radius: 999px;
+  background: var(--bt-accent); color: var(--bt-accent-text); font-size: 10px; font-weight: 700;
+}
+.bambu-tab .bt-external {
+  appearance: none; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; margin: 0; padding: 8px 10px;
+  border: 0; border-radius: var(--bt-r-md); background: var(--bt-tile); color: var(--bt-text); font: inherit; text-align: left;
+  box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-external-name { flex: 1; min-width: 0; font-weight: 600; }
+.bambu-tab .bt-slot-sheet { display: flex; flex-direction: column; gap: 12px; }
+.bambu-tab .bt-spool-head { display: flex; flex-direction: column; gap: 12px; }
+.bambu-tab .bt-spool-head .bt-line { gap: 12px; }
+.bambu-tab .bt-spool-name { font-size: 17px; font-weight: 600; }
+.bambu-tab .bt-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.bambu-tab .bt-pill { padding: 2px 8px; border-radius: 999px; background: var(--bt-tile); color: var(--bt-hint); font-size: 12px; }
+.bambu-tab .bt-pill-warn { background: var(--bt-warn-bg); color: var(--bt-warn); font-weight: 600; }
+.bambu-tab .bt-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.bambu-tab .bt-info-box { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 16px; background: var(--bt-tile); }
+.bambu-tab .bt-info-box b { font-size: 15px; font-weight: 600; }
+.bambu-tab .bt-sheet-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.bambu-tab .bt-sheet-actions > :only-child,
+.bambu-tab .bt-sheet-actions > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 .bambu-tab .bt-wrap { flex-wrap: wrap; }
 .bambu-tab .bt-question { margin: 0; font-weight: 600; }
+.bambu-tab .bt-dry-head { display: flex; align-items: center; gap: 12px; }
+.bambu-tab .bt-dry-icon {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px;
+  border-radius: var(--bt-r-sm); background: var(--bt-warn-bg); color: var(--bt-warn);
+}
+.bambu-tab .bt-dry-icon .bt-icon { width: 20px; height: 20px; margin: 0; }
+.bambu-tab .bt-dry { gap: 8px; }
 
-/* Jobs */
-.bambu-tab .bt-job { display: flex; flex-direction: column; gap: 8px; }
+/* «Задания»: the next ready job as a large card, the rest as rows */
+.bambu-tab .bt-printer > .bt-group { gap: 10px; }
+.bambu-tab .bt-job-card { padding: 0; overflow: hidden; border-radius: var(--bt-r-lg); }
+.bambu-tab .bt-job-picture {
+  appearance: none; display: flex; align-items: center; justify-content: center; width: 100%; height: 150px; margin: 0; padding: 0;
+  border: 0; background: radial-gradient(120% 90% at 50% 20%, var(--bt-stage-in) 0%, var(--bt-stage-out) 75%);
+  box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-job-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.bambu-tab .bt-job-body { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
+.bambu-tab .bt-job-name { font-size: 16px; }
+.bambu-tab .bt-reason { color: var(--bt-warn); font-size: 12px; }
+.bambu-tab .bt-job { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: var(--bt-r-lg); cursor: pointer; }
+.bambu-tab .bt-job .bt-row-title { font-size: 15px; }
+.bambu-tab .bt-job-act { flex: none; }
+.bambu-tab .bt-chevron { flex: none; padding: 0 4px; color: var(--bt-hint); font-size: 22px; }
 .bambu-tab .bt-row-title {
-  appearance: none; align-self: flex-start; min-height: 32px; margin: 0; padding: 0; border: 0; background: transparent;
+  appearance: none; align-self: flex-start; margin: 0; padding: 0; border: 0; background: transparent;
   color: var(--bt-text); font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; box-shadow: none; cursor: pointer;
 }
 
 /* The detail: the 3D box on top, the job's card under it */
 .bambu-tab .bt-detail { display: flex; flex-direction: column; gap: 10px; }
 .bambu-tab .bt-viewer { display: flex; flex-direction: column; gap: 8px; }
-.bambu-tab .bt-frame { position: relative; border-radius: 10px; overflow: hidden; background: var(--bt-bg); }
+.bambu-tab .bt-frame {
+  position: relative; border-radius: var(--bt-r-md); overflow: hidden;
+  background: radial-gradient(120% 90% at 50% 20%, var(--bt-stage-in) 0%, var(--bt-stage-out) 75%);
+}
 .bambu-tab .bt-full {
   position: fixed; inset: 0; z-index: 22; border-radius: 0;
   padding-top: var(--tg-content-safe-area-inset-top, 0px);
@@ -245,12 +412,12 @@
 .bambu-tab .bt-loading { display: flex; align-items: center; justify-content: center; color: var(--bt-hint); }
 .bambu-tab .bt-hint {
   position: absolute; left: 8px; right: 8px; bottom: 8px; padding: 6px 8px; border-radius: 8px; pointer-events: none;
-  background: color-mix(in srgb, var(--bt-card) 85%, transparent); color: var(--bt-hint); font-size: 12px; text-align: center;
+  background: var(--bt-chip); color: var(--bt-hint); font-size: 12px; text-align: center;
 }
 .bambu-tab .bt-tools { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; }
 .bambu-tab .bt-tool {
   appearance: none; min-width: 44px; min-height: 44px; margin: 0; padding: 0 10px; border: 0; border-radius: 10px;
-  background: color-mix(in srgb, var(--bt-card) 85%, transparent); color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
+  background: var(--bt-chip); color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
 }
 .bambu-tab .bt-plates-pick { display: grid; gap: 6px; }
 .bambu-tab .bt-plate-pick {
@@ -272,11 +439,11 @@
 .bambu-tab .bt-plate-row { display: flex; align-items: center; gap: 8px; }
 .bambu-tab .bt-plate-num {
   flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px;
-  border-radius: 8px; background: var(--bt-bg); font-weight: 600;
+  border-radius: 8px; background: var(--bt-tile); font-weight: 600;
 }
 .bambu-tab .bt-plate-picture { margin-top: 6px; }
 .bambu-tab .bt-grid1 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .bambu-tab .bt-grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.bambu-tab .bt-actionbar { display: flex; gap: 8px; padding-top: 8px; border-top: 1px solid var(--bt-bg); }
+.bambu-tab .bt-actionbar { display: flex; gap: 8px; padding-top: 8px; border-top: 1px solid var(--bt-line); }
 .bambu-tab .bt-bar-main { flex: 1; }
 .bambu-tab .bt-log { max-height: 200px; margin: 4px 0 0; overflow: auto; font-size: 12px; white-space: pre-wrap; }

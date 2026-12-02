@@ -3,8 +3,8 @@
  * releases only keys it fetched itself: legacy («Модели») keeps its own model thumbnails. Pure, no DOM. */
 
 /* The pictures a state names, by what they are. modelFiles: "<id>" a model's preview, "png:<id>" its picture,
- * "tp:<job>" a job's toolpaths. */
-export function picturesOf(files) {
+ * "tp:<job>" a job's toolpaths. logo: the state's own (the router keeps it apart from the files). */
+export function picturesOf(files, logo = null) {
   const camera = (files || []).find((f) => f.name === "camera");
   const plates = {};
   const modelFiles = {};
@@ -15,12 +15,14 @@ export function picturesOf(files) {
     else if (f.name.startsWith("modelpng:")) modelFiles[`png:${f.name.slice(9)}`] = at;
     else if (f.name.startsWith("toolpath:")) modelFiles[`tp:${f.name.slice(9)}`] = at;
   }
-  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates, modelFiles };
+  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates, modelFiles,
+    logo: logo?.key ? { key: logo.key, at: logo.at } : null };
 }
 
 /* Every key the state names: the files and the thumbnails. */
 export function namedKeys(state) {
-  return new Set([...(state?.files || []).map((f) => f.key), ...Object.values(state?.thumbs || {}).map((t) => t.key)].filter(Boolean));
+  return new Set([...(state?.files || []).map((f) => f.key), ...Object.values(state?.thumbs || {}).map((t) => t.key),
+    state?.logo?.key].filter(Boolean));
 }
 
 /* file(key) -> Promise<url> (rejects with "expired"), release(key), changed() once a picture's state moves. */

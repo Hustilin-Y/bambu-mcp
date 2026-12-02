@@ -2,9 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEGMENTS, SEGMENT_KEY, loadSegment, pickSegment, saveSegment } from "../../multiclaude/addon/tab/src/segment.js";
-import { applyTheme, colorScheme, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
+import { alpha, applyTheme, colorScheme, mix, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
+import { namedKeys, picturesOf } from "../../multiclaude/addon/tab/src/pictures.js";
 import { createApi } from "../../multiclaude/addon/tab/src/api.js";
-import { headerLine } from "../../multiclaude/addon/tab/src/status.js";
 
 const memory = (init = {}) => {
   const data = { ...init };
@@ -38,8 +38,9 @@ test("theme maps a dark themeParams to the tab's variables as the chat page does
   // the chat page (app.css): the page on secondary_bg_color, cards on section_bg_color, else bg_color
   const vars = themeVars({ bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", button_color: "#5288c1",
     button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" });
-  assert.deepEqual(vars, { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
-    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942", "--bt-field": "#17212b" });
+  const base = { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
+    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942", "--bt-field": "#17212b" };
+  for (const [name, value] of Object.entries(base)) assert.equal(vars[name], value, name);
   assert.equal(themeVars({ bg_color: "#17212b", section_bg_color: "#1d2733" })["--bt-card"], "#1d2733");
 });
 
@@ -138,21 +139,6 @@ test("onState hooks the host once, fans out and replays the last state to a late
   assert.deepEqual(late, [{ updated: 1 }]);
 });
 
-test("the header says the printer's state, and the outage when there is one", () => {
-  assert.deepEqual(headerLine(null), { label: "Загрузка…", down: null });
-  assert.deepEqual(headerLine({ snapshot: { status: { gcode_state: "RUNNING" } } }), { label: "Печатает", down: null });
-  assert.deepEqual(headerLine({ snapshot: { status: {} }, down: "Сервис недоступен" }), { label: "Нет данных", down: "Сервис недоступен" });
-  assert.equal(headerLine({ snapshot: { status: { gcode_state: "ODD" } } }).label, "ODD");
-});
-
-test("the header's labels are «Принтер»'s", async () => {
-  const { printerView } = await import("../../multiclaude/addon/tab/src/printer/printer.js");
-  for (const gcode of ["IDLE", "RUNNING", "PAUSE", "PREPARE", "FINISH", "FAILED", "UNKNOWN"]) {
-    const state = { snapshot: { status: { gcode_state: gcode } } };
-    assert.equal(headerLine(state).label, printerView(state).status.label, gcode);
-  }
-});
-
 test("request() never rejects: a send failure answers in Russian, for the shell and legacy alike", async () => {
   const api = createApi(host(() => { throw new Error("the relay answered 502"); }));
   assert.deepEqual(await api.request("models", {}), { error: "Не отправилось: Релей ответил 502." });
@@ -163,4 +149,39 @@ test("inputs sit on Telegram's bg_color (white in the light theme), not the grey
   assert.equal(themeVars({ bg_color: "#ffffff", secondary_bg_color: "#efeff4" })["--bt-field"], "#ffffff");
   assert.equal(themeVars({ bg_color: "#17212b", secondary_bg_color: "#232e3c" })["--bt-field"], "#17212b");
   assert.equal(themeVars(undefined)["--bt-field"], "#ffffff");
+});
+
+test("the v3 tokens: the mockup's palette per scheme when Telegram gives nothing", () => {
+  assert.equal(themeVars({}, "light")["--bt-bg"], "#eef1f5");
+  assert.equal(themeVars({}, "dark")["--bt-bg"], "#0f1720");
+  assert.equal(themeVars({}, "dark")["--bt-card"], "#16202a");
+  assert.notEqual(themeVars({}, "light")["--bt-shadow"], themeVars({}, "dark")["--bt-shadow"]);
+});
+
+test("the v3 tokens are mixed from Telegram's colours", () => {
+  const vars = themeVars({ section_bg_color: "#ffffff", text_color: "#000000" });
+  assert.equal(vars["--bt-tile"], "#f2f2f2");
+  assert.equal(vars["--bt-track"], "#e6e6e6");
+  assert.equal(vars["--bt-line"], "#e0e0e0");
+  assert.equal(themeVars({ section_separator_color: "#123456" })["--bt-line"], "#123456");
+  assert.equal(mix("#000000", "#ffffff", 0.5), "#808080");
+  assert.equal(alpha("#fff", 0.5), "rgba(255,255,255,0.5)");
+});
+
+test("a themeParams value that is not a hex colour falls back to the scheme's", () => {
+  const vars = themeVars({ section_bg_color: "rgb(1,2,3)", bg_color: "#fafafa" }, "light");
+  assert.equal(vars["--bt-card"], "#fafafa");
+  assert.equal(themeVars({ text_color: "red" }, "dark")["--bt-text"], "#eef2f6");
+  for (const value of Object.values(themeVars({ text_color: "oops" }))) assert.ok(!/NaN|undefined/.test(value), value);
+});
+
+test("the accent as text prefers Telegram's accent_text_color", () => {
+  assert.equal(themeVars({ accent_text_color: "#aa0000", link_color: "#00aa00" })["--bt-accent-ink"], "#aa0000");
+  assert.equal(themeVars({ link_color: "#00aa00" })["--bt-accent-ink"], "#00aa00");
+});
+
+test("the logo is a picture of the state's own, kept while named", () => {
+  assert.equal(picturesOf([], { key: "k", at: 1 }).logo.key, "k");
+  assert.equal(picturesOf([]).logo, null);
+  assert.ok(namedKeys({ files: [], logo: { key: "k", at: 1 } }).has("k"));
 });
