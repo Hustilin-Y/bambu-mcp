@@ -284,3 +284,66 @@ def test_gcode_file_is_kept():
 
     state = apply(PrinterState.empty(), {"print": {"gcode_state": "RUNNING", "gcode_file": "/mnt/sdcard/cube.gcode.3mf"}})
     assert state.gcode_file == "/mnt/sdcard/cube.gcode.3mf"
+
+
+# -- read-only telemetry for the Print tab (plan 2026-12-03-print-tab-visual, Task 1) ----------
+
+def test_telemetry_from_a_running_report():
+    s = apply(PrinterState.empty(), load("running_mid"))
+    assert (s.nozzle_temp, s.nozzle_target, s.bed_temp, s.bed_target) == (255.0, 255.0, 70.0, 70.0)
+    assert s.chamber_temp == 39.0
+    assert (s.fan_part, s.fan_aux, s.fan_chamber) == (90, 50, 50)
+    assert (s.speed_level, s.speed_percent) == (2, 100)
+
+
+def test_idle_and_finish_targets_are_zero_not_none():
+    assert apply(PrinterState.empty(), load("finish")).nozzle_target == 0.0
+    idle = apply(PrinterState.empty(), load("pushall_idle"))
+    assert (idle.bed_target, idle.fan_part, idle.chamber_temp) == (0.0, 0, 25.0)
+
+
+@pytest.mark.synthetic
+def test_packed_device_temps_when_plain_keys_are_absent():
+    report = {"print": {"device": {"extruder": {"info": [{"id": 0, "temp": 9175180}]},
+                                   "bed": {"info": {"temp": 4587590}}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.nozzle_target, s.bed_temp, s.bed_target) == (140.0, 140.0, 70.0, 70.0)
+
+
+@pytest.mark.synthetic
+def test_plain_keys_win_over_packed_device_temps():
+    report = {"print": {"nozzle_temper": 200.5, "nozzle_target_temper": 220,
+                        "device": {"extruder": {"info": [{"id": 0, "temp": 9175180}]}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.nozzle_target) == (200.5, 220.0)
+
+
+@pytest.mark.synthetic
+def test_chamber_and_fans_fall_back():
+    report = {"print": {"info": {"temp": 31},
+                        "device": {"airduct": {"parts": [{"id": 16, "state": 40}, {"id": 32, "state": 70}]}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.chamber_temp, s.fan_part, s.fan_aux, s.fan_chamber) == (31.0, 40, 70, None)
+
+
+@pytest.mark.synthetic
+def test_a_delta_without_telemetry_keeps_the_last_values():
+    s = apply(apply(PrinterState.empty(), load("running_mid")), {"print": {"mc_percent": 50}})
+    assert (s.nozzle_temp, s.chamber_temp, s.fan_part, s.speed_level) == (255.0, 39.0, 90, 2)
+
+
+@pytest.mark.synthetic
+def test_garbage_telemetry_is_ignored():
+    report = {"print": {"nozzle_temper": "hot", "bed_temper": 9999, "chamber_temper": None,
+                        "cooling_fan_speed": "x", "big_fan1_speed": "16", "spd_lvl": 9, "spd_mag": True,
+                        "device": {"ctc": {"info": {"temp": float("nan")}}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.bed_temp, s.chamber_temp, s.fan_part, s.fan_aux, s.speed_level,
+            s.speed_percent) == (None, None, None, None, None, None, None)
+
+
+@pytest.mark.synthetic
+def test_fan_scale_rounds_to_tens():
+    def fan(raw):
+        return apply(PrinterState.empty(), {"print": {"cooling_fan_speed": raw}}).fan_part
+    assert [fan("0"), fan("1"), fan("7"), fan("13"), fan("15"), fan(15)] == [0, 10, 50, 90, 100, 100]
