@@ -309,13 +309,14 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
   const sheet = el("div", { className: "pt-sheet", hidden: true });
   const nav = el("div", { className: "pt-nav" });
   root.append(style(el), el("div", { className: "pt-root" }, nav, viewerBox, body, sheet));
-  let page = "printer";  // or "models" (design 15.5), or "spools" until the shell's own Склад
+  // "printer" or "models" (design 15.5), or "spools" while the shell shows its own «Склад»: from the start, so a
+  // state the shell's api replays at once never draws another page first
+  let page = segment;
   let detail = null;  // {kind: "job" | "model", id}: a view of its own, 3D on top
   let allHistory = false;
   let slotPicked = null;
   let picking = false;  // the slot's spool picker is open (design 16.7)
-  const spools = spoolsUi({ el, put, ask, draw: () => draw(),
-    state: () => state, get symbol() { return view(state).symbol || ""; }, open: (id) => openDetail("spool", id), back: () => closeDetail() });
+  const spools = spoolsUi({ el, ask, draw: () => draw(), view: (name, params) => api.view(name, params) });
   const thumbsAsked = new Set();
   const thumbsSeen = new Set();  // asked names the state has named since
   let search = "";
@@ -399,7 +400,7 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     return inFlight(jobId) || [...running].some((k) => k.startsWith(`prepare|${jobId}|`));
   }
 
-  /* A redraw re-attaches the kept fields (the searches, a spool card's inputs), and a browser blurs a
+  /* A redraw re-attaches the kept fields (the models search), and a browser blurs a
    * re-attached field: the one being typed in gets its focus and caret back, so the keyboard stays up. */
   function draw() {
     const doc = globalThis.document;
@@ -420,6 +421,13 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     forgetGone(v);
     const parts = [];
     if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
+    if (page === "spools") {  // the shell's «Склад» is shown: only a start or stop confirmation comes from here
+      put(nav);
+      put(body);
+      viewerBox.hidden = true;
+      drawSheet(v.confirm, v);
+      return;
+    }
     if (v.loading) {
       put(body, ...parts, ...[0, 1, 2].map(() => el("div", { className: "pt-card pt-skeleton", "aria-hidden": "true" })));
       drawSheet(null);
@@ -433,11 +441,6 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     }
     if (page === "models") {
       put(body, ...parts, modelsList(v));
-      finishDraw(v);
-      return;
-    }
-    if (page === "spools") {
-      put(body, ...parts, section("Склад", spools.page()));
       finishDraw(v);
       return;
     }
@@ -581,7 +584,6 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     page = id;
     draw();
     if (id === "models") await askModels();
-    if (id === "spools") await api.request("spools", {});  // the state carries the inventory or the catalog
   }
 
   /* A fresh catalog each visit, straight to the router (never dropped as busy). An error shows with a retry. */
@@ -605,10 +607,7 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     detail = { kind, id };
     api.back?.(backPressed);
     const v = view(state);
-    if (kind === "spool") {
-      closeModel();
-      spools.openCard(id);
-    } else if (kind === "job") {
+    if (kind === "job") {
       const job = v.jobs.find((j) => j.id === id);
       if (job?.model_id) openModel(job.model_id, job.name);
       else { closeModel(); draw(); }
@@ -628,13 +627,11 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
   function closeDetail() {
     detail = null;
     api.back?.(null);
-    spools.closeCard();
     closeModel();
     draw();
   }
 
   function detailBody(v) {
-    if (detail.kind === "spool") return spools.card();
     const j = detailJob(v);
     if (detail.kind !== "job" && !j) return [];  // a model with no job: its way to a print sits under its viewer (actionsBox)
     if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
@@ -840,11 +837,11 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
   }
 
   function drawViewer(note) {
-    viewerBox.hidden = !opened && (!detail || detail.kind === "spool");
+    viewerBox.hidden = !opened && !detail;
     const switcher = pathsSwitch();
     if (!opened) {
       // a job without a model preview: say so where the 3D would be
-      return put(viewerBox, switcher, detail && detail.kind !== "spool" ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
+      return put(viewerBox, switcher, detail ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
     }
     const o = opened;
     const paths = o.mode === "paths";

@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- Local preview of the tab (not shipped): `npx vite` in multiclaude/addon/tab, then open /dev.html.
-     A fake host api stands in for the chat page: canned answers, a sample snapshot, a light/dark theme toggle. -->
+     A fake host api stands in for the chat page: canned answers, a sample snapshot, a stock the «Склад» actions
+     change (view spools, spool, weigh), a light/dark theme toggle and a service outage toggle. -->
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -12,7 +13,8 @@
   </style>
 </head>
 <body>
-  <div class="dev-bar"><button id="theme" type="button">Тема: светлая</button></div>
+  <div class="dev-bar"><button id="theme" type="button">Тема: светлая</button>
+    <button id="down" type="button">Сервис: работает</button></div>
   <div id="root"></div>
   <script type="module">
     import { mount } from "/src/main.jsx";
@@ -73,6 +75,51 @@
       { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
       { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: now - 7200, has_png: false, synced_at: now - 600, printable: false },
     ];
+    /* The stock as GET /v1/spools?all=1 answers it; a write answers with the fresh list (retired ones too). */
+    const MATERIALS = [{ key: "Generic PLA", label: "PLA", type: "PLA" }, { key: "Generic PETG", label: "PETG", type: "PETG" }];
+    const STOCK = [
+      { id: 3, brand: "SUNLU", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "красный", color_hex: "#D32F2F",
+        net_g: 1000, remaining_g: 640, price: 600, active: true, slot: 1, slots: [1], tare_g: 160, tare_source: "measured" },
+      { id: 12, brand: "Elegoo", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "синий", color_hex: "#1E4FC8",
+        net_g: 1000, remaining_g: 210, price: 700, active: true, slot: 2, slots: [2], tare_g: null, tare_source: null },
+      { id: 14, brand: "SUNLU", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "белый", color_hex: "#FFFFFF",
+        net_g: 1000, remaining_g: 1000, price: 600, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue" },
+      { id: 2, brand: "Kingroon", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "чёрный", color_hex: "#161616",
+        net_g: 1000, remaining_g: 40, price: 650, active: false, slot: null, slots: [], tare_g: 180, tare_source: "measured" },
+    ];
+    const inventory = (all) => ({ spools: STOCK.filter((x) => all || x.active).map((x) => ({ ...x })), materials: MATERIALS,
+      defaults: { "Generic PLA": { brand: "SUNLU", price: 600, net_g: 1000 }, "Generic PETG": { brand: "Elegoo", price: 700, net_g: 1000 } } });
+    const NUMBERS = ["price", "net_g", "remaining_g"];
+    let down = false;
+    const downButton = document.getElementById("down");
+    downButton.onclick = () => { down = !down; downButton.textContent = `Сервис: ${down ? "лежит" : "работает"}`; };
+    function stockAction(action, values) {
+      if (down) return { error: "Сервис печати не отвечает." };
+      if (action === "view") return values.name === "spools" ? { text: "ok", data: inventory(values.all === true || values.all === "1") }
+        : { error: "Нет такого вида." };
+      const id = Number(values.id);
+      let spool = STOCK.find((x) => x.id === id);
+      if (action === "weigh") {
+        const left = Math.max(0, Number(values.gross_g) - spool.tare_g);
+        const warn = Math.abs(left - spool.remaining_g) > 50;
+        const note = warn ? `Вес на весах на ${Math.round(Math.abs(left - spool.remaining_g))} г ${left < spool.remaining_g ? "меньше" : "больше"}, чем в учёте (${Math.round(spool.remaining_g)} г).` : "";
+        spool.remaining_g = left;
+        return { text: `Катушка №${id} взвешена.`, data: { spool: { ...spool }, spools: inventory(true) }, weigh: { spool: { ...spool }, warn, note } };
+      }
+      const patch = Object.fromEntries(Object.entries(values).filter(([k]) => k !== "id")
+        .map(([k, v]) => [k, NUMBERS.includes(k) ? Number(v) : k === "active" ? v === "1" : v]));
+      if (patch.material) patch.label = MATERIALS.find((m) => m.key === patch.material)?.label || patch.material;
+      if (patch.material) patch.key = patch.material;
+      if (spool) {
+        Object.assign(spool, patch);
+        return { text: `Катушка №${id} сохранена.`, data: { spool: { ...spool }, spools: inventory(true) } };
+      }
+      spool = { id: Math.max(...STOCK.map((x) => x.id)) + 1, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue",
+        remaining_g: patch.net_g, ...patch };
+      STOCK.push(spool);
+      return { text: `Катушка №${spool.id} добавлена. Напиши №${spool.id} на катушке.`, data: { spool: { ...spool }, spools: inventory(true) } };
+    }
+
     const listeners = [];
     const push = (next) => { state = { ...next, updated: Math.floor(Date.now() / 1000) }; for (const fn of listeners) fn(state); };
 
@@ -83,7 +130,7 @@
         console.log("request", action, values);
         await new Promise((r) => setTimeout(r, 300));
         if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
-        if (action === "view") return { text: "ok", data: {} };
+        if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
         return { text: `ok: ${action}` };
       },
       toast(text) { console.log("toast", text); },

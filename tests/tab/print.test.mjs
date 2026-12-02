@@ -991,6 +991,16 @@ test("legacy starts on the segment it is given and draws no segment control", as
   assert.equal(find(root, (n) => n.tag === "button" && /(^| )pt-seg( |$)/.test(n.props?.className || "")).length, 0);
 });
 
+test("a state replayed at mount draws only the given segment, never the printer page first", async () => {
+  const { api, root } = fakeApi();
+  const replay = state("IDLE", { jobs: [sliced(1)] });
+  api.onState = function (fn) { this.listeners.push(fn); fn(replay); };  // the shell's api replays the last state at once
+  mountLegacy(root, api, "spools");
+  await ticks();
+  assert.ok(!api.requests.some(([a]) => a === "thumbs"), "no thumbnails asked for a printer page never shown");
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
+});
+
 test("legacy asks the shell to switch when it navigates by itself", async () => {
   const { api, root } = fakeApi();
   const asked = [];
