@@ -6,7 +6,8 @@ import { NewSpool } from "./NewSpool.jsx";
 import { hostError } from "../api.js";
 import { viewParams } from "./stock.js";
 
-/* «Склад» (print tab v2, step 2): the list from the stock view, a spool's card, a new spool. The list comes
+/* «Склад» (print tab v2, steps 2 and 3): the list from the stock view, a spool's card with the knowledge base
+ * blocks (it reads `view spool` itself), a new spool. The list comes
  * from `view spools` when the screen opens and after the retired toggle, and from a write's `data.spools`
  * after a change. A failed read shows the router's error and keeps the last list.
  * api: the shell's (view, request), host: the chat page's (back), toast(text), symbol: the currency's. */
@@ -79,7 +80,7 @@ export function Stock({ api, host, toast, symbol }) {
     body = <NewSpool inv={inv} symbol={symbol} run={run} onDone={close} />;
   } else if (opened) {
     const spool = (inv.spools || []).find((s) => s.id === open);
-    body = spool ? <Card key={spool.id} spool={spool} inv={inv} symbol={symbol} run={run} onDone={close} />
+    body = spool ? <Card key={spool.id} spool={spool} inv={inv} symbol={symbol} run={run} view={api.view} onDone={close} />
       : <p class="bt-note">Катушки больше нет в списке.</p>;
   } else {
     body = (

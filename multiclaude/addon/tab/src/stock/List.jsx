@@ -1,6 +1,7 @@
 import { Button } from "../ui/Button.jsx";
 import { Chip } from "../ui/Chip.jsx";
 import { cls } from "../ui/cls.js";
+import { Badges } from "./Badges.jsx";
 import { filterSpools, materialChips } from "./stock.js";
 
 function Row({ row, onOpen }) {
@@ -11,6 +12,7 @@ function Row({ row, onOpen }) {
         <span><b>{row.number}</b> {row.title}{row.brand ? <span class="bt-sub"> · {row.brand}</span> : null}</span>
         <span class="bt-bar"><span class="bt-bar-fill" style={{ width: `${row.pct}%` }} /></span>
         <span class="bt-sub">{row.left} · {row.active ? row.slot : "убрана"}</span>
+        <Badges badges={row.raw.badges} lastDriedOn={row.raw.last_dried_on} />
       </span>
     </button>
   );

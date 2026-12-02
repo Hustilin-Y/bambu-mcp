@@ -13,11 +13,19 @@ def inventory(n=2, retired=0):
 
 
 def serve(mc, body=None):
-    """The list the service answers for any /v1/spools read. Returns the paths asked."""
+    """The list the service answers for any /v1/spools read, and each spool's card. Returns the paths asked."""
     data = body if body is not None else inventory()
     mc.client.json_answers["/v1/spools"] = data
     mc.client.json_answers["/v1/spools?all=1"] = data
+    for entry in data.get("spools", []):
+        mc.client.json_answers[f"/v1/spools/{entry['id']}"] = card(entry)
     return mc.client.reads
+
+
+def card(entry):
+    """GET /v1/spools/{id}: the spool's card (print tab v2, design 2 and 3)."""
+    return {"spool": entry, "print_as": {"preset": "Generic PETG @BBL P2S", "base": None, "nozzle": None, "manual": True,
+                                         "rows": [], "notes": []}, "line": None, "weighings": []}
 
 
 def test_spools_action_answers_with_data_and_pushes_nothing(mc):
@@ -39,8 +47,8 @@ def test_spool_create_converts_strings(mc):
     assert mc.client.posts[-1] == ("/v1/spools", {"brand": "SUNLU", "material": "Generic PETG", "color_name": "синий",
                                                   "color_hex": "#1E4FC8", "price": 700.0, "net_g": 1000.0})
     assert answer["text"] == "Катушка №13 добавлена. Напиши №13 на катушке."
-    assert answer["data"] == {"spool": None, "spools": inventory()}  # №13 is not in the fresh list
-    assert mc.client.reads == ["/v1/spools?all=1"]
+    assert answer["data"] == {"spool": None, "spools": inventory()}  # №13 has no card in this fake
+    assert mc.client.reads == ["/v1/spools?all=1", "/v1/spools/13"]
 
 
 def test_spool_edit_sends_only_given_fields(mc):
@@ -110,11 +118,85 @@ def test_non_owner_refused_spool_actions(mc):
     assert mc.client.posts == []
 
 
-def test_spool_answer_picks_its_entry_from_the_fresh_list(mc):
+def test_spool_answer_carries_the_card_and_the_list(mc):
     serve(mc)
     mc.client.answers["/v1/spools/2"] = (200, {"id": 2})
     answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "2", "remaining_g": "5"})
-    assert answer["data"] == {"spool": inventory()["spools"][1], "spools": inventory()}
+    # design 2: data.spool is the card of GET /v1/spools/{id}, data.spools the list
+    assert answer["data"] == {"spool": card(inventory()["spools"][1]), "spools": inventory()}
+    assert mc.client.reads == ["/v1/spools?all=1", "/v1/spools/2"]
+
+
+def test_spool_answer_without_the_card_when_its_read_fails(mc):
+    serve(mc)
+    mc.client.answers["/v1/spools/2"] = (200, {"id": 2})
+    for broken in ({}, {"spool": "x"}, ["not", "a", "card"]):
+        mc.client.json_answers["/v1/spools/2"] = broken
+        answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "2", "remaining_g": "5"})
+        assert answer["data"] == {"spool": None, "spools": inventory()}
+    real_get = mc.client.get_json
+
+    def card_down(path):
+        if path == "/v1/spools/2":
+            raise bambu_client.ServiceDown("/v1/spools/2 answered 404")
+        return real_get(path)
+
+    mc.client.get_json = card_down
+    answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "2", "remaining_g": "5"})
+    assert answer["text"] == "Катушка №2 сохранена." and answer["data"] == {"spool": None, "spools": inventory()}
+
+
+def test_spool_edit_forwards_the_knowledge_base_fields(mc):
+    serve(mc)
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    answer = mc.bambu.chat_tab_action(OWNER, "spool", {
+        "id": "4", "line_id": "sunlu-petg", "spool_kind": " plastic ", "batch": "B12", "colour_slug": "jet-black",
+        "seller": "Rozetka", "bought_on": "2026-11-01", "low_stock_g": "150,5", "clear": ""})
+    assert mc.client.posts[-1] == ("/v1/spools/4", {
+        "line_id": "sunlu-petg", "spool_kind": "plastic", "batch": "B12", "colour_slug": "jet-black", "seller": "Rozetka",
+        "bought_on": "2026-11-01", "low_stock_g": 150.5})
+    assert answer["text"] == "Катушка №4 сохранена."
+    # empty strings are "not given", as for the old fields: clearing goes only through clear
+    mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "line_id": "", "batch": "", "low_stock_g": "", "remaining_g": "5"})
+    assert mc.client.posts[-1] == ("/v1/spools/4", {"remaining_g": 5.0})
+
+
+def test_spool_clear_travels_as_a_comma_list_and_goes_on_as_a_json_list(mc):
+    # The chat host takes only str/bool values (at most 20) from the page: clear is "line_id,spool_kind" there,
+    # the router splits it, checks every name and posts a list.
+    serve(mc)
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "clear": " line_id, seller ,,line_id"})
+    assert mc.client.posts[-1] == ("/v1/spools/4", {"clear": ["line_id", "seller"]})
+    mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "clear": "low_stock_g", "batch": "B1"})
+    assert mc.client.posts[-1] == ("/v1/spools/4", {"batch": "B1", "clear": ["low_stock_g"]})
+
+
+def test_spool_clear_refuses_unknown_names_and_sends_nothing(mc):
+    serve(mc)
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    for bad in ("line_id,price", "brand", "LINE_ID", True):
+        answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "clear": bad})
+        assert "error" in answer, bad
+        assert not any(ch in answer["error"] for ch in ";\u2014"), answer["error"]
+    assert mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "clear": "line_id,price"}) == {
+        "error": "Нельзя очистить поле price."}
+    assert "error" in mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "low_stock_g": "мало"})
+    assert mc.client.posts == []
+
+
+def test_router_clearable_names_match_the_service():
+    from bambu import CLEARABLE
+
+    from bambu_mcp.spool_edit import CLEARABLE as SERVICE_CLEARABLE
+    assert tuple(CLEARABLE) == tuple(SERVICE_CLEARABLE)
+
+
+def test_spool_action_values_fit_the_host_limit():
+    # multiclaude's assist_request takes at most 20 values from the page: every key the spool action reads
+    from bambu import SPOOL_KB_NUMBERS, SPOOL_KB_TEXT, SPOOL_NUMBERS, SPOOL_TEXT
+    keys = {"id", "active", "clear", *SPOOL_TEXT, *SPOOL_NUMBERS, *SPOOL_KB_TEXT, *SPOOL_KB_NUMBERS}
+    assert len(keys) <= 20, sorted(keys)
 
 
 def test_slot_actions_read_no_inventory(mc):
@@ -167,7 +249,7 @@ def test_weigh_posts_gross_and_returns_the_result(mc):
     assert mc.client.posts[-1] == ("/v1/spools/4/weigh", {"gross_g": 890.5})
     assert set(answer) == {"text", "data"}  # the chat host drops any other key on its way to the page
     assert answer["data"]["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
-    assert set(answer["data"]) == {"spool", "spools", "weigh"} and answer["data"]["spool"]["id"] == 4
+    assert set(answer["data"]) == {"spool", "spools", "weigh"} and answer["data"]["spool"] == card(inventory(4)["spools"][3])
     assert [x["id"] for x in answer["data"]["spools"]["spools"]] == [1, 2, 3, 4]
 
 

@@ -87,6 +87,7 @@ export function view(state, now = Date.now() / 1000) {
         chip: s.ask ? `❓ ${chip}` : chip,
         ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
         spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
+        badges: out ? [] : badgeLabels(s.spool?.badges),
         inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
       };
     }),
@@ -229,6 +230,13 @@ function variantLine(x, symbol) {
 
 function clock(seconds) {
   return new Date(seconds * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+/* The slot's spool badges (print tab v2, step 3), as the tab's «Склад» labels them. Unknown keys are left out. */
+const BADGES = [["low", "мало"], ["dry_due", "пора сушить"], ["no_calibration", "нет калибровки"], ["no_line", "без линейки"]];
+
+function badgeLabels(badges) {
+  return Array.isArray(badges) ? BADGES.filter(([key]) => badges.includes(key)).map(([, label]) => label) : [];
 }
 
 function colorOf(slot) {
@@ -983,9 +991,11 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
   function slotStrip(v) {
     const picked = v.slots.find((s) => s.key === slotPicked);
     return [el("div", { className: "pt-slot-grid" }, ...v.slots.map((s) => el("button", {
-      className: `pt-chip pt-slot-tile${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
+      className: `pt-chip pt-slot-tile${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`,
+      title: [`${s.label}: ${s.material}`, s.badges.join(", ")].filter(Boolean).join(". "),
       onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
-    el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
+    el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip,
+    s.badges.length ? el("span", { className: "pt-slot-mark", "aria-hidden": "true" }, "!") : null))),
     picked ? slotNode(picked) : null,
     ...(picked ? spools.slotPanel(picked, v, picking, (on) => { picking = on; draw(); }) : [])];
   }
@@ -993,7 +1003,8 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
   function slotNode(s) {
     return el("div", { className: "pt-slot" },
       el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }),
-      el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null);
+      el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null,
+      ...s.badges.map((label) => el("span", { className: "pt-badge" }, label)));
   }
 
   /* A slim row: thumbnail, name, status, the numbers, one primary button. Its name opens the job's view. */
@@ -1154,6 +1165,8 @@ function style(el) {
 .pt-card { margin: 8px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
 .pt-title { font-weight: 600; overflow-wrap: anywhere; }
 .pt-warn { color: var(--warn); }
+.pt-badge { padding: 1px 8px; border: 1px solid currentColor; border-radius: 10px; color: var(--warn); font-size: 12px; white-space: nowrap; }
+.pt-slot-mark { margin-left: auto; color: var(--warn); font-weight: 700; }
 .pt-hero { padding: 12px 14px; }
 .pt-strip { display: flex; flex-wrap: wrap; gap: 6px; }
 .pt-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px; border-radius: 22px;

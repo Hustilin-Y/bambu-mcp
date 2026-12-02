@@ -544,6 +544,28 @@ def _dry(action, values):
     return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
 SPOOL_TEXT = ("brand", "material", "color_name", "color_hex")
 SPOOL_NUMBERS = ("price", "net_g", "remaining_g")
+# The knowledge-base fields of an edit (print tab v2, step 3). The service checks them (spool_edit, shared with
+# MCP update_spool), the router only converts: an empty string is "not given", clearing goes through "clear".
+SPOOL_KB_TEXT = ("line_id", "spool_kind", "batch", "colour_slug", "seller", "bought_on")
+SPOOL_KB_NUMBERS = ("low_stock_g",)
+# A copy of bambu_mcp.spool_edit.CLEARABLE (the router never imports bambu_mcp, a test keeps them equal).
+CLEARABLE = ("line_id", "spool_kind", "batch", "colour_slug", "seller", "bought_on", "low_stock_g")
+
+
+def _clear_names(raw):
+    """The names of a "clear" value: the chat host passes the page's values as strings only, so the page sends
+    them comma-separated ("line_id,spool_kind"). (names without blanks or repeats, None), or (None, the
+    Russian error) when a name is not one the service can clear."""
+    if not isinstance(raw, str):
+        return None, "Не понял, какие поля очистить."
+    names = []
+    for name in (part.strip() for part in raw.split(",")):
+        if not name or name in names:
+            continue
+        if name not in CLEARABLE:
+            return None, f"Нельзя очистить поле {name}."
+        names.append(name)
+    return names, None
 
 
 def _spool_action(user, action, values):
@@ -566,6 +588,20 @@ def _spool_action(user, action, values):
             if number is None:
                 return {"error": "Не понял число: цена и граммы пишутся цифрами."}
             body[key] = number
+        body.update({k: str(values[k]).strip() for k in SPOOL_KB_TEXT if values.get(k) not in (None, "")})
+        for key in SPOOL_KB_NUMBERS:
+            if values.get(key) in (None, ""):
+                continue
+            number = _float(values[key])
+            if number is None:
+                return {"error": "Не понял порог «мало»: пиши граммы цифрами."}
+            body[key] = number
+        if values.get("clear") not in (None, ""):
+            names, refused = _clear_names(values["clear"])
+            if refused:
+                return {"error": refused}
+            if names:
+                body["clear"] = names
         if values.get("active") not in (None, ""):
             body["active"] = values["active"] in ("1", True)
         status, answer = _service().post(f"/v1/spools/{spool_id}" if spool_id else "/v1/spools", body)
@@ -616,16 +652,22 @@ def _spool_action(user, action, values):
 
 
 def _spool_data(spool_id):
-    """After a write: {"data": {"spool", "spools"}} from the fresh list, retired spools included so that a
-    spool just retired is still found. "spool" is its entry, None when absent. A failed read gives {}: the
-    write went through, the page asks again."""
+    """After a write: {"data": {"spool", "spools"}} (design 2): "spools" is the fresh list, retired spools
+    included, "spool" the spool's card (GET /v1/spools/{id}: the spool, print_as, line, weighings), None when
+    the card can't be read. A failed list read gives {}: the write went through, the page asks again."""
     try:
         listed = _service().get_json("/v1/spools?all=1")
     except client.ServiceDown:
         return {}
-    entries = listed.get("spools") if isinstance(listed.get("spools"), list) else []
-    spool = next((x for x in entries if isinstance(x, dict) and x.get("id") == spool_id), None)
-    return {"data": {"spool": spool, "spools": listed}}
+    card = None
+    if spool_id is not None:
+        try:
+            card = _service().get_json(f"/v1/spools/{spool_id}")
+        except client.ServiceDown:
+            card = None
+    if not isinstance(card, dict) or not isinstance(card.get("spool"), dict):
+        card = None
+    return {"data": {"spool": card, "spools": listed}}
 
 
 def _float(value):

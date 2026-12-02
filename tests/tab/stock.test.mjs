@@ -3,8 +3,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import {
-  PALETTE, addedNumber, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue, materialChips,
-  newSpoolDefaults, retireQuestion, viewParams, weighLine, weighNote, weighedSpool,
+  PALETTE, addedNumber, badgeLabels, cardSpool, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue,
+  kbChanges, kbDraftOf, kindChoices, lineSearch, lineSummary, materialChips, newSpoolDefaults, printAsRows, retireQuestion,
+  tareLine, viewParams, weighLine, weighNote, weighedSpool, weighingRows,
 } from "../../multiclaude/addon/tab/src/stock/stock.js";
 
 const spool = (id, extra = {}) => ({ id, brand: "SUNLU", material: "PETG", key: "Generic PETG", label: "PETG",
@@ -101,8 +102,10 @@ test("weighLine: no tare disables the field and says what to do", () => {
 });
 
 /* The weigh answer as the chat host passes it on: only text, error and data reach the page. */
+/* data.spool is the spool's card (GET /v1/spools/{id}) since step 3, null when the card read failed. */
+const cardOf = (s) => ({ spool: s, print_as: { preset: null, base: null, manual: true, rows: [], notes: [] }, line: null, weighings: [] });
 const weighAnswer = (entry, warn, note, listed = entry) => ({ text: `Катушка №${entry.id} взвешена.`,
-  data: { ...(listed ? { spool: listed, spools: { spools: [listed] } } : {}), weigh: { spool: entry, warn, note } } });
+  data: { ...(listed ? { spool: cardOf(listed), spools: { spools: [listed] } } : {}), weigh: { spool: entry, warn, note } } });
 
 test("weighNote shows the remaining grams and the drift note from the host-shaped answer", () => {
   const entry = spool(3, { remaining_g: 640.4, tare_g: 250 });
@@ -112,9 +115,13 @@ test("weighNote shows the remaining grams and the drift note from the host-shape
   assert.equal(drift.line, "Осталось 640 г. Вес на весах на 60 г меньше, чем в учёте (700 г).");
   assert.equal(weighNote({ error: "нет" }), null);
   assert.equal(weighNote({ text: "Катушка №3 взвешена.", weigh: { spool: entry, warn: false, note: "" } }), null, "a top-level key never arrives");
-  // the fresh list's entry wins over the weigh result's spool, and a failed list read still gives the line
+  // the card's spool (data.spool) wins over the weigh result's spool, and a failed list read still gives the line
   assert.equal(weighNote(weighAnswer(entry, false, "", { ...entry, remaining_g: 500 })).line, "Осталось 500 г");
   assert.equal(weighNote(weighAnswer(entry, false, "", null)).line, "Осталось 640 г");
+  // a card read that failed leaves data.spool null: the weigh result's spool still gives the line
+  const failed = weighAnswer(entry, false, "");
+  failed.data.spool = null;
+  assert.equal(weighNote(failed).line, "Осталось 640 г");
 });
 
 test("«Сохранить» after a weighing sends no stale remaining grams", () => {
@@ -151,6 +158,170 @@ test("the added spool's number comes from the answer", () => {
 test("the view asks all only when the toggle is on", () => {
   assert.deepEqual(viewParams(true), { all: true });
   assert.deepEqual(viewParams(false), {});
+});
+
+// -- step 3: the knowledge base blocks ------------------------------------------------------------
+
+test("cardSpool takes the spool out of a card, null for anything else", () => {
+  const s = spool(4);
+  assert.deepEqual(cardSpool(cardOf(s)), s);
+  for (const bad of [null, undefined, {}, s, { spool: "x" }]) assert.equal(cardSpool(bad), null);
+});
+
+test("badgeLabels: the four labels in order, the drying date where known, unknown keys dropped", () => {
+  assert.deepEqual(badgeLabels(["low", "dry_due", "no_calibration", "no_line"]),
+    ["мало", "пора сушить", "нет калибровки", "без линейки"]);
+  assert.deepEqual(badgeLabels(["dry_due"], "2026-11-20"), ["пора сушить, сушили 20.11.2026"]);
+  assert.deepEqual(badgeLabels(["dry_due"], null), ["пора сушить"]);
+  assert.deepEqual(badgeLabels(["future_badge", "low"]), ["мало"]);
+  for (const none of [undefined, null, [], "low"]) assert.deepEqual(badgeLabels(none), []);
+});
+
+const ROWS = [
+  { key: "filament_flow_ratio", label: "поток", value: 0.97, source: "калибровка 20.11, flow", layer: "line" },
+  { key: "pressure_advance", label: "K", source: "базовый пресет SUNLU PETG" },
+  { key: "nozzle_temperature", label: "сопло", value: [245], source: "каталог", layer: "catalogue" },
+  { key: "textured_plate_temp", label: "стол", value: 70, source: "каталог", layer: "catalogue" },
+  { key: "filament_retraction_length", label: "ретракт", value: 0.8, source: "калибровка 21.11, retraction", layer: "colour" },
+  { key: "filament_max_volumetric_speed", label: "макс. расход", source: "базовый пресет SUNLU PETG" },
+];
+const calibrated = { spool: spool(4, { line_id: "sunlu-petg" }), line: null, weighings: [],
+  print_as: { preset: "BMCP SUNLU PETG jet-black @P2S 0.4", base: "SUNLU PETG @BBL P2S", nozzle: "0.4", manual: false,
+    rows: ROWS, notes: [] } };
+
+test("printAsRows: the preset, each row with its value and source, a base row without a number", () => {
+  const out = printAsRows(calibrated);
+  assert.equal(out.preset, "BMCP SUNLU PETG jet-black @P2S 0.4");
+  assert.equal(out.lead, null);
+  assert.deepEqual(out.rows.map((r) => r.label), ["поток", "K", "сопло", "стол", "ретракт", "макс. расход"]);
+  assert.deepEqual(out.rows[0], { key: "filament_flow_ratio", label: "поток", value: "0.97", source: "калибровка 20.11, flow", calibrated: true });
+  assert.deepEqual(out.rows[1], { key: "pressure_advance", label: "K", value: "", source: "базовый пресет SUNLU PETG", calibrated: false });
+  assert.equal(out.rows[2].value, "245 °C");
+  assert.equal(out.rows[3].value, "70 °C");
+  assert.equal(out.rows[4].value, "0.8 мм");
+  assert.equal(out.rows[4].calibrated, true);
+  assert.equal(out.rows[5].value, "");
+  assert.deepEqual(out.notes, []);
+});
+
+test("printAsRows: an unlinked spool says the hand-set preset, a removed line its note, nothing calibrated says so", () => {
+  const manual = printAsRows({ spool: spool(4), line: null, weighings: [],
+    print_as: { preset: "Generic PETG @BBL P2S", base: null, nozzle: null, manual: true, rows: [], notes: [] } });
+  assert.equal(manual.lead, "ручной пресет, без калибровки из базы");
+  assert.equal(manual.preset, "Generic PETG @BBL P2S");
+  assert.deepEqual(manual.rows, []);
+  const gone = printAsRows({ spool: spool(4, { line_id: "old-line" }), line: null, weighings: [],
+    print_as: { preset: "Generic PETG @BBL P2S", base: null, nozzle: null, manual: true, rows: [], notes: ["линейка old-line не найдена"] } });
+  assert.equal(gone.lead, "ручной пресет, без калибровки из базы");
+  assert.deepEqual(gone.notes, ["линейка old-line не найдена"]);
+  // the service's own note when the nozzle has no calibration: shown as is, nothing added
+  const plain = printAsRows({ ...calibrated, print_as: { ...calibrated.print_as, rows: ROWS.filter((r) => !r.layer || r.layer === "catalogue"),
+    notes: ["калибровки для сопла 0.4 нет"] } });
+  assert.deepEqual(plain.notes, ["калибровки для сопла 0.4 нет"]);
+  assert.ok(plain.rows.every((r) => !r.calibrated));
+  // no calibration row and no note from the service: the block says so itself
+  const none = printAsRows({ ...calibrated, print_as: { ...calibrated.print_as, rows: ROWS.filter((r) => !r.layer) } });
+  assert.deepEqual(none.notes, ["калибровок нет: значения из каталога и базового пресета"]);
+  // a nozzle the printer has not reported: no rows, only the note, no "калибровок нет"
+  const nozzle = printAsRows({ ...calibrated, print_as: { preset: null, base: null, manual: false, rows: [], notes: ["принтер ещё не сообщил сопло"] } });
+  assert.deepEqual(nozzle.notes, ["принтер ещё не сообщил сопло"]);
+  assert.deepEqual(printAsRows(null), { preset: null, lead: null, rows: [], notes: [] });
+});
+
+const LINES = [
+  { id: "sunlu-petg", brand: "SUNLU", name: "PETG", material: "PETG", tags: [], local: false },
+  { id: "sunlu-pla-matte", brand: "SUNLU", name: "PLA Matte", material: "PLA", tags: ["matte"], local: false },
+  { id: "elegoo-rapid-petg", brand: "Elegoo", name: "Rapid PETG", material: "PETG", tags: ["high-speed"], local: false },
+  { id: "my-mix", brand: "Noname", name: "Mix", material: "PLA", tags: [], local: true },
+];
+
+test("lineSearch: every word must match brand, name, material, tags or id, empty gives all", () => {
+  const found = (q) => lineSearch(LINES, q).map((l) => l.id);
+  assert.deepEqual(found(""), LINES.map((l) => l.id));
+  assert.deepEqual(found("  "), LINES.map((l) => l.id));
+  assert.deepEqual(found("petg"), ["sunlu-petg", "elegoo-rapid-petg"]);
+  assert.deepEqual(found("SUNLU petg"), ["sunlu-petg"]);
+  assert.deepEqual(found("matte"), ["sunlu-pla-matte"]);
+  assert.deepEqual(found("my-mix"), ["my-mix"]);
+  assert.deepEqual(found("ничего"), []);
+  assert.deepEqual(lineSearch(null, "x"), []);
+  assert.equal(lineSearch(LINES, "").at(-1).title, "Noname Mix (своя)");
+  assert.equal(lineSearch(LINES, "sunlu")[0].title, "SUNLU PETG");
+});
+
+const LINE = { id: "sunlu-petg", brand: "SUNLU", name: "PETG", material: "PETG", tags: [], local: false, verified: false,
+  researched: "2026-11", diameter_mm: 1.75, base_preset: "SUNLU PETG @BBL P2S", values: {},
+  reference: { nozzle_c: [230, 250], bed_c: [70, 80], density: 1.27 }, reference_label: "справка, не применяется",
+  drying: { c: 65, h: 8 }, hygroscopic: "medium",
+  spools: [{ kind: "plastic", net_g: 1000, tare_g: 189, tare_source: "community" }, { kind: "cardboard", net_g: 1000, tare_g: 150, tare_source: "maker" }],
+  tips: ["Сушить перед печатью."], sources: ["https://example.com/petg"] };
+
+test("lineSummary: unverified values are reference only, drying, hygroscopic, tips and links", () => {
+  const out = lineSummary(LINE);
+  assert.equal(out.title, "SUNLU PETG");
+  assert.equal(out.unverified, "не проверено");
+  assert.equal(out.reference, "справка, не применяется");
+  assert.deepEqual(out.facts, [["сопло", "230–250 °C"], ["стол", "70–80 °C"], ["плотность", "1.27 г/см³"]]);
+  assert.deepEqual(out.more, [["сушка", "65 °C, 8 ч"], ["гигроскопичность", "средняя"]]);
+  assert.deepEqual(out.tips, ["Сушить перед печатью."]);
+  assert.deepEqual(out.sources, [{ href: "https://example.com/petg", text: "https://example.com/petg" }]);
+  const verified = lineSummary({ ...LINE, verified: true, values: { nozzle_c: [235, 245] }, reference: {} });
+  assert.equal(verified.unverified, null);
+  assert.equal(verified.reference, null);
+  assert.deepEqual(verified.facts, [["сопло", "235–245 °C"]]);
+  assert.deepEqual(lineSummary({ ...LINE, drying: null, hygroscopic: null }).more, []);
+  assert.equal(lineSummary(null), null);
+  // only http(s) sources become links, anything else shows as text
+  assert.deepEqual(lineSummary({ ...LINE, sources: ["javascript:alert(1)", "книга"] }).sources,
+    [{ href: null, text: "javascript:alert(1)" }, { href: null, text: "книга" }]);
+});
+
+test("kindChoices and tareLine: the line's kinds with their tare, the spool's tare with its source", () => {
+  assert.deepEqual(kindChoices(LINE), [{ value: "plastic", label: "plastic, тара 189 г" }, { value: "cardboard", label: "cardboard, тара 150 г" }]);
+  assert.deepEqual(kindChoices(null), []);
+  assert.equal(tareLine({ tare_g: 160, tare_source: "measured" }), "Тара 160 г, взвешена");
+  assert.equal(tareLine({ tare_g: 189, tare_source: "catalogue" }), "Тара 189 г, из линейки");
+  assert.equal(tareLine({ tare_g: 189, tare_source: "community" }), "Тара 189 г, community");
+  assert.equal(tareLine({ tare_g: null }), "Тары нет");
+});
+
+test("weighingRows: newest first as the service sends, the drift signed, none says so", () => {
+  const rows = weighingRows([{ at: "2026-11-30T10:00:00Z", date: "2026-11-30", gross_g: 989, remaining_g: 809.4, drift_g: -10 },
+    { at: "2026-11-20T10:00:00Z", date: "2026-11-20", gross_g: 1100, remaining_g: 920, drift_g: 4.2 },
+    { at: "2026-11-10T10:00:00Z", date: "2026-11-10", gross_g: 1200, remaining_g: 1000, drift_g: null }]);
+  assert.deepEqual(rows.map((r) => [r.date, r.left, r.drift]), [["30.11.2026", "809 г", "−10 г"], ["20.11.2026", "920 г", "+4 г"], ["10.11.2026", "1000 г", ""]]);
+  assert.deepEqual(weighingRows([]), []);
+  assert.deepEqual(weighingRows(undefined), []);
+});
+
+const KB = { line_id: "sunlu-petg", spool_kind: "plastic", batch: "B12", colour_slug: "jet-black", seller: "Rozetka",
+  bought_on: "2026-11-01", low_stock_g: 150 };
+
+test("kbDraftOf and kbChanges: only what changed, an emptied field goes to clear as a comma list", () => {
+  const s = spool(4, KB);
+  const draft = kbDraftOf(s);
+  assert.deepEqual(draft, { line_id: "sunlu-petg", spool_kind: "plastic", batch: "B12", colour_slug: "jet-black",
+    seller: "Rozetka", bought_on: "2026-11-01", low_stock_g: "150" });
+  assert.deepEqual(kbChanges(draft, s), {});
+  assert.deepEqual(kbChanges({ ...draft, batch: " B13 ", low_stock_g: "200" }, s), { batch: "B13", low_stock_g: "200" });
+  assert.deepEqual(kbChanges({ ...draft, seller: "", bought_on: " " }, s), { clear: "seller,bought_on" });
+  // unlinking clears the kind with it: the service does that, the page sends only line_id
+  assert.deepEqual(kbChanges({ ...draft, line_id: "", spool_kind: "" }, s), { clear: "line_id" });
+  assert.deepEqual(kbChanges({ ...draft, line_id: "elegoo-rapid-petg", spool_kind: "cardboard" }, s),
+    { line_id: "elegoo-rapid-petg", spool_kind: "cardboard" });
+  const bare = spool(5);
+  assert.deepEqual(kbDraftOf(bare), { line_id: "", spool_kind: "", batch: "", colour_slug: "", seller: "", bought_on: "", low_stock_g: "" });
+  assert.deepEqual(kbChanges({ ...kbDraftOf(bare), line_id: "sunlu-petg" }, bare), { line_id: "sunlu-petg" });
+  assert.deepEqual(kbChanges(null, s), {});
+});
+
+test("an edit with every field and clear stays under the host's 20 values, all strings", () => {
+  const s = spool(4, KB);
+  const values = { ...changedValues({ ...draftOf(s), brand: "X", material: "Generic PLA", color_name: "a", color_hex: "#000000",
+    price: "1", net_g: "2", remaining_g: "3" }, s), active: "1", ...kbChanges({ ...kbDraftOf(s), line_id: "x", spool_kind: "y",
+    batch: "z", colour_slug: "w", bought_on: "2026-01-01", low_stock_g: "1", seller: "" }, s) };
+  assert.ok(Object.keys(values).length <= 20, String(Object.keys(values).length));
+  for (const v of Object.values(values)) assert.equal(typeof v, "string");
 });
 
 // -- the screen's source: Russian text and colours ------------------------------------------------
