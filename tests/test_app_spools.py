@@ -88,6 +88,51 @@ def test_edit_spool_fields_and_material(api):
     assert api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1}).status_code == 404
 
 
+def _edit(api, spool_id, body):
+    return api.post(f"/v1/spools/{spool_id}", headers=APP, json=body)
+
+
+def test_edit_takes_the_kb_fields_and_clear(api):
+    spool_id = create(api)["id"]
+    r = _edit(api, spool_id, {"line_id": "sunlu-petg", "spool_kind": "plastic", "batch": " B1 ", "seller": "Rozetka",
+                              "bought_on": "2026-11-30", "colour_slug": "jet-black", "low_stock_g": 150})
+    assert r.status_code == 200, r.text
+    stored = api.store.spools()[0]
+    assert (stored.line_id, stored.spool_kind, stored.batch, stored.seller, stored.bought_on, stored.colour_slug,
+            stored.low_stock_g) == ("sunlu-petg", "plastic", "B1", "Rozetka", "2026-11-30", "jet-black", 150)
+    r = _edit(api, spool_id, {"clear": ["line_id", "batch", "low_stock_g"]})
+    assert r.status_code == 200, r.text
+    stored = api.store.spools()[0]
+    assert (stored.line_id, stored.spool_kind, stored.batch, stored.low_stock_g) == (None, None, None, None)
+    assert (stored.seller, stored.colour_slug) == ("Rozetka", "jet-black")
+    assert r.json()["line_id"] is None
+
+
+@pytest.mark.parametrize("body,reason", [
+    ({"line_id": "nope"}, "линейка nope не найдена"),
+    ({"bought_on": "2026-13-01"}, "дата покупки"),
+    ({"bought_on": "2999-01-01"}, "дата покупки"),
+    ({"low_stock_g": -5}, "порог"),
+    ({"colour_slug": "Black"}, "colour_slug"),
+    ({"clear": ["brand"]}, "нельзя очистить"),
+    ({"clear": "batch"}, "список"),
+    ({"clear": ["batch"], "batch": "x"}, "и задан, и очищается"),
+    ({"spool_kind": "plastic"}, "тип катушки"),
+])
+def test_edit_refuses_bad_kb_fields_in_russian_and_saves_nothing(api, body, reason):
+    spool_id = create(api)["id"]
+    r = _edit(api, spool_id, {**body, "remaining_g": 100})
+    assert r.status_code == 422 and reason in r.json()["error"]
+    assert api.store.spools()[0].remaining_g == 1000
+
+
+def test_edit_with_a_kb_field_checks_low_stock(api):
+    spool_id = create(api)["id"]
+    before = api.service.low_checks
+    assert _edit(api, spool_id, {"low_stock_g": 300}).status_code == 200
+    assert api.service.low_checks == before + 1
+
+
 def test_spools_list_with_materials_and_defaults(api):
     old = create(api, brand="Elegoo", price=780)
     create(api, brand="SUNLU", price=700)

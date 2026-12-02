@@ -86,6 +86,7 @@ from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
+from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
@@ -124,7 +125,6 @@ SET_KEY = "set"  # slice_job settings: the named set to start from
 PATH_INTAKE_OFF = "path intake is off: upload with `bambu-mcp upload`"
 # gcode_state values (phase 1 names) in which the AMS may be reconfigured.
 _SPOOL_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)  # a spool's color_hex, exactly
-_COLOUR_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)  # spools.colour_slug, colour scope keys
 NOZZLE_TYPES = (NOZZLE_TYPE, "high-flow")
 IMPORT_TEST = "imported from Studio: {name}"
 HIGH_FLOW_NOTE = "high-flow calibrations are stored but not applied yet: slicing uses the standard nozzle ones"
@@ -424,9 +424,17 @@ _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
 
 
+def _kb(check: Callable[..., object], *args: object) -> None:
+    """Run a shared spool edit check (spool_edit), its refusal as the model's English ToolError."""
+    try:
+        check(*args)
+    except KbRefused as exc:
+        raise ToolError(exc.en) from None
+
+
 def _check_low_stock_g(value: float | None) -> None:
-    if value is not None and not (_finite(value) and value >= 0):
-        raise ToolError("low_stock_g must be 0 (off) or more grams")
+    if value is not None:
+        _kb(check_low_stock_g, value)
 
 
 def _finite(*values: float | None) -> bool:
@@ -788,9 +796,8 @@ def _check_color_hex(color_hex: str | None) -> None:
 
 
 def _check_colour_slug(colour_slug: str | None, name: str = "colour_slug") -> None:
-    if colour_slug is not None and not _COLOUR_SLUG_RE.fullmatch(colour_slug):
-        raise ToolError(f"{name} must be a slug: lower-case letters and digits in dash-separated words, "
-                        f"e.g. jet-black, got {colour_slug!r}")
+    if colour_slug is not None:
+        _kb(check_colour_slug, colour_slug, name)
 
 
 def _nozzle(value: str | float | None, profile: PrinterProfile, state: PrinterState) -> str:
@@ -838,7 +845,8 @@ def _check_date(name: str, value: str | None) -> None:
 
 
 def _check_bought_on(bought_on: str | None) -> None:
-    _check_date("bought_on", bought_on)
+    if bought_on is not None:
+        _kb(check_bought_on, bought_on)
 
 
 def _tray_fields(spool: Spool) -> dict[str, Any]:
@@ -1087,7 +1095,7 @@ def build_mcp(
         bought_on: str | None = None,
         colour_slug: str | None = None,
         low_stock_g: float | None = None,
-        low_stock_default: bool = False,
+        clear: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
 
@@ -1098,12 +1106,20 @@ def build_mcp(
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
         colour_slug, low_stock_g: see add_spool. low_stock_g: omitted leaves it unchanged, 0 turns
-        the notice off. low_stock_default=true drops the spool's own threshold, so the service
-        default applies again (not together with low_stock_g).
+        the notice off.
+        clear empties fields (an omitted field is never emptied): a list of line_id, spool_kind,
+        batch, colour_slug, seller, bought_on, low_stock_g. clear=["low_stock_g"] drops the spool's
+        own threshold, so the service default applies again. Clearing line_id also clears
+        spool_kind and a catalogue tare (a measured tare and colour_slug stay). A field cannot be
+        given and cleared together.
         """
-        _check_low_stock_g(low_stock_g)
-        if low_stock_default and low_stock_g is not None:
-            raise ToolError("give low_stock_g or low_stock_default, not both")
+        current = _spool_by_id(store, spool_id)
+        kb = {"line_id": line_id, "spool_kind": spool_kind, "batch": batch, "seller": seller,
+              "bought_on": bought_on, "colour_slug": colour_slug, "low_stock_g": low_stock_g, "clear": clear}
+        try:
+            kb_fields = check_kb_fields(kb, store, catalogue_for(store), current)
+        except KbRefused as exc:
+            raise ToolError(exc.en) from None
         fields = {
             k: v
             for k, v in {
@@ -1118,42 +1134,18 @@ def build_mcp(
                 "tray_info_idx": tray_info_idx,
                 "nozzle_temp_min": nozzle_temp_min,
                 "nozzle_temp_max": nozzle_temp_max,
-                "line_id": line_id,
-                "spool_kind": spool_kind,
-                "batch": batch.strip() if batch is not None else None,
-                "seller": seller,
-                "bought_on": bought_on,
-                "colour_slug": colour_slug,
-                "low_stock_g": low_stock_g,
             }.items()
             if v is not None
         }
-        if low_stock_default:
-            fields["low_stock_g"] = None  # back to the service default
+        fields.update(kb_fields)
         if net_g is not None and net_g <= 0:
             raise ToolError("net_g must be positive")
-        current = _spool_by_id(store, spool_id)
         _check_color_hex(color_hex)
-        _check_bought_on(bought_on)
-        _check_colour_slug(colour_slug)
         _check_tray_metadata(  # the values as they will be stored, the other bound included
             fields.get("tray_info_idx", current.tray_info_idx),
             fields.get("nozzle_temp_min", current.nozzle_temp_min),
             fields.get("nozzle_temp_max", current.nozzle_temp_max),
         )
-        if line_id is not None or spool_kind is not None:
-            line_ref = line_id if line_id is not None else current.line_id
-            if line_ref is None:
-                raise ToolError("spool_kind needs a line_id: the spool has none")
-            with _tool_errors():
-                line = catalogue_for(store).get(line_ref)
-                kind = spool_kind if spool_kind is not None else current.spool_kind
-                if kind is not None and line.spool(kind) is None:
-                    spool_defaults(line, kind)  # raises ValueError naming the kinds the line sells
-            moved = (line_ref, kind) != (current.line_id, current.spool_kind)
-            if moved and current.tare_g is not None and current.tare_source not in (None, "measured"):
-                # The catalogue tare of the old line or kind: fall back live to the new one's.
-                fields.update(tare_g=None, tare_source=None)
         with _tool_errors():
             store.update_spool(spool_id, **fields)
         service.check_low_stock()

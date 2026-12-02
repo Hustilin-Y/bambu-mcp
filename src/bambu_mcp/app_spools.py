@@ -22,6 +22,7 @@ from bambu_mcp.config import Settings
 from bambu_mcp.materials import Material, material_key, material_of, materials, preset_name
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
+from bambu_mcp.spool_edit import check_kb_fields
 from bambu_mcp.spool_lines import effective_tare
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
@@ -159,6 +160,11 @@ def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spo
         if not isinstance(body["active"], bool):
             raise _Bad("active: да или нет")
         out["active"] = body["active"]
+    if current is not None:  # the knowledge-base fields and clear: the same checks as MCP update_spool
+        try:
+            out.update(check_kb_fields(body, store, catalogue_for(store), current))
+        except ValueError as exc:
+            raise _Bad(str(exc)) from None
     return out
 
 
