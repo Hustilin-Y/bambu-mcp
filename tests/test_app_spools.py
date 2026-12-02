@@ -432,3 +432,46 @@ def test_put_still_places_and_answers_when_the_tips_fail(api, monkeypatch):
     r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
     assert r.status_code == 200 and r.json()["sent"] is True and r.json()["tips"] == []
     assert api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_spools_list_carries_badges_and_last_dried_on(api):
+    spool_id = create(api)["id"]
+    api.store.update_spool(spool_id, last_dried_on="2026-11-30")
+    first = api.get("/v1/spools", headers=APP).json()["spools"][0]
+    assert first["last_dried_on"] == "2026-11-30"
+    assert "no_line" in first["badges"]
+
+
+def test_spool_card_route(api):
+    api.service.state = replace(api.service.state, nozzle_diameter=0.4)
+    spool_id = create(api)["id"]
+    _edit(api, spool_id, {"line_id": "sunlu-petg", "spool_kind": "plastic", "colour_slug": "jet-black"})
+    r = api.get(f"/v1/spools/{spool_id}", headers=APP)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body) == {"spool", "print_as", "line", "weighings"}
+    assert body["spool"]["id"] == spool_id and body["spool"]["colour_slug"] == "jet-black"
+    assert body["line"]["id"] == "sunlu-petg" and body["weighings"] == []
+    assert body["print_as"]["manual"] is False and body["print_as"]["nozzle"] == "0.4"
+    assert "no_calibration" in body["spool"]["badges"]
+    assert api.get("/v1/spools/999", headers=APP).json() == {"error": "нет такой катушки"}
+    assert api.get("/v1/spools/999", headers=APP).status_code == 404
+
+
+def test_spool_card_route_of_a_removed_line(api):  # Review Focus 1, through HTTP
+    api.store.put_local_line("my-petg", {"brand": "Mine", "name": "PETG", "material": "PETG"})
+    spool_id = create(api)["id"]
+    assert _edit(api, spool_id, {"line_id": "my-petg"}).status_code == 200
+    api.store.delete_local_line("my-petg")
+    r = api.get(f"/v1/spools/{spool_id}", headers=APP)
+    assert r.status_code == 200, r.text
+    assert r.json()["print_as"]["notes"][0] == "линейка my-petg не найдена"
+    assert api.get("/v1/spools", headers=APP).status_code == 200
+
+
+def test_snapshot_slot_carries_badges(api):
+    spool = create(api)
+    api.store.map_slot(0, 2, spool["id"])
+    slots = {s["slot"]: s for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"]}
+    assert "no_line" in slots[3]["spool"]["badges"]
+    assert slots[2]["spool"] is None

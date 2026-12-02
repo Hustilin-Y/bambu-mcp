@@ -22,7 +22,8 @@ from bambu_mcp.config import Settings
 from bambu_mcp.materials import Material, material_key, material_of, materials, preset_name
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
-from bambu_mcp.spool_edit import check_kb_fields
+from bambu_mcp.spool_card import BadgeReader, card
+from bambu_mcp.spool_edit import KbRefused, check_kb_fields
 from bambu_mcp.spool_lines import effective_tare
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
@@ -48,7 +49,8 @@ def slot_in_use(state: Any, settings: Settings) -> int | None:
 
 
 def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
-                listed: list[Material], catalogue: Catalogue | None = None) -> dict[str, Any]:
+                listed: list[Material], catalogue: Catalogue | None = None,
+                badges: list[str] | None = None) -> dict[str, Any]:
     key = material_key(spool, settings.profile)
     label = next((m.label for m in listed if m.key == key), spool.material)
     numbers = sorted(slot_number(a, s) for a, s in slots)
@@ -62,14 +64,16 @@ def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
         "currency": spool.currency, "active": spool.active, "slot": numbers[0] if numbers else None,
         "slots": places, "line_id": spool.line_id,
         "tare_g": tare[0] if tare else None, "tare_source": tare[1] if tare else None,
+        "last_dried_on": spool.last_dried_on, "badges": badges if badges is not None else [],
     }
 
 
-def inventory(store: Store, settings: Settings, everything: bool) -> dict[str, Any]:
+def inventory(store: Store, settings: Settings, everything: bool, service: Any) -> dict[str, Any]:
     every = store.spools(active_only=False)
     listed = materials(settings.profile, every)
     mappings = store.all_slot_mappings()
-    catalogue = catalogue_for(store)
+    badges = BadgeReader(store, settings, service)
+    catalogue = badges.catalogue
     shown = [s for s in every if everything or s.active]
     defaults: dict[str, dict[str, Any]] = {}
     for s in every:  # by id: the newest spool of a material wins, retired ones included
@@ -77,7 +81,7 @@ def inventory(store: Store, settings: Settings, everything: bool) -> dict[str, A
         if key is not None:
             defaults[key] = {"brand": s.brand, "price": round(s.price_uah, 2), "net_g": s.net_g}
     return {
-        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed, catalogue) for s in shown],
+        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed, catalogue, badges(s)) for s in shown],
         "materials": [{"key": m.key, "label": m.label, "type": m.tray_type} for m in listed],
         "defaults": defaults,
     }
@@ -163,7 +167,7 @@ def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spo
     if current is not None:  # the knowledge-base fields and clear: the same checks as MCP update_spool
         try:
             out.update(check_kb_fields(body, store, catalogue_for(store), current))
-        except ValueError as exc:
+        except KbRefused as exc:
             raise _Bad(str(exc)) from None
     return out
 
@@ -178,11 +182,19 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
     def entry(spool_id: int) -> dict[str, Any]:
         every = store.spools(active_only=False)
         spool = next(s for s in every if s.id == spool_id)
+        badges = BadgeReader(store, settings, service)
         return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every),
-                           catalogue_for(store))
+                           badges.catalogue, badges(spool))
 
     async def list_spools(request: Request) -> Response:
-        return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1"))
+        return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1", service))
+
+    async def one_spool(request: Request) -> Response:
+        spool_id = request.path_params["spool_id"]
+        spool = next((s for s in store.spools(active_only=False) if s.id == spool_id), None)
+        if spool is None:
+            return _refused(404, "нет такой катушки")
+        return JSONResponse(card(spool, store, settings, service))
 
     async def add(request: Request) -> Response:
         body = await _body(request)
@@ -314,6 +326,7 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
     return [
         Route("/v1/spools", list_spools, methods=["GET"]),
         Route("/v1/spools", add, methods=["POST"]),
+        Route("/v1/spools/{spool_id:int}", one_spool, methods=["GET"]),
         Route("/v1/spools/{spool_id:int}", edit, methods=["POST"]),
         Route("/v1/spools/{spool_id:int}/weigh", weigh_spool, methods=["POST"]),
         Route("/v1/slots/{slot:int}", put, methods=["POST"]),

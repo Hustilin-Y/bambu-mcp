@@ -531,6 +531,28 @@ def notify_dedupe(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+def dry_due_days(spool: Spool, line: Line | None, settings: Settings, today: date) -> tuple[bool, int | None]:
+    """(due, days since the last drying or None when unknown): the daily drying reminder's rule for
+    one spool. Due when its level (the line's, else the material's: composites take the base
+    polymer's) is high or medium and the last drying is older than that level's limit or unknown."""
+    days = (today - date.fromisoformat(spool.last_dried_on)).days if spool.last_dried_on else None
+    if line is None:  # no line: the material's default level
+        line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
+    limits = {"high": settings.dry_remind_days_high, "medium": settings.dry_remind_days_medium}
+    limit = limits.get(effective_hygroscopic(line))
+    return limit is not None and (days is None or days > limit), days
+
+
+def default_plate_type(store: Store, profile: Any) -> str:
+    """The bed type slicing uses when a model names none: the default plate's, else Textured PEI."""
+    for plate in store.plates():
+        if plate.is_default:
+            if plate.bed_type in profile.plate_types:
+                return plate.bed_type
+            log.warning("default plate %d has an unknown bed type, using %s", plate.id, DEFAULT_PLATE_TYPE)
+    return DEFAULT_PLATE_TYPE
+
+
 def _tray_slot(report: dict) -> Slot | None:
     """AMS slot the printer currently feeds from, if the report says so."""
     p = report.get("print")
@@ -986,7 +1008,6 @@ class Service:
 
     def _dry_due(self, today: date) -> dict[int, list[tuple[Spool, int | None]]]:
         """Per AMS unit: the loaded spools that are hygroscopic enough and not dried recently."""
-        limits = {"high": self._settings.dry_remind_days_high, "medium": self._settings.dry_remind_days_medium}
         catalogue = catalogue_for(self._store)
         out: dict[int, list[tuple[Spool, int | None]]] = {}
         drying = {d.ams for d in self._state.dryers if d.status in ACTIVE}
@@ -997,17 +1018,9 @@ class Service:
                 if isinstance(spool, str):
                     continue
                 line = catalogue.lines.get(spool.line_id) if spool.line_id else None
-                if line is None:  # no line: the material's default level
-                    line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
-                limit = limits.get(effective_hygroscopic(line))
-                if limit is None:
-                    continue
-                days = None
-                if spool.last_dried_on:
-                    days = (today - date.fromisoformat(spool.last_dried_on)).days
-                    if days <= limit:
-                        continue
-                out.setdefault(ams, []).append((spool, days))
+                due, days = dry_due_days(spool, line, self._settings, today)
+                if due:
+                    out.setdefault(ams, []).append((spool, days))
         return out
 
     def check_low_stock(self) -> list[int]:
@@ -2224,12 +2237,7 @@ class Service:
         return material
 
     def _default_plate_type(self) -> str:
-        for plate in self._store.plates():
-            if plate.is_default:
-                if plate.bed_type in self._settings.profile.plate_types:
-                    return plate.bed_type
-                log.warning("default plate %d has an unknown bed type, using %s", plate.id, DEFAULT_PLATE_TYPE)
-        return DEFAULT_PLATE_TYPE
+        return default_plate_type(self._store, self._settings.profile)
 
     async def _slice_claimed(self, job: Job, plan: SlicePlan) -> None:
         try:
