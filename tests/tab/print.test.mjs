@@ -584,6 +584,7 @@ test("the style keeps cards apart from the page and targets at 44 px", async () 
   mount(root, api);
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
   assert.match(css, /\.pt-root\s*\{[^}]*background:\s*var\(--bg\)/);
+  assert.match(css, /\.addon-tab:has\(> \.bambu-tab\)[^{]*\{[^}]*background:\s*var\(--bg\)/);  // one background inside the v2 shell
   assert.match(css, /\.pt-canvas\s*\{[^}]*border:\s*1px solid var\(--separator\)/);
   for (const cls of ["pt-button", "pt-model", "pt-select"]) {
     assert.match(css, new RegExp(String.raw`\.${cls}[^{]*\{[^}]*min-height:\s*44px`), cls);

@@ -8,7 +8,7 @@ tests (`node --test "tests/tab/*.test.mjs"`, `uv run pytest tests/router`).
 
 1. multiclaude: print tab v2 step 1 (data answers for tab requests) deployed first (done). Without it the tab gets no
    `data` and «Склад» stays on «Загружаю склад…».
-2. bambu-mcp: this branch merged, `main` into `/srv/bambu/app` (backup first), `/srv/bambu/app/multiclaude/install.sh`,
+2. bambu-mcp: this branch merged, `dev` into `/srv/bambu/app` (backup first), `/srv/bambu/app/multiclaude/install.sh`,
    then a router restart. No `bambu-service` restart: the service code did not change.
 3. `assistant relay deploy` once, for the tab (`print.js`, `legacy-print.js`, `spools.js`). It restarts the router, so
    the assistant should be asleep.
