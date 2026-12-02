@@ -51,6 +51,7 @@ from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
+from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, catalogue_reference, resolve, resolve_line
 from bambu_mcp.foreign import note_text
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
@@ -83,13 +84,16 @@ from bambu_mcp.printer.link import (
 )
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.printgate import ControlRefused, PrintRefused
+from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
+from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
-from bambu_mcp.store.models import Amortization, Job, Plate, PrintRow, Spool, Tariff, Weighing
+from bambu_mcp.store.models import Amortization, Calibration, Job, Plate, PrintRow, Spool, Tariff, Weighing
 from bambu_mcp.weighing import WeighRefused, weigh
 from bambu_profiles import PrinterProfile, load_profile
+from bambu_profiles.filament_keys import check_values
 from slice_agent.runner import (
     BRIM_TYPES,
     DENSITY_RANGE,
@@ -121,6 +125,13 @@ SET_KEY = "set"  # slice_job settings: the named set to start from
 PATH_INTAKE_OFF = "path intake is off: upload with `bambu-mcp upload`"
 # gcode_state values (phase 1 names) in which the AMS may be reconfigured.
 _SPOOL_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)  # a spool's color_hex, exactly
+NOZZLE_TYPES = (NOZZLE_TYPE, "high-flow")
+IMPORT_TEST = "imported from Studio: {name}"
+HIGH_FLOW_NOTE = "high-flow calibrations are stored but not applied yet: slicing uses the standard nozzle ones"
+BASES_UNKNOWN_NOTE = (
+    "slice-agent has not reported its filament bases since it started: the vendor base is assumed. "
+    "A slice or export_presets asks the agent and may fall back to the Generic one."
+)
 LOAD_SPOOL_NOTE = (
     "Sent once, not retried. Check the AMS slot on the printer screen; "
     "ams_status shows the printer's next report."
@@ -174,6 +185,8 @@ class StatusSource(Protocol):
 
     async def propose(self, job_id: int, slot: int | None = None, goal: object = None) -> str: ...
 
+    def check_low_stock(self) -> list[int]: ...
+
     def start_evaluate(
         self, job_id: int, goal: object = None, explicit: Mapping | None = None
     ) -> asyncio.Task: ...
@@ -217,6 +230,8 @@ class StatusSource(Protocol):
     def stop_drying(self, ams: int) -> None: ...
 
     async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]: ...
+
+    async def awake_slicer(self) -> Any: ...
 
 
 # -- auth ------------------------------------------------------------------------
@@ -315,6 +330,38 @@ def _spool(s: Spool, catalogue: Catalogue) -> dict[str, Any]:
         "batch": s.batch,
         "seller": s.seller,
         "bought_on": s.bought_on,
+        "colour_slug": s.colour_slug,
+        "last_dried_on": s.last_dried_on,
+        "low_stock_g": s.low_stock_g,
+    }
+
+
+def _calibration(c: Calibration) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "line_id": c.line_id,
+        "scope": c.scope,
+        "scope_key": c.scope_key,
+        "printer_profile": c.printer_profile,
+        "nozzle_diameter": c.nozzle_diameter,
+        "nozzle_type": c.nozzle_type,
+        "values": c.values,
+        "test": c.test,
+        "measured_on": c.measured_on.isoformat(),
+        "notes": c.notes,
+        "active": c.active,
+        "created_at": c.created_at.isoformat(),
+    }
+
+
+def _resolution(r: Resolution, nozzle: str) -> dict[str, Any]:
+    return {
+        "preset_name": r.preset_name,
+        "base": r.base,
+        "base_fallback": r.base_fallback,
+        "nozzle": nozzle,
+        "values": {k: {"value": v.value, "layer": v.layer, "source": v.source} for k, v in r.values.items()},
+        "notes": list(r.notes_ru),
     }
 
 
@@ -375,6 +422,19 @@ def _amortization(a: Amortization) -> dict[str, Any]:
 _CURRENCY_RE = re.compile(r"[A-Z]{3}", re.ASCII)
 _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
+
+
+def _kb(check: Callable[..., object], *args: object) -> None:
+    """Run a shared spool edit check (spool_edit), its refusal as the model's English ToolError."""
+    try:
+        check(*args)
+    except KbRefused as exc:
+        raise ToolError(exc.en) from None
+
+
+def _check_low_stock_g(value: float | None) -> None:
+    if value is not None:
+        _kb(check_low_stock_g, value)
 
 
 def _finite(*values: float | None) -> bool:
@@ -735,12 +795,58 @@ def _check_color_hex(color_hex: str | None) -> None:
         raise ToolError(f"color_hex must be #RRGGBB (6 hex digits), got {color_hex!r}")
 
 
+def _check_colour_slug(colour_slug: str | None, name: str = "colour_slug") -> None:
+    if colour_slug is not None:
+        _kb(check_colour_slug, colour_slug, name)
+
+
+def _nozzle(value: str | float | None, profile: PrinterProfile, state: PrinterState) -> str:
+    """The nozzle as a machine preset key ("0.4"): the given one, else the printer's current one."""
+    if value is None:
+        if state.nozzle_diameter is None:
+            raise ToolError("the printer has not reported its nozzle: pass nozzle_diameter")
+        value = state.nozzle_diameter
+    nozzle = f"{value:g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value).strip()
+    if nozzle not in profile.machine_presets:
+        raise ToolError(f"nozzle_diameter {nozzle} is not one of {', '.join(profile.machine_presets)}")
+    return nozzle
+
+
+def _scope_key(store: Store, line_id: str, scope: str, scope_key: str | None) -> str:
+    """The stored key of a calibration scope (planner's call 4), or ToolError."""
+    if scope not in SCOPES:
+        raise ToolError(f"scope must be one of {', '.join(SCOPES)}, got {scope!r}")
+    if scope == "line":
+        if scope_key:
+            raise ToolError("scope_key must be empty for scope line")
+        return ""
+    if not scope_key or not scope_key.strip():
+        raise ToolError(f"scope_key is required for scope {scope}")
+    if scope == "batch":
+        scope_key = scope_key.strip()  # as a spool's batch is stored
+    elif scope == "colour":
+        _check_colour_slug(scope_key, "scope_key")
+    elif scope == "spool":
+        if not scope_key.isascii() or not scope_key.isdigit():
+            raise ToolError(f"scope_key of scope spool must be a spool id, got {scope_key!r}")
+        spool = _spool_by_id(store, int(scope_key))
+        if spool.line_id != line_id:
+            raise ToolError(f"spool {spool.id} is not a spool of line {line_id} (its line: {spool.line_id})")
+        scope_key = str(spool.id)
+    return scope_key
+
+
+def _check_date(name: str, value: str | None) -> None:
+    if value is not None:
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            raise ToolError(f"{name} must be an ISO date (YYYY-MM-DD), got {value!r}") from None
+
+
 def _check_bought_on(bought_on: str | None) -> None:
     if bought_on is not None:
-        try:
-            date.fromisoformat(bought_on)
-        except ValueError:
-            raise ToolError(f"bought_on must be an ISO date (YYYY-MM-DD), got {bought_on!r}") from None
+        _kb(check_bought_on, bought_on)
 
 
 def _tray_fields(spool: Spool) -> dict[str, Any]:
@@ -900,6 +1006,8 @@ def build_mcp(
         batch: str | None = None,
         seller: str | None = None,
         bought_on: str | None = None,
+        colour_slug: str | None = None,
+        low_stock_g: float | None = None,
     ) -> dict[str, Any]:
         """Add a full spool (remaining = net_g). price_uah is the whole spool's price in the
         current currency (see set_currency), whatever the parameter's name says.
@@ -910,8 +1018,11 @@ def build_mcp(
 
         tray_info_idx (the preset's filament_id) and nozzle_temp_min/max (°C) are what
         load_spool sends to the AMS; `slice-agent flatten` prints them per filament preset.
-        bought_on is an ISO date.
+        bought_on is an ISO date. colour_slug (e.g. jet-black) picks the line's colour calibrations.
+        low_stock_g: this spool's low-stock threshold in grams (one Telegram notice when its
+        remaining falls to it); 0 turns the notice off, omitted uses the service default.
         """
+        _check_low_stock_g(low_stock_g)
         tare: dict[str, Any] = {}
         if line_id is None:
             if spool_kind is not None:
@@ -939,6 +1050,7 @@ def build_mcp(
         _check_color_hex(color_hex)
         _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max)
         _check_bought_on(bought_on)
+        _check_colour_slug(colour_slug)
         spool_id = store.add_spool(
             brand,
             material,
@@ -952,11 +1064,14 @@ def build_mcp(
             nozzle_temp_max=nozzle_temp_max,
             line_id=line_id,
             spool_kind=spool_kind,
-            batch=batch,
+            batch=(batch.strip() or None) if batch is not None else None,
             seller=seller,
             bought_on=bought_on,
+            colour_slug=colour_slug,
             **tare,
         )
+        if low_stock_g is not None:
+            store.update_spool(spool_id, low_stock_g=low_stock_g)
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -978,6 +1093,9 @@ def build_mcp(
         batch: str | None = None,
         seller: str | None = None,
         bought_on: str | None = None,
+        colour_slug: str | None = None,
+        low_stock_g: float | None = None,
+        clear: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
 
@@ -987,7 +1105,21 @@ def build_mcp(
         line_id and spool_kind link the spool to a catalogue line and kind (checked against the
         catalogue, nothing else is copied). A new line or kind drops a catalogue tare, so the spool
         follows the new kind's tare (effective_tare_g), a measured tare stays (set_spool_tare).
+        colour_slug, low_stock_g: see add_spool. low_stock_g: omitted leaves it unchanged, 0 turns
+        the notice off.
+        clear empties fields (an omitted field is never emptied): a list of line_id, spool_kind,
+        batch, colour_slug, seller, bought_on, low_stock_g. clear=["low_stock_g"] drops the spool's
+        own threshold, so the service default applies again. Clearing line_id also clears
+        spool_kind and a catalogue tare (a measured tare and colour_slug stay). A field cannot be
+        given and cleared together.
         """
+        current = _spool_by_id(store, spool_id)
+        kb = {"line_id": line_id, "spool_kind": spool_kind, "batch": batch, "seller": seller,
+              "bought_on": bought_on, "colour_slug": colour_slug, "low_stock_g": low_stock_g, "clear": clear}
+        try:
+            kb_fields = check_kb_fields(kb, store, catalogue_for(store), current)
+        except KbRefused as exc:
+            raise ToolError(exc.en) from None
         fields = {
             k: v
             for k, v in {
@@ -1002,39 +1134,21 @@ def build_mcp(
                 "tray_info_idx": tray_info_idx,
                 "nozzle_temp_min": nozzle_temp_min,
                 "nozzle_temp_max": nozzle_temp_max,
-                "line_id": line_id,
-                "spool_kind": spool_kind,
-                "batch": batch,
-                "seller": seller,
-                "bought_on": bought_on,
             }.items()
             if v is not None
         }
+        fields.update(kb_fields)
         if net_g is not None and net_g <= 0:
             raise ToolError("net_g must be positive")
-        current = _spool_by_id(store, spool_id)
         _check_color_hex(color_hex)
-        _check_bought_on(bought_on)
         _check_tray_metadata(  # the values as they will be stored, the other bound included
             fields.get("tray_info_idx", current.tray_info_idx),
             fields.get("nozzle_temp_min", current.nozzle_temp_min),
             fields.get("nozzle_temp_max", current.nozzle_temp_max),
         )
-        if line_id is not None or spool_kind is not None:
-            line_ref = line_id if line_id is not None else current.line_id
-            if line_ref is None:
-                raise ToolError("spool_kind needs a line_id: the spool has none")
-            with _tool_errors():
-                line = catalogue_for(store).get(line_ref)
-                kind = spool_kind if spool_kind is not None else current.spool_kind
-                if kind is not None and line.spool(kind) is None:
-                    spool_defaults(line, kind)  # raises ValueError naming the kinds the line sells
-            moved = (line_ref, kind) != (current.line_id, current.spool_kind)
-            if moved and current.tare_g is not None and current.tare_source not in (None, "measured"):
-                # The catalogue tare of the old line or kind: fall back live to the new one's.
-                fields.update(tare_g=None, tare_source=None)
         with _tool_errors():
             store.update_spool(spool_id, **fields)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE)
@@ -1051,6 +1165,7 @@ def build_mcp(
                 )
             except WeighRefused as exc:
                 raise ToolError(exc.reason) from None
+        service.check_low_stock()
         return {
             "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
             "weighing": _weighing(result.weighing),
@@ -1113,6 +1228,7 @@ def build_mcp(
             raise ToolError("remaining_g must not be negative")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
+        service.check_low_stock()
         return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
@@ -1169,18 +1285,22 @@ def build_mcp(
 
         Needs an idle printer (IDLE, FINISH or FAILED), ams and slot 0..3 of a reported
         AMS unit (or ams 255, slot 254: the external spool, unverified on the printer), and a spool with material, color_hex, tray_info_idx and nozzle_temp_min/max.
-        Sent once: check the printer screen afterwards.
+        Sent once: check the printer screen afterwards. The answer's `tips` are the spool's
+        catalogue line tips (short Russian hints for the owner, empty without a line): relay them.
         """
         spool = _spool_by_id(store, spool_id)
         try:
             sent = load_tray(service, store, profile, spool, ams, slot, place=False)
         except SpoolRefused as exc:
             raise ToolError(exc.reason) from None
+        catalogue = catalogue_for(store)
+        loaded = _spool_by_id(store, spool_id)
         return {
             "sent": sent,
             "ams": ams,
             "slot": slot,
-            "spool": _spool(_spool_by_id(store, spool_id), catalogue_for(store)),
+            "spool": _spool(loaded, catalogue),
+            "tips": list(catalogue.tips(loaded.line_id)),
             "note": LOAD_SPOOL_NOTE,
         }
 
@@ -1305,6 +1425,7 @@ def build_mcp(
                 store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
             if fit is not None:
                 store.set_print_fields(print_id, fit=fit)
+            service.check_low_stock()
             updated = store.print_by_id(print_id)
             assert updated is not None
             return _print(updated, tz, store)
@@ -1323,6 +1444,7 @@ def build_mcp(
                 rebook_grams(store, print_id, spool, new_grams)
         if fit is not None:
             store.set_print_fields(print_id, fit=fit)
+        service.check_low_stock()
         updated = store.print_by_id(print_id)
         assert updated is not None
         return _print(updated, tz, store)
@@ -1624,15 +1746,34 @@ def build_mcp(
     async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit (ams 0 is the first). Runs the AMS heater: only when the owner asks.
 
-        Needs an idle printer and a unit that reports no reason against drying. Without temp the
-        lowest preset among the unit's loaded slots (safe for all of them), without hours 12. Sent
-        once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
+        Needs an idle printer and a unit that reports no reason against drying. Without temp or
+        hours the defaults come from the loaded spools' catalogue lines (dry_c, dry_h): the lowest
+        temperature among them (safe for all) and the longest time. A loaded spool without a line
+        or without drying values uses its material preset (12 h). Both stay inside the printer's
+        range. When the run ends by itself, every active spool mapped to the unit gets last_dried_on
+        = today (a run you stop does not count). Sent once: call ams_status after about 30 s, its dryers[].start says "started" or "ignored".
         """
         try:
             sent = service.start_drying(ams, temp=temp, hours=hours)
         except DryRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": sent, "note": "Sent once, not retried. Check the AMS on the printer screen."}
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def mark_dried(spool_id: int, dried_on: str | None = None) -> dict[str, Any]:
+        """Record that a spool was dried outside the AMS (oven, dryer box): sets its last_dried_on.
+
+        dried_on is an ISO date (YYYY-MM-DD), default today in the owner's timezone, never later than today.
+        """
+        _check_date("dried_on", dried_on)
+        _spool_by_id(store, spool_id)
+        today = datetime.now(tz).date()
+        day = date.fromisoformat(dried_on) if dried_on else today
+        if day > today:
+            raise ToolError("dried_on is in the future: a drying date cannot be after today")
+        with _tool_errors():
+            store.mark_dried([spool_id], day)
+        return _spool(_spool_by_id(store, spool_id), catalogue_for(store))
 
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def stop_drying(ams: int) -> dict[str, Any]:
@@ -1655,6 +1796,226 @@ def build_mcp(
         except ControlRefused as exc:
             raise ToolError(str(exc)) from None
         return {"confirm_id": stop.confirm_id, "text": stop.text, "note": STOP_NOTE}
+
+    # -- calibrations and Studio presets (filament KB stage 2) ------------------
+
+    def known_bases() -> frozenset[str] | None:
+        bases = getattr(service, "known_bases", None)
+        return bases() if callable(bases) else None
+
+    def checked_calibration(
+        line_id: str, nozzle_diameter: str | float, values: Mapping[str, Any], test: str, scope: str,
+        scope_key: str | None, nozzle_type: str, measured_on: str | None,
+    ) -> dict[str, Any]:
+        """``store.add_calibration`` arguments, every one checked (ToolError naming the bad one)."""
+        with _tool_errors():
+            catalogue_for(store).get(line_id)
+        nozzle = _nozzle(nozzle_diameter, profile, service.state)
+        if nozzle_type not in NOZZLE_TYPES:
+            raise ToolError(f"nozzle_type must be one of {', '.join(NOZZLE_TYPES)}, got {nozzle_type!r}")
+        key = _scope_key(store, line_id, scope, scope_key)
+        if not values:
+            raise ToolError("values: at least one key is needed")
+        with _tool_errors():
+            checked = check_values(values)
+        if not test.strip():
+            raise ToolError("test must name the calibration test, e.g. flow rate")
+        try:
+            measured = date.fromisoformat(measured_on) if measured_on is not None else datetime.now(tz).date()
+        except ValueError:
+            raise ToolError(f"measured_on must be an ISO date (YYYY-MM-DD), got {measured_on!r}") from None
+        return {
+            "line_id": line_id, "scope": scope, "scope_key": key, "printer_profile": profile.name,
+            "nozzle_diameter": nozzle, "nozzle_type": nozzle_type, "values": checked, "test": test.strip(),
+            "measured_on": measured,
+        }
+
+    def add_calibration(fields: dict[str, Any], notes: str | None) -> Calibration:
+        with _tool_errors():
+            return store.add_calibration(**fields, notes=notes, now=datetime.now(timezone.utc))
+
+    async def awake_slicer() -> Any:
+        try:
+            return await service.awake_slicer()
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+
+    async def scanned_presets(slicer: Any) -> list[dict]:
+        try:
+            return await slicer.studio_presets()
+        except FetchError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(annotations=WRITE)
+    async def calibration_add(
+        line_id: str,
+        nozzle_diameter: str | float,
+        values: dict[str, float | int],
+        test: str,
+        scope: str = "line",
+        scope_key: str | None = None,
+        nozzle_type: str = NOZZLE_TYPE,
+        measured_on: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Store calibrated filament preset values of a catalogue line for this printer and nozzle.
+        It becomes the active calibration of its key (line, scope, scope_key, printer, nozzle diameter
+        and type), the previous one stays as inactive history.
+
+        values: Studio filament keys with numbers, e.g. {"filament_flow_ratio": 0.98,
+        "pressure_advance": 0.025}, checked against the registry (unknown key or out of range: refused).
+        scope: line (no scope_key), colour (the spool colour_slug), batch (the spool batch text, exact)
+        or spool (a spool id of this line). Slices of linked spools layer them line < colour < batch <
+        spool. measured_on is an ISO date, today by default. nozzle_type high-flow calibrations are
+        stored but not applied yet: slicing uses the standard nozzle ones.
+        """
+        fields = checked_calibration(line_id, nozzle_diameter, values, test, scope, scope_key, nozzle_type,
+                                     measured_on)
+        answer = _calibration(add_calibration(fields, notes))
+        if nozzle_type != NOZZLE_TYPE:
+            answer["note"] = HIGH_FLOW_NOTE
+        return answer
+
+    @mcp.tool(annotations=READ)
+    async def calibrations(line_id: str | None = None, include_inactive: bool = False) -> dict[str, Any]:
+        """Stored calibrations, newest first: the active ones, or with include_inactive the history too."""
+        rows = store.calibrations(line_id, active_only=not include_inactive)
+        return {"calibrations": [_calibration(c) for c in rows]}
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def calibration_set_active(calibration_id: int, active: bool) -> dict[str, Any]:
+        """Switch a calibration on or off. Switching an old one on switches off the active one of its key."""
+        with _tool_errors():
+            store.set_calibration_active(calibration_id, active)
+        return _calibration(next(c for c in store.calibrations(active_only=False) if c.id == calibration_id))
+
+    @mcp.tool(annotations=READ)
+    async def calibration_resolve(
+        spool_id: int | None = None,
+        line_id: str | None = None,
+        colour_slug: str | None = None,
+        batch: str | None = None,
+        nozzle_diameter: str | float | None = None,
+    ) -> dict[str, Any]:
+        """The filament preset a slice would use: of a spool (spool_id) or of a line with an optional
+        colour_slug and batch (line_id). The BMCP preset name, the Studio base, each value over the base
+        with its layer (catalogue, line, colour, batch, spool) and source, and Russian notes. The nozzle
+        is the printer's current one unless given. The base fallback follows the bases the slice-agent
+        last reported, without waking the PC: `bases_known` false says the vendor base is assumed.
+        `catalogue_reference`: an unverified line's catalogue values, for reference only (never applied).
+        """
+        if (spool_id is None) == (line_id is None):
+            raise ToolError("give spool_id or line_id, not both" if spool_id is not None
+                            else "give spool_id or line_id")
+        nozzle = _nozzle(nozzle_diameter, profile, service.state)
+        catalogue, rows, bases = catalogue_for(store), store.calibrations(), known_bases()
+        with _tool_errors():
+            if spool_id is not None:
+                if colour_slug is not None or batch is not None:
+                    raise ToolError("colour_slug and batch go with line_id: a spool has its own")
+                spool = _spool_by_id(store, spool_id)
+                if not spool.line_id:
+                    raise ToolError(f"spool {spool_id} is not linked to a catalogue line")
+                result = resolve(spool, catalogue, rows, profile, nozzle, bases)
+                missing = spool.line_id
+            else:
+                assert line_id is not None
+                _check_colour_slug(colour_slug)
+                batch = (batch.strip() or None) if batch is not None else None
+                result = resolve_line(line_id, catalogue, rows, profile, nozzle, bases, colour_slug, batch)
+                missing = line_id
+        if result is None:
+            raise ToolError(f"no catalogue line {missing!r}")
+        answer = {**_resolution(result, nozzle), "bases_known": bases is not None}
+        reference = catalogue_reference(catalogue.get(missing))
+        if reference:
+            answer["catalogue_reference"] = reference
+        if bases is None:
+            answer["note"] = BASES_UNKNOWN_NOTE
+        return answer
+
+    @mcp.tool(annotations=READ)
+    async def studio_presets_scan() -> dict[str, Any]:
+        """The owner's Bambu Studio user filament presets on the PC (wakes it): name, base (inherits),
+        account folder, the registry values they set and the other keys by name only."""
+        return {"presets": await scanned_presets(await awake_slicer())}
+
+    @mcp.tool(annotations=WRITE)
+    async def studio_preset_import(
+        name: str,
+        line_id: str,
+        nozzle_diameter: str | float,
+        scope: str = "line",
+        scope_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Store a Studio user preset's registry values (studio_presets_scan, exact name) as a
+        calibration of a line, as calibration_add does, with test "imported from Studio: <name>".
+        Keys outside the registry are never imported: `not_imported` names them. Refused when the
+        preset sets no registry value."""
+        # Everything but the values checked before the PC is woken: a placeholder stands in for them.
+        fields = checked_calibration(line_id, nozzle_diameter, {"filament_flow_ratio": 1.0},
+                                     IMPORT_TEST.format(name=name), scope, scope_key, NOZZLE_TYPE, None)
+        presets = [p for p in await scanned_presets(await awake_slicer()) if p["name"] == name]
+        if not presets:
+            raise ToolError(f"no Studio preset named {name!r} (the name must match exactly, see studio_presets_scan)")
+        if any(p["values"] != presets[0]["values"] for p in presets[1:]):
+            accounts = ", ".join(p["account"] for p in presets)
+            raise ToolError(f"Studio presets named {name!r} differ between accounts {accounts}")
+        preset = presets[0]
+        if not preset["values"]:
+            raise ToolError(f"Studio preset {name!r} sets no registry values: nothing to import")
+        with _tool_errors():
+            fields["values"] = check_values(preset["values"])
+        answer = {
+            "calibration": _calibration(add_calibration(fields, None)),
+            "inherits": preset["inherits"],
+            "not_imported": list(preset["other_keys"]),
+        }
+        family = catalogue_for(store).get(line_id).material.upper().split("-")[0]
+        if family not in re.split(r"[^A-Z0-9]+", preset["inherits"].split(" @")[0].upper()):
+            answer["warning"] = (
+                f"the preset inherits {preset['inherits']!r}, not a {family} preset like line {line_id}: "
+                "check that the values fit this filament"
+            )
+        return answer
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def export_presets(spool_id: int | None = None, line_id: str | None = None) -> dict[str, Any]:
+        """Write the generated BMCP presets into Bambu Studio on the PC (wakes it), for the printer's
+        current nozzle: of one spool (spool_id) or of a line (line_id: its line preset and each active
+        spool of it). Only `BMCP *` presets are written, an existing one of the same name is replaced.
+        Returns the written names and the refused ones with the reason.
+        """
+        if (spool_id is None) == (line_id is None):
+            raise ToolError("give spool_id or line_id, not both" if spool_id is not None
+                            else "give spool_id or line_id")
+        nozzle = _nozzle(None, profile, service.state)
+        catalogue = catalogue_for(store)
+        if spool_id is not None:
+            spool = _spool_by_id(store, spool_id)
+            if not spool.line_id:
+                raise ToolError(f"spool {spool_id} is not linked to a catalogue line")
+            spools = [spool]
+        else:
+            with _tool_errors():
+                catalogue.get(line_id)
+            spools = [s for s in store.spools() if s.line_id == line_id]
+        slicer = await awake_slicer()
+        available = await slicer.bases()
+        rows = store.calibrations()
+        with _tool_errors():
+            found = [resolve_line(line_id, catalogue, rows, profile, nozzle, available)] if line_id else []
+            found += [resolve(s, catalogue, rows, profile, nozzle, available) for s in spools]
+        unique = {r.preset_name: r for r in found if r is not None}
+        exported, refused = [], []
+        for r in unique.values():
+            try:
+                exported.append(await slicer.export_preset(r.preset_name, r.base, r.overrides()))
+            except FetchError as exc:
+                if exc.text == OLD_AGENT_STUDIO_TEXT:  # every other preset would meet the same
+                    raise ToolError(str(exc)) from None
+                refused.append({"name": r.preset_name, "error": str(exc)})
+        return {"nozzle": nozzle, "exported": exported, "refused": refused}
 
     return mcp
 

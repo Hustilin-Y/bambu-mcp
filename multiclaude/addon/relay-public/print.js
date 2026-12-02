@@ -1,1280 +1,1990 @@
-/*
- * The Print tab of the chat Mini App (bambu add-in), the owner's only. Served publicly by the relay, so
- * nothing private is in here: the printer's state comes through the chat's signed feed (api.onState), and
- * every action is an api.request the router checks like any message. Starting, resuming and stopping a
- * print are presses on the buttons the service sent to Telegram (action "confirm"), never requests of
- * their own. Design: bambu-mcp docs/superpowers/specs/2026-11-28-miniapp-print-tab-design.md, 6.6.
- */
-
-import { IDLE, SPOOL_CSS, spoolsUi } from "./spools.js";
-
-const STATES = {
-  IDLE: "Свободен", RUNNING: "Печатает", PAUSE: "На паузе", PREPARE: "Готовится", FINISH: "Готово",
-  FAILED: "Ошибка", UNKNOWN: "Нет данных",
+// node_modules/preact/dist/preact.module.js
+var e, t, n, r, i, a, o, s, c, l, u, d, f, p, m = {}, h = [], g = /acit|ex(?:s|g|n|p|$)|rph|grid|ows|mnc|ntw|ine[ch]|zoo|^ord|itera/i, _ = Array.isArray;
+function v(e, t) {
+	for (var n in t) e[n] = t[n];
+	return e;
+}
+function y(e) {
+	e && e.parentNode && e.parentNode.removeChild(e);
+}
+function b(t, n, r) {
+	var i, a, o, s = {};
+	for (o in n) o == "key" ? i = n[o] : o == "ref" ? a = n[o] : s[o] = n[o];
+	if (arguments.length > 2 && (s.children = arguments.length > 3 ? e.call(arguments, 2) : r), typeof t == "function" && t.defaultProps != null) for (o in t.defaultProps) s[o] === void 0 && (s[o] = t.defaultProps[o]);
+	return x(t, s, i, a, null);
+}
+function x(e, r, i, a, o) {
+	var s = {
+		type: e,
+		props: r,
+		key: i,
+		ref: a,
+		__k: null,
+		__: null,
+		__b: 0,
+		__e: null,
+		__c: null,
+		constructor: void 0,
+		__v: o ?? ++n,
+		__i: -1,
+		__u: 0
+	};
+	return o == null && t.vnode != null && t.vnode(s), s;
+}
+function S(e) {
+	return e.children;
+}
+function C(e, t) {
+	this.props = e, this.context = t;
+}
+function w(e, t) {
+	if (t == null) return e.__ ? w(e.__, e.__i + 1) : null;
+	for (var n; t < e.__k.length; t++) if ((n = e.__k[t]) != null && n.__e != null) return n.__e;
+	return typeof e.type == "function" ? w(e) : null;
+}
+function T(e) {
+	if (e.__P && e.__d) {
+		var n = e.__v, r = n.__e, i = [], a = [], o = v({}, n);
+		o.__v = n.__v + 1, t.vnode && t.vnode(o), te(e.__P, o, n, e.__n, e.__P.namespaceURI, 32 & n.__u ? [r] : null, i, r ?? w(n), !!(32 & n.__u), a), o.__v = n.__v, o.__.__k[o.__i] = o, re(i, o, a), n.__e = n.__ = null, o.__e != r && E(o);
+	}
+}
+function E(e) {
+	if ((e = e.__) != null && e.__c != null) return e.__e = e.__c.base = null, e.__k.some(function(t) {
+		if (t != null && t.__e != null) return e.__e = e.__c.base = t.__e;
+	}), E(e);
+}
+function D(e) {
+	(!e.__d && (e.__d = !0) && r.push(e) && !O.__r++ || i != t.debounceRendering) && ((i = t.debounceRendering) || a)(O);
+}
+function O() {
+	try {
+		for (var e, t = 1; r.length;) r.length > t && r.sort(o), e = r.shift(), t = r.length, T(e);
+	} finally {
+		r.length = O.__r = 0;
+	}
+}
+function k(e, t, n, r, i, a, o, s, c, l, u) {
+	var d, f, p, g, _, v, y = r && r.__k || h, b = t.length;
+	for (c = A(n, t, y, c, b), d = 0; d < b; d++) (p = n.__k[d]) != null && (f = p.__i != -1 && y[p.__i] || m, p.__i = d, v = te(e, p, f, i, a, o, s, c, l, u), g = p.__e, p.ref && f.ref != p.ref && (f.ref && oe(f.ref, null, p), u.push(p.ref, p.__c || g, p)), _ == null && g != null && (_ = g), 4 & p.__u ? (c = j(p, c, e), f.__e && (f.__e = null)) : typeof p.type == "function" && v !== void 0 ? c = v : g && (c = g.nextSibling), p.__u &= -7);
+	return n.__e = _, c;
+}
+function A(e, t, n, r, i) {
+	var a, o, s, c, l, u = n.length, d = u, f = 0;
+	for (e.__k = Array(i), a = 0; a < i; a++) (o = t[a]) != null && typeof o != "boolean" && typeof o != "function" ? (typeof o == "string" || typeof o == "number" || typeof o == "bigint" || o.constructor == String ? o = e.__k[a] = x(null, o, null, null, null) : _(o) ? o = e.__k[a] = x(S, { children: o }, null, null, null) : o.constructor === void 0 && o.__b > 0 ? o = e.__k[a] = x(o.type, o.props, o.key, o.ref ? o.ref : null, o.__v) : e.__k[a] = o, c = a + f, o.__ = e, o.__b = e.__b + 1, s = null, (l = o.__i = ee(o, n, c, d)) != -1 && (d--, (s = n[l]) && (s.__u |= 2)), s == null || s.__v == null ? (l == -1 && (i > u ? f-- : i < u && f++), typeof o.type != "function" && (o.__u |= 4)) : l != c && (l == c - 1 ? f-- : l == c + 1 ? f++ : (l > c ? f-- : f++, o.__u |= 4))) : e.__k[a] = null;
+	if (d) for (a = 0; a < u; a++) (s = n[a]) != null && !(2 & s.__u) && (s.__e == r && (r = w(s)), se(s, s));
+	return r;
+}
+function j(e, t, n) {
+	var r, i;
+	if (typeof e.type == "function") {
+		for (r = e.__k, i = 0; r && i < r.length; i++) r[i] && (r[i].__ = e, t = j(r[i], t, n));
+		return t;
+	}
+	e.__e != t && (t && e.type && !t.parentNode && (t = w(e)), t = n.insertBefore(e.__e, t || null));
+	do
+		t &&= t.nextSibling;
+	while (t != null && t.nodeType == 8);
+	return t;
+}
+function ee(e, t, n, r) {
+	var i, a, o, s = e.key, c = e.type, l = t[n], u = l != null && !(2 & l.__u);
+	if (l === null && s == null || u && s == l.key && c == l.type) return n;
+	if (r > +!!u) {
+		for (i = n - 1, a = n + 1; i >= 0 || a < t.length;) if ((l = t[o = i >= 0 ? i-- : a++]) != null && !(2 & l.__u) && s == l.key && c == l.type) return o;
+	}
+	return -1;
+}
+function M(e, t, n) {
+	t[0] == "-" ? e.setProperty(t, n ?? "") : e[t] = n == null ? "" : typeof n != "number" || g.test(t) ? n : n + "px";
+}
+function N(e, t, n, r, i) {
+	var a, o;
+	n: if (t == "style") {
+		if (typeof n == "string") e.style.cssText = n;
+		else {
+			if (typeof r == "string" && (e.style.cssText = r = ""), r) for (t in r) n && t in n || M(e.style, t, "");
+			if (n) for (t in n) r && n[t] == r[t] || M(e.style, t, n[t]);
+		}
+	} else if (t[0] == "o" && t[1] == "n") a = t != (t = t.replace(u, "$1")), o = t.toLowerCase(), t = o in e || t == "onFocusOut" || t == "onFocusIn" ? o.slice(2) : t.slice(2), e.l ||= {}, e.l[t + a] = n, n ? r ? n[l] = r[l] : (n[l] = d, e.addEventListener(t, a ? p : f, a)) : e.removeEventListener(t, a ? p : f, a);
+	else {
+		if (i == "http://www.w3.org/2000/svg") t = t.replace(/xlink(H|:h)/, "h").replace(/sName$/, "s");
+		else if (t != "width" && t != "height" && t != "href" && t != "list" && t != "form" && t != "tabIndex" && t != "download" && t != "rowSpan" && t != "colSpan" && t != "role" && t != "popover" && t in e) try {
+			e[t] = n ?? "";
+			break n;
+		} catch {}
+		typeof n == "function" || (n == null || !1 === n && t[4] != "-" ? e.removeAttribute(t) : e.setAttribute(t, t == "popover" && n == 1 ? "" : n));
+	}
+}
+function P(e) {
+	return function(n) {
+		if (this.l) {
+			var r = this.l[n.type + e];
+			if (n[c] == null) n[c] = d++;
+			else if (n[c] < r[l]) return;
+			return r(t.event ? t.event(n) : n);
+		}
+	};
+}
+function te(e, n, r, i, a, o, s, c, l, u) {
+	var d, f, p, m, g, b, x, T, E, D, O, A, j, ee, M, N, P = n.type;
+	if (n.constructor !== void 0) return null;
+	128 & r.__u && (l = !!(32 & r.__u), o = [c = n.__e = r.__e]), (d = t.__b) && d(n);
+	n: if (typeof P == "function") {
+		f = s.length;
+		try {
+			if (E = n.props, D = P.prototype && P.prototype.render, O = (d = P.contextType) && i[d.__c], A = d ? O ? O.props.value : d.__ : i, r.__c ? T = (p = n.__c = r.__c).__ = p.__E : (D ? n.__c = p = new P(E, A) : (n.__c = p = new C(E, A), p.constructor = P, p.render = ce), O && O.sub(p), p.state || (p.state = {}), p.__n = i, m = p.__d = !0, p.__h = [], p._sb = []), D && p.__s == null && (p.__s = p.state), D && P.getDerivedStateFromProps != null && (p.__s == p.state && (p.__s = v({}, p.__s)), v(p.__s, P.getDerivedStateFromProps(E, p.__s))), g = p.props, b = p.state, p.__v = n, m) D && P.getDerivedStateFromProps == null && p.componentWillMount != null && p.componentWillMount(), D && p.componentDidMount != null && p.__h.push(p.componentDidMount);
+			else {
+				if (D && P.getDerivedStateFromProps == null && E !== g && p.componentWillReceiveProps != null && p.componentWillReceiveProps(E, A), n.__v == r.__v || !p.__e && p.shouldComponentUpdate != null && !1 === p.shouldComponentUpdate(E, p.__s, A)) {
+					n.__v != r.__v && (p.props = E, p.state = p.__s, p.__d = !1), n.__e = r.__e, n.__k = r.__k, n.__k.some(function(e) {
+						e && (e.__ = n);
+					}), h.push.apply(p.__h, p._sb), p._sb = [], p.__h.length && s.push(p), c = w(r);
+					break n;
+				}
+				p.componentWillUpdate != null && p.componentWillUpdate(E, p.__s, A), D && p.componentDidUpdate != null && p.__h.push(function() {
+					p.componentDidUpdate(g, b, x);
+				});
+			}
+			if (p.context = A, p.props = E, p.__P = e, p.__e = !1, j = t.__r, ee = 0, D) p.state = p.__s, p.__d = !1, j && j(n), d = p.render(p.props, p.state, p.context), h.push.apply(p.__h, p._sb), p._sb = [];
+			else do
+				p.__d = !1, j && j(n), d = p.render(p.props, p.state, p.context), p.state = p.__s;
+			while (p.__d && ++ee < 25);
+			p.state = p.__s, p.getChildContext != null && (i = v(v({}, i), p.getChildContext())), D && !m && p.getSnapshotBeforeUpdate != null && (x = p.getSnapshotBeforeUpdate(g, b)), M = d != null && d.type === S && d.key == null ? ie(d.props.children) : d, c = k(e, _(M) ? M : [M], n, r, i, a, o, s, c, l, u), p.base = n.__e, n.__u &= -161, p.__h.length && s.push(p), T && (p.__E = p.__ = null);
+		} catch (e) {
+			if (s.length = f, n.__v = null, l || o != null) {
+				if (e.then) {
+					for (n.__u |= l ? 160 : 128; c && c.nodeType == 8 && c.nextSibling;) c = c.nextSibling;
+					o != null && (o[o.indexOf(c)] = null), n.__e = c;
+				} else if (o != null) for (N = o.length; N--;) y(o[N]);
+			} else n.__e = r.__e;
+			n.__k ??= r.__k || [], e.then || ne(n), t.__e(e, n, r);
+		}
+	} else o == null && n.__v == r.__v ? (n.__k = r.__k, n.__e = r.__e) : c = n.__e = ae(r.__e, n, r, i, a, o, s, l, u);
+	return (d = t.diffed) && d(n), 128 & n.__u ? void 0 : c;
+}
+function ne(e) {
+	e && (e.__c && (e.__c.__e = !0), e.__k && e.__k.some(ne));
+}
+function re(e, n, r) {
+	for (var i = 0; i < r.length; i++) oe(r[i], r[++i], r[++i]);
+	t.__c && t.__c(n, e), e.some(function(n) {
+		try {
+			e = n.__h, n.__h = [], e.some(function(e) {
+				e.call(n);
+			});
+		} catch (e) {
+			t.__e(e, n.__v);
+		}
+	});
+}
+function ie(e) {
+	return typeof e != "object" || !e || e.__b > 0 ? e : _(e) ? e.map(ie) : e.constructor === void 0 ? v({}, e) : null;
+}
+function ae(n, r, i, a, o, s, c, l, u) {
+	var d, f, p, h, g, v, b, x = i.props || m, S = r.props, C = r.type;
+	if (C == "svg" ? o = "http://www.w3.org/2000/svg" : C == "math" ? o = "http://www.w3.org/1998/Math/MathML" : o ||= "http://www.w3.org/1999/xhtml", s != null) {
+		for (d = 0; d < s.length; d++) if ((g = s[d]) && "setAttribute" in g == !!C && (C ? g.localName == C : g.nodeType == 3)) {
+			n = g, s[d] = null;
+			break;
+		}
+	}
+	if (n == null) {
+		if (C == null) return document.createTextNode(S);
+		n = document.createElementNS(o, C, S.is && S), l &&= (t.__m && t.__m(r, s), !1), s = null;
+	}
+	if (C == null) x === S || l && n.data == S || (n.data = S);
+	else {
+		if (s = C == "textarea" && S.defaultValue != null ? null : s && e.call(n.childNodes), !l && s != null) for (x = {}, d = 0; d < n.attributes.length; d++) x[(g = n.attributes[d]).name] = g.value;
+		for (d in x) g = x[d], d == "dangerouslySetInnerHTML" ? p = g : d == "children" || d in S || d == "value" && "defaultValue" in S || d == "checked" && "defaultChecked" in S || N(n, d, null, g, o);
+		for (d in S) g = S[d], d == "children" ? h = g : d == "dangerouslySetInnerHTML" ? f = g : d == "value" ? v = g : d == "checked" ? b = g : l && typeof g != "function" || x[d] === g || N(n, d, g, x[d], o);
+		if (f) l || p && (f.__html == p.__html || f.__html == n.innerHTML) || (n.innerHTML = f.__html), r.__k = [];
+		else if (p && (n.innerHTML = ""), k(r.type == "template" ? n.content : n, _(h) ? h : [h], r, i, a, C == "foreignObject" ? "http://www.w3.org/1999/xhtml" : o, s, c, s ? s[0] : i.__k && w(i, 0), l, u), s != null) for (d = s.length; d--;) y(s[d]);
+		l && C != "textarea" || (d = "value", C == "progress" && v == null ? n.removeAttribute("value") : v != null && (v !== n[d] || C == "progress" && !v || C == "option" && v != x[d]) && N(n, d, v, x[d], o), d = "checked", b != null && b != n[d] && N(n, d, b, x[d], o));
+	}
+	return n;
+}
+function oe(e, n, r) {
+	try {
+		if (typeof e == "function") {
+			var i = typeof e.__u == "function";
+			i && e.__u(), i && n == null || (e.__u = e(n));
+		} else e.current = n;
+	} catch (e) {
+		t.__e(e, r);
+	}
+}
+function se(e, n, r) {
+	var i, a;
+	if (t.unmount && t.unmount(e), (i = e.ref) && (i.current && i.current != e.__e || oe(i, null, n)), (i = e.__c) != null) {
+		if (i.componentWillUnmount) try {
+			i.componentWillUnmount();
+		} catch (e) {
+			t.__e(e, n);
+		}
+		i.base = i.__P = i.__n = null;
+	}
+	if (i = e.__k) for (a = 0; a < i.length; a++) i[a] && se(i[a], n, r || typeof e.type != "function");
+	r || y(e.__e), e.__c = e.__ = e.__e = void 0;
+}
+function ce(e, t, n) {
+	return this.constructor(e, n);
+}
+function le(n, r, i) {
+	var a, o, s, c;
+	r == document && (r = document.documentElement), t.__ && t.__(n, r), o = (a = typeof i == "function") ? null : i && i.__k || r.__k, s = [], c = [], te(r, n = (!a && i || r).__k = b(S, null, [n]), o || m, m, r.namespaceURI, !a && i ? [i] : o ? null : r.firstChild ? e.call(r.childNodes) : null, s, !a && i ? i : o ? o.__e : r.firstChild, a, c), re(s, n, c), n.props.children = null;
+}
+e = h.slice, t = { __e: function(e, t, n, r) {
+	for (var i, a, o; t = t.__;) if ((i = t.__c) && !i.__) try {
+		if ((a = i.constructor) && a.getDerivedStateFromError != null && (i.setState(a.getDerivedStateFromError(e)), o = i.__d), i.componentDidCatch != null && (i.componentDidCatch(e, r || {}), o = i.__d), o) return i.__E = i;
+	} catch (t) {
+		e = t;
+	}
+	throw e;
+} }, n = 0, C.prototype.setState = function(e, t) {
+	var n = this.__s != null && this.__s != this.state ? this.__s : this.__s = v({}, this.state);
+	typeof e == "function" && (e = e(v({}, n), this.props)), e && v(n, e), e != null && this.__v && (t && this._sb.push(t), D(this));
+}, C.prototype.forceUpdate = function(e) {
+	this.__v && (this.__e = !0, e && this.__h.push(e), D(this));
+}, C.prototype.render = S, r = [], a = typeof Promise == "function" ? Promise.prototype.then.bind(Promise.resolve()) : setTimeout, o = function(e, t) {
+	return e.__v.__b - t.__v.__b;
+}, O.__r = 0, s = Math.random().toString(8), c = "__d" + s, l = "__a" + s, u = /(PointerCapture)$|Capture$/i, d = 0, f = P(!1), p = P(!0);
+// src/api.js
+var ue = {
+	"too many requests": "Слишком много запросов сразу. Повтори через пару секунд.",
+	"answer too large": "Ответ слишком большой для вкладки.",
+	"answer not JSON": "Ответ не прочитался.",
+	"nothing came back": "Ответа нет.",
+	"that add-in can't do it now": "Дополнение сейчас не может это сделать."
 };
-const SOURCES = { server: "сервер", pc: "с ПК", job: "задание" };
-
-/* How the tab fetches a model's bytes and loads the viewer: replaced in the tests. */
-let viewerHooks = {
-  bytes: (url) => fetch(url).then((r) => r.arrayBuffer()),
-  module: () => import("./viewer.js"),
-  toolpath: () => import("./toolpath.js"),  // lazy: only when the owner opens Траектории (spec 18.4)
+function F(e) {
+	let t = String(e ?? ""), n = /^the relay answered (\d+)$/.exec(t);
+	return n ? `Релей ответил ${n[1]}.` : Object.hasOwn(ue, t) ? ue[t] : t;
+}
+var de = (e) => `Не отправилось: ${F(e?.message || e)}`, fe = (e) => e?.error ? {
+	...e,
+	error: F(e.error)
+} : e;
+function pe(e) {
+	let t = /* @__PURE__ */ new Set(), n = !1, r = null;
+	async function i(t, n = {}) {
+		return fe(await e.request(t, n));
+	}
+	async function a(t, n = {}) {
+		let r = { name: t };
+		for (let [e, t] of Object.entries(n)) t != null && (r[e] = typeof t == "boolean" ? t : String(t));
+		let i;
+		try {
+			i = await e.request("view", r);
+		} catch (e) {
+			throw de(e);
+		}
+		if (i?.error) throw F(i.error);
+		return i?.data;
+	}
+	function o(i) {
+		return t.add(i), n ? r && i(r.state) : (n = !0, e.onState((e) => {
+			r = { state: e };
+			for (let n of [...t]) n(e);
+		})), () => t.delete(i);
+	}
+	return {
+		request: i,
+		view: a,
+		onState: o
+	};
+}
+// node_modules/preact/hooks/dist/hooks.module.js
+var I, L, me, he, R = 0, ge = [], z = t, _e = z.__b, ve = z.__r, ye = z.diffed, be = z.__c, xe = z.unmount, Se = z.__;
+function Ce(e, t) {
+	z.__h && z.__h(L, e, R || t), R = 0;
+	var n = L.__H || (L.__H = {
+		__: [],
+		__h: []
+	});
+	return e >= n.__.length && n.__.push({}), n.__[e];
+}
+function B(e) {
+	return R = 1, we(je, e);
+}
+function we(e, t, n) {
+	var r = Ce(I++, 2);
+	if (r.t = e, !r.__c && (r.__ = [n ? n(t) : je(void 0, t), function(e) {
+		var t = r.__N ? r.__N[0] : r.__[0], n = r.t(t, e);
+		t !== n && (r.__N = [n, r.__[1]], r.__c.setState({}));
+	}], r.__c = L, !L.__f)) {
+		var i = function(e, t, n) {
+			if (!r.__c.__H) return !0;
+			var i = !1, o = r.__c.props !== e;
+			if (r.__c.__H.__.some(function(e) {
+				if (e.__N) {
+					i = !0;
+					var t = e.__[0];
+					e.__ = e.__N, e.__N = void 0, t !== e.__[0] && (o = !0);
+				}
+			}), a) {
+				var s = a.call(this, e, t, n);
+				return i ? s || o : s;
+			}
+			return !i || o;
+		};
+		L.__f = !0;
+		var a = L.shouldComponentUpdate, o = L.componentWillUpdate;
+		L.componentWillUpdate = function(e, t, n) {
+			if (this.__e) {
+				var r = a;
+				a = void 0, i(e, t, n), a = r;
+			}
+			o && o.call(this, e, t, n);
+		}, L.shouldComponentUpdate = i;
+	}
+	return r.__N || r.__;
+}
+function V(e, t) {
+	var n = Ce(I++, 3);
+	!z.__s && Ae(n.__H, t) && (n.__ = e, n.u = t, L.__H.__h.push(n));
+}
+function H(e) {
+	return R = 5, Te(function() {
+		return { current: e };
+	}, []);
+}
+function Te(e, t) {
+	var n = Ce(I++, 7);
+	return Ae(n.__H, t) && (n.__ = e(), n.__H = t, n.__h = e), n.__;
+}
+function Ee() {
+	for (var e; e = ge.shift();) {
+		var t = e.__H;
+		if (e.__P && t) try {
+			t.__h.some(U), t.__h.some(ke), t.__h = [];
+		} catch (n) {
+			t.__h = [], z.__e(n, e.__v);
+		}
+	}
+}
+z.__b = function(e) {
+	L = null, _e && _e(e);
+}, z.__ = function(e, t) {
+	e && t.__k && t.__k.__m && (e.__m = t.__k.__m), Se && Se(e, t);
+}, z.__r = function(e) {
+	ve && ve(e), I = 0;
+	var t = (L = e.__c).__H;
+	t && (me === L ? (t.__h = [], L.__h = [], t.__.some(function(e) {
+		e.__N && (e.__ = e.__N), e.u = e.__N = void 0;
+	})) : (t.__h.some(U), t.__h.some(ke), t.__h = [], I = 0)), me = L;
+}, z.diffed = function(e) {
+	ye && ye(e);
+	var t = e.__c;
+	t && t.__H && (t.__H.__h.length && (ge.push(t) !== 1 && he === z.requestAnimationFrame || ((he = z.requestAnimationFrame) || Oe)(Ee)), t.__H.__.some(function(e) {
+		e.u &&= (e.__H = e.u, void 0);
+	})), me = L = null;
+}, z.__c = function(e, t) {
+	t.some(function(e) {
+		try {
+			e.__h.some(U), e.__h = e.__h.filter(function(e) {
+				return !e.__ || ke(e);
+			});
+		} catch (n) {
+			t.some(function(e) {
+				e.__h &&= [];
+			}), t = [], z.__e(n, e.__v);
+		}
+	}), be && be(e, t);
+}, z.unmount = function(e) {
+	xe && xe(e);
+	var t, n = e.__c;
+	n && n.__H && (n.__H.__.some(function(e) {
+		try {
+			U(e);
+		} catch (e) {
+			t = e;
+		}
+	}), n.__H = void 0, t && z.__e(t, n.__v));
 };
-export function setViewerHooks(hooks) {
-  viewerHooks = { ...viewerHooks, ...hooks };
+var De = typeof requestAnimationFrame == "function";
+function Oe(e) {
+	var t, n = function() {
+		clearTimeout(r), De && cancelAnimationFrame(t), setTimeout(e);
+	}, r = setTimeout(n, 35);
+	De && (t = requestAnimationFrame(n));
 }
-
-const OUTCOMES = { finished: "готово", failed: "ошибка", cancelled: "остановлено" };
-const START_LIKE = ["prepare", "confirm"];  // never two at once: a start, a resume, a stop's press (design 15.6)
-const START_FROM = ["IDLE", "FINISH", "FAILED", "UNKNOWN"];  // the service's own (events._START_FROM)
-const CLAIMABLE = ["new", "sliced", "slice_failed"];  // a job that can be sliced or evaluated now
-const JOB_STATUSES = { new: "Новое", slicing: "Нарезается…", sliced: "Готово к печати", slice_failed: "Не нарезалось" };
-
-/* What the tab shows for a state, without the DOM: the tests check this. */
-export function view(state, now = Date.now() / 1000) {
-  const snap = state?.snapshot;
-  const tasks = state?.snapshot?.tasks || {};
-  const pictures = { ...picturesOf(state?.files), models: modelsOf(state?.models, tasks), tasks, thumbs: state?.thumbs || {} };
-  if (!snap) return { loading: true, down: state?.down || null, buttons: [], slots: [], jobs: [], history: [], notes: [], confirm: null, ...pictures };
-  const status = snap.status || {};
-  const printer = snap.printer || {};
-  const gcode = status.gcode_state || "UNKNOWN";
-  const pending = snap.pending || [];
-  const control = pending.find((p) => p.kind === "control") || null;
-  const down = state.down || null;
-  const buttons = [];
-  if (!down) {
-    buttons.push("snapshot");
-    if (gcode === "RUNNING") buttons.push("pause");
-    if (gcode === "PAUSE" && control) buttons.push("resume");
-    if ((printer.stoppable_states || []).includes(gcode)) buttons.push("stop");
-  }
-  const sheet = pending.find((p) => p.kind === "start" || p.kind === "stop") || null;
-  return {
-    loading: false,
-    down,
-    status: {
-      state: gcode,
-      link: status.link || null,
-      label: STATES[gcode] || gcode,
-      job: status.job_name || null,
-      percent: status.percent ?? null,
-      layer: status.layer ?? null,
-      layers: status.total_layers ?? null,
-      remaining: status.remaining_min ?? null,
-      hms: (status.hms || []).map((h) => `${h.severity}: ${h.code}`),
-      model: printer.model || "",
-    },
-    buttons,
-    resume: control && gcode === "PAUSE" ? { message_id: control.message_id, index: 0 } : null,
-    confirm: sheet ? { message_id: sheet.message_id, kind: sheet.kind, text: sheet.text, labels: sheet.labels,
-      checklist: sheet.kind === "start" ? checklistOf(sheet, state.files, snap.currency?.symbol || "", now) : null } : null,
-    slots: (snap.slots || []).map((s) => {
-      const out = s.present === false && s.slot !== "external";  // the AMS feels nothing there (16.5a), the holder has no sensor
-      const type = out ? "" : s.spool?.material || s.tray_type || "";
-      const left = s.spool && !out ? grams(s.spool.remaining_g) : "";
-      const number = s.slot === "external" ? 0 : s.slot;
-      const away = out && s.spool ? `пусто · №${s.spool.id} вынута` : null;
-      const chip = away || [s.slot === "external" && !type ? "Внешняя" : type || "пусто", left].filter(Boolean).join(" ");
-      return {
-        key: String(s.slot),
-        number,
-        label: s.slot === "external" ? "Внешняя катушка" : `Слот ${s.slot}`,
-        color: out ? null : colorOf(s),
-        material: away || [type || "пусто", s.spool?.color_name].filter(Boolean).join(" "),
-        grams: left,
-        chip: s.ask ? `❓ ${chip}` : chip,
-        ask: Boolean(s.ask), differs: Boolean(s.differs), present: s.present ?? null, trayType: s.tray_type || null,
-        spoolId: s.spool?.id ?? null, spoolTitle: [s.spool?.material, s.spool?.color_name].filter(Boolean).join(" "),
-        inUse: (printer.stoppable_states || []).includes(gcode) && status.slot_in_use != null && String(status.slot_in_use) === String(s.slot),
-      };
-    }),
-    idleStates: printer.idle_states || IDLE,
-    ams: Array.isArray(snap.ams) ? snap.ams : [],
-    dryRange: printer.ams_drying || null,
-    jobs: (snap.jobs || []).map((j) => ({
-      id: j.id, name: j.name, status: j.status, statusLabel: JOB_STATUSES[j.status] || j.status,
-      plates: j.plates || [], model_id: j.model_id || null,
-      slot: j.slot ?? null, goal: j.goal || null, progress: j.progress || null, variants: j.variants || null,
-      onServer: Boolean(j.on_server), toolpath: j.toolpath || null, toolpathFailed: Boolean(j.toolpath_failed), canSlice: CLAIMABLE.includes(j.status),
-      canEvaluate: CLAIMABLE.includes(j.status) && j.kind !== "kit", kind: j.kind || "part",
-      printBlocked: down ? "Сервис не отвечает" : pending.some((p) => p.kind === "start") ? "Подтверждение уже ждёт"
-        : START_FROM.includes(gcode) ? null
-          : gcode === "PAUSE" ? "Принтер на паузе"
-            : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят",
-    })),
-    slotChoices: (snap.slots || []).map((s) => ({
-      value: s.slot === "external" ? "0" : String(s.slot),
-      label: `${s.slot === "external" ? "Внешняя" : `Слот ${s.slot}`}: ${s.spool?.material || s.tray_type || "пусто"}`,
-    })),
-    goals: snap.goals || [],
-    history: (snap.history || []).map((h) => ({
-      name: h.name, outcome: OUTCOMES[h.outcome] || h.outcome || "идёт", grams: h.grams, cost: h.cost,
-      gramsNote: h.grams == null && h.grams_note ? `граммы неизвестны: ${h.grams_note}` : null,
-    })),
-    notes: (snap.notes || []).map((n) => n.text),
-    symbol: snap.currency?.symbol || "",
-    bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
-    truncated: Boolean(snap.truncated),
-    hero: heroOf(snap, state, buttons, now),
-    preparing: snap.preparing && typeof snap.preparing === "object" ? snap.preparing : null,  // the service's, up to 120 s
-    ...pictures,
-  };
+function U(e) {
+	var t = L, n = e.__c;
+	typeof n == "function" && (e.__c = void 0, n()), L = t;
 }
-
-/* A start confirmation as a checklist (design 15.6): the bed's frame, the slot and what it needs, time, cost.
- * null without the service's facts: the sheet then shows the service's own text. */
-function checklistOf(sheet, files, symbol, now) {
-  const f = sheet.facts;
-  if (!f || typeof f !== "object") return null;
-  const frameFile = (files || []).find((x) => x.name === `confirm:${sheet.message_id}`);
-  const age = frameFile ? Math.max(0, Math.round(now - frameFile.at)) : null;
-  const need = [`нужно ${grams(f.grams)}`, f.spool_grams != null ? `из ${grams(f.spool_grams)}` : ""].filter(Boolean).join(" ");
-  return {
-    title: `Печать ${f.name}, стол ${f.plate}`,
-    thumb: `plate:${f.job_id}:${f.plate}`,
-    slot: [f.slot === "external" ? "Внешняя катушка" : f.slot != null ? `Слот ${f.slot}` : "Слот не выбран",
-      [f.material, f.color].filter(Boolean).join(" "), need].filter(Boolean).join(" · "),
-    color: /^#[0-9a-fA-F]{6}$/.test(f.color_hex || "") ? f.color_hex : null,
-    low: f.spool_grams != null && Number(f.grams) > Number(f.spool_grams),
-    numbers: [minutes(f.minutes), money(f.cost, symbol), f.on_server ? "без ПК" : "разбудит ПК"].filter(Boolean).join(" · "),
-    plate: f.plate_type ? `На столе: ${f.plate_type}` : null,
-    frame: frameFile ? { key: frameFile.key, at: frameFile.at } : null,
-    frameAge: age == null ? null : age < 60 ? `снимок ${age}${NB}с назад` : `снимок ${Math.round(age / 60)}${NB}мин назад`,
-  };
+function ke(e) {
+	var t = L;
+	e.__c = e.__(), L = t;
 }
-
-/* The first screen's card for the printer's state (design 15.4): what it does, how far, what next. */
-function heroOf(snap, state, buttons, now) {
-  const status = snap.status || {};
-  const gcode = status.gcode_state || "UNKNOWN";
-  const hms = status.hms || [];
-  const grave = hms.find((h) => h.severity === "fatal" || h.severity === "serious");
-  const actions = buttons.filter((b) => b === "pause" || b === "resume");
-  const stop = buttons.includes("stop");
-  const layer = status.layer != null && status.total_layers ? `слой ${status.layer}/${status.total_layers}` : "";
-  const detail = [status.job_name, status.plate ? `стол ${status.plate}` : "", layer].filter(Boolean).join(" · ") || null;
-  const base = { progress: null, line: null, detail: null, codes: [], actions, stop, print: null };
-  if (state.down) {
-    const at = state.updated ? ` Данные на ${clock(state.updated)}.` : "";
-    return { ...base, tone: "down", word: "Нет связи с сервисом принтера", line: at.trim() || null, actions: [], stop: false };
-  }
-  if (grave && gcode !== "PAUSE") {
-    return { ...base, tone: "error", word: "Ошибка принтера", line: grave?.text || "принтер сообщил об ошибке",
-      codes: hms.map((h) => h.code), detail: status.job_name || null };
-  }
-  if (gcode === "RUNNING" || gcode === "PREPARE") {
-    const left = status.remaining_min;
-    const until = left != null ? clock(now + left * 60) : null;
-    return { ...base, tone: "run", word: gcode === "RUNNING" ? "Печатает" : "Готовится",
-      progress: gcode === "RUNNING" && status.percent != null ? status.percent : null,
-      line: gcode === "RUNNING" && left != null ? `ещё ${minutes(left)}, до ${until}` : null, detail };
-  }
-  if (gcode === "PAUSE") {
-    return { ...base, tone: "pause", word: "На паузе", progress: status.percent ?? null,
-      line: [hms[0]?.text || (hms.length ? "принтер остановился сам" : "на паузе"),
-        actions.includes("resume") ? "" : "продолжить можно на принтере"].filter(Boolean).join(". "),
-      codes: hms.map((h) => h.code), detail };
-  }
-  if (gcode === "FAILED") {  // a stop by the owner ends here too: no alarm without a grave HMS
-    return { ...base, tone: "done", word: "Печать прервана", line: "сними деталь со стола, если она там", detail: status.job_name || null };
-  }
-  if (gcode === "FINISH") {
-    return { ...base, tone: "done", word: "Готово", line: "сними деталь со стола", detail: status.job_name || null };
-  }
-  const next = (snap.jobs || []).find((j) => j.status === "sliced" && j.kind !== "kit" && (j.plates || []).length);
-  return { ...base, tone: gcode === "IDLE" ? "idle" : "unknown", word: STATES[gcode] || gcode,
-    print: next ? { job_id: next.id, plate: next.plates[0].index, name: next.name } : null };
+function Ae(e, t) {
+	return !e || e.length !== t.length || t.some(function(t, n) {
+		return t !== e[n];
+	});
 }
-
-/* The pictures the router put for this page: the newest camera frame, and plates by "<job>:<plate>". */
-function picturesOf(files) {
-  const camera = (files || []).find((f) => f.name === "camera");
-  const plates = {};
-  for (const f of files || []) {
-    if (f.name.startsWith("plate:")) plates[f.name.slice(6)] = { key: f.key, at: f.at };
-  }
-  const modelFiles = {};
-  for (const f of files || []) {
-    if (f.name.startsWith("model:")) modelFiles[f.name.slice(6)] = { key: f.key, at: f.at };
-    if (f.name.startsWith("modelpng:")) modelFiles[`png:${f.name.slice(9)}`] = { key: f.key, at: f.at };
-    if (f.name.startsWith("toolpath:")) modelFiles[`tp:${f.name.slice(9)}`] = { key: f.key, at: f.at };
-  }
-  return { camera: camera ? { key: camera.key, at: camera.at } : null, plates, modelFiles };
+function je(e, t) {
+	return typeof t == "function" ? t(e) : t;
 }
-
-/* The 3D catalog as the router last listed it, each with where it comes from. null: not asked yet. */
-function modelsOf(models, tasks = {}) {
-  if (!Array.isArray(models)) return null;
-  return models.map((m) => ({
-    ...m,
-    badge: m.source === "pc" && m.synced_at ? `с ПК, синхронизировано ${clock(m.synced_at)}` : SOURCES[m.source] || m.source,
-    // what it takes to print it: a job at once, a build on the PC first, or the assistant (server builds)
-    next: m.source === "job" ? null : m.printable ? "job" : m.source === "pc" ? "build" : "assistant",
-    task: tasks[m.id] || null,
-  }));
+// src/segment.js
+var Me = [
+	{
+		id: "printer",
+		label: "Принтер"
+	},
+	{
+		id: "models",
+		label: "Модели"
+	},
+	{
+		id: "spools",
+		label: "Склад"
+	}
+], Ne = "bambu-tab.segment", Pe = "printer";
+function Fe(e) {
+	return Me.some((t) => t.id === e) ? e : Pe;
 }
-
-function elapsed(seconds) {
-  const s = Math.max(0, Math.round(seconds || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+function Ie(e = globalThis.localStorage) {
+	try {
+		return Fe(e?.getItem(Ne));
+	} catch {
+		return Pe;
+	}
 }
-
-function variantLine(x, symbol) {
-  if (!x.ok) return `${x.n}. не нарезался`;
-  return [`${x.n}.`, minutes(x.minutes), grams(x.grams), money(x.cost, symbol), x.chosen ? "✓" : ""]
-    .filter(Boolean).join(" · ");
+function Le(e, t = globalThis.localStorage) {
+	try {
+		t?.setItem(Ne, e);
+	} catch {}
 }
-
-function clock(seconds) {
-  return new Date(seconds * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-}
-
-function colorOf(slot) {
-  const hex = slot.spool?.color_hex || (slot.color_rgba ? `#${slot.color_rgba.slice(0, 6)}` : null);
-  return hex && /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : null;
-}
-
-const NB = " ";  // between a number and its unit
-const MONEY = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
-const KOPECKS = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-export function minutes(m) {
-  if (m == null || !Number.isFinite(Number(m))) return "";
-  const total = Math.round(Number(m));
-  return total >= 60 ? `${Math.floor(total / 60)}${NB}ч ${total % 60}${NB}мин` : `${total}${NB}мин`;
-}
-
-export function money(value, symbol) {
-  if (value == null || !Number.isFinite(Number(value))) return "";
-  const n = Number(value);
-  return `${(Number.isInteger(n) ? MONEY : KOPECKS).format(n)}${symbol ? NB + symbol : ""}`;
-}
-
-export function grams(value) {
-  if (value == null || !Number.isFinite(Number(value))) return "";
-  return `${Math.round(Number(value))}${NB}г`;
-}
-
-/* A small icon set (design 15.7): inline SVG as CSS masks, so no markup is ever injected. */
-const ICONS = {
-  server: "<rect x='4' y='4' width='16' height='6' rx='1'/><rect x='4' y='14' width='16' height='6' rx='1'/><path d='M8 7h.01M8 17h.01'/>",
-  pc: "<rect x='3' y='4' width='18' height='12' rx='1'/><path d='M8 20h8M12 16v4'/>",
-  job: "<path d='M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01'/>",
-  camera: "<path d='M4 8h3l2-3h6l2 3h3v11H4z'/><circle cx='12' cy='13' r='3.5'/>",
-  print: "<path d='M7 9V3h10v6M7 17H4v-7h16v7h-3'/><rect x='7' y='14' width='10' height='7'/>",
-  cube: "<path d='M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10'/>",
-  image: "<rect x='3' y='5' width='18' height='14' rx='2'/><path d='M3 16l5-5 4 4 3-3 6 6'/>",
-  layers: "<path d='M12 3l9 5-9 5-9-5z'/><path d='M3 13l9 5 9-5'/>",
-  support: "<path d='M4 20V10M10 20V4M16 20v-8M21 20H3'/>",
-  infill: "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>",
-  slice: "<circle cx='6' cy='6' r='3'/><circle cx='6' cy='18' r='3'/><path d='M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12'/>",
-  pause: "<rect x='6' y='5' width='4' height='14' rx='1'/><rect x='14' y='5' width='4' height='14' rx='1'/>",
-  play: "<path d='M7 5l12 7-12 7z'/>",
-  stop: "<rect x='6' y='6' width='12' height='12' rx='2'/>",
-  spark: "<path d='M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6'/>",
+// src/status.js
+var Re = {
+	IDLE: "Свободен",
+	RUNNING: "Печатает",
+	PAUSE: "На паузе",
+	PREPARE: "Готовится",
+	FINISH: "Готово",
+	FAILED: "Ошибка",
+	UNKNOWN: "Нет данных"
 };
-const ICON_CSS = Object.entries(ICONS).map(([name, body]) => {
-  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>${body}</svg>`;
-  const url = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
-  return `.pt-i-${name} { -webkit-mask: ${url} center / contain no-repeat; mask: ${url} center / contain no-repeat; }`;
-}).join("\n");
-
-/* An action's key: the action and its values, so two jobs' buttons wait apart. */
-function keyOf(action, values = {}) {
-  return [action, ...Object.keys(values).sort().map((k) => values[k])].join("|");
+function ze(e) {
+	let t = e?.down || null;
+	if (!e?.snapshot) return {
+		label: "Загрузка…",
+		down: t
+	};
+	let n = e.snapshot.status?.gcode_state || "UNKNOWN";
+	return {
+		label: Re[n] || n,
+		down: t
+	};
 }
-
-/* replaceChildren and append turn null into the text "null": only real children go in. */
-function put(node, ...children) {
-  node.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+// src/ui/cls.js
+var W = (...e) => e.filter(Boolean).join(" "), Be = 0;
+Array.isArray;
+function G(e, n, r, i, a, o) {
+	n ||= {};
+	var s, c, l = n;
+	if ("ref" in l) for (c in l = {}, n) c == "ref" ? s = n[c] : l[c] = n[c];
+	var u = {
+		type: e,
+		props: l,
+		key: r,
+		ref: s,
+		__k: null,
+		__: null,
+		__b: 0,
+		__e: null,
+		__c: null,
+		constructor: void 0,
+		__v: --Be,
+		__i: -1,
+		__u: 0,
+		__source: a,
+		__self: o
+	};
+	if (typeof e == "function" && (s = e.defaultProps)) for (c in s) l[c] === void 0 && (l[c] = s[c]);
+	return t.vnode && t.vnode(u), u;
 }
-
-export function mount(root, api) {
-  const { el } = api;
-  let state = null;
-  let shownSwitch = "";  // the paths switch last drawn (switchKey); before the first draw runs
-  const running = new Set();  // keys of the actions sent and not answered yet (design 15.6)
-  const loaded = new Map();  // key -> blob URL, or "expired"
-  const loading = new Set();
-  const body = el("div", {});
-  const viewerBox = el("div", { className: "pt-viewer", hidden: true });  // kept across draws: the canvas lives here
-  const actionsBox = el("div", {});  // the opened model's way to a print, redrawn with every state
-  const choices = new Map();  // job id -> {slot, goal} the owner picked in the tab
-  const refreshed = new Set();  // finished builds the catalog was asked again for
-  const sheet = el("div", { className: "pt-sheet", hidden: true });
-  const nav = el("div", { className: "pt-nav" });
-  root.append(style(el), el("div", { className: "pt-root" }, nav, viewerBox, body, sheet));
-  let page = "printer";  // or "models" (design 15.5)
-  let detail = null;  // {kind: "job" | "model", id}: a view of its own, 3D on top
-  let allHistory = false;
-  let slotPicked = null;
-  let picking = false;  // the slot's spool picker is open (design 16.7)
-  const spools = spoolsUi({ el, put, ask, draw: () => draw(),
-    state: () => state, get symbol() { return view(state).symbol || ""; }, open: (id) => openDetail("spool", id), back: () => closeDetail() });
-  const thumbsAsked = new Set();
-  const thumbsSeen = new Set();  // asked names the state has named since
-  let search = "";
-  let sourceFilter = "all";
-  let modelsError = null;
-  let modelsAsked = 0;  // the last catalog request's error, shown with a retry  // the models grid's filter: all, server, pc
-  let cellObserver = null;
-  const thumbQueue = new Set();
-  let thumbFlush = null;
-  let opened = null;  // {id, name, hasPng, stale, key, handle, plates, plate, error, touched, full, size}
-  // Kept across draws, so typing isn't cut off by a redraw (polling, a toast).
-  const searchInput = el("input", { type: "search", className: "pt-search", placeholder: "Поиск модели" });
-  searchInput.addEventListener?.("input", () => { search = searchInput.value; draw(); });
-  api.onState((next) => {
-    state = next;
-    draw();
-  });
-  draw();
-
-  async function ask(action, values = {}) {
-    if (waits(action, values)) return;
-    const key = keyOf(action, values);
-    running.add(key);
-    draw();
-    let answer;
-    try {
-      answer = await api.request(action, values);
-    } catch (error) {
-      answer = { error: `Не отправилось: ${error?.message || error}` };
-    } finally {
-      running.delete(key);
-    }
-    if (answer?.error) api.toast(answer.error);
-    else if (answer?.text) api.toast(answer.text);
-    draw();
-    return answer;
-  }
-
-  /* A button waits only while its own action runs, and a start-like one also while any other start-like does:
-   * two starts are never sent at once. */
-  function waits(action, values = {}) {
-    if (running.has(keyOf(action, values))) return true;
-    if (!startLike(action, values)) return false;
-    return Boolean(view(state).preparing) || [...running].some((k) => START_LIKE.includes(k.split("|")[0]));
-  }
-
-  /* prepare, and a confirm press other than a sheet's Отмена (a cancel never waits) */
-  function startLike(action, values) {
-    return action === "prepare" || (action === "confirm" && !(values.index !== "0" && view(state).confirm?.message_id === values.message_id));
-  }
-
-  /* The service's prepare in flight (design 15.6): its button keeps its wait until the confirmation is out. */
-  function inFlight(jobId, plate) {
-    const p = view(state).preparing;
-    return Boolean(p) && String(p.job_id) === String(jobId) && (plate == null || String(p.plate) === String(plate));
-  }
-
-  /* A button for an action: disabled while it waits (or when off), its label a wait sign while it runs. */
-  function act(label, action, values = {}, { className = "pt-button", off = false, icon: name = null, aria = null } = {}) {
-    const mine = running.has(keyOf(action, values)) || (action === "prepare" && inFlight(values.job_id, values.plate));
-    const busy = aria ? "⏳" : action === "prepare" ? "⏳ Готовлю…" : "⏳ …";  // an icon-only button stays its size
-    return el("button", { className, disabled: off || waits(action, values), onclick: () => ask(action, values),
-      ...(aria ? { "aria-label": aria, title: aria } : {}) },
-      mine ? busy : [name ? icon(name) : null, label]);
-  }
-
-  function icon(name) {
-    return el("span", { className: `pt-icon pt-i-${name}`, "aria-hidden": "true" });
-  }
-
-  function preparing(jobId) {
-    return inFlight(jobId) || [...running].some((k) => k.startsWith(`prepare|${jobId}|`));
-  }
-
-  /* A redraw re-attaches the kept fields (the searches, a spool card's inputs), and a browser blurs a
-   * re-attached field: the one being typed in gets its focus and caret back, so the keyboard stays up. */
-  function draw() {
-    const doc = globalThis.document;
-    const field = doc?.activeElement;
-    const typing = field && /^(input|textarea|select)$/i.test(field.tagName || field.tag || "") ? field : null;
-    const caret = typing && typeof typing.selectionStart === "number" ? [typing.selectionStart, typing.selectionEnd] : null;
-    drawPage();
-    if (typing && doc.activeElement !== typing && typing.isConnected !== false) {
-      typing.focus?.({ preventScroll: true });
-      try {
-        if (caret) typing.setSelectionRange?.(...caret);
-      } catch { /* a field type with no caret */ }
-    }
-  }
-
-  function drawPage() {
-    const v = view(state);
-    forgetGone(v);
-    const parts = [];
-    if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
-    if (v.loading) {
-      put(body, ...parts, ...[0, 1, 2].map(() => el("div", { className: "pt-card pt-skeleton", "aria-hidden": "true" })));
-      drawSheet(null);
-      return;
-    }
-    drawNav(v);
-    if (detail) {
-      put(body, ...parts, ...detailBody(v));
-      finishDraw(v);
-      return;
-    }
-    if (page === "models") {
-      put(body, ...parts, modelsList(v));
-      finishDraw(v);
-      return;
-    }
-    if (page === "spools") {
-      put(body, ...parts, section("Склад", spools.page()));
-      finishDraw(v);
-      return;
-    }
-    parts.push(statusCard(v), ...v.notes.map((n) => el("p", { className: "pt-note" }, n)));
-    parts.push(section("Слоты", v.slots.length ? slotStrip(v) : [el("p", { className: "sub" }, "Принтер не прислал слоты.")]));
-    parts.push(...spools.dryCards(v));
-    const readyJobs = v.jobs.filter((j) => j.status === "sliced");
-    const working = v.jobs.filter((j) => j.status !== "sliced");
-    if (readyJobs.length) parts.push(section("Готово к печати", readyJobs.map((j) => jobRow(j, v))));
-    if (working.length) parts.push(section("В работе", working.map((j) => jobRow(j, v))));
-    if (!v.jobs.length) {
-      parts.push(section("Задания", [el("p", { className: "sub" }, "Нет заданий. Открой модель и нажми «Создать задание»"),
-        el("button", { className: "pt-button", onclick: () => goTo("models") }, "К моделям")]));
-    }
-    const shownHistory = allHistory ? v.history : v.history.slice(0, 3);
-    parts.push(section("История", v.history.length ? [...shownHistory.map((h) => historyNode(h, v)),
-      v.history.length > 3 && !allHistory ? el("button", { className: "pt-link", onclick: () => { allHistory = true; draw(); } }, "Вся история ▸") : null]
-      : [el("p", { className: "sub" }, "Печатей ещё не было.")]));
-    if (v.truncated) parts.push(el("p", { className: "sub" }, "Старые задания не поместились."));
-    parts.push(el("button", { className: "pt-button", onclick: capabilities }, "Что умеет система ▸"));
-    put(body, ...parts);
-    finishDraw(v);
-  }
-
-  function finishDraw(v) {
-    drawSheet(v.confirm, v);
-    syncViewer(v);
-    drawActions(v);
-    refreshAfterBuilds(v);
-    askThumbs(v);
-    const job = detailJob(v);
-    if (opened?.mode === "paths" && !(job?.toolpath && job.status === "sliced" && job.toolpath === opened.version)) {  // sliced again: the old paths go
-      if (job?.model_id) openModel(job.model_id, job.name); else closeModel();
-    } else if (opened?.error || (detail && !opened) || switchKey(job) !== shownSwitch) drawViewer();  // its picture may have come
-  }
-
-  // function declarations, so the first draw (run before this point in mount) can call them
-  // The job a detail shows: the job itself, or for a model the newest job made from it, so a model
-  // opened from Модели looks the same as its job opened from the printer page.
-  function detailJob(v) {
-    if (detail?.kind === "job") return v.jobs.find((j) => j.id === detail.id) || null;
-    if (detail?.kind === "model") return v.jobs.filter((j) => j.model_id === detail.id).sort((a, b) => b.id - a.id)[0] || null;
-    return null;
-  }
-  function switchKey(job) { return job ? `${job.status}:${job.toolpath}:${job.toolpathFailed}` : ""; }
-
-  /* A sliced job's view: Модель · Траектории, or when its toolpaths come (spec 18.4). */
-  function pathsSwitch() {
-    const job = detailJob(view(state));
-    shownSwitch = switchKey(job);
-    if (job?.status !== "sliced") return null;
-    if (!job.toolpath) {
-      return el("p", { className: "sub" }, job.toolpathFailed ? "Для этой нарезки траекторий нет" : "Траектории появятся после новой нарезки");
-    }
-    const on = opened?.mode === "paths";
-    const seg = (label, paths, go) => el("button", { className: `pt-seg${on === paths ? " pt-seg-on" : ""}`,
-      "aria-pressed": String(on === paths), onclick: () => (on === paths ? null : go()) }, label);
-    return el("div", { className: "pt-segs" },
-      job.model_id ? seg("Модель", false, () => openModel(job.model_id, job.name)) : null,
-      seg("Траектории", true, () => openPaths(job)));
-  }
-
-  async function openPaths(job) {
-    const plate = opened?.plate || job.plates[0]?.index || 1;  // a kit: the plate the owner looks at
-    opened?.handle?.destroy?.();
-    if (opened?.key) api.file?.release?.(opened.key);
-    const id = `tp:${job.id}`;
-    opened = { id, job, version: job.toolpath, name: job.name, mode: "paths", stale: view(state).modelFiles?.[id]?.key || null, key: null, handle: null,
-      plates: [], plate, upTo: null, ghost: true, hidden: new Set(), error: null };
-    drawViewer("Загружаю траектории…");
-    const mine = opened;
-    const answer = await api.request("toolpath", { job_id: String(job.id) });
-    if (opened !== mine) return;
-    if (answer?.error) {
-      mine.error = answer.error;
-      drawViewer();
-    }
-  }
-
-  const nextFrame = (fn) => (globalThis.requestAnimationFrame || ((f) => setTimeout(f, 0)))(fn);
-
-  function drawLines(o) {
-    const plate = o.file.plates.find((p) => p.index === o.plate);
-    if (!plate) {  // a kit plate the agent left out: none of another plate's lines stay
-      o.upTo = null;
-      o.handle?.setLines?.(null);
-      return;
-    }
-    if (o.upTo == null) o.upTo = plate.layers.length - 1;
-    o.handle?.setLines?.(o.tp.lines(plate, { upTo: o.upTo, ghost: o.ghost, hidden: o.hidden }));
-    o.size = o.handle?.size?.() || o.size;
-  }
-
-  /* The layer's number in the G-code, of the plate's last one: a thinned file skips layers, keeps the top one. */
-  function layerText(o) {
-    const layers = o.file.plates.find((p) => p.index === o.plate)?.layers || [];
-    const z = layers[o.upTo]?.z ?? 0;
-    return `слой ${layers[o.upTo]?.number ?? o.upTo + 1} из ${layers.at(-1)?.number ?? layers.length} · ${String(Math.round(z * 100) / 100).replace(".", ",")}${NB}мм`;
-  }
-
-  /* A kit plate missing from the toolpaths: slice-agent leaves out a plate whose G-code is over its cap. */
-  function skippedPlate(o) {
-    if (!o.file || o.error || o.file.plates.some((p) => p.index === o.plate)) return null;
-    return el("p", { className: "sub" }, `Траектории стола ${o.plate} не построены: его G-code слишком большой.`);
-  }
-
-  /* Under the toolpaths: the layer slider, all layers or up to it, supports and infill, a thinned file. */
-  function pathsTools(o) {
-    if (!o.file || o.error || o.upTo == null) return null;
-    const label = el("div", { className: "sub" }, layerText(o));
-    const layers = o.file.plates.find((p) => p.index === o.plate)?.layers.length || 1;
-    const flip = (names) => {
-      for (const n of names) if (o.hidden.has(n)) o.hidden.delete(n); else o.hidden.add(n);
-      drawLines(o);
-      drawViewer();
-    };
-    const chip = (text, on, go, name) => el("button", { className: `pt-tile${on ? " pt-tile-on" : ""}`, "aria-pressed": String(on), onclick: go },
-      icon(name), el("span", {}, text));
-    return el("div", {},
-      el("input", { type: "range", className: "pt-range", min: "0", max: String(layers - 1), value: String(o.upTo), "aria-label": "Слой",
-        oninput: (event) => {
-          o.upTo = Number(event.target.value);
-          put(label, layerText(o));
-          if (!o.frame) o.frame = nextFrame(() => { o.frame = 0; if (opened === o) drawLines(o); });  // one rebuild per frame
-        } }),
-      label,
-      el("div", { className: "pt-tiles" },
-        chip("Слои выше", o.ghost, () => { o.ghost = !o.ghost; drawLines(o); drawViewer(); }, "layers"),
-        chip("Поддержки", !o.hidden.has("support"), () => flip(["support"]), "support"),
-        chip("Заполнение", !o.hidden.has("sparse_infill"), () => flip(["sparse_infill", "internal_solid_infill"]), "infill")),
-      o.file.simplified ? el("div", { className: "sub" }, "упрощено") : null);
-  }
-
-  /* Under the tab bar: Принтер | Модели, or the way back from a detail. */
-  function drawNav(v) {
-    if (detail) {
-      put(nav, api.back ? null : el("button", { className: "pt-link", onclick: closeDetail }, "‹ Назад"));
-      return;
-    }
-    const seg = (id, label) => el("button", { className: `pt-seg${page === id ? " pt-seg-on" : ""}`, "aria-pressed": String(page === id),
-      onclick: () => goTo(id) }, label);
-    put(nav, el("div", { className: "pt-segs" }, seg("printer", "Принтер"), seg("models", "Модели"), seg("spools", "Склад")));
-  }
-
-  async function goTo(id) {
-    if (id !== "models") cellObserver?.disconnect();
-    page = id;
-    draw();
-    if (id === "models") await askModels();
-    if (id === "spools") await api.request("spools", {});  // the state carries the inventory or the catalog
-  }
-
-  /* A fresh catalog each visit, straight to the router (never dropped as busy). An error shows with a retry. */
-  async function askModels() {
-    const mine = ++modelsAsked;  // only the newest request's answer counts
-    modelsError = null;
-    draw();
-    let answer;
-    try {
-      answer = await api.request("models", {});
-    } catch (error) {
-      answer = { error: `Не отправилось: ${error?.message || error}` };
-    }
-    if (mine !== modelsAsked) return;
-    modelsError = answer?.error || null;
-    draw();
-  }
-
-  /* A job or a model in a view of its own: the viewer above (viewerBox), this below it. */
-  function openDetail(kind, id) {
-    detail = { kind, id };
-    api.back?.(backPressed);
-    const v = view(state);
-    if (kind === "spool") {
-      closeModel();
-      spools.openCard(id);
-    } else if (kind === "job") {
-      const job = v.jobs.find((j) => j.id === id);
-      if (job?.model_id) openModel(job.model_id, job.name);
-      else { closeModel(); draw(); }
-    } else {
-      const model = (v.models || []).find((m) => m.id === id);
-      openModel(id, model?.name || "", Boolean(model?.has_png));
-    }
-    draw();
-    nav.scrollIntoView?.({ block: "start" });
-  }
-
-  function backPressed() {
-    if (opened?.full) fullScreen(false);
-    else closeDetail();
-  }
-
-  function closeDetail() {
-    detail = null;
-    api.back?.(null);
-    spools.closeCard();
-    closeModel();
-    draw();
-  }
-
-  function detailBody(v) {
-    if (detail.kind === "spool") return spools.card();
-    const j = detailJob(v);
-    if (detail.kind !== "job" && !j) return [];  // a model with no job: its way to a print sits under its viewer (actionsBox)
-    if (!j) return [el("p", { className: "sub" }, "Задания больше нет в списке.")];
-    return [el("div", { className: "pt-card" },
-      el("div", { className: "pt-title" }, j.name),
-      el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
-      j.status === "sliced" && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null,
-      ...jobNode(j, v))];
-  }
-
-  /* The models page (design 15.7): search, a source filter and a two-column grid with pictures. */
-  function modelsList(v) {
-    if (modelsError) {
-      return el("div", { className: "pt-section" }, el("p", { className: "pt-warn" }, modelsError),
-        el("button", { className: "pt-button", onclick: askModels }, "Повторить"));
-    }
-    if (!v.models) {
-      return el("div", { className: "pt-grid" }, ...[0, 1, 2, 3, 4, 5].map(() =>
-        el("div", { className: "pt-cell pt-skeleton", "aria-hidden": "true" })));
-    }
-    const words = search.trim().toLowerCase();
-    const shown = v.models.filter((m) => (sourceFilter === "all" || m.source === sourceFilter)
-      && (!words || m.name.toLowerCase().includes(words) || (m.folder || "").toLowerCase().includes(words)));
-    const chip = (key, label) => el("button", { className: `pt-filter${sourceFilter === key ? " pt-filter-on" : ""}`,
-      "aria-pressed": String(sourceFilter === key), onclick: () => { sourceFilter = key; draw(); } }, label);
-    const grid = shown.map((m) => modelCell(m, v));
-    watchCells(grid, shown);
-    return el("div", { className: "pt-section" }, searchInput,
-      el("div", { className: "pt-strip pt-filters" }, chip("all", "Все"), chip("server", "Сервер"), chip("pc", "ПК")),
-      grid.length ? el("div", { className: "pt-grid" }, ...grid) : el("p", { className: "sub" }, "Моделей нет."));
-  }
-
-  function modelCell(m, v) {
-    const thumb = v.thumbs[`model:${m.id}`];
-    return el("button", { className: "pt-cell", onclick: () => openDetail("model", m.id) },
-      thumb ? picture(thumb, m.name, "pt-cell-pic") : el("div", { className: "pt-cell-pic pt-placeholder pt-cell-empty" }, icon("cube")),
-      el("span", { className: "pt-cell-name" }, m.name),
-      el("span", { className: "sub pt-cell-src" }, ICONS[m.source] ? icon(m.source) : null, SOURCES[m.source] || m.source));
-  }
-
-  /* Pictures only for cells on screen (an IntersectionObserver), each once, at most 12 names a request.
-   * Without an observer: the first 12 cells. */
-  function watchCells(nodes, models) {
-    cellObserver?.disconnect();
-    const wanted = new Map();
-    nodes.forEach((node, i) => {
-      const m = models[i];
-      if (m.has_png && /^[sp]-/.test(m.id)) wanted.set(node, `model:${m.id}`);
-    });
-    const Observer = globalThis.IntersectionObserver;
-    if (!Observer) {
-      queueThumbs([...wanted.values()].slice(0, 12));
-      return;
-    }
-    cellObserver = new Observer((entries) =>
-      queueThumbs(entries.filter((e) => e.isIntersecting && wanted.has(e.target)).map((e) => wanted.get(e.target))));
-    for (const node of wanted.keys()) cellObserver.observe(node);
-  }
-
-  /* A thumbs request that fails or is refused lets its names be asked again later. */
-  function requestThumbs(names) {
-    const forget = () => names.forEach((name) => thumbsAsked.delete(name));
-    let sent;
-    try {
-      sent = api.request("thumbs", { names: names.join(",") });
-    } catch {
-      return forget();
-    }
-    Promise.resolve(sent).then((answer) => { if (answer?.error) forget(); }, forget);
-  }
-
-  function queueThumbs(names) {
-    const fresh = state?.thumbs || {};
-    for (const name of names) if (!thumbsAsked.has(name) && !fresh[name]) thumbQueue.add(name);
-    if (!thumbQueue.size || thumbFlush) return;
-    thumbFlush = setTimeout(() => {  // after the draw: cells seen together go in as few requests as can be
-      thumbFlush = null;
-      const all = [...thumbQueue];
-      thumbQueue.clear();
-      for (let i = 0; i < all.length; i += 12) {
-        const chunk = all.slice(i, i + 12).filter((name) => !thumbsAsked.has(name));
-        chunk.forEach((name) => thumbsAsked.add(name));
-        if (chunk.length) requestThumbs(chunk);
-      }
-    }, 0);
-  }
-
-  /* Rows' plate pictures: asked once per page life, at most 12 names a request (design 15.4). */
-  function askThumbs(v) {
-    for (const name of thumbsAsked) {
-      if (v.thumbs[name]) thumbsSeen.add(name);
-      else if (thumbsSeen.has(name)) { thumbsSeen.delete(name); thumbsAsked.delete(name); }  // dropped: old or re-sliced
-    }
-    const names = v.jobs.filter((j) => j.status === "sliced" && j.plates[0]?.picture)
-      .map((j) => `plate:${j.id}:${j.plates[0].index}`)
-      .filter((name) => !thumbsAsked.has(name) && !v.thumbs[name]).slice(0, 12);
-    if (!names.length) return;
-    names.forEach((name) => thumbsAsked.add(name));
-    requestThumbs(names);
-  }
-
-  /* A finished build makes its model printable: ask for the catalog again, once per build. */
-  function refreshAfterBuilds(v) {
-    for (const [id, task] of Object.entries(v.tasks || {})) {
-      const key = `${id}:${task.started_at}`;
-      if (task.kind !== "build" || task.state !== "done" || refreshed.has(key)) continue;
-      refreshed.add(key);
-      if (v.models) api.request("models", {});
-    }
-  }
-
-  /* Under an opened model: build it on the PC, make a job, or say who builds it. */
-  function drawActions(v) {
-    const m = opened && (v.models || []).find((x) => x.id === opened.id);
-    if (!m || !m.next) return put(actionsBox);
-    const t = m.task;
-    const parts = [];
-    if (t?.state === "running") parts.push(el("p", { className: "sub" }, t.kind === "build" ? `Сборка… ${elapsed(t.elapsed_s)}` : "Создаю задание…"));
-    if (t?.state === "failed") {
-      parts.push(el("p", { className: "pt-warn" }, t.error || "не получилось"));
-      if (t.log_tail) parts.push(el("details", {}, el("summary", {}, "Подробнее"), el("pre", { className: "pt-log" }, t.log_tail)));
-    }
-    if (t?.state === "done" && t.job_id) parts.push(el("p", { className: "sub" }, `Задание j${t.job_id} создано, оно в списке заданий.`));
-    const building = t?.state === "running";
-    if (m.next === "assistant") parts.push(el("p", { className: "sub" }, "Нет файла для печати. Собрать для печати можно через ассистента."));
-    if (m.next === "build") {
-      parts.push(el("p", { className: "sub" }, "Нет файла для печати."),
-        act("🛠 Собрать на ПК", "build", { model: m.id }, { off: building || Boolean(v.down) }));
-    }
-    if (m.next === "job") {
-      parts.push(act("➕ Создать задание", "job", { model: m.id }, { className: "pt-button primary", off: building || Boolean(v.down) }));
-    }
-    put(actionsBox, ...parts);
-  }
-
-  async function openModel(id, name, hasPng = false) {
-    opened?.handle?.destroy?.();
-    if (opened?.key) api.file?.release?.(opened.key);
-    // The file the state names now is the last opening's: wait for the one this opening asks for.
-    const stale = view(state).modelFiles?.[id]?.key || null;
-    opened = { id, name, hasPng, stale, key: null, handle: null, plates: [], plate: 0, error: null };
-    drawActions(view(state));
-    drawViewer("Загружаю модель…");
-    viewerBox.scrollIntoView?.({ behavior: "smooth", block: "start" });
-    const mine = opened;
-    // Straight to the router, not through ask(): a read starts nothing, and a busy tab must not drop it.
-    const answer = await api.request("model", { id });
-    if (opened !== mine) return;
-    if (answer?.error) {
-      mine.error = answer.error;
-      drawViewer();
-    }
-  }
-
-  /* Load the opened model once its file is there, and keep the canvas across draws. */
-  function syncViewer(v) {
-    if (!opened) return;
-    const file = v.modelFiles?.[opened.id];
-    if (!file || file.key === opened.key || file.key === opened.stale) return;
-    opened.key = file.key;
-    const canvas = el("canvas", { className: "pt-canvas" });
-    opened.canvas = canvas;
-    drawViewer("Загружаю модель…");
-    const mine = opened;
-    const paths = mine.mode === "paths";
-    (async () => {
-      try {
-        const url = await api.file(file.key);
-        const [buffer, viewer, tp] = await Promise.all([viewerHooks.bytes(url), viewerHooks.module(), paths ? viewerHooks.toolpath() : null]);
-        const model = paths ? { groups: [], plates: [] } : viewer.parse(buffer);
-        const read = paths ? tp.parse(buffer) : null;
-        if (opened !== mine) return;
-        mine.handle?.destroy?.();
-        if (paths) {
-          // a kit lists all its plates, the ones the file left out too (they say so, never show another)
-          const listed = (mine.job?.plates || []).map((p) => p.index).filter((n) => n != null);
-          const all = [...new Set([...listed, ...read.plates.map((p) => p.index)])].sort((a, b) => a - b);
-          Object.assign(mine, { tp, file: read, plates: all });
-          if (!mine.plates.includes(mine.plate)) mine.plate = mine.plates[0];
-          if (mine.plate == null) throw new Error("empty");
-        } else {
-          mine.plates = model.plates || [];
-          mine.plate = mine.plates[0] || 0;  // a kit opens on its first plate (design 8.1)
-        }
-        mine.error = null;
-        mine.handle = viewer.mount(canvas, model, { bed: v.bed || [256, 256], plate: paths ? 0 : mine.plate, inline: !mine.full,
-          onTouch: () => { mine.touched = true; mine.hint?.remove?.(); },  // no redraw mid-touch
-          onLost: () => {
-            if (opened !== mine) return;
-            mine.error = paths ? "Телефон выгрузил 3D, открой траектории снова." : "Телефон выгрузил 3D, открой модель снова.";
-            drawViewer();
-          } });
-        mine.size = mine.handle.size?.() || null;
-        if (paths) drawLines(mine);
-        drawViewer();
-      } catch (error) {
-        if (opened !== mine) return;
-        mine.error = error?.message === "expired" ? (paths ? "Траектории устарели, открой их снова." : "Модель устарела, открой её снова.")
-          : paths ? "Не удалось прочитать траектории." : "Не удалось прочитать модель.";
-        drawViewer();
-      }
-    })();
-  }
-
-  function drawViewer(note) {
-    viewerBox.hidden = !opened && (!detail || detail.kind === "spool");
-    const switcher = pathsSwitch();
-    if (!opened) {
-      // a job without a model preview: say so where the 3D would be
-      return put(viewerBox, switcher, detail && detail.kind !== "spool" ? el("p", { className: "sub pt-nopreview" }, "3D-превью для этого задания нет") : null);
-    }
-    const o = opened;
-    const paths = o.mode === "paths";
-    const pick = (n) => {
-      o.plate = n;
-      if (paths) { o.upTo = null; drawLines(o); } else { o.handle?.setPlate(n); o.size = o.handle?.size?.() || o.size; }
-      drawViewer();
-      if (detail) draw();  // the job's print bar below prints the plate shown: redraw it with the new one
-    };
-    const job = detailJob(view(state));
-    const plateMeta = (n) => minutes(job?.plates?.find((p) => p.index === n)?.minutes);
-    const choicesShown = paths ? o.plates : [0, ...o.plates];
-    const plates = o.plates.length > 1 ? el("div", { className: "pt-seg-cards", style: `grid-template-columns: repeat(${Math.min(choicesShown.length, 4)}, minmax(0, 1fr))` },
-      ...choicesShown.map((n) => el("button", { className: `pt-seg-card${o.plate === n ? " pt-seg-card-on" : ""}`,
-        "aria-pressed": String(o.plate === n), onclick: () => pick(n) },
-        el("span", {}, n ? `Стол ${n}` : "Все"), n && plateMeta(n) ? el("span", { className: "sub" }, plateMeta(n)) : null))) : null;
-    const size = o.size ? o.size.map((x) => Math.round(x)).join(`${NB}×${NB}`) + `${NB}мм` : null;
-    const ready = o.canvas && !o.error && o.handle;
-    const frame = el("div", { className: `pt-frame${o.full ? " pt-full" : ""}` },
-      !o.error && !o.canvas ? el("div", { className: "pt-canvas pt-loading" }, note || (paths ? "Загружаю траектории…" : "Загружаю модель…")) : null,
-      o.canvas && !o.error ? o.canvas : null,
-      ready && !o.touched ? (o.hint = el("div", { className: "pt-hint" }, "Крути пальцем · щипок: зум · двойной тап: сброс")) : null,
-      ready ? el("div", { className: "pt-tools" },
-        el("button", { className: "pt-tool", "aria-label": "Сбросить вид", onclick: () => o.handle.reset?.() }, "⟲"),
-        o.full ? el("button", { className: "pt-tool", onclick: () => fullScreen(false) }, "Свернуть")
-          : el("button", { className: "pt-tool", "aria-label": "Во весь экран", onclick: () => fullScreen(true) }, "⤢")) : null);
-    put(viewerBox,
-      detail?.kind === "model" && !job ? el("div", { className: "pt-title" }, o.name) : null,
-      detail?.kind === "model" && !job ? el("div", { className: "sub" }, view(state).models?.find((m) => m.id === o.id)?.badge || "") : null,
-      switcher,
-      frame,
-      o.error ? el("p", { className: "sub" }, o.error) : null,
-      o.error ? el("button", { className: "pt-button", onclick: () => (paths ? openPaths(o.job) : openModel(o.id, o.name, o.hasPng)) }, "Повторить") : null,
-      paths ? skippedPlate(o) : null,
-      paths ? pathsTools(o) : null,
-      o.error && o.hasPng ? el("button", { className: "pt-button", onclick: () => ask("modelpng", { id: o.id }) }, "Показать картинку") : null,
-      plates,
-      size ? el("div", { className: "sub" }, size) : null,
-      actionsBox,
-      o.error && state?.files ? pngOf(view(state)) : null);
-  }
-
-  function fullScreen(on) {
-    if (!opened) return;
-    opened.full = on;
-    opened.handle?.setInline?.(!on);
-    drawViewer();
-  }
-
-  function pngOf(v) {
-    const file = v.modelFiles?.[`png:${opened.id}`];
-    return file ? picture(file, opened.name) : null;
-  }
-
-  function closeModel() {
-    opened?.handle?.destroy?.();
-    if (opened?.key) api.file?.release?.(opened.key);
-    opened = null;
-    drawViewer();
-  }
-
-  function statusCard(v) {
-    const h = v.hero;
-    const actions = {
-      pause: ["Пауза", "pause", {}, "pause"],
-      resume: ["Продолжить", "confirm", v.resume ? { message_id: v.resume.message_id, index: String(v.resume.index) } : {}, "play"],
-    };
-    const waiting = Boolean(v.confirm);
-    const primary = [
-      ...h.actions.map((b) => act(actions[b][0], actions[b][1], actions[b][2], { className: "pt-button primary", icon: actions[b][3] })),
-      h.print ? act(`Печатать ${h.print.name}`, "prepare", { job_id: String(h.print.job_id), plate: String(h.print.plate) },
-        { className: "pt-button primary", off: waiting, icon: "print" }) : null,
-      v.down ? null : act("Снимок", "camera", {}, { icon: "camera" }),
-    ];
-    return el("div", { className: `pt-card pt-hero pt-${h.tone}` },
-      v.camera ? el("button", { className: "pt-frame-tap", "aria-label": "Новый снимок", disabled: Boolean(v.down) || waits("camera"),
-        onclick: () => ask("camera") }, picture(v.camera, "Снимок")) : null,
-      el("div", { className: "pt-hero-head" }, el("span", { className: "pt-dot" }), el("span", { className: "pt-word" }, h.word),
-        h.progress != null ? el("span", { className: "pt-percent" }, `${h.progress}%`) : null),
-      h.progress != null ? el("div", { className: "pt-bar" }, el("div", { className: "pt-bar-fill", style: `width:${Math.max(0, Math.min(100, h.progress))}%` })) : null,
-      h.line ? el("div", { className: "pt-hero-line" }, h.line) : null,
-      h.detail ? el("div", { className: "sub" }, h.detail) : null,
-      h.codes.length ? el("div", { className: "sub pt-codes" }, h.codes.join(", ")) : null,
-      heroActions([...primary, h.stop ? act("Стоп", "stop", {}, { className: "pt-button pt-stop", icon: "stop" }) : null]));
-  }
-
-  /* The status card's buttons: one row of equal width, however many there are (design: variant C). */
-  function heroActions(buttons) {
-    const shown = buttons.filter(Boolean);
-    return el("div", { className: "pt-hero-actions", style: `grid-template-columns: repeat(${Math.max(shown.length, 1)}, minmax(0, 1fr))` }, ...shown);
-  }
-
-  /* A picture the router put for this page: drawn from api.file once it is fetched (kept per key). */
-  function picture(file, label, className = "pt-picture") {
-    const time = new Date(file.at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-    const url = loaded.get(file.key);
-    const row = className === "pt-row-thumb";
-    if (row && (!url || url === "expired" || url === "failed")) {
-      if (!url) load(file);
-      return el("div", { className: "pt-row-thumb pt-placeholder" });
-    }
-    if (url === "expired") return el("p", { className: "sub" }, "Картинка устарела, обнови.");
-    if (url === "failed") return el("p", { className: "sub" }, "Картинка не загрузилась.");
-    if (!url) {
-      load(file);
-      return el("p", { className: "sub" }, "Загружаю картинку…");
-    }
-    return el("figure", { className }, el("img", { src: url, alt: label }),
-      el("figcaption", { className: "sub" }, `${label}, ${time}`));
-  }
-
-  function load(file) {
-    if (loading.has(file.key) || !api.file) return;
-    loading.add(file.key);
-    api.file(file.key).then((got) => loaded.set(file.key, got),
-      (error) => loaded.set(file.key, error?.message === "expired" ? "expired" : "failed"))
-      .finally(() => { loading.delete(file.key); draw(); });
-  }
-
-  /* Let go of pictures the state no longer names (api.file keeps them until then). */
-  function forgetGone(v) {
-    const shown = new Set([v.camera?.key, v.confirm?.checklist?.frame?.key, ...Object.values(v.plates || {}).map((p) => p.key),
-      ...Object.values(v.thumbs || {}).map((t) => t.key),
-      ...Object.values(v.modelFiles || {}).map((f) => f.key)].filter(Boolean));
-    for (const key of [...loaded.keys()]) {
-      if (shown.has(key)) continue;
-      loaded.delete(key);
-      api.file?.release?.(key);
-    }
-  }
-
-  /* Slots as a strip of chips (design 15.4): a tap shows that slot's full line under it. */
-  function slotStrip(v) {
-    const picked = v.slots.find((s) => s.key === slotPicked);
-    return [el("div", { className: "pt-slot-grid" }, ...v.slots.map((s) => el("button", {
-      className: `pt-chip pt-slot-tile${s.inUse ? " pt-in-use" : ""}${s.key === slotPicked ? " pt-picked" : ""}`, title: `${s.label}: ${s.material}`,
-      onclick: () => { slotPicked = slotPicked === s.key ? null : s.key; picking = false; draw(); } },
-    el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }), s.inUse ? el("span", {}, "▶") : null, s.chip))),
-    picked ? slotNode(picked) : null,
-    ...(picked ? spools.slotPanel(picked, v, picking, (on) => { picking = on; draw(); }) : [])];
-  }
-
-  function slotNode(s) {
-    return el("div", { className: "pt-slot" },
-      el("span", { className: "pt-swatch", style: s.color ? `background:${s.color}` : "" }),
-      el("span", {}, `${s.label}: ${s.material}`), s.grams ? el("span", { className: "sub" }, `· ${s.grams}`) : null);
-  }
-
-  /* A slim row: thumbnail, name, status, the numbers, one primary button. Its name opens the job's view. */
-  function jobRow(j, v) {
-    const toggle = () => openDetail("job", j.id);  // a row opens the job's detail view (design 15.5)
-    const thumb = v.thumbs[`plate:${j.id}:${j.plates[0]?.index}`];
-    const plates = j.plates;
-    const sum = (key) => plates.reduce((total, p) => total + (Number(p[key]) || 0), 0);
-    const numbers = plates.length ? [plates.length > 1 ? `${plates.length} стола` : "", minutes(sum("minutes")),
-      grams(sum("grams")), money(plates.every((p) => p.cost == null) ? null : sum("cost"), v.symbol)].filter(Boolean).join(" · ") : "";
-    const printable = j.status === "sliced" && j.kind !== "kit" && plates.length;
-    const primary = printable
-      ? act("Печать", "prepare", { job_id: String(j.id), plate: String(plates[0].index) },
-        { className: "pt-button primary", off: Boolean(j.printBlocked), icon: "print" })
-      : el("button", { className: "pt-button primary", onclick: toggle }, "Открыть");
-    return el("div", { className: "pt-card pt-job" },
-      el("div", { className: "pt-job-head" },
-        thumb ? picture(thumb, j.name, "pt-row-thumb") : el("div", { className: "pt-row-thumb pt-placeholder" }),
-        el("div", { className: "pt-job-text" },
-          el("button", { className: "pt-row-title", onclick: toggle }, j.name),
-          el("div", { className: "sub" }, `${j.statusLabel} · №${j.id}`),
-          numbers ? el("div", { className: "sub" }, numbers) : null),
-        primary),
-      preparing(j.id) ? el("div", { className: "sub pt-reason" }, j.onServer ? "Готовлю печать…" : "Готовлю печать… (будит ПК)")
-        : printable && j.printBlocked ? el("div", { className: "sub pt-reason" }, j.printBlocked) : null);
-  }
-
-  /* A job's plates as one list: a row each (number, its numbers, preview and print as icons), the
-   * slicer picture under its row once asked for, then the job's own settings (design: variant B rows). */
-  function jobNode(j, v) {
-    const canPrint = ["sliced", "chosen"].includes(j.status) && v.buttons.length && !v.down;
-    const rows = j.plates.map((p) => [el("div", { className: "pt-plate-row" },
-      el("div", { className: "pt-plate-num" }, String(p.index)),
-      el("div", { className: "pt-plate-text" },
-        el("div", { className: "pt-plate-name" }, `Стол ${p.index}`),
-        el("div", { className: "sub" }, [minutes(p.minutes), grams(p.grams), money(p.cost, v.symbol)].filter(Boolean).join(" · "))),
-      p.picture ? act("", "plate", { job_id: String(j.id), plate: String(p.index) },
-        { className: "pt-icon-btn", off: Boolean(v.down), icon: "image", aria: `Превью слайсера, стол ${p.index}` }) : null,
-      canPrint ? act("", "prepare", { job_id: String(j.id), plate: String(p.index) },
-        { className: "pt-icon-btn primary", off: Boolean(j.printBlocked), icon: "print", aria: `Печатать стол ${p.index}` }) : null),
-      v.plates[`${j.id}:${p.index}`] ? picture(v.plates[`${j.id}:${p.index}`], "Превью слайсера", "pt-thumb") : null]);
-    return [
-      j.status === "sliced" ? el("div", { className: "sub" }, j.onServer ? "печать без ПК" : "печать разбудит ПК") : null,
-      rows.length ? el("div", { className: "pt-plates" }, ...rows.flat()) : null,
-      ...flowOf(j, v),
-      canPrint && j.plates.length ? printBar(j, v) : null];
-  }
-
-  /* The job's main action, pinned to the bottom of the screen (design: variant C): print the plate the
-   * viewer shows, else the first; the slicer picture of that plate beside it. Whether the printer may
-   * start is printBlocked's, from the service's own start states (FAILED after a cancel included). */
-  function printBar(j, v) {
-    const shown = opened?.plate && j.plates.some((p) => p.index === opened.plate) ? opened.plate : j.plates[0].index;
-    const p = j.plates.find((x) => x.index === shown);
-    const values = { job_id: String(j.id), plate: String(shown) };
-    return el("div", { className: "pt-actionbar" },
-      p.picture ? act("", "plate", values, { className: "pt-icon-btn pt-bar-side", off: Boolean(v.down), icon: "image", aria: "Превью слайсера" }) : null,
-      act(j.plates.length > 1 ? `Печатать стол ${shown}` : "Печатать", "prepare", values,
-        { className: "pt-button primary pt-bar-main", off: Boolean(j.printBlocked), icon: "print" }));
-  }
-
-  /* Slot, goal, slice, evaluate, the evaluation's progress and its variants (design 14.7). */
-  function flowOf(j, v) {
-    const parts = [];
-    if (j.progress) {
-      parts.push(el("p", { className: "sub" }, `Варианты ${j.progress.done}/${j.progress.total}`),
-        ...(j.progress.variants || []).map((x) => el("div", { className: "sub" }, variantLine(x, v.symbol))));
-    }
-    if (!j.canSlice) return parts;
-    // Shown: the stored slot and goal. Sent: only what the owner changed here, so a stored goal never
-    // comes back as a new one (that would drop the evaluation's winner, design 14.6).
-    const stored = { slot: j.slot == null ? "" : String(j.slot), goal: j.goal || "" };
-    const touched = choices.get(j.id) || {};
-    const pick = { ...stored, ...touched };
-    const off = Boolean(v.down);
-    const select = (key, empty, options) => el("select", { className: "pt-select", disabled: off,
-      onchange: (event) => { choices.set(j.id, { ...(choices.get(j.id) || {}), [key]: event.target.value }); draw(); } },
-      el("option", { value: "", selected: pick[key] === "" }, empty),
-      ...options.map((o) => el("option", { value: o.value, selected: pick[key] === o.value }, o.label)));
-    parts.push(el("div", { className: "pt-grid2" },
-      select("slot", "Слот по материалу", v.slotChoices),
-      select("goal", "Цель задания", v.goals.map((g) => ({ value: g.key, label: g.label })))));
-    const values = { job_id: String(j.id), slot: touched.slot ?? "", goal: touched.goal ?? "" };
-    parts.push(el("div", { className: j.canEvaluate ? "pt-grid2" : "pt-grid1" },
-      act("Нарезать", "slice", values, { off, icon: "slice" }),
-      j.canEvaluate ? act("Подобрать", "evaluate", values, { off, icon: "spark" }) : null));
-    for (const x of j.variants || []) {
-      parts.push(el("div", { className: "pt-row" }, el("span", { className: "sub" }, variantLine(x, v.symbol)),
-        x.ok && !x.chosen ? act("Выбрать", "variant", { job_id: String(j.id), n: String(x.n) }, { off }) : null));
-    }
-    return parts;
-  }
-
-  function historyNode(h, v) {
-    return el("div", { className: "pt-hist" }, el("span", {}, h.name),
-      el("span", { className: "sub" }, [h.outcome, grams(h.grams) || h.gramsNote, money(h.cost, v.symbol)]
-        .filter(Boolean).join(" · ")));
-  }
-
-  function drawSheet(confirm, v = null) {
-    sheet.hidden = !confirm;
-    if (!confirm) return put(sheet);
-    const c = confirm.checklist;
-    put(sheet,
-      ...(c ? [
-        el("div", { className: "pt-job-head" }, v?.thumbs?.[c.thumb] ? picture(v.thumbs[c.thumb], "Стол", "pt-row-thumb") : null,
-          el("div", { className: "pt-title" }, c.title)),
-        c.frame ? picture(c.frame, "Стол") : el("p", { className: "sub" }, "Снимаю стол…"),
-        c.frameAge ? el("div", { className: "sub" }, c.frameAge) : null,
-        el("div", { className: `pt-slot${c.low ? " pt-warn" : ""}` },
-          el("span", { className: "pt-swatch", style: c.color ? `background:${c.color}` : "" }), el("span", {}, c.slot)),
-        el("div", {}, c.numbers),
-        c.plate ? el("div", { className: "sub" }, c.plate) : null,
-      ] : [el("div", { className: "pt-confirm" }, confirm.text)]),
-      el("div", { className: "pt-row" }, ...confirm.labels.map((label, index) =>
-        act(label, "confirm", { message_id: confirm.message_id, index: String(index) },
-          { className: `pt-button${index === 0 ? " primary" : ""}` }))),
-      c ? el("div", { className: "sub pt-confirm pt-service-text" }, confirm.text) : null);
-  }
-
-  async function capabilities() {
-    const answer = await ask("capabilities");
-    if (!answer?.text) return;
-    let caps;
-    try {
-      caps = JSON.parse(answer.text);
-    } catch {
-      return;
-    }
-    const groups = { read: "Смотреть", change: "Менять", destructive: "Опасное (нужно подтверждение)" };
-    const p = caps.printer || {};
-    sheet.hidden = false;
-    put(sheet,
-      el("div", { className: "pt-title" }, "Что умеет система"),
-      el("p", { className: "sub" }, [p.model, p.ams_units ? `AMS: ${p.ams_units} × ${p.ams_slots}` : "без AMS, внешняя катушка",
-        `камера ${p.camera}`, `носитель ${p.storage}`].filter(Boolean).join(" · ")),
-      ...(p.unverified?.length ? [el("p", { className: "sub" }, `Не проверено на живом принтере: ${p.unverified.join(", ")}`)] : []),
-      ...Object.entries(groups).map(([key, title]) => section(title,
-        (caps.tools || []).filter((t) => t.class === key).map((t) => el("div", { className: "pt-hist" },
-          el("code", {}, t.name), el("span", { className: "sub" }, t.summary))))),
-      section("Кнопки", (caps.buttons || []).map((b) => el("div", { className: "pt-hist" },
-        el("span", {}, b.label), el("span", { className: "sub" }, b.what)))),
-      el("button", { className: "pt-button", onclick: draw }, "Закрыть"));
-  }
-
-  function section(title, children) {
-    return el("div", { className: "pt-section" }, el("div", { className: "pt-head" }, title), ...children);
-  }
+// src/ui/Button.jsx
+function K({ kind: e = "primary", class: t, children: n, ...r }) {
+	return /* @__PURE__ */ G("button", {
+		type: "button",
+		class: W("bt-button", `bt-button-${e}`, t),
+		...r,
+		children: n
+	});
 }
-
-function style(el) {
-  return el("style", {}, `
-.pt-banner { margin: 8px 0; padding: 8px 12px; border-radius: 10px; background: var(--warn); color: #000; }
-.pt-note { margin: 8px 0; padding: 8px 12px; border-radius: 10px; background: var(--card); }
-.pt-card { margin: 8px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
-.pt-title { font-weight: 600; overflow-wrap: anywhere; }
-.pt-warn { color: var(--warn); }
-.pt-hero { padding: 12px 14px; }
-.pt-strip { display: flex; flex-wrap: wrap; gap: 6px; }
-.pt-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px; border-radius: 22px;
-  border: 1px solid var(--separator); background: var(--card); color: var(--text); font: inherit; }
-.pt-chip .pt-swatch { width: 16px; height: 16px; border-radius: 50%; }
-.pt-in-use { box-shadow: 0 0 0 2px var(--accent); border-color: transparent; }
-.pt-picked { border-color: var(--accent); }
-.pt-job-head { display: flex; gap: 10px; align-items: center; }
-.pt-job-text { flex: 1; min-width: 0; }
-.pt-row-thumb { width: 56px; height: 56px; flex: none; margin: 0; border-radius: 8px; overflow: hidden; }
-.pt-row-thumb img { width: 56px; height: 56px; object-fit: cover; display: block; }
-.pt-row-thumb figcaption { display: none; }
-.pt-placeholder { background: var(--bg); box-shadow: inset 0 0 0 1px var(--separator); }
-.pt-row-title { display: block; padding: 0; min-height: 0; border: 0; background: transparent; color: var(--text);
-  font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; }
-.pt-reason { margin-top: 6px; }
-.pt-job-body { margin-top: 8px; border-top: 1px solid var(--separator); padding-top: 6px; }
-.pt-link { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; }
-.pt-hero-head { display: flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 600; margin-top: 4px; }
-.pt-percent { margin-left: auto; font-variant-numeric: tabular-nums; }
-.pt-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--hint); flex: none; }
-.pt-run .pt-dot, .pt-bar-fill { background: var(--accent); }
-.pt-pause .pt-dot { background: #e0a100; }
-.pt-done .pt-dot { background: #31b545; }
-.pt-error .pt-dot, .pt-down .pt-dot { background: #e5484d; }
-.pt-bar { height: 8px; border-radius: 4px; background: var(--separator); overflow: hidden; margin: 8px 0 6px; }
-.pt-bar-fill { height: 100%; border-radius: 4px; }
-.pt-codes { font-family: ui-monospace, monospace; font-size: 12px; }
-.pt-hero-actions { display: grid; gap: 8px; margin-top: 12px; }
-.pt-hero-actions > * { width: 100%; min-width: 0; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pt-hero-line { font-weight: 600; line-height: 1.35; margin-top: 2px; }
-.pt-stop { color: #e5484d; border-color: color-mix(in srgb, #e5484d 45%, transparent); }
-.pt-slot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.pt-slot-tile { width: 100%; min-width: 0; justify-content: flex-start; border-radius: 14px; overflow: hidden; white-space: nowrap; }
-.pt-danger { margin-left: auto; min-height: 44px; padding: 0 10px; border: 0; background: transparent; color: #e5484d; font: inherit; }
-.pt-danger:disabled { opacity: 0.45; }
-.pt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
-.pt-grid1, .pt-grid2 { display: grid; gap: 8px; margin-top: 8px; }
-.pt-grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.pt-grid1 > *, .pt-grid2 > * { width: 100%; min-width: 0; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pt-plates { margin-top: 8px; border-radius: 12px; overflow: hidden; background: var(--bg); }
-.pt-plate-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; }
-.pt-plate-row + .pt-plate-row, .pt-plates > .pt-thumb + .pt-plate-row { border-top: 1px solid var(--separator); }
-.pt-plate-num { flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--card); display: flex;
-  align-items: center; justify-content: center; font-weight: 700; }
-.pt-plate-text { flex: 1; min-width: 0; }
-.pt-plate-name { font-weight: 600; }
-.pt-icon-btn { flex: none; width: 44px; height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--separator); border-radius: 12px; background: transparent; color: var(--text); font: inherit; }
-.pt-icon-btn.primary { background: var(--accent); color: var(--accent-text); border: 0; }
-.pt-icon-btn:disabled { opacity: 0.45; }
-.pt-icon-btn .pt-icon { width: 20px; height: 20px; }
-.pt-actionbar { display: flex; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--separator); }
-.pt-bar-main { flex: 1; min-height: 52px; border-radius: 14px; font-weight: 600; justify-content: center; }
-.pt-bar-side { width: 52px; height: 52px; border-radius: 14px; }
-.pt-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
-.pt-tile { min-height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
-  border: 0; border-radius: 14px; background: var(--bg); color: var(--hint, #7d8b99); font: inherit; font-size: 12px; }
-.pt-tile .pt-icon { width: 20px; height: 20px; }
-.pt-tile-on { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
-.pt-seg-cards { display: grid; gap: 8px; margin-top: 8px; }
-.pt-seg-card { min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-  border: 1px solid var(--separator); border-radius: 14px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; }
-.pt-seg-card .sub { font-weight: 400; font-size: 11px; }
-.pt-seg-card-on { border: 2px solid var(--accent); }
-.addon-tab:has(> .pt-root) { background: var(--bg); }
-.pt-root { background: var(--bg); min-height: 100%; }
-.pt-button { min-height: 44px; padding: 0 14px; border: 1px solid var(--separator); border-radius: 10px;
-  background: transparent; color: var(--text); }
-.pt-button.primary { background: var(--accent); color: var(--accent-text); border: 0; }
-.pt-button:disabled { opacity: 0.45; }
-.pt-section { margin: 12px 0; }
-.pt-head { font-weight: 600; margin-bottom: 4px; }
-.pt-slot, .pt-hist { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; flex-wrap: wrap; }
-.pt-swatch { width: 20px; height: 20px; border-radius: 6px; box-shadow: 0 0 0 1px var(--separator); display: inline-block;
-  flex: none; align-self: center; }
-.pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
-  box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
-.pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
-.pt-service-text { margin: 10px 0 0; font-size: 13px; }
-.pt-sheet .pt-picture img { max-height: 28vh; object-fit: cover; }
-.pt-sheet .pt-picture figcaption { display: none; }
-.pt-picture { margin: 8px 0 0; }
-.pt-frame-tap { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
-.pt-viewer { margin: 12px 0; padding: 10px 12px; border-radius: 12px; background: var(--card); }
-.pt-segs { display: flex; gap: 4px; padding: 3px; margin: 4px 0 8px; border-radius: 12px; background: var(--card); }
-.pt-seg { flex: 1; min-height: 40px; border: 0; border-radius: 9px; background: transparent; color: var(--text); font: inherit; }
-.pt-seg-on { background: var(--accent); color: var(--accent-text); }
-.pt-frame { position: relative; }
-.pt-frame.pt-full { position: fixed; inset: 0; z-index: 20; background: var(--bg);
-  padding: calc(8px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)) 8px
-    calc(8px + var(--tg-safe-area-inset-bottom, 0px)); }
-.pt-frame.pt-full .pt-tools { top: calc(8px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)); }
-.pt-frame.pt-full .pt-canvas { height: 100%; max-height: none; aspect-ratio: auto; }
-.pt-hint { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: 8px; font-size: 13px;
-  background: rgba(0, 0, 0, 0.55); color: #fff; pointer-events: none; }
-.pt-tools { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; }
-.pt-tool { min-width: 44px; min-height: 44px; border: 0; border-radius: 10px; background: rgba(0, 0, 0, 0.45); color: #fff; font: inherit; }
-.pt-canvas { width: 100%; aspect-ratio: 1 / 1; max-height: 50vh; display: block; border-radius: 10px; border: 1px solid var(--separator);
-  background: var(--bg); touch-action: pan-y; box-sizing: border-box; }
-.pt-loading { display: flex; align-items: center; justify-content: center; color: var(--hint); }
-.pt-search { width: 100%; min-height: 44px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--separator);
-  border-radius: 10px; background: var(--card); color: var(--text); font: inherit; }
-.pt-icon { display: inline-block; width: 1.1em; height: 1.1em; vertical-align: -0.2em; margin-right: 6px; background: currentColor; flex: none; }
-.pt-cell-src .pt-icon { width: 14px; height: 14px; margin-right: 4px; }
-.pt-cell-empty { display: flex; align-items: center; justify-content: center; color: var(--hint); }
-.pt-cell-empty .pt-icon { width: 32px; height: 32px; margin: 0; }
-${ICON_CSS}
-.pt-skeleton { min-height: 72px; background: linear-gradient(90deg, var(--card), var(--separator), var(--card));
-  background-size: 200% 100%; animation: pt-shimmer 1.2s linear infinite; }
-.pt-cell.pt-skeleton { aspect-ratio: 3 / 4; }
-@keyframes pt-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
-@media (prefers-reduced-motion: reduce) { .pt-skeleton { animation: none; } }
-.pt-filters { margin: 0 0 8px; }
-.pt-filter { min-height: 44px; padding: 0 16px; border-radius: 22px; border: 1px solid var(--separator); background: transparent;
-  color: var(--text); font: inherit; }
-.pt-range { width: 100%; min-height: 44px; accent-color: var(--accent); }
-.pt-filter-on { background: var(--accent); color: var(--accent-text); border-color: transparent; }
-.pt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.pt-cell { display: flex; flex-direction: column; gap: 4px; min-height: 44px; padding: 6px; border: 0; border-radius: 12px;
-  background: var(--card); color: var(--text); font: inherit; text-align: left; }
-.pt-cell-pic { width: 100%; aspect-ratio: 1 / 1; margin: 0; border-radius: 8px; overflow: hidden; }
-.pt-cell-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.pt-cell-pic figcaption { display: none; }
-.pt-cell-name { font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-  overflow-wrap: anywhere; }
-.pt-cell-src { font-size: 12px; }
-.pt-model { display: block; width: 100%; text-align: left; min-height: 44px; margin: 4px 0; padding: 6px 10px;
-  border: 1px solid var(--separator); border-radius: 10px; background: transparent; color: var(--text); }
-.pt-picture img { width: 100%; border-radius: 10px; display: block; }
-.pt-thumb { margin: 6px 0 0; display: flex; gap: 8px; align-items: center; }
-.pt-thumb img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; box-shadow: 0 0 0 1px var(--separator); }
-.pt-select { min-height: 44px; padding: 0 8px; border: 1px solid var(--separator); border-radius: 10px;
-  background: var(--card); color: var(--text); font: inherit; max-width: 100%; }
-.pt-log { white-space: pre-wrap; font-size: 12px; overflow-wrap: anywhere; }
-${SPOOL_CSS}`);
+// src/ui/Card.jsx
+function Ve({ class: e, children: t, ...n }) {
+	return /* @__PURE__ */ G("div", {
+		class: W("bt-card", e),
+		...n,
+		children: t
+	});
 }
+// src/stock/stock.js
+var He = [
+	{
+		hex: "#FFFFFF",
+		name: "белый"
+	},
+	{
+		hex: "#161616",
+		name: "чёрный"
+	},
+	{
+		hex: "#8E8E8E",
+		name: "серый"
+	},
+	{
+		hex: "#C0C0C0",
+		name: "серебристый"
+	},
+	{
+		hex: "#D32F2F",
+		name: "красный"
+	},
+	{
+		hex: "#F57C00",
+		name: "оранжевый"
+	},
+	{
+		hex: "#FBC02D",
+		name: "жёлтый"
+	},
+	{
+		hex: "#388E3C",
+		name: "зелёный"
+	},
+	{
+		hex: "#8BC34A",
+		name: "салатовый"
+	},
+	{
+		hex: "#1E4FC8",
+		name: "синий"
+	},
+	{
+		hex: "#4FC3F7",
+		name: "голубой"
+	},
+	{
+		hex: "#7B1FA2",
+		name: "фиолетовый"
+	},
+	{
+		hex: "#F330F9",
+		name: "розовый"
+	},
+	{
+		hex: "#6D4C41",
+		name: "коричневый"
+	},
+	{
+		hex: "#E8D5B0",
+		name: "бежевый"
+	},
+	{
+		hex: "#F2F2F2",
+		name: "прозрачный"
+	}
+], q = " ", Ue = /^#[0-9a-fA-F]{6}$/, We = "Нет тары: укажи линейку или взвесь пустую катушку", J = (e) => `${Math.round(Number(e) || 0)}`, Ge = (e) => Array.isArray(e.slots) ? e.slots : e.slot == null ? [] : [e.slot], Ke = (e) => e === 0 ? "с внешней катушки" : `из слота ${e}`;
+function qe(e) {
+	let t = Ge(e);
+	return {
+		id: e.id,
+		number: `№${e.id}`,
+		label: e.label || e.material || "",
+		brand: e.brand || "",
+		colorName: e.color_name || "",
+		color: Ue.test(e.color_hex || "") ? e.color_hex : null,
+		active: e.active !== !1,
+		title: [e.label || e.material, e.color_name].filter(Boolean).join(" "),
+		left: `${J(e.remaining_g)} из ${J(e.net_g)}${q}г`,
+		pct: e.net_g > 0 ? Math.max(0, Math.min(100, Math.round(100 * e.remaining_g / e.net_g))) : 0,
+		slotNumber: e.slot ?? null,
+		slot: t.length ? t.map((e) => e === 0 ? "Внешняя" : `Слот ${e}`).join(", ") : "на складе",
+		raw: e
+	};
+}
+function Je(e, t = "", n = "", { retired: r = !1 } = {}) {
+	let i = String(t || "").trim().toLowerCase().replace(/^№/, "");
+	return (e || []).map(qe).filter((e) => e.active !== r && (!n || e.label === n) && (!i || String(e.id) === i || [
+		e.brand,
+		e.colorName,
+		e.label,
+		e.title
+	].some((e) => e.toLowerCase().includes(i)))).sort((e, t) => (e.slotNumber == null) - (t.slotNumber == null) || (e.slotNumber ?? 0) - (t.slotNumber ?? 0) || t.id - e.id);
+}
+function Ye(e) {
+	return [...new Set((e || []).map(qe).filter((e) => e.active && e.label).map((e) => e.label))].sort();
+}
+function Xe(e) {
+	return (e?.spools || []).filter((e) => e.key).sort((e, t) => t.id - e.id)[0]?.key || e?.materials?.[0]?.key || "";
+}
+function Ze(e, t) {
+	let n = (e?.defaults || {})[t] || {};
+	return {
+		material: t || "",
+		brand: n.brand || "",
+		price: n.price == null ? "" : String(n.price),
+		net_g: n.net_g == null ? "1000" : String(Math.round(n.net_g)),
+		color_hex: "#FFFFFF",
+		color_name: "белый"
+	};
+}
+function Y(e) {
+	return {
+		material: e.key || "",
+		brand: e.brand || "",
+		color_name: e.color_name || "",
+		color_hex: e.color_hex || "#FFFFFF",
+		price: e.price == null ? "" : String(e.price),
+		net_g: e.net_g == null ? "" : String(Math.round(e.net_g)),
+		remaining_g: e.remaining_g == null ? "" : String(Math.round(e.remaining_g))
+	};
+}
+function Qe(e) {
+	return {
+		...e,
+		remaining_g: e.net_g
+	};
+}
+function $e(e, t) {
+	let n = {
+		brand: e.brand,
+		material: e.material,
+		color_name: e.color_name,
+		color_hex: e.color_hex,
+		price: e.price,
+		net_g: e.net_g,
+		remaining_g: e.remaining_g
+	};
+	if (!t) return delete n.remaining_g, Object.fromEntries(Object.entries(n).map(([e, t]) => [e, String(t ?? "")]));
+	let r = Y(t), i = { id: String(t.id) };
+	for (let [e, t] of Object.entries(n)) t != null && String(t) !== String(r[e] ?? "") && (i[e] = String(t));
+	return i;
+}
+function et(e) {
+	return e?.tare_g == null ? {
+		line: We,
+		disabled: !0
+	} : {
+		line: "",
+		disabled: !1
+	};
+}
+function tt(e) {
+	let t = e?.data?.weigh;
+	if (!t) return null;
+	let n = `Осталось ${J((X(e.data.spool) || t.spool || {}).remaining_g)}${q}г`;
+	return {
+		line: t.warn && t.note ? `${n}. ${t.note}` : n,
+		warn: !!t.warn
+	};
+}
+function nt(e, t) {
+	let n = e?.data?.weigh;
+	return n ? {
+		...t,
+		...n.spool || {},
+		...X(e.data.spool) || {}
+	} : null;
+}
+function rt(e) {
+	let t = Number(String(e ?? "").trim().replace(",", "."));
+	return String(e ?? "").trim() && t > 0 ? t : null;
+}
+function it(e) {
+	let t = Ge(e);
+	return t.length ? `Убрать №${e.id}? Она уйдёт ${t.map(Ke).join(" и ")}` : "Точно убрать?";
+}
+function at(e) {
+	let t = /№(\d+) добавлена/.exec(e || "");
+	return t ? Number(t[1]) : null;
+}
+function ot(e) {
+	return e ? { all: !0 } : {};
+}
+function X(e) {
+	return e && typeof e == "object" && e.spool && typeof e.spool == "object" ? e.spool : null;
+}
+var st = {
+	low: "мало",
+	dry_due: "пора сушить",
+	no_calibration: "нет калибровки",
+	no_line: "без линейки"
+}, ct = Object.keys(st), lt = (e) => {
+	let t = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(e || ""));
+	return t ? `${t[3]}.${t[2]}.${t[1]}` : String(e || "");
+};
+function ut(e, t = null) {
+	return Array.isArray(e) ? ct.filter((t) => e.includes(t)).map((e) => ({
+		key: e,
+		label: e === "dry_due" && t ? `${st[e]}, сушили ${lt(t)}` : st[e]
+	})) : [];
+}
+var dt = /* @__PURE__ */ new Set([
+	"line",
+	"colour",
+	"batch",
+	"spool"
+]), ft = (e) => /temp|temperature/.test(e) ? " °C" : e === "filament_retraction_length" ? " мм" : e === "filament_max_volumetric_speed" ? " мм³/с" : "", pt = (e, t) => {
+	if (t == null || t === "") return "";
+	let n = Array.isArray(t) ? t.join(", ") : String(t);
+	return n ? `${n}${ft(e)}` : "";
+}, mt = "ручной пресет, без калибровки из базы", ht = "калибровок нет: значения из каталога и базового пресета";
+function gt(e) {
+	let t = e?.print_as;
+	if (!t || typeof t != "object") return {
+		preset: null,
+		lead: null,
+		rows: [],
+		notes: []
+	};
+	let n = (Array.isArray(t.rows) ? t.rows : []).map((e) => ({
+		key: e.key,
+		label: e.label || e.key,
+		value: pt(e.key, e.value),
+		source: e.source || "",
+		calibrated: dt.has(e.layer)
+	})), r = (Array.isArray(t.notes) ? t.notes : []).filter((e) => typeof e == "string" && e);
+	return !t.manual && n.length && !r.length && !n.some((e) => e.calibrated) && r.push(ht), {
+		preset: t.preset || null,
+		lead: t.manual ? mt : null,
+		rows: n,
+		notes: r
+	};
+}
+function _t(e, t = "") {
+	let n = String(t || "").toLowerCase().split(/\s+/).filter(Boolean);
+	return (Array.isArray(e) ? e : []).map((e) => ({
+		...e,
+		title: `${[e.brand, e.name].filter(Boolean).join(" ")}${e.local ? " (своя)" : ""}`,
+		hay: [
+			e.brand,
+			e.name,
+			e.material,
+			e.id,
+			...e.tags || []
+		].join(" ").toLowerCase()
+	})).filter((e) => n.every((t) => e.hay.includes(t)));
+}
+var vt = {
+	low: "низкая",
+	medium: "средняя",
+	high: "высокая"
+}, yt = (e, t) => Array.isArray(e) ? `${e.filter((e) => e != null).join("–")}${t}` : e == null ? "" : `${e}${t}`, bt = /^https?:\/\/\S+$/i;
+function xt(e) {
+	if (!e || typeof e != "object") return null;
+	let t = e.verified ? e.values || {} : e.reference || {}, n = [
+		["сопло", yt(t.nozzle_c, " °C")],
+		["стол", yt(t.bed_c, " °C")],
+		["плотность", t.density == null ? "" : `${t.density} г/см³`]
+	].filter(([, e]) => e), r = [];
+	return e.drying?.c != null && r.push(["сушка", `${e.drying.c} °C${e.drying.h == null ? "" : `, ${e.drying.h} ч`}`]), e.hygroscopic && r.push(["гигроскопичность", vt[e.hygroscopic] || e.hygroscopic]), {
+		title: [e.brand, e.name].filter(Boolean).join(" ") || e.id,
+		unverified: e.verified ? null : "не проверено",
+		reference: !e.verified && n.length ? e.reference_label || "справка, не применяется" : null,
+		facts: n,
+		more: r,
+		tips: (e.tips || []).filter((e) => typeof e == "string" && e),
+		sources: (e.sources || []).filter((e) => typeof e == "string" && e).map((e) => ({
+			href: bt.test(e) ? e : null,
+			text: e
+		}))
+	};
+}
+function St(e) {
+	return (e?.spools || []).map((e) => ({
+		value: e.kind,
+		label: e.tare_g == null ? e.kind : `${e.kind}, тара ${J(e.tare_g)}${q}г`
+	}));
+}
+var Ct = {
+	measured: "взвешена",
+	catalogue: "из линейки"
+};
+function wt(e) {
+	if (e?.tare_g == null) return "Тары нет";
+	let t = Ct[e.tare_source] || e.tare_source;
+	return `Тара ${J(e.tare_g)}${q}г${t ? `, ${t}` : ""}`;
+}
+function Tt(e) {
+	return (Array.isArray(e) ? e : []).map((e) => {
+		let t = Number(e.drift_g);
+		return {
+			at: e.at,
+			date: lt(e.date || e.at),
+			left: `${J(e.remaining_g)}${q}г`,
+			drift: e.drift_g == null || !Number.isFinite(t) ? "" : `${t < 0 ? "−" : "+"}${J(Math.abs(t))}${q}г`
+		};
+	});
+}
+var Et = [
+	"line_id",
+	"spool_kind",
+	"batch",
+	"colour_slug",
+	"seller",
+	"bought_on",
+	"low_stock_g"
+];
+function Dt(e) {
+	return Object.fromEntries(Et.map((t) => [t, e?.[t] == null ? "" : String(e[t])]));
+}
+function Ot(e, t) {
+	if (!e) return {};
+	let n = Dt(t), r = {}, i = [];
+	for (let t of Et) {
+		let a = String(e[t] ?? "").trim();
+		a !== n[t] && (a ? r[t] = a : i.push(t));
+	}
+	return i.includes("line_id") && (delete r.spool_kind, i.splice(0, i.length, ...i.filter((e) => e !== "spool_kind"))), i.length && (r.clear = i.join(",")), r;
+}
+// src/stock/Badges.jsx
+var kt = /* @__PURE__ */ new Set(["low", "dry_due"]);
+function At({ badges: e, lastDriedOn: t = null }) {
+	let n = ut(e, t);
+	return n.length ? /* @__PURE__ */ G("span", {
+		class: "bt-badges",
+		"aria-label": "Отметки",
+		children: n.map((e) => /* @__PURE__ */ G("span", {
+			class: W("bt-badge", kt.has(e.key) && "bt-badge-warn"),
+			children: e.label
+		}, e.key))
+	}) : null;
+}
+// src/stock/Form.jsx
+function Z({ title: e, children: t }) {
+	return /* @__PURE__ */ G("div", {
+		class: "bt-group",
+		role: "group",
+		"aria-label": e,
+		children: [/* @__PURE__ */ G("span", {
+			class: "bt-field-label",
+			children: e
+		}), t]
+	});
+}
+function Q({ draft: e, name: t, set: n, ...r }) {
+	return /* @__PURE__ */ G("input", {
+		class: "bt-input",
+		value: e[t] ?? "",
+		onInput: (e) => n({ [t]: e.currentTarget.value }),
+		...r
+	});
+}
+function jt({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial: a }) {
+	let o = (e.color_hex || "").toUpperCase();
+	return /* @__PURE__ */ G(S, { children: [
+		/* @__PURE__ */ G(Z, {
+			title: "Материал",
+			children: /* @__PURE__ */ G("select", {
+				class: "bt-input",
+				"aria-label": "Материал",
+				value: e.material,
+				onChange: (e) => a ? a(e.currentTarget.value) : t({ material: e.currentTarget.value }),
+				children: [r && !e.material ? /* @__PURE__ */ G("option", {
+					value: "",
+					children: "без пресета"
+				}) : null, (n || []).map((e) => /* @__PURE__ */ G("option", {
+					value: e.key,
+					children: e.label
+				}, e.key))]
+			})
+		}),
+		/* @__PURE__ */ G(Z, {
+			title: "Цвет",
+			children: [/* @__PURE__ */ G("div", {
+				class: "bt-palette",
+				children: He.map((e) => /* @__PURE__ */ G("button", {
+					type: "button",
+					class: W("bt-pick", o === e.hex && "bt-pick-on"),
+					style: { background: e.hex },
+					"aria-label": e.name,
+					title: e.name,
+					"aria-pressed": String(o === e.hex),
+					onClick: () => t({
+						color_hex: e.hex,
+						color_name: e.name
+					})
+				}, e.hex))
+			}), /* @__PURE__ */ G("div", {
+				class: "bt-line",
+				children: [/* @__PURE__ */ G("input", {
+					type: "color",
+					class: "bt-color",
+					"aria-label": "Свой цвет",
+					value: (e.color_hex || "#FFFFFF").toLowerCase(),
+					onInput: (e) => t({ color_hex: e.currentTarget.value.toUpperCase() })
+				}), /* @__PURE__ */ G(Q, {
+					draft: e,
+					name: "color_name",
+					set: t,
+					placeholder: "Название цвета",
+					maxLength: 40,
+					"aria-label": "Название цвета"
+				})]
+			})]
+		}),
+		/* @__PURE__ */ G(Z, {
+			title: "Бренд",
+			children: /* @__PURE__ */ G(Q, {
+				draft: e,
+				name: "brand",
+				set: t,
+				placeholder: "Бренд",
+				maxLength: 40,
+				"aria-label": "Бренд"
+			})
+		}),
+		r ? /* @__PURE__ */ G(Z, {
+			title: "Осталось, г",
+			children: /* @__PURE__ */ G("div", {
+				class: "bt-line",
+				children: [/* @__PURE__ */ G(Q, {
+					draft: e,
+					name: "remaining_g",
+					set: t,
+					inputMode: "numeric",
+					"aria-label": "Осталось, г"
+				}), /* @__PURE__ */ G("button", {
+					type: "button",
+					class: "bt-button bt-button-plain",
+					onClick: () => t(Qe(e)),
+					children: "Полная катушка"
+				})]
+			})
+		}) : null,
+		/* @__PURE__ */ G(Z, {
+			title: `Цена${i ? `, ${i}` : ""}`,
+			children: /* @__PURE__ */ G(Q, {
+				draft: e,
+				name: "price",
+				set: t,
+				inputMode: "decimal",
+				placeholder: "0",
+				"aria-label": "Цена"
+			})
+		}),
+		/* @__PURE__ */ G(Z, {
+			title: "Вес нетто, г",
+			children: /* @__PURE__ */ G(Q, {
+				draft: e,
+				name: "net_g",
+				set: t,
+				inputMode: "numeric",
+				placeholder: "1000",
+				"aria-label": "Вес нетто, г"
+			})
+		})
+	] });
+}
+// src/stock/LinePicker.jsx
+var Mt = 30, Nt = null, Pt = /* @__PURE__ */ new Map();
+async function Ft(e) {
+	return Nt ||= (await e("lines"))?.lines || [], Nt;
+}
+async function It(e, t) {
+	return Pt.has(t) || Pt.set(t, await e("line", { id: t })), Pt.get(t);
+}
+function $({ kb: e, set: t, name: n, title: r, ...i }) {
+	return /* @__PURE__ */ G("div", {
+		class: "bt-group",
+		role: "group",
+		"aria-label": r,
+		children: [/* @__PURE__ */ G("span", {
+			class: "bt-field-label",
+			children: r
+		}), /* @__PURE__ */ G("input", {
+			class: "bt-input",
+			"aria-label": r,
+			value: e[n] ?? "",
+			onInput: (e) => t({ [n]: e.currentTarget.value }),
+			...i
+		})]
+	});
+}
+function Lt({ view: e, onPick: t, onClose: n }) {
+	let [r, i] = B(Nt), [a, o] = B(null), [s, c] = B("");
+	async function l() {
+		o(null);
+		try {
+			i(await Ft(e));
+		} catch (e) {
+			o(String(e));
+		}
+	}
+	if (V(() => {
+		r || l();
+	}, []), a) return /* @__PURE__ */ G(S, { children: [/* @__PURE__ */ G("p", {
+		class: "bt-error",
+		children: a
+	}), /* @__PURE__ */ G(K, {
+		kind: "plain",
+		onClick: l,
+		children: "Повторить"
+	})] });
+	if (!r) return /* @__PURE__ */ G("p", {
+		class: "bt-note",
+		children: "Загружаю линейки…"
+	});
+	let u = _t(r, s);
+	return /* @__PURE__ */ G("div", {
+		class: "bt-picker",
+		children: [
+			/* @__PURE__ */ G("div", {
+				class: "bt-line",
+				children: [/* @__PURE__ */ G("input", {
+					type: "search",
+					class: "bt-input",
+					placeholder: "Бренд, материал, название",
+					"aria-label": "Поиск линейки",
+					value: s,
+					autoFocus: !0,
+					onInput: (e) => c(e.currentTarget.value)
+				}), /* @__PURE__ */ G(K, {
+					kind: "plain",
+					onClick: n,
+					children: "Отмена"
+				})]
+			}),
+			u.slice(0, Mt).map((e) => /* @__PURE__ */ G("button", {
+				type: "button",
+				class: "bt-row",
+				onClick: () => t(e.id),
+				children: /* @__PURE__ */ G("span", {
+					class: "bt-row-text",
+					children: [/* @__PURE__ */ G("span", { children: e.title }), /* @__PURE__ */ G("span", {
+						class: "bt-sub",
+						children: [
+							e.material,
+							" · ",
+							e.id
+						]
+					})]
+				})
+			}, e.id)),
+			u.length > Mt ? /* @__PURE__ */ G("p", {
+				class: "bt-note",
+				children: [
+					"Ещё ",
+					u.length - Mt,
+					", уточни поиск."
+				]
+			}) : null,
+			u.length ? null : /* @__PURE__ */ G("p", {
+				class: "bt-note",
+				children: "Ничего не нашлось."
+			})
+		]
+	});
+}
+function Rt({ kb: e, set: t, card: n, view: r, busy: i = !1 }) {
+	let a = n.spool, [o, s] = B(!1), [c, l] = B(null), [u, d] = B(null), f = e.line_id && e.line_id === a.line_id, p = f && !n.line;
+	V(() => {
+		if (d(null), !e.line_id || f) {
+			l(f ? n.line : null);
+			let r = St(n.line).map((e) => e.value);
+			f && n.line && e.spool_kind && !r.includes(e.spool_kind) && t({ spool_kind: a.spool_kind || "" });
+			return;
+		}
+		let i = !0;
+		return It(r, e.line_id).then((n) => {
+			if (!i) return;
+			l(n);
+			let r = St(n).map((e) => e.value);
+			r.includes(e.spool_kind) || t({ spool_kind: r.length === 1 ? r[0] : "" });
+		}, (e) => i && d(String(e))), () => {
+			i = !1;
+		};
+	}, [e.line_id, n]);
+	let m = e.line_id ? p ? `линейка ${e.line_id} не найдена` : (c && c.id === e.line_id ? [c.brand, c.name].filter(Boolean).join(" ") : null) || _t(Nt, "").find((t) => t.id === e.line_id)?.title || e.line_id : "без линейки", h = St(c && c.id === e.line_id ? c : null), g = a.low_stock_default == null ? "" : `${Math.round(a.low_stock_default)}`;
+	return /* @__PURE__ */ G("fieldset", {
+		class: "bt-section bt-fieldset",
+		disabled: i,
+		"aria-label": "Линейка",
+		children: [
+			/* @__PURE__ */ G("div", {
+				class: "bt-group",
+				role: "group",
+				"aria-label": "Линейка",
+				children: [
+					/* @__PURE__ */ G("span", {
+						class: "bt-field-label",
+						children: "Линейка"
+					}),
+					/* @__PURE__ */ G("div", {
+						class: "bt-line",
+						children: [
+							/* @__PURE__ */ G("span", {
+								class: p ? "bt-line-name bt-note-warn" : "bt-line-name",
+								children: m
+							}),
+							e.line_id ? /* @__PURE__ */ G(K, {
+								kind: "plain",
+								onClick: () => t({
+									line_id: "",
+									spool_kind: ""
+								}),
+								children: "Отвязать"
+							}) : null,
+							o ? null : /* @__PURE__ */ G(K, {
+								kind: "plain",
+								onClick: () => s(!0),
+								children: e.line_id ? "Сменить" : "Выбрать"
+							})
+						]
+					}),
+					u ? /* @__PURE__ */ G("p", {
+						class: "bt-error",
+						children: u
+					}) : null
+				]
+			}),
+			o ? /* @__PURE__ */ G(Lt, {
+				view: r,
+				onClose: () => s(!1),
+				onPick: (n) => {
+					s(!1), n !== e.line_id && t({ line_id: n });
+				}
+			}) : null,
+			e.line_id && !p ? /* @__PURE__ */ G("div", {
+				class: "bt-group",
+				role: "group",
+				"aria-label": "Тип катушки",
+				children: [/* @__PURE__ */ G("span", {
+					class: "bt-field-label",
+					children: "Тип катушки"
+				}), /* @__PURE__ */ G("select", {
+					class: "bt-input",
+					"aria-label": "Тип катушки",
+					value: e.spool_kind,
+					onChange: (e) => t({ spool_kind: e.currentTarget.value }),
+					children: [
+						/* @__PURE__ */ G("option", {
+							value: "",
+							children: "не указан"
+						}),
+						e.spool_kind && !h.some((t) => t.value === e.spool_kind) ? /* @__PURE__ */ G("option", {
+							value: e.spool_kind,
+							children: e.spool_kind
+						}) : null,
+						h.map((e) => /* @__PURE__ */ G("option", {
+							value: e.value,
+							children: e.label
+						}, e.value))
+					]
+				})]
+			}) : null,
+			/* @__PURE__ */ G("p", {
+				class: "bt-note",
+				children: wt(a)
+			}),
+			/* @__PURE__ */ G($, {
+				kb: e,
+				set: t,
+				name: "batch",
+				title: "Партия",
+				maxLength: 40
+			}),
+			/* @__PURE__ */ G($, {
+				kb: e,
+				set: t,
+				name: "colour_slug",
+				title: "Цвет в базе",
+				placeholder: "например jet-black",
+				maxLength: 40,
+				autocapitalize: "off",
+				spellcheck: !1
+			}),
+			/* @__PURE__ */ G($, {
+				kb: e,
+				set: t,
+				name: "seller",
+				title: "Продавец",
+				maxLength: 60
+			}),
+			/* @__PURE__ */ G($, {
+				kb: e,
+				set: t,
+				name: "bought_on",
+				title: "Куплена",
+				type: "date"
+			}),
+			/* @__PURE__ */ G($, {
+				kb: e,
+				set: t,
+				name: "low_stock_g",
+				title: "Порог «мало», г",
+				inputMode: "numeric",
+				placeholder: g ? `по умолчанию ${g}` : "0 выключает"
+			})
+		]
+	});
+}
+// src/stock/LineSummary.jsx
+function zt(e, t) {
+	let n = globalThis.Telegram?.WebApp;
+	n?.openLink && (e.preventDefault(), n.openLink(t));
+}
+function Bt({ line: e }) {
+	let [t, n] = B(!1), r = xt(e);
+	return r ? /* @__PURE__ */ G("section", {
+		class: "bt-section",
+		"aria-label": "Линейка в базе",
+		children: [
+			/* @__PURE__ */ G("span", {
+				class: "bt-section-title",
+				children: [r.title, r.unverified ? /* @__PURE__ */ G("span", {
+					class: "bt-badge",
+					children: r.unverified
+				}) : null]
+			}),
+			r.facts.length ? /* @__PURE__ */ G(S, { children: [r.reference ? /* @__PURE__ */ G("span", {
+				class: "bt-sub",
+				children: r.reference
+			}) : null, /* @__PURE__ */ G("dl", {
+				class: "bt-kv",
+				children: r.facts.map(([e, t]) => /* @__PURE__ */ G("div", {
+					class: "bt-kv-row",
+					children: [/* @__PURE__ */ G("dt", { children: e }), /* @__PURE__ */ G("dd", { children: t })]
+				}, e))
+			})] }) : null,
+			r.more.length ? /* @__PURE__ */ G("dl", {
+				class: "bt-kv",
+				children: r.more.map(([e, t]) => /* @__PURE__ */ G("div", {
+					class: "bt-kv-row",
+					children: [/* @__PURE__ */ G("dt", { children: e }), /* @__PURE__ */ G("dd", { children: t })]
+				}, e))
+			}) : null,
+			r.tips.length ? /* @__PURE__ */ G("ul", {
+				class: "bt-tips",
+				children: r.tips.map((e) => /* @__PURE__ */ G("li", { children: e }, e))
+			}) : null,
+			r.sources.length ? /* @__PURE__ */ G("div", {
+				class: "bt-sources",
+				children: [/* @__PURE__ */ G("button", {
+					type: "button",
+					class: "bt-link",
+					"aria-expanded": t,
+					onClick: () => n(!t),
+					children: [
+						"Источники (",
+						r.sources.length,
+						") ",
+						t ? "▾" : "▸"
+					]
+				}), t && r.sources.map((e) => e.href ? /* @__PURE__ */ G("a", {
+					class: "bt-source",
+					href: e.href,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					onClick: (t) => zt(t, e.href),
+					children: e.text
+				}, e.text) : /* @__PURE__ */ G("span", {
+					class: "bt-source",
+					children: e.text
+				}, e.text))]
+			}) : null
+		]
+	}) : null;
+}
+// src/stock/PrintAs.jsx
+function Vt({ card: e }) {
+	let t = gt(e);
+	return /* @__PURE__ */ G("section", {
+		class: "bt-section",
+		"aria-label": "Печатать будет так",
+		children: [
+			/* @__PURE__ */ G("span", {
+				class: "bt-section-title",
+				children: "Печатать будет так"
+			}),
+			t.preset ? /* @__PURE__ */ G("b", {
+				class: "bt-preset",
+				children: t.preset
+			}) : null,
+			t.lead ? /* @__PURE__ */ G("p", {
+				class: "bt-note",
+				children: t.lead
+			}) : null,
+			t.rows.length ? /* @__PURE__ */ G("dl", {
+				class: "bt-kv",
+				children: t.rows.map((e) => /* @__PURE__ */ G("div", {
+					class: "bt-kv-row",
+					children: [/* @__PURE__ */ G("dt", { children: e.label }), /* @__PURE__ */ G("dd", { children: [e.value ? /* @__PURE__ */ G("span", {
+						class: W(e.calibrated && "bt-calibrated"),
+						children: e.value
+					}) : null, /* @__PURE__ */ G("span", {
+						class: "bt-sub",
+						children: e.value ? ` · ${e.source}` : e.source
+					})] })]
+				}, e.key))
+			}) : null,
+			t.notes.map((e) => /* @__PURE__ */ G("p", {
+				class: "bt-note",
+				children: e
+			}, e))
+		]
+	});
+}
+// src/stock/Weighings.jsx
+function Ht({ weighings: e }) {
+	let t = Tt(e);
+	return /* @__PURE__ */ G("section", {
+		class: "bt-section",
+		"aria-label": "Взвешивания",
+		children: [/* @__PURE__ */ G("span", {
+			class: "bt-section-title",
+			children: "Взвешивания"
+		}), t.length ? /* @__PURE__ */ G("dl", {
+			class: "bt-kv",
+			children: t.map((e) => /* @__PURE__ */ G("div", {
+				class: "bt-kv-row",
+				children: [/* @__PURE__ */ G("dt", { children: e.date }), /* @__PURE__ */ G("dd", { children: [/* @__PURE__ */ G("span", {
+					class: "bt-nowrap",
+					children: ["осталось ", e.left]
+				}), e.drift ? /* @__PURE__ */ G("span", {
+					class: "bt-sub",
+					children: [" · ", /* @__PURE__ */ G("span", {
+						class: "bt-nowrap",
+						children: ["расхождение ", e.drift]
+					})]
+				}) : null] })]
+			}, e.at || e.date))
+		}) : /* @__PURE__ */ G("p", {
+			class: "bt-note",
+			children: "ещё не взвешивали"
+		})]
+	});
+}
+// src/stock/Card.jsx
+var Ut = 4e3;
+function Wt({ spool: e, run: t, onWeighed: n }) {
+	let [r, i] = B(""), [a, o] = B(null), [s, c] = B(!1), l = et(e);
+	async function u() {
+		if (s) return;
+		let i = rt(r);
+		if (i == null) {
+			o({
+				line: "Введи вес с катушкой в граммах.",
+				warn: !1
+			});
+			return;
+		}
+		c(!0);
+		let a;
+		try {
+			a = await t("weigh", {
+				id: String(e.id),
+				gross_g: String(i)
+			});
+		} finally {
+			c(!1);
+		}
+		let l = tt(a);
+		l ? (o(l), n(nt(a, e), a)) : a?.error && o({
+			line: a.error,
+			warn: !0
+		});
+	}
+	let d = a || l;
+	return /* @__PURE__ */ G("div", {
+		class: "bt-group",
+		role: "group",
+		"aria-label": "Вес с катушкой, г",
+		children: [
+			/* @__PURE__ */ G("span", {
+				class: "bt-field-label",
+				children: "Вес с катушкой, г"
+			}),
+			/* @__PURE__ */ G("div", {
+				class: "bt-line",
+				children: [/* @__PURE__ */ G("input", {
+					class: "bt-input",
+					inputMode: "decimal",
+					placeholder: "0",
+					"aria-label": "Вес с катушкой, г",
+					value: r,
+					disabled: l.disabled,
+					onInput: (e) => i(e.currentTarget.value)
+				}), /* @__PURE__ */ G(K, {
+					kind: "plain",
+					disabled: l.disabled || s,
+					onClick: u,
+					children: "Взвесить"
+				})]
+			}),
+			d.line ? /* @__PURE__ */ G("p", {
+				class: W("bt-note", d.warn && "bt-note-warn"),
+				children: d.line
+			}) : null
+		]
+	});
+}
+function Gt({ spool: e, inv: t, symbol: n, run: r, view: i, onDone: a }) {
+	let [o, s] = B(() => Y(e)), [c, l] = B(e), [u, d] = B(null), [f, p] = B(null), [m, h] = B(null), [g, _] = B(!1), [v, y] = B(!1), b = (e) => s((t) => ({
+		...t,
+		...e
+	})), x = (e) => h((t) => ({
+		...t,
+		...e
+	}));
+	function C(e, t) {
+		return X(e) ? (d(e), p(null), t && h(Dt(e.spool)), !0) : !1;
+	}
+	async function w() {
+		p(null);
+		try {
+			C(await i("spool", { id: e.id }), !0) || p("Карточка не прочиталась.");
+		} catch (e) {
+			p(String(e));
+		}
+	}
+	V(() => {
+		w();
+	}, []), V(() => {
+		if (!g) return;
+		let e = setTimeout(() => _(!1), Ut);
+		return () => clearTimeout(e);
+	}, [g]);
+	async function T(e, t = !1) {
+		if (v) return;
+		y(!0);
+		let n;
+		try {
+			n = await r("spool", e);
+		} finally {
+			y(!1);
+		}
+		if (!n?.text || n.error) return;
+		let i = n.data?.spool;
+		t && C(i, !0) ? (l(i.spool), s(Y(i.spool))) : a();
+	}
+	function E() {
+		let e = Ot(m, X(u)), t = {
+			...$e(o, c),
+			...e
+		};
+		return Object.keys(t).length === 1 ? a() : T(t, Object.keys(e).length > 0);
+	}
+	function D() {
+		return g ? (_(!1), T({
+			id: String(e.id),
+			active: "0"
+		})) : _(!0);
+	}
+	let O = e.active !== !1, k = X(u) || e;
+	return /* @__PURE__ */ G(Ve, {
+		class: "bt-stock",
+		children: [
+			/* @__PURE__ */ G("div", {
+				class: "bt-card-head",
+				children: [
+					/* @__PURE__ */ G("span", {
+						class: "bt-swatch",
+						style: /^#[0-9a-fA-F]{6}$/.test(k.color_hex || "") ? { background: k.color_hex } : null
+					}),
+					/* @__PURE__ */ G("span", {
+						class: "bt-title",
+						children: ["Катушка №", e.id]
+					}),
+					/* @__PURE__ */ G(At, {
+						badges: k.badges,
+						lastDriedOn: k.last_dried_on
+					})
+				]
+			}),
+			u && m ? /* @__PURE__ */ G(S, { children: [
+				/* @__PURE__ */ G(Rt, {
+					kb: m,
+					set: x,
+					card: u,
+					view: i,
+					busy: v
+				}),
+				/* @__PURE__ */ G(Vt, { card: u }),
+				/* @__PURE__ */ G(Bt, { line: u.line }),
+				/* @__PURE__ */ G(Ht, { weighings: u.weighings })
+			] }) : f ? /* @__PURE__ */ G("div", {
+				class: "bt-group",
+				children: [/* @__PURE__ */ G("p", {
+					class: "bt-error",
+					children: f
+				}), /* @__PURE__ */ G(K, {
+					kind: "plain",
+					onClick: w,
+					children: "Повторить"
+				})]
+			}) : /* @__PURE__ */ G("p", {
+				class: "bt-stock-loading",
+				children: "Загружаю карточку…"
+			}),
+			O ? /* @__PURE__ */ G(Wt, {
+				spool: e,
+				run: r,
+				onWeighed: (e, t) => {
+					l(e), b({ remaining_g: Y(e).remaining_g }), C(t?.data?.spool, !1);
+				}
+			}) : null,
+			/* @__PURE__ */ G("fieldset", {
+				class: "bt-fieldset bt-stock",
+				disabled: v,
+				"aria-label": "Катушка",
+				children: /* @__PURE__ */ G(jt, {
+					draft: o,
+					set: b,
+					materials: t?.materials,
+					existing: !0,
+					symbol: n
+				})
+			}),
+			/* @__PURE__ */ G("div", {
+				class: "bt-actions",
+				children: [/* @__PURE__ */ G(K, {
+					disabled: v,
+					onClick: E,
+					children: "Сохранить"
+				}), O ? /* @__PURE__ */ G(K, {
+					kind: "danger",
+					disabled: v,
+					onClick: D,
+					children: g ? it(e) : "Убрать со склада"
+				}) : /* @__PURE__ */ G(K, {
+					kind: "plain",
+					disabled: v,
+					onClick: () => T({
+						id: String(e.id),
+						active: "1"
+					}),
+					children: "Вернуть на склад"
+				})]
+			})
+		]
+	});
+}
+// src/ui/Chip.jsx
+function Kt({ on: e = !1, class: t, children: n, ...r }) {
+	return /* @__PURE__ */ G("button", {
+		type: "button",
+		class: W("bt-chip", e && "bt-chip-on", t),
+		"aria-pressed": String(e),
+		...r,
+		children: n
+	});
+}
+// src/stock/List.jsx
+function qt({ row: e, onOpen: t }) {
+	return /* @__PURE__ */ G("button", {
+		type: "button",
+		class: W("bt-row", !e.active && "bt-row-retired"),
+		onClick: () => t(e.id),
+		children: [/* @__PURE__ */ G("span", {
+			class: "bt-swatch",
+			style: e.color ? { background: e.color } : null
+		}), /* @__PURE__ */ G("span", {
+			class: "bt-row-text",
+			children: [
+				/* @__PURE__ */ G("span", { children: [
+					/* @__PURE__ */ G("b", { children: e.number }),
+					" ",
+					e.title,
+					e.brand ? /* @__PURE__ */ G("span", {
+						class: "bt-sub",
+						children: [" · ", e.brand]
+					}) : null
+				] }),
+				/* @__PURE__ */ G("span", {
+					class: "bt-bar",
+					children: /* @__PURE__ */ G("span", {
+						class: "bt-bar-fill",
+						style: { width: `${e.pct}%` }
+					})
+				}),
+				/* @__PURE__ */ G("span", {
+					class: "bt-sub",
+					children: [
+						e.left,
+						" · ",
+						e.active ? e.slot : "убрана"
+					]
+				}),
+				/* @__PURE__ */ G(At, {
+					badges: e.raw.badges,
+					lastDriedOn: e.raw.last_dried_on
+				})
+			]
+		})]
+	});
+}
+function Jt({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, onToggle: o, onOpen: s, onNew: c }) {
+	let l = e?.spools || [], u = Je(l, n, t ? "" : r, { retired: t }), d = t ? [] : Ye(l), f = n || r && !t ? "Ничего не нашлось." : t ? "Убранных катушек нет." : "Катушек пока нет. Добавь первую.";
+	return /* @__PURE__ */ G(S, { children: [
+		t ? /* @__PURE__ */ G(S, { children: [/* @__PURE__ */ G("button", {
+			type: "button",
+			class: "bt-link",
+			onClick: o,
+			children: "‹ Склад"
+		}), /* @__PURE__ */ G("span", {
+			class: "bt-section-title",
+			children: "Убранные"
+		})] }) : /* @__PURE__ */ G(K, {
+			onClick: c,
+			children: "+ Новая катушка"
+		}),
+		/* @__PURE__ */ G("input", {
+			type: "search",
+			class: "bt-input",
+			placeholder: "Поиск: №, бренд, цвет",
+			"aria-label": "Поиск катушки",
+			value: n,
+			onInput: (e) => i(e.currentTarget.value)
+		}),
+		d.length > 1 ? /* @__PURE__ */ G("div", {
+			class: "bt-chips",
+			children: [/* @__PURE__ */ G(Kt, {
+				on: r === "",
+				onClick: () => a(""),
+				children: "Все"
+			}), d.map((e) => /* @__PURE__ */ G(Kt, {
+				on: r === e,
+				onClick: () => a(e),
+				children: e
+			}, e))]
+		}) : null,
+		u.length ? u.map((e) => /* @__PURE__ */ G(qt, {
+			row: e,
+			onOpen: s
+		}, e.id)) : /* @__PURE__ */ G("p", {
+			class: "bt-note",
+			children: f
+		}),
+		t ? null : /* @__PURE__ */ G("button", {
+			type: "button",
+			class: "bt-link",
+			onClick: o,
+			children: "Убранные ▸"
+		})
+	] });
+}
+// src/stock/NewSpool.jsx
+function Yt({ inv: e, symbol: t, run: n, onDone: r }) {
+	let [i, a] = B(() => Ze(e, Xe(e))), [o, s] = B(null), [c, l] = B(!1), u = (e) => a((t) => ({
+		...t,
+		...e
+	}));
+	function d(t) {
+		let n = Ze(e, t);
+		u({
+			material: t,
+			brand: n.brand,
+			price: n.price,
+			net_g: n.net_g
+		});
+	}
+	async function f() {
+		if (c) return;
+		l(!0);
+		let e;
+		try {
+			e = await n("spool", $e(i, null));
+		} finally {
+			l(!1);
+		}
+		if (!e?.text || e.error) return;
+		let t = at(e.text);
+		t ? s(t) : r();
+	}
+	return o ? /* @__PURE__ */ G(Ve, {
+		class: "bt-done",
+		children: [
+			/* @__PURE__ */ G("div", {
+				class: "bt-number",
+				children: ["№", o]
+			}),
+			/* @__PURE__ */ G("p", { children: [
+				"Напиши №",
+				o,
+				" на катушке."
+			] }),
+			/* @__PURE__ */ G(K, {
+				onClick: r,
+				children: "Готово"
+			})
+		]
+	}) : /* @__PURE__ */ G(Ve, {
+		class: "bt-stock",
+		children: [
+			/* @__PURE__ */ G("div", {
+				class: "bt-title",
+				children: "Новая катушка"
+			}),
+			/* @__PURE__ */ G(jt, {
+				draft: i,
+				set: u,
+				materials: e?.materials,
+				symbol: t,
+				onMaterial: d
+			}),
+			/* @__PURE__ */ G("div", {
+				class: "bt-actions",
+				children: /* @__PURE__ */ G(K, {
+					disabled: c,
+					onClick: f,
+					children: "Добавить"
+				})
+			})
+		]
+	});
+}
+// src/stock/Stock.jsx
+function Xt({ api: e, host: t, toast: n, symbol: r }) {
+	let [i, a] = B(null), [o, s] = B(!1), [c, l] = B(null), [u, d] = B(""), [f, p] = B(""), [m, h] = B(null), g = H(0), _ = H(null);
+	async function v(t) {
+		let n = ++g.current;
+		try {
+			let r = await e.view("spools", ot(t));
+			if (n !== g.current) return;
+			r && a(r), l(null);
+		} catch (e) {
+			n === g.current && l(String(e));
+		}
+	}
+	V(() => {
+		v(o);
+	}, [o]);
+	async function y(t, r) {
+		let i;
+		try {
+			i = await e.request(t, r);
+		} catch (e) {
+			i = { error: `Не отправилось: ${F(e?.message || e)}` };
+		}
+		return i?.error ? n(i.error) : i?.text && n(i.text), i?.data?.spools ? (g.current++, a(i.data.spools), l(null)) : i?.text && !i.error && v(o), i;
+	}
+	let b = () => h(null), x = m !== null;
+	V(() => {
+		if (x && (_.current?.scrollIntoView?.({ block: "start" }), t?.back)) return t.back(b), () => t.back(null);
+	}, [x]);
+	let C;
+	if (!i) C = c ? /* @__PURE__ */ G(S, { children: [/* @__PURE__ */ G("p", {
+		class: "bt-error",
+		children: c
+	}), /* @__PURE__ */ G(K, {
+		kind: "plain",
+		onClick: () => v(o),
+		children: "Повторить"
+	})] }) : /* @__PURE__ */ G("p", {
+		class: "bt-stock-loading",
+		children: "Загружаю склад…"
+	});
+	else if (m === "new") C = /* @__PURE__ */ G(Yt, {
+		inv: i,
+		symbol: r,
+		run: y,
+		onDone: b
+	});
+	else if (x) {
+		let t = (i.spools || []).find((e) => e.id === m);
+		C = t ? /* @__PURE__ */ G(Gt, {
+			spool: t,
+			inv: i,
+			symbol: r,
+			run: y,
+			view: e.view,
+			onDone: b
+		}, t.id) : /* @__PURE__ */ G("p", {
+			class: "bt-note",
+			children: "Катушки больше нет в списке."
+		});
+	} else C = /* @__PURE__ */ G(Jt, {
+		inv: i,
+		all: o,
+		query: u,
+		material: f,
+		onQuery: d,
+		onMaterial: p,
+		onToggle: () => s(!o),
+		onOpen: h,
+		onNew: () => h("new")
+	});
+	return /* @__PURE__ */ G("div", {
+		class: "bt-stock",
+		ref: _,
+		children: [
+			x && !t?.back ? /* @__PURE__ */ G("button", {
+				type: "button",
+				class: "bt-link",
+				onClick: b,
+				children: "‹ Назад"
+			}) : null,
+			i && c ? /* @__PURE__ */ G("p", {
+				class: "bt-error",
+				children: c
+			}) : null,
+			C
+		]
+	});
+}
+// src/ui/Segments.jsx
+function Zt({ items: e, value: t, onChange: n, label: r }) {
+	return /* @__PURE__ */ G("div", {
+		class: "bt-segs",
+		role: "tablist",
+		"aria-label": r,
+		children: e.map((e) => /* @__PURE__ */ G("button", {
+			type: "button",
+			role: "tab",
+			"aria-selected": String(e.id === t),
+			class: W("bt-seg", e.id === t && "bt-seg-on"),
+			onClick: () => n(e.id),
+			children: e.label
+		}, e.id))
+	});
+}
+// src/ui/Toast.jsx
+function Qt({ text: e, onDone: t, ms: n = 2500 }) {
+	return V(() => {
+		if (!e) return;
+		let r = setTimeout(() => t?.(), n);
+		return () => clearTimeout(r);
+	}, [e]), e ? /* @__PURE__ */ G("div", {
+		class: "bt-toast",
+		role: "status",
+		children: e
+	}) : null;
+}
+// src/shell.jsx
+function $t({ host: e, api: t, loadLegacy: n }) {
+	let [r, i] = B(Ie), [a, o] = B(null), [s, c] = B(""), [l, u] = B(null), d = H(null), f = H(null), p = H(r);
+	function m(e) {
+		p.current = e, i(e), Le(e), h(e);
+	}
+	function h(e) {
+		Promise.resolve(f.current?.show(e)).catch(() => {});
+	}
+	let g = (t) => e.toast ? e.toast(t) : c(t);
+	V(() => t.onState(o), []), V(() => {
+		let r = !0, i = {
+			...e,
+			request: t.request,
+			onState: t.onState,
+			view: t.view,
+			toast: g
+		};
+		return n().then((e) => {
+			r && (f.current = e.mountLegacy(d.current, i, p.current, { go: m }));
+		}, (e) => {
+			r && u(`Вкладка не загрузилась: ${e?.message || e}`);
+		}), () => {
+			r = !1;
+		};
+	}, []);
+	let _ = ze(a);
+	return /* @__PURE__ */ G("div", {
+		class: "bt-shell",
+		children: [
+			/* @__PURE__ */ G("header", {
+				class: "bt-header",
+				children: [/* @__PURE__ */ G("span", {
+					class: "bt-state",
+					children: ["Принтер: ", _.label]
+				}), _.down ? /* @__PURE__ */ G("span", {
+					class: "bt-down",
+					children: _.down
+				}) : null]
+			}),
+			/* @__PURE__ */ G(Zt, {
+				items: Me,
+				value: r,
+				onChange: m,
+				label: "Разделы"
+			}),
+			l ? /* @__PURE__ */ G("p", {
+				class: "bt-error",
+				children: l
+			}) : null,
+			r === "spools" ? /* @__PURE__ */ G(Xt, {
+				api: t,
+				host: e,
+				toast: g,
+				symbol: a?.snapshot?.currency?.symbol || ""
+			}) : null,
+			/* @__PURE__ */ G("div", {
+				class: "bt-legacy",
+				ref: d
+			}),
+			/* @__PURE__ */ G(Qt, {
+				text: s,
+				onDone: () => c("")
+			})
+		]
+	});
+}
+// src/styles.css?inline
+var en = ".bambu-tab{color:var(--bt-text)}.bambu-tab .bt-shell{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-header{flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:4px 2px 0;display:flex}.bambu-tab .bt-state{font-weight:600}.bambu-tab .bt-down{color:var(--bt-danger);font-size:13px}.bambu-tab .bt-error{color:var(--bt-danger);margin:0}.bambu-tab .bt-segs{background:var(--bt-card);border-radius:10px;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:2px;padding:2px;display:grid}.bambu-tab .bt-seg,.bambu-tab .bt-chip,.bambu-tab .bt-button{appearance:none;box-sizing:border-box;min-height:44px;color:var(--bt-text);font:inherit;text-align:center;text-transform:none;letter-spacing:normal;box-shadow:none;cursor:pointer;background:0 0;border:1px solid #0000;border-radius:8px;margin:0;padding:0 14px}.bambu-tab .bt-seg-on{background:var(--bt-accent);color:var(--bt-accent-text);font-weight:600}.bambu-tab .bt-chip{border-color:var(--bt-hint);border-radius:18px;min-height:36px;padding:0 12px}.bambu-tab .bt-chip-on{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-primary{background:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-plain{border-color:var(--bt-accent);color:var(--bt-accent)}.bambu-tab .bt-button-danger{border-color:var(--bt-danger);color:var(--bt-danger)}.bambu-tab .bt-seg:disabled,.bambu-tab .bt-chip:disabled,.bambu-tab .bt-button:disabled{opacity:.5;cursor:default}.bambu-tab .bt-card{background:var(--bt-card);color:var(--bt-text);border-radius:12px;padding:12px}.bambu-tab .bt-field{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-field-label,.bambu-tab .bt-field-hint{color:var(--bt-hint);font-size:13px}.bambu-tab .bt-input{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);width:100%;min-height:44px;color:var(--bt-text);font:inherit;box-shadow:none;border-radius:8px;margin:0;padding:0 12px}.bambu-tab select.bt-input{appearance:auto}.bambu-tab .bt-input:focus{outline:2px solid var(--bt-accent);outline-offset:-1px}.bambu-tab .bt-sheet-back{z-index:20;background:#00000059;background:color-mix(in srgb, var(--bt-text) 35%, transparent);align-items:flex-end;display:flex;position:fixed;inset:0}.bambu-tab .bt-sheet{box-sizing:border-box;background:var(--bt-bg);width:100%;max-height:85vh;color:var(--bt-text);border-radius:16px 16px 0 0;padding:16px;overflow-y:auto}.bambu-tab .bt-sheet-title{margin-bottom:12px;font-weight:600}.bambu-tab .bt-toast{z-index:30;background:var(--bt-text);color:var(--bt-bg);text-align:center;border-radius:10px;padding:10px 14px;position:fixed;bottom:16px;left:16px;right:16px}.bambu-tab .bt-stock{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-stock-loading{color:var(--bt-hint);margin:0}.bambu-tab .bt-link{appearance:none;min-height:44px;color:var(--bt-accent);font:inherit;text-align:left;box-shadow:none;cursor:pointer;background:0 0;border:0;align-self:flex-start;margin:0;padding:0}.bambu-tab .bt-chips{flex-wrap:wrap;gap:6px;display:flex}.bambu-tab .bt-row{appearance:none;box-sizing:border-box;background:var(--bt-card);width:100%;min-height:44px;color:var(--bt-text);font:inherit;text-align:left;box-shadow:none;cursor:pointer;border:0;border-radius:12px;align-items:center;gap:10px;margin:0;padding:8px 10px;display:flex}.bambu-tab .bt-row-retired{opacity:.6}.bambu-tab .bt-row-text{overflow-wrap:anywhere;flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}.bambu-tab .bt-sub{color:var(--bt-hint);font-size:.875em}.bambu-tab .bt-swatch{width:22px;height:22px;box-shadow:inset 0 0 0 1px var(--bt-hint);border-radius:50%;flex:none}.bambu-tab .bt-bar{background:var(--bt-bg);border-radius:3px;height:6px;overflow:hidden}.bambu-tab .bt-bar-fill{background:var(--bt-accent);height:100%;display:block}.bambu-tab .bt-title{font-weight:600}.bambu-tab .bt-group{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-line{align-items:center;gap:8px;display:flex}.bambu-tab .bt-line>.bt-input{flex:1;min-width:0}.bambu-tab .bt-line>.bt-button{flex:none}.bambu-tab .bt-palette{grid-template-columns:repeat(8,1fr);gap:6px;display:grid}.bambu-tab .bt-pick{appearance:none;min-height:44px;box-shadow:inset 0 0 0 1px var(--bt-hint);cursor:pointer;border:0;border-radius:10px;margin:0;padding:0}.bambu-tab .bt-pick-on{box-shadow:0 0 0 3px var(--bt-bg), 0 0 0 5px var(--bt-accent)}.bambu-tab .bt-color{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);border-radius:8px;flex:none;width:52px;min-height:44px;margin:0;padding:2px}.bambu-tab .bt-note{color:var(--bt-hint);margin:0}.bambu-tab .bt-note-warn{color:var(--bt-danger)}.bambu-tab .bt-actions{flex-wrap:wrap;gap:8px;display:flex}.bambu-tab .bt-done{text-align:center;flex-direction:column;align-items:center;gap:8px;display:flex}.bambu-tab .bt-done p{margin:0}.bambu-tab .bt-number{font-size:48px;font-weight:700}.bambu-tab .bt-badges{flex-wrap:wrap;gap:4px;display:flex}.bambu-tab .bt-badge{border:1px solid var(--bt-hint);color:var(--bt-hint);white-space:nowrap;border-radius:10px;padding:1px 8px;font-size:12px;font-weight:400;line-height:16px;display:inline-block}.bambu-tab .bt-badge-warn{border-color:var(--bt-danger);color:var(--bt-danger)}.bambu-tab .bt-card-head{flex-wrap:wrap;align-items:center;gap:6px 10px;display:flex}.bambu-tab .bt-section{border-top:1px solid var(--bt-bg);flex-direction:column;gap:6px;padding-top:10px;display:flex}.bambu-tab .bt-fieldset{border:0;min-width:0;margin:0;padding:0}.bambu-tab .bt-fieldset.bt-section{border-top:1px solid var(--bt-bg);padding-top:10px}.bambu-tab .bt-fieldset:disabled{opacity:.6}.bambu-tab .bt-section-title{flex-wrap:wrap;align-items:center;gap:8px;font-weight:600;display:flex}.bambu-tab .bt-preset{overflow-wrap:anywhere}.bambu-tab .bt-kv{grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:0;display:grid}.bambu-tab .bt-kv-row{display:contents}.bambu-tab .bt-kv dt{color:var(--bt-hint)}.bambu-tab .bt-kv dd{overflow-wrap:anywhere;margin:0}.bambu-tab .bt-calibrated{font-weight:600}.bambu-tab .bt-nowrap{white-space:nowrap}.bambu-tab .bt-tips{margin:0;padding-left:20px}.bambu-tab .bt-sources{flex-wrap:wrap;gap:4px 10px;display:flex}.bambu-tab .bt-source{overflow-wrap:anywhere}.bambu-tab a.bt-source{color:var(--bt-accent)}.bambu-tab .bt-line-name{overflow-wrap:anywhere;flex:1;min-width:0}.bambu-tab .bt-picker{flex-direction:column;gap:6px;max-height:60vh;display:flex;overflow-y:auto}.bambu-tab .bt-picker .bt-row{background:var(--bt-bg)}", tn = [
+	[
+		"--bt-bg",
+		["secondary_bg_color"],
+		"#efeff4"
+	],
+	[
+		"--bt-text",
+		["text_color"],
+		"#000000"
+	],
+	[
+		"--bt-hint",
+		["hint_color"],
+		"#999999"
+	],
+	[
+		"--bt-accent",
+		["button_color", "link_color"],
+		"#2481cc"
+	],
+	[
+		"--bt-accent-text",
+		["button_text_color"],
+		"#ffffff"
+	],
+	[
+		"--bt-card",
+		["section_bg_color", "bg_color"],
+		"#ffffff"
+	],
+	[
+		"--bt-danger",
+		["destructive_text_color"],
+		"#e53935"
+	]
+];
+function nn(e) {
+	let t = {};
+	for (let [n, r, i] of tn) t[n] = r.map((t) => e?.[t]).find((e) => typeof e == "string" && e) || i;
+	return t;
+}
+function rn(e) {
+	return e?.colorScheme === "dark" ? "dark" : "light";
+}
+function an(e, t = globalThis.Telegram?.WebApp) {
+	let n = () => {
+		for (let [n, r] of Object.entries(nn(t?.themeParams))) e.style.setProperty(n, r);
+		e.style.setProperty("color-scheme", rn(t));
+	};
+	return n(), t?.onEvent?.("themeChanged", n), () => t?.offEvent?.("themeChanged", n);
+}
+// src/main.jsx
+var on = () => import("./legacy-print.js");
+function sn(e, t) {
+	let n = e.ownerDocument || globalThis.document, r = n.createElement("div");
+	r.className = "bambu-tab";
+	let i = n.createElement("style");
+	i.textContent = en;
+	let a = n.createElement("div");
+	r.append(i, a), e.append(r), an(r), le(/* @__PURE__ */ G($t, {
+		host: t,
+		api: pe(t),
+		loadLegacy: on
+	}), a);
+}
+export { sn as mount };

@@ -8,12 +8,13 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from bambu_mcp.store.models import (
+    Calibration,
     CONFIRMATION_TTL_S,
     JOB_STATUSES,
     Amortization,
@@ -31,7 +32,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 19
+_SCHEMA_VERSION = 21
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -181,6 +182,30 @@ _MIGRATIONS = {
     "    data_json TEXT NOT NULL,\n"
     "    updated_at TEXT NOT NULL\n"
     ");",
+    # A spool's colour slug; calibrated filament values per line/colour/batch/spool, per printer,
+    # nozzle diameter and type. History is kept: a new record deactivates the previous one.
+    20: "ALTER TABLE spools ADD COLUMN colour_slug TEXT;\n"
+    "CREATE TABLE calibrations (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    line_id TEXT NOT NULL,\n"
+    "    scope TEXT NOT NULL CHECK (scope IN ('line','colour','batch','spool')),\n"
+    "    scope_key TEXT NOT NULL DEFAULT '',\n"
+    "    printer_profile TEXT NOT NULL,\n"
+    "    nozzle_diameter TEXT NOT NULL,\n"
+    "    nozzle_type TEXT NOT NULL DEFAULT 'standard' CHECK (nozzle_type IN ('standard','high-flow')),\n"
+    "    values_json TEXT NOT NULL,\n"
+    "    test TEXT NOT NULL,\n"
+    "    measured_on TEXT NOT NULL,\n"
+    "    notes TEXT,\n"
+    "    active INTEGER NOT NULL DEFAULT 1,\n"
+    "    created_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE INDEX calibrations_line ON calibrations (line_id, active);",
+    # Drying and low-stock care: the last drying date (ISO), a per-spool low-stock threshold in grams
+    # (0 turns the notice off) and when the low-stock notice was sent (empty until it is).
+    21: "ALTER TABLE spools ADD COLUMN last_dried_on TEXT;\n"
+    "ALTER TABLE spools ADD COLUMN low_stock_g REAL;\n"
+    "ALTER TABLE spools ADD COLUMN low_notified_at TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -208,6 +233,10 @@ _SPOOL_FIELDS = frozenset(
         "batch",
         "seller",
         "bought_on",
+        "colour_slug",
+        "last_dried_on",
+        "low_stock_g",
+        "low_notified_at",
     }
 )
 _PRINT_FIELDS = frozenset(
@@ -262,6 +291,28 @@ def _spool(row: sqlite3.Row) -> Spool:
         batch=row["batch"],
         seller=row["seller"],
         bought_on=row["bought_on"],
+        colour_slug=row["colour_slug"],
+        last_dried_on=row["last_dried_on"],
+        low_stock_g=row["low_stock_g"],
+        low_notified_at=row["low_notified_at"],
+    )
+
+
+def _calibration(row: sqlite3.Row) -> Calibration:
+    return Calibration(
+        id=row["id"],
+        line_id=row["line_id"],
+        scope=row["scope"],
+        scope_key=row["scope_key"],
+        printer_profile=row["printer_profile"],
+        nozzle_diameter=row["nozzle_diameter"],
+        nozzle_type=row["nozzle_type"],
+        values=json.loads(row["values_json"]),
+        test=row["test"],
+        measured_on=date.fromisoformat(row["measured_on"]),
+        notes=row["notes"],
+        active=bool(row["active"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
     )
 
 
@@ -516,13 +567,14 @@ class Store:
         batch: str | None = None,
         seller: str | None = None,
         bought_on: str | None = None,
+        colour_slug: str | None = None,
     ) -> int:
         with self._tx() as conn:
             cur = conn.execute(
                 "INSERT INTO spools (brand, material, color_name, color_hex, filament_preset,"
                 " price_uah, net_g, remaining_g, tray_info_idx, nozzle_temp_min, nozzle_temp_max,"
-                " currency, line_id, spool_kind, tare_g, tare_source, batch, seller, bought_on)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " currency, line_id, spool_kind, tare_g, tare_source, batch, seller, bought_on, colour_slug)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     brand,
                     material,
@@ -543,6 +595,7 @@ class Store:
                     batch,
                     seller,
                     bought_on,
+                    colour_slug,
                 ),
             )
             return int(cur.lastrowid)
@@ -562,6 +615,12 @@ class Store:
             cur = conn.execute(f"UPDATE spools SET {assignments} WHERE id = ?", (*fields.values(), id))
             if cur.rowcount == 0:
                 raise KeyError(f"no spool {id}")
+
+    def mark_dried(self, spool_ids: Iterable[int], on: date) -> None:
+        """Record the drying date of the given spools in one transaction."""
+        rows = [(on.isoformat(), int(i)) for i in spool_ids]
+        with self._tx() as conn:
+            conn.executemany("UPDATE spools SET last_dried_on = ? WHERE id = ?", rows)
 
     def spools(self, active_only: bool = True) -> list[Spool]:
         sql = "SELECT * FROM spools" + (" WHERE active = 1" if active_only else "") + " ORDER BY id"
@@ -603,6 +662,69 @@ class Store:
             "SELECT * FROM weighings WHERE spool_id = ? ORDER BY at DESC, id DESC LIMIT ?", (spool_id, limit)
         )
         return [_weighing(r) for r in rows]
+
+    # -- calibrations ------------------------------------------------------
+
+    _CAL_KEY = (
+        "line_id = ? AND scope = ? AND scope_key = ? AND printer_profile = ?"
+        " AND nozzle_diameter = ? AND nozzle_type = ?"
+    )
+
+    def add_calibration(
+        self,
+        line_id: str,
+        scope: str,
+        scope_key: str,
+        printer_profile: str,
+        nozzle_diameter: str,
+        nozzle_type: str,
+        values: dict[str, float | int],
+        test: str,
+        measured_on: date,
+        notes: str | None,
+        now: datetime,
+    ) -> Calibration:
+        """Store a calibration as the active one of its key; the previous active one is kept inactive."""
+        key = (line_id, scope, scope_key, printer_profile, nozzle_diameter, nozzle_type)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO calibrations (line_id, scope, scope_key, printer_profile, nozzle_diameter,"
+                " nozzle_type, values_json, test, measured_on, notes, active, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (*key, json.dumps(values), test, measured_on.isoformat(), notes, now.isoformat()),
+            )
+            new_id = int(cur.lastrowid)
+            conn.execute(f"UPDATE calibrations SET active = 0 WHERE {self._CAL_KEY} AND active = 1", key)
+            conn.execute("UPDATE calibrations SET active = 1 WHERE id = ?", (new_id,))
+            return _calibration(conn.execute("SELECT * FROM calibrations WHERE id = ?", (new_id,)).fetchone())
+
+    def calibrations(self, line_id: str | None = None, active_only: bool = True) -> list[Calibration]:
+        """Calibrations, newest first, optionally of one line and only the active ones."""
+        where = []
+        args: list[Any] = []
+        if line_id is not None:
+            where.append("line_id = ?")
+            args.append(line_id)
+        if active_only:
+            where.append("active = 1")
+        sql = "SELECT * FROM calibrations" + (" WHERE " + " AND ".join(where) if where else "")
+        rows = self._conn().execute(sql + " ORDER BY created_at DESC, id DESC", args)
+        return [_calibration(r) for r in rows]
+
+    def set_calibration_active(self, id: int, active: bool) -> None:
+        """Switch a calibration on or off. Switching one on switches off the active one of its key."""
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM calibrations WHERE id = ?", (id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no calibration {id}")
+            if active:
+                key = tuple(row[c] for c in (
+                    "line_id", "scope", "scope_key", "printer_profile", "nozzle_diameter", "nozzle_type"))
+                conn.execute(
+                    f"UPDATE calibrations SET active = 0 WHERE {self._CAL_KEY} AND active = 1 AND id != ?",
+                    (*key, id),
+                )
+            conn.execute("UPDATE calibrations SET active = ? WHERE id = ?", (int(active), id))
 
     def local_lines(self) -> dict[str, dict]:
         """The owner's local catalogue entries: line id -> the keys they set."""

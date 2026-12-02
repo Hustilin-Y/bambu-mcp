@@ -247,6 +247,37 @@ def tariff_reminder(tariff: Tariff, symbol: str) -> str:
     return f"Проверь тариф на электроэнергию: сейчас {rate} с {tariff.valid_from:%d.%m.%Y}"
 
 
+DRY_REMIND_UNKNOWN = "когда сушилась, неизвестно"
+DRY_REMIND_CLOSING = "Сушить: попроси ассистента или нажми в Складе."
+
+
+def drying_reminder(units: Mapping[int, Sequence[tuple[Spool, int | None]]]) -> str:
+    """The daily drying reminder: spools per AMS unit (index from 0) with the days since their drying,
+    None when the date is unknown."""
+    blocks = ["💧 Пора сушить катушки в AMS."]
+    for ams in sorted(units):
+        lines = [f"AMS {ams + 1}"]
+        for spool, days in units[ams]:
+            when = DRY_REMIND_UNKNOWN if days is None else f"сушилась {days} дн. назад"
+            name = md_literal(f"{spool.brand} {spool.material} {spool.color_name}")
+            lines.append(f"• №{spool.id} {name}: {when}")
+        blocks.append("\n".join(lines))
+    blocks.append(DRY_REMIND_CLOSING)
+    return "\n\n".join(blocks)
+
+
+def low_stock_notice(spool: Spool, symbol: str, code: str | None = None) -> str:
+    """One spool's low-stock message: its remaining grams and, when recorded, the last purchase
+    (price in the spool's own currency, seller). ``symbol``/``code``: the current currency."""
+    name = md_literal(f"{spool.brand} {spool.material} {spool.color_name}")
+    text = f"Катушка №{spool.id} {name}: осталось {round(spool.remaining_g)} г."
+    if spool.price_uah > 0:
+        label = md_literal(currency_label(spool.currency, symbol, code))
+        text += f" Последняя покупка {_number(spool.price_uah)} {label}"
+        text += f", продавец {md_literal(spool.seller)}." if spool.seller else "."
+    return text
+
+
 def _duration(minutes: int) -> str:
     hours, mins = divmod(max(minutes, 0), 60)
     return f"{hours} ч {mins:02d} мин" if hours else f"{mins} мин"
@@ -370,6 +401,11 @@ def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]
         if c.warning:
             lines.append(c.warning)
     return lines
+
+
+def tip_lines(tips: Sequence[str]) -> list[str]:
+    """«Совет: <tip>» per tip, escaped like the other proposal lines."""
+    return [f"Совет: {md_literal(tip)}" for tip in tips]
 
 
 def filament_pick_buttons(job_id: int, indexes: Sequence[int]) -> list[list[Button]]:
@@ -960,3 +996,77 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
     {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},
 )
+
+
+# -- where a filament's settings come from (filament KB stage 2) -----------------------------
+
+_VALUE_WORDS = {
+    "filament_flow_ratio": "поток",
+    "pressure_advance": "K",
+    "filament_max_volumetric_speed": "макс. расход",
+    "nozzle_temperature": "температура сопла",
+    "nozzle_temperature_initial_layer": "температура сопла",
+    "nozzle_temperature_range_low": "диапазон сопла",
+    "nozzle_temperature_range_high": "диапазон сопла",
+    "filament_retraction_length": "ретракт",
+    "filament_retraction_speed": "ретракт",
+    "fan_min_speed": "обдув",
+    "fan_max_speed": "обдув",
+    "overhang_fan_speed": "обдув",
+    "filament_density": "плотность",
+    "slow_down_layer_time": "время слоя",
+}
+_CALIBRATION_PREFIX = "калибровка "
+
+
+def value_word(key: str) -> str | None:
+    """The Russian word for a filament preset key (the chat's settings lines and the tab's spool card), None
+    for a key without one."""
+    if key.endswith("_plate_temp") or key.endswith("_plate_temp_initial_layer"):
+        return "стол"
+    return _VALUE_WORDS.get(key)
+
+
+def _value_word(key: str) -> str:
+    return value_word(key) or key
+
+
+def _source_words(source: str) -> str:
+    """«из калибровки 03.12» for a calibration source, «из каталога» for the catalogue's."""
+    if source.startswith(_CALIBRATION_PREFIX):
+        return "из калибровки " + source[len(_CALIBRATION_PREFIX):].split(",")[0]
+    return "из каталога" if source == "каталог" else f"из {source}"
+
+
+def _and(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " и " + items[-1]
+
+
+def _value_phrases(values: Mapping[str, object]) -> dict[str, list[str]]:
+    """The source words of each group, with its values: «поток 0.98», «K 0.025», «стол»."""
+    groups: dict[str, dict[str, list[object]]] = {}
+    for key, v in values.items():
+        words = _source_words(v.source)  # type: ignore[attr-defined]
+        groups.setdefault(words, {}).setdefault(_value_word(key), []).append(v.value)  # type: ignore[attr-defined]
+    out: dict[str, list[str]] = {}
+    for words, by_word in groups.items():
+        out[words] = [f"{w} {vs[0]:g}" if len(vs) == 1 else w for w, vs in by_word.items()]
+    return out
+
+
+def filament_source_lines(resolution, manual_preset: str, prefix: str = "") -> list[str]:
+    """The proposal's lines for one filament: its preset and where the values come from, then the
+    resolver's notes. ``resolution`` None: a hand-made preset (``manual_preset``), no calibration.
+    ``prefix``: «Цвет 2: » in a multi-colour job."""
+    if resolution is None:
+        plain = md_literal(manual_preset) if manual_preset else "не задан"
+        return [f"{prefix}{'ручной' if prefix else 'Ручной'} пресет {plain}, без калибровки из базы"]
+    parts = [f"{_and(words)} {src}" for src, words in _value_phrases(resolution.values).items()]
+    rest = md_literal(resolution.base.split(" @")[0])
+    parts.append(f"{'остальное' if parts else 'всё'} из {rest}")
+    head = f"{prefix}{'пресет' if prefix else 'Пресет'} {md_literal(resolution.preset_name)}"
+    lines = [f"{head}: {', '.join(parts)}"]
+    if resolution.notes_ru:
+        notes = ". ".join(n[:1].upper() + n[1:] for n in resolution.notes_ru)
+        lines.append(md_literal(notes))
+    return lines

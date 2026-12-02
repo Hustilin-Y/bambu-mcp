@@ -36,7 +36,8 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
-from bambu_mcp.catalogue import load_builtin
+from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
+from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.cost import (
     CostBreakdown,
@@ -60,6 +61,7 @@ from bambu_mcp.evaluation import (
     score,
     strength_proxy,
 )
+from bambu_mcp.filament_resolve import Resolution, resolve
 from bambu_mcp.foreign import Plan, file_picker, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
@@ -79,10 +81,13 @@ from bambu_mcp.messages import (
     UNLOAD_ASK_TEXT,
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
+    drying_reminder,
+    low_stock_notice,
     unload_buttons,
     eval_buttons,
     fit_question,
     filament_lines,
+    filament_source_lines,
     filament_pick_buttons,
     filament_slot_buttons,
     goal_buttons,
@@ -107,6 +112,7 @@ from bambu_mcp.messages import (
     spool_buttons,
     spool_question,
     start_buttons,
+    tip_lines,
     control_buttons,
     snap_buttons,
     stop_buttons,
@@ -145,6 +151,7 @@ from bambu_mcp.proposal import (
     job_hints,
     job_material,
     last_settings,
+    layer_lock,
     pick_slot,
     pick_slots,
     predict_cost,
@@ -169,7 +176,7 @@ from bambu_mcp.slicer import (
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
-from bambu_mcp.materials import dry_preset
+from bambu_mcp.materials import dry_settings
 
 log = logging.getLogger(__name__)
 
@@ -186,6 +193,10 @@ ACTIVE_STATES = frozenset({"PREPARE", "RUNNING", "PAUSE"})
 AUTH_FAILED_TEXT = "Принтер отклонил код доступа: проверь, не сменился ли он"
 TARIFF_META_KEY = "tariff_reminded_on"
 TARIFF_CHECK_INTERVAL_S = 24 * 3600
+DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
+LOW_STOCK_BASELINE_META_KEY = "low_stock_baseline"  # set once the spools already low were stamped silently
+LOW_STOCK_CHECK_INTERVAL_S = 10 * 60  # the safety net: the hooks after a booking or a weighing do the work
+DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
 MAX_SPOOL_BUTTONS = MAX_BUTTONS - 1  # plus "не списывать"
@@ -355,6 +366,16 @@ class Slicer(Protocol):
 
     async def fetch_toolpath(self, name: str, dest: Path) -> None: ...
 
+    def known_bases(self) -> frozenset[str] | None: ...
+
+    def forget_bases(self) -> None: ...
+
+    async def bases(self) -> frozenset[str] | None: ...
+
+    async def studio_presets(self) -> list[dict]: ...
+
+    async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict: ...
+
 
 class Waker(Protocol):
     """``slicer.GatewayWaker``."""
@@ -394,6 +415,9 @@ class SlicePlan:
     presets: tuple[str, ...] = ()
     colors: tuple[str, ...] = ()
     spools_by_filament: Mapping[int, Spool | None] = field(default_factory=dict)
+    # The generated preset of each linked spool (filament_resolve), None for an unlinked one:
+    # one entry for a single-filament job with a spool, else aligned with ``presets``.
+    resolutions: tuple[Resolution | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -505,6 +529,28 @@ def notify_dedupe(key: str) -> str:
     if len(key) <= DEDUPE_MAX:
         return key
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def dry_due_days(spool: Spool, line: Line | None, settings: Settings, today: date) -> tuple[bool, int | None]:
+    """(due, days since the last drying or None when unknown): the daily drying reminder's rule for
+    one spool. Due when its level (the line's, else the material's: composites take the base
+    polymer's) is high or medium and the last drying is older than that level's limit or unknown."""
+    days = (today - date.fromisoformat(spool.last_dried_on)).days if spool.last_dried_on else None
+    if line is None:  # no line: the material's default level
+        line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
+    limits = {"high": settings.dry_remind_days_high, "medium": settings.dry_remind_days_medium}
+    limit = limits.get(effective_hygroscopic(line))
+    return limit is not None and (days is None or days > limit), days
+
+
+def default_plate_type(store: Store, profile: Any) -> str:
+    """The bed type slicing uses when a model names none: the default plate's, else Textured PEI."""
+    for plate in store.plates():
+        if plate.is_default:
+            if plate.bed_type in profile.plate_types:
+                return plate.bed_type
+            log.warning("default plate %d has an unknown bed type, using %s", plate.id, DEFAULT_PLATE_TYPE)
+    return DEFAULT_PLATE_TYPE
 
 
 def _tray_slot(report: dict) -> Slot | None:
@@ -764,6 +810,11 @@ class Service:
                     out.append(tray.tray_type)
         return out
 
+    def dry_defaults(self, ams: int) -> tuple[Any, int, int]:
+        """The AMS type and cooling (preset), temperature and hours a start without values uses:
+        the loaded spools' catalogue lines, else the material presets, clamped to the profile's range."""
+        return dry_settings(self.unit_spools(ams), catalogue_for(self._store), self._settings.profile.ams_drying)
+
     def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
         """Start drying an AMS unit: idle printer, no reason from the unit, not drying already. Sent
         once. The next reports show whether the printer took it (``drying_watch``)."""
@@ -781,9 +832,9 @@ class Service:
         if dryer.reasons:
             raise DryRefused("reason", f"the printer says AMS unit {ams} can't dry now: {list(dryer.reasons)}",
                              reason_text(dryer.reasons))
-        preset = dry_preset(self.unit_spools(ams))
-        temp = min(max(preset.temp, rng.temp_min), rng.temp_max) if temp is None else temp
-        hours = preset.hours if hours is None else hours
+        preset, default_temp, default_hours = self.dry_defaults(ams)
+        temp = default_temp if temp is None else temp
+        hours = default_hours if hours is None else hours
         try:
             sent = self._running_link().dry(ams=ams, filament=preset.type, temp=temp, hours=hours,
                                             cooling_temp=preset.cooling)
@@ -847,6 +898,16 @@ class Service:
                     self._dry_ended[dryer.ams] = old.minutes_left or 0
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
+                    try:
+                        self._mark_unit_dried(dryer.ams, at)
+                    except Exception:
+                        log.exception("marking the spools of AMS %d as dried failed", dryer.ams + 1)
+
+    def _mark_unit_dried(self, ams: int, at: datetime) -> None:
+        """A run that ended by itself: every active spool mapped to the unit's slots was dried today."""
+        ids = [s.id for s in self.unit_spools(ams) if isinstance(s, Spool)]
+        if ids:
+            self._store.mark_dried(ids, at.astimezone(self._tz).date())
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -876,6 +937,8 @@ class Service:
             asyncio.create_task(self._send_outbox(), name="bambu-outbox"),
             asyncio.create_task(self._consume_presses(), name="bambu-presses"),
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
+            asyncio.create_task(self._drying_reminder_loop(), name="bambu-dry-remind"),
+            asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         link.start()
@@ -921,6 +984,85 @@ class Service:
             self._enqueue("tariff", text, f"tariff-reminder|{today.isoformat()}")
             self._store.set_meta(TARIFF_META_KEY, today.isoformat())
         return True
+
+    def check_drying_reminder(self, now: datetime) -> bool:
+        """Queue the daily drying reminder when due. Returns True when it was queued.
+
+        At or after ``dry_remind_hour`` (owner's time), once a day: hygroscopic spools in AMS slots
+        (line level high or medium) whose last drying is older than the limit or unknown. The sent
+        date is kept in meta because the outbox forgets a message once it is delivered.
+        """
+        local = now.astimezone(self._tz)
+        if local.hour < self._settings.dry_remind_hour:
+            return False
+        today = local.date()
+        if self._store.get_meta(DRY_REMIND_META_KEY) == today.isoformat():
+            return False
+        units = self._dry_due(today)
+        if not units:
+            return False
+        with self._store.transaction():
+            self._enqueue("drying", drying_reminder(units), f"dry-remind|{today.isoformat()}")
+            self._store.set_meta(DRY_REMIND_META_KEY, today.isoformat())
+        return True
+
+    def _dry_due(self, today: date) -> dict[int, list[tuple[Spool, int | None]]]:
+        """Per AMS unit: the loaded spools that are hygroscopic enough and not dried recently."""
+        catalogue = catalogue_for(self._store)
+        out: dict[int, list[tuple[Spool, int | None]]] = {}
+        drying = {d.ams for d in self._state.dryers if d.status in ACTIVE}
+        for ams in sorted({tray.ams for tray in self._state.trays}):
+            if not 0 <= ams < self._settings.profile.ams_units or ams in drying:
+                continue  # the external spool, an AMS HT, or a unit that is drying right now
+            for spool in self.unit_spools(ams):
+                if isinstance(spool, str):
+                    continue
+                line = catalogue.lines.get(spool.line_id) if spool.line_id else None
+                due, days = dry_due_days(spool, line, self._settings, today)
+                if due:
+                    out.setdefault(ams, []).append((spool, days))
+        return out
+
+    def check_low_stock(self) -> list[int]:
+        """Queue one notice per active spool that fell to its threshold. Returns their ids.
+
+        The threshold is the spool's own ``low_stock_g`` (0 turns it off) or the config's. A spool
+        notifies once: ``low_notified_at`` is set with the message and cleared when the remaining
+        grams are above the threshold again, so a later fall notifies anew. The very first check
+        only stamps the spools that are low already, without a message (nothing crossed then).
+
+        Safe to call after a write has committed: a failure is logged and gives [].
+        """
+        try:
+            return self._check_low_stock()
+        except Exception:
+            log.exception("low-stock check failed")
+            return []
+
+    def _check_low_stock(self) -> list[int]:
+        notified: list[int] = []
+        code, symbol = self._store.currency()
+        stamp = self._clock().isoformat()
+        with self._store.transaction():
+            baseline = self._store.get_meta(LOW_STOCK_BASELINE_META_KEY) is None
+            for spool in self._store.spools(active_only=True):
+                limit = spool.low_stock_g if spool.low_stock_g is not None else self._settings.low_stock_g
+                low = limit > 0 and spool.remaining_g is not None and spool.remaining_g <= limit
+                if low and not spool.low_notified_at:
+                    if not baseline:
+                        self._enqueue("low-stock", low_stock_notice(spool, symbol, code), f"low|{spool.id}|{stamp}")
+                        notified.append(spool.id)
+                    self._store.update_spool(spool.id, low_notified_at=stamp)
+                elif not low and spool.low_notified_at:
+                    self._store.update_spool(spool.id, low_notified_at=None)
+            if baseline:
+                self._store.set_meta(LOW_STOCK_BASELINE_META_KEY, stamp)
+        return notified
+
+    async def _low_stock_loop(self) -> None:
+        while True:
+            self.check_low_stock()
+            await asyncio.sleep(LOW_STOCK_CHECK_INTERVAL_S)
 
     async def send_next(self) -> float | None:
         """Try the oldest outbox message once.
@@ -1221,6 +1363,14 @@ class Service:
                 log.exception("tariff reminder check failed")
             await asyncio.sleep(TARIFF_CHECK_INTERVAL_S)
 
+    async def _drying_reminder_loop(self) -> None:
+        while True:
+            try:
+                self.check_drying_reminder(self._clock())
+            except Exception:
+                log.exception("drying reminder check failed")
+            await asyncio.sleep(DRY_REMIND_CHECK_INTERVAL_S)
+
     # -- outbox ----------------------------------------------------------------
 
     def _enqueue(
@@ -1418,6 +1568,7 @@ class Service:
                 text = self._on_job_press(press)
             else:
                 text = self._journal.on_press(press)
+                self.check_low_stock()  # a spool answer books grams
             if text is not None:
                 await self._notifier.edit(press.message_id, text)
         except Exception:
@@ -1567,6 +1718,7 @@ class Service:
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
         if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
+            self.check_low_stock()
             return
         buttons = ref = expires_at = None
         keep = False
@@ -1595,6 +1747,7 @@ class Service:
         # No questions for a print interrupted unseen: there is no finished part to ask about.
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
+        self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
@@ -1663,6 +1816,7 @@ class Service:
             self._journal.set_plan(print_id, plan)
         except Exception:
             log.exception("recording a foreign print's grams failed")
+        self.check_low_stock()  # the plan may have booked grams
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
@@ -1843,6 +1997,7 @@ class Service:
             variant=variant,
             checks=manifest.checks,
             nozzle=nozzle,
+            locked=layer_lock(manifest),
         )
         wanted, _reason = job_material(manifest)
         trays = self._state.trays
@@ -1867,7 +2022,7 @@ class Service:
         spool = spools.get(where) if choice.ams is not None else None
         tray = next((t for t in trays if (t.ams, t.slot) == where), None)
         color = choice.color_name or ((tray.color_rgba or "")[:6] if tray else "") or None
-        return SlicePlan(
+        plan = SlicePlan(
             manifest=manifest,
             settings=settings,
             choice=choice,
@@ -1881,6 +2036,7 @@ class Service:
             usable=tuple(usable_slots(trays, spools)),
             goal=goal_now,
         )
+        return self._resolved(plan, self._known_bases)
 
     def _multi_plan(
         self,
@@ -1931,7 +2087,7 @@ class Service:
                 if spool else colour_of.get(i, first.color)
             )
         choice = choices[first.index]
-        return SlicePlan(
+        plan = SlicePlan(
             manifest=manifest,
             settings=settings,
             choice=choice,
@@ -1949,6 +2105,70 @@ class Service:
             colors=tuple(colors),
             spools_by_filament=by_filament,
         )
+        return self._resolved(plan, self._known_bases)
+
+    def _known_bases(self) -> frozenset[str] | None:
+        return self._slicer.known_bases() if self._slicer is not None else None
+
+    def known_bases(self) -> frozenset[str] | None:
+        """The filament bases slice-agent last reported, without waking the PC: None when not known."""
+        return self._known_bases()
+
+    async def awake_slicer(self) -> Slicer:
+        """The slice-agent client once the PC is awake (the Studio preset tools).
+        ``ValueError`` naming the reason when it is not configured or the PC does not wake."""
+        if self._slicer is None:
+            raise ValueError("slice-agent is not configured: slice_agent_url and SLICE_AGENT_TOKEN are needed")
+        try:
+            awake = await (self._waker.wake_and_wait(WAKE_BUDGET_S) if self._waker else self._slicer.health())
+        except WakeError as exc:
+            raise ValueError(f"the PC did not wake: {exc}") from None
+        if not awake:
+            raise ValueError("the PC did not wake within 2 minutes")
+        return self._slicer
+
+    def _resolved(self, plan: SlicePlan, bases: Callable[[], frozenset[str] | None]) -> SlicePlan:
+        """The plan with each linked spool's generated preset: its base replaces the spool's own
+        preset. A plan of unlinked spools only comes back with no resolutions and the same presets.
+        ``bases`` is called only when a spool is linked: a plan of unlinked spools never asks the agent."""
+        if plan.choices:
+            first = used_filaments(plan.manifest)[0].index  # as _multi_plan: its first filament
+            spools = {i: plan.spools_by_filament.get(i) for i in range(1, len(plan.presets) + 1)}
+        else:
+            first = 1
+            spools = {1: plan.spool} if plan.spool is not None else {}
+        linked = [s for s in spools.values() if s is not None and s.line_id]
+        if linked:
+            catalogue, calibrations = catalogue_for(self._store), self._store.calibrations()
+            profile, available = self._settings.profile, bases()
+            res = {
+                i: resolve(s, catalogue, calibrations, profile, plan.nozzle, available)
+                if s is not None and s.line_id else None
+                for i, s in spools.items()
+            }
+        else:
+            res = dict.fromkeys(spools)
+
+        def preset(i: int) -> str:
+            spool = spools.get(i)
+            r = res.get(i)
+            return r.base if r is not None else ((spool.filament_preset or "") if spool else "")
+
+        filament = preset(first) or None
+        if not plan.choices:
+            return replace(plan, filament=filament, resolutions=tuple(res.values()))
+        presets = tuple(preset(i) if spools[i] is not None else (filament or "") for i in spools)
+        return replace(plan, filament=filament, presets=presets, resolutions=tuple(res.values()))
+
+    async def _with_bases(self, plan: SlicePlan, slicer: Slicer) -> SlicePlan:
+        """The plan again with the bases the awake slice-agent can resolve, when a spool is linked."""
+        if not any(r is not None for r in plan.resolutions):
+            return plan
+        available = await slicer.bases()
+        try:
+            return self._resolved(plan, lambda: available)
+        except ValueError as e:  # no Generic base for the line, a calibration row the registry refuses
+            raise _SliceFailed(str(e), md_literal(str(e))) from None
 
     def _predict(
         self, grams: float | None, minutes: float | None, spool: Spool | None, material: str
@@ -1996,7 +2216,12 @@ class Service:
             log.exception("job %d: the proposal's cost failed, sent without it", job.id)
             cost = None
         code, symbol = self._store.currency()
-        return _proposal(job, plan, cost, symbol, code=code, stale=stale)
+        try:
+            tips = _tips(plan, catalogue_for(self._store))
+        except Exception:
+            log.exception("job %d: the proposal's tips failed, sent without them", job.id)
+            tips = []
+        return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:
         """The material whose power draw prices the plate: the slot spool's, else the file's."""
@@ -2012,12 +2237,7 @@ class Service:
         return material
 
     def _default_plate_type(self) -> str:
-        for plate in self._store.plates():
-            if plate.is_default:
-                if plate.bed_type in self._settings.profile.plate_types:
-                    return plate.bed_type
-                log.warning("default plate %d has an unknown bed type, using %s", plate.id, DEFAULT_PLATE_TYPE)
-        return DEFAULT_PLATE_TYPE
+        return default_plate_type(self._store, self._settings.profile)
 
     async def _slice_claimed(self, job: Job, plan: SlicePlan) -> None:
         try:
@@ -2046,6 +2266,7 @@ class Service:
         toolpath.unlink(missing_ok=True)  # an older slice's toolpaths never pass for this one
         toolpath.with_name(jobs_module.TOOLPATH_FAILED).unlink(missing_ok=True)
         data = await self._ready_to_slice(job, plan)
+        plan = await self._with_bases(plan, slicer)
         outcome = await self._slice_once(job, plan, slicer, data)
         # Before the job turns sliced: a re-slice claimed after that never meets this fetch still running.
         await self._keep_toolpath(slicer, job.id, outcome, toolpath)
@@ -2121,6 +2342,8 @@ class Service:
             overrides=plan.settings,
             filaments=plan.presets,
             colors=plan.colors,
+            filament_overrides=tuple(None if r is None else r.overrides() for r in plan.resolutions),
+            filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
         )
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
@@ -2138,6 +2361,11 @@ class Service:
             detail = outcome.detail or "slice failed"
             if plan.presets and re.search(r"unknown job field: (?:colors|filaments)", detail):
                 raise _SliceFailed(detail, OLD_AGENT_TEXT)
+            if request.has_copy and re.search(r"unknown job field: filament_(?:overrides|names)", detail):
+                slicer.forget_bases()  # asked again once the agent is updated
+                raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
+            if request.has_copy and re.search(r"unknown filament", detail):
+                slicer.forget_bases()  # the cached list named a base the agent no longer resolves
             raise _SliceFailed(detail, md_literal(detail))
         return outcome
 
@@ -2490,9 +2718,11 @@ class Service:
             job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False, base_goal=DEFAULT_GOAL
         )
         primary, nozzle = plan.goal[0], plan.nozzle
-        settings = candidates(primary, fixed, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
+        # The part's locked layer holds in every variant, as the owner's words do (but is not stored as theirs).
+        held = {**layer_lock(plan.manifest), **fixed}
+        settings = candidates(primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
         try:
-            target = base_variant(primary, fixed, plan.settings, nozzle)
+            target = base_variant(primary, held, plan.settings, nozzle)
         except ValueError:
             target = None
         base_index = settings.index(target) if target in settings else None
@@ -2562,6 +2792,7 @@ class Service:
         job, plan = run.job, run.plan
         slicer = self._require_slicer()
         data = await self._ready_to_slice(job, plan)
+        plan = await self._with_bases(plan, slicer)
         entries: list[dict[str, Any]] = []
         progress = {"done": 0, "total": len(run.settings), "variants": []}
         self._eval_progress[job.id] = progress
@@ -4340,11 +4571,13 @@ def _proposal(
     *,
     code: str | None = None,
     stale: bool = False,
+    tips: Sequence[str] = (),
 ) -> tuple[str, list[list[Button]]]:
     """The proposal's text and buttons: slice and change, the slot rows, the goal rows and,
     for a part, «Подобрать», then the variant row after an evaluation. At most
     ``MAX_BUTTONS``: the slot rows give way, and the goal rows to the variant row.
-    ``stale``: the cost's time is from a slice made with other settings."""
+    ``stale``: the cost's time is from a slice made with other settings. ``tips``: one
+    owner tip per filament, each a «Совет:» line after the source lines."""
     explicit = _explicit(job)
     text = render_proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
@@ -4353,6 +4586,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
+    text = "\n".join([text, *_source_lines(plan), *_layer_lock_lines(plan), *tip_lines(tips)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -4390,6 +4624,50 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _layer_lock_lines(plan: SlicePlan) -> list[str]:
+    """A line when the CAD part needs its layer height: kept, or the owner chose another."""
+    m = plan.manifest
+    if not m.layer_locked or m.layer_mm is None:
+        return []
+    why = "; ".join(m.layer_locked)
+    layer = plan.settings.get("layer_height")
+    if isinstance(layer, int | float) and abs(float(layer) - m.layer_mm) < 1e-6:
+        return [f"📐 слой {m.layer_mm:g} мм задан моделью: {why}"]
+    return [f"⚠️ модель построена под слой {m.layer_mm:g} мм ({why}), а выбран {layer} мм: "
+            "карманы и мостики лягут не по слоям"]
+
+
+def _tips(plan: SlicePlan, catalogue: Catalogue) -> list[str]:
+    """The first tip of each filament's spool line, in filament order. A line shows once
+    (two filaments on one line), a spool without a line or with an unknown one shows none."""
+    spools = (
+        [plan.spools_by_filament.get(i) for i in sorted(plan.choices)] if plan.choices else [plan.spool]
+    )
+    tips: list[str] = []
+    seen: set[str] = set()
+    for spool in spools:
+        if spool is None or not spool.line_id or spool.line_id in seen:
+            continue
+        seen.add(spool.line_id)
+        tips += catalogue.tips(spool.line_id)[:1]
+    return tips
+
+
+def _source_lines(plan: SlicePlan) -> list[str]:
+    """Where each filament's preset and values come from. An unlinked spool is marked as a
+    hand-made preset, so the missing calibration is visible. No spool: no line."""
+    if not plan.choices:
+        if not plan.resolutions:
+            return []
+        return filament_source_lines(plan.resolutions[0], plan.filament or "")
+    lines: list[str] = []
+    for i in sorted(plan.choices):
+        if i > len(plan.resolutions):
+            continue
+        lines += filament_source_lines(plan.resolutions[i - 1], plan.presets[i - 1], f"Цвет {i}: ")
+    return lines
 
 
 def _without_one_goal(rows: list[list[Button]], current: str) -> list[list[Button]]:
@@ -4455,6 +4733,7 @@ def _last_color(history: list[Job], name: str) -> str | None:
 
 
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
+OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
 
 
 def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
@@ -4462,7 +4741,8 @@ def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
     if plan.choices:
         for index, choice in sorted(plan.choices.items()):
             spool = plan.spools_by_filament.get(index)
-            if choice.ams is None or spool is None or not (spool.filament_preset or "").strip():
+            preset = plan.presets[index - 1] if 0 < index <= len(plan.presets) else ""
+            if choice.ams is None or spool is None or not preset.strip():
                 return (
                     f"filament {index} has no slot with a filament preset",
                     f"для цвета {index} нет слота с катушкой и пресетом филамента",

@@ -64,7 +64,7 @@ ca_file = "/srv/bambu/data/bambu.cert"
 notify_url = "http://127.0.0.1:8790"   # only once step 5 is done
 ```
 
-`data_dir` must be absolute: the default is relative to the app dir. Every other key (`listen`, `camera_backend`, `heatup_kwh`, `timezone`, `[power_w]`, and the phase 2 keys `jobs_root_allowed`, `gateway_url`, `slice_agent_url`, `service_url` described in step 7) has a default, see `config.example.toml`. Unknown keys fail the start. A `[power_w]` table must keep a `PLA` entry: it is the fallback for materials without their own.
+`data_dir` must be absolute: the default is relative to the app dir. Every other key (`listen`, `camera_backend`, `heatup_kwh`, `timezone`, `[power_w]`, and the phase 2 keys `jobs_root_allowed`, `gateway_url`, `slice_agent_url`, `service_url` described in step 7 and the filament knowledge base stage 4 keys `dry_remind_days_high` (7), `dry_remind_days_medium` (21), `dry_remind_hour` (10, owner's local time) and `low_stock_g` (150, 0 turns the notice off)) has a default, see `config.example.toml`. Unknown keys fail the start. A `[power_w]` table must keep a `PLA` entry: it is the fallback for materials without their own.
 
 ### CA bundle
 
@@ -198,6 +198,14 @@ How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KE
 ### Booking a sliced print
 
 A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool chosen at slicing, **without asking** the spool question. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
+
+### Filament knowledge base, stage 2
+
+Calibrations and generated BMCP presets. Server: restart `bambu-service` (only while the printer is idle), the start migrates `bambu.db` to schema v20 (table `calibrations`, column `spools.colour_slug`, existing rows untouched), then run `multiclaude/install.sh` for the new assistant rules. The router and the Mini App tab are unchanged. PC: `git pull` in the slice-agent checkout and restart it as in deploy/slice-agent/README.md section 6, then check that an unauthenticated `GET /filament-bases` answers 401 (404 means the old process still serves). Until then a spool linked to a catalogue line fails to slice with «обнови slice-agent на ПК». Owner acceptance: docs/filament-kb-stage2-check.md.
+
+### Filament knowledge base, stage 4
+
+Catalogue tips, the daily drying reminder and low-stock notices. Server: restart `bambu-service` (only while the printer is idle), the start migrates `bambu.db` to schema v21 (spool columns for the last drying and the low-stock threshold, existing rows untouched). Then run `multiclaude/install.sh` for the new assistant rules and `assistant relay deploy` for the Mini App tab (the tip under a slot). New `config.toml` keys, all optional: `dry_remind_days_high = 7`, `dry_remind_days_medium = 21`, `dry_remind_hour = 10` (owner's local time) and `low_stock_g = 150` (0 turns the notice off). Owner acceptance: docs/filament-kb-stage4-check.md.
 
 ### Spools and `load_spool`
 

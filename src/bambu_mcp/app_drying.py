@@ -30,7 +30,12 @@ def ams_entries(service: Any, settings: Settings) -> list[dict[str, Any]]:
     for dryer in getattr(service.state, "dryers", ()):
         if not 0 <= dryer.ams < settings.profile.ams_units:  # an AMS HT (128 and up): the start can't reach it
             continue
-        preset = dry_preset(spools_of(dryer.ams) if callable(spools_of) else [])
+        defaults_of = getattr(service, "dry_defaults", None)
+        if callable(defaults_of):
+            preset, temp, hours = defaults_of(dryer.ams)
+        else:
+            preset = dry_preset(spools_of(dryer.ams) if callable(spools_of) else [])
+            temp, hours = min(max(preset.temp, rng.temp_min), rng.temp_max), preset.hours
         mine = watch.get(dryer.ams) or {}
         out.append({
             "unit": dryer.ams + 1, "status": dryer.status, "minutes_left": dryer.minutes_left, "temp": dryer.temp,
@@ -38,8 +43,7 @@ def ams_entries(service: Any, settings: Settings) -> list[dict[str, Any]]:
             "why": reason_text(dryer.reasons) if dryer.reasons else None,
             "starting": mine.get("state") == "starting",
             "ignored": mine.get("why") if mine.get("state") == "ignored" else None,
-            "preset": {"type": preset.type, "temp": min(max(preset.temp, rng.temp_min), rng.temp_max),
-                       "hours": preset.hours},
+            "preset": {"type": preset.type, "temp": temp, "hours": hours},
         })
     return out
 

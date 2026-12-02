@@ -20,7 +20,7 @@ from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.evaluation import GOALS
-from bambu_mcp.messages import render_cost, render_proposal, render_sliced
+from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotifyClient
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
@@ -1011,12 +1011,30 @@ def ok(file: str = "lamp-arm-1-p1.gcode.3mf", plates=PLATES) -> SliceOutcome:
 
 
 class FakeSlicer:
-    def __init__(self, *outcomes: SliceOutcome, png: bytes | None = PNG, gate: asyncio.Event | None = None):
+    def __init__(
+        self, *outcomes: SliceOutcome, png: bytes | None = PNG, gate: asyncio.Event | None = None,
+        bases: frozenset[str] | None = None,
+    ):
         self.outcomes = list(outcomes) or [ok()]
         self.png, self.gate = png, gate
         self.requests: list = []
         self.files: list[bytes] = []
         self.png_requests: list[tuple[str, int]] = []
+        self.answer_bases, self.cached = bases, None
+        self.bases_calls = 0
+        self.forgotten = 0
+
+    def known_bases(self):
+        return self.cached
+
+    def forget_bases(self) -> None:
+        self.forgotten += 1
+        self.cached = None
+
+    async def bases(self):
+        self.bases_calls += 1
+        self.cached = self.answer_bases
+        return self.answer_bases
 
     async def health(self) -> bool:
         return True
@@ -1106,7 +1124,7 @@ async def test_propose_sends_the_summary_with_slice_and_change_buttons(tmp_path)
                         currency="UAH")
     assert notifier.sent[0]["text"] == render_proposal(
         job, OVERRIDES, choice, "Textured PEI Plate", None, cost, goal=FALLBACK_GOAL
-    )
+    ) + f"\nРучной пресет {PRESET}, без калибровки из базы"
     goals = [f"job:{job.id}:goal:{key}" for key in GOALS]
     assert notifier.button_ids(0) == [
         f"job:{job.id}:slice", f"job:{job.id}:change", f"job:{job.id}:slot:1", *goals, f"job:{job.id}:eval"
@@ -4918,3 +4936,751 @@ def test_an_invalid_catalogue_fails_the_start_before_anything_opens(monkeypatch,
     monkeypatch.setattr(service_module, "Store", no_store)
     with pytest.raises(CatalogueError, match="sunlu.toml: sunlu-petg"):
         asyncio.run(service_module._amain(Secrets(access_code="x", serial="y", host="z"), Settings(data_dir=str(tmp_path))))
+
+
+# -- linked spools: generated filament presets (filament KB stage 2) ---------------------
+
+SUNLU = "SUNLU PETG @BBL P2S"
+GENERIC = "Generic PETG @BBL P2S"
+OLD_AGENT_KB = "обнови slice-agent на ПК: он не знает пресеты из базы"
+
+
+def link_spool(store: Store, spool: int, colour: str | None = "black") -> None:
+    store.update_spool(spool, line_id="sunlu-petg", colour_slug=colour)
+
+
+def calibrate(store: Store, scope: str = "line", key: str = "", **values) -> None:
+    store.add_calibration(
+        "sunlu-petg", scope, key, "p2s", "0.4", "standard", values or {"filament_flow_ratio": 0.97},
+        "flow", date(2026, 12, 3), None, T0,
+    )
+
+
+async def test_linked_spool_slices_with_its_generated_preset(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = add_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    (req,) = slicer.requests
+    assert req.filament == SUNLU
+    assert req.filament_overrides == ({"filament_flow_ratio": 0.97},)
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    body = json.loads(req.to_json())
+    assert body["filament_overrides"] == {"filament_flow_ratio": 0.97}
+    assert body["filament_names"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert json.loads(store.job(job.id).result_json)["filament"] == SUNLU
+    store.close()
+
+
+async def test_linked_plan_carries_its_resolution(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    (res,) = plan.resolutions
+    assert res is not None and res.preset_name == "BMCP SUNLU PETG black @P2S 0.4"
+    assert plan.filament == SUNLU  # no bases known yet: the vendor base
+    store.close()
+
+
+def today_json(job_id: int, settings: dict, **multi) -> bytes:
+    """The request JSON as the service sent it before filament KB stage 2."""
+    from bambu_mcp.service import PROCESS_SET
+
+    return json.dumps({
+        "job_id": job_id, "name": "lamp-arm", "kit": False, "plates": [1], "nozzle": "0.4",
+        "process_set": PROCESS_SET, "filament": PRESET, "plate_type": "Textured PEI Plate",
+        "overrides": settings, **multi,
+    }).encode("utf-8")
+
+
+async def test_unlinked_spool_request_is_as_today(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None,)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.to_json() == today_json(job.id, plan.settings)
+    assert req.filament == PRESET and not req.has_copy
+    assert slicer.bases_calls == 0  # an unlinked job never asks: an older agent keeps working
+    store.close()
+
+
+async def test_unlinked_multi_spools_request_is_as_today(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None, None, None, None)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.to_json() == today_json(
+        job.id, plan.settings,
+        filaments=[PRESET, PRESET, BLUE_PRESET, PRESET], colors=["#FFFFFF", "#FFFFFF", "#1E4FC8", "#FFFFFF"],
+    )
+    assert slicer.bases_calls == 0
+    store.close()
+
+
+async def test_multi_colour_with_two_linked_spools_of_different_colours(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store), "black")
+    link_spool(store, add_blue_spool(store), "blue")
+    calibrate(store, "colour", "black", filament_flow_ratio=0.95)
+    calibrate(store, "colour", "blue", filament_flow_ratio=0.99)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filaments == (SUNLU, SUNLU, SUNLU, SUNLU)
+    assert req.filament_overrides == ({"filament_flow_ratio": 0.95}, None, {"filament_flow_ratio": 0.99}, None)
+    assert req.filament_names == (
+        "BMCP SUNLU PETG black @P2S 0.4", None, "BMCP SUNLU PETG blue @P2S 0.4", None,
+    )
+    body = json.loads(req.to_json())
+    assert body["filament_overrides"][0] != body["filament_overrides"][2]
+    store.close()
+
+
+async def test_multi_colour_mixes_a_linked_and_an_unlinked_spool(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store), "black")
+    add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filaments == (SUNLU, SUNLU, BLUE_PRESET, SUNLU)
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4", None, None, None)
+    store.close()
+
+
+async def test_a_missing_vendor_base_falls_back_to_the_generic_one(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC, "Generic PLA @BBL P2S"}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    (req,) = slicer.requests
+    assert req.filament == GENERIC
+    assert req.filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    assert json.loads(store.job(job.id).result_json)["filament"] == GENERIC
+    store.close()
+
+
+async def test_bases_are_asked_once_awake_for_each_linked_slice_and_feed_the_next_plan(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await service.slice_job(job.id)
+    assert slicer.bases_calls == 2  # the fake keeps no cache of its own: SliceClient does
+    assert service._plan(store.job(job.id), None, "standard").filament == GENERIC  # the cache serves the plan
+    store.close()
+
+
+@pytest.mark.parametrize("detail", [
+    "422: unknown job field: filament_overrides", "unknown job field: filament_names",
+])
+async def test_an_old_agent_fails_a_linked_spool_and_slices_an_unlinked_one(tmp_path, detail):
+    old = FakeSlicer(SliceOutcome("failed", detail=detail), ok())
+    service, store, notifier = job_service(tmp_path, slicer=old)  # bases: None (no route)
+    spool = add_spool(store)
+    link_spool(store, spool)
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    assert old.requests[0].filament == SUNLU  # no bases list: the vendor base
+    store.update_spool(spool, line_id=None)
+    old.outcomes = [ok()]
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced" and not old.requests[-1].has_copy
+    store.close()
+
+
+async def test_an_unknown_base_drops_the_cached_bases(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="unknown filament base: 'SUNLU PETG @BBL P2S'"),
+                        bases=frozenset({SUNLU}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert slicer.forgotten == 1
+    assert not any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_a_bad_override_is_named_not_blamed_on_an_old_agent(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="bad filament override: filament_flow_ratio out of range"),
+                        bases=frozenset({SUNLU}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    texts = " ".join(m["text"] for m in notifier.sent)
+    assert "filament" in texts and OLD_AGENT_KB not in texts
+    store.close()
+
+
+async def test_a_linked_spool_without_its_own_preset_still_slices(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store, preset=None))
+    job = add_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced" and slicer.requests[0].filament == SUNLU
+    store.close()
+
+
+async def test_an_agent_updated_after_a_404_slices_the_linked_spool_with_the_generic_base(tmp_path):
+    slicer = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: filament_overrides"), ok())
+    service, store, notifier = job_service(tmp_path, slicer=slicer)  # old agent: no bases
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_KB in m["text"] for m in notifier.sent)
+    slicer.answer_bases, slicer.outcomes = frozenset({GENERIC}), [ok()]  # the owner updated slice-agent
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    assert slicer.requests[-1].filament == GENERIC
+    assert slicer.requests[-1].filament_names == ("BMCP SUNLU PETG black @P2S 0.4",)
+    store.close()
+
+
+class LinkedEvalSlicer(EvalSlicer):
+    def __init__(self, bases: frozenset[str]) -> None:
+        super().__init__()
+        self.answer = bases
+
+    def known_bases(self):
+        return None
+
+    def forget_bases(self) -> None:
+        pass
+
+    async def bases(self):
+        return self.answer
+
+
+async def test_every_evaluation_variant_carries_the_generated_preset(tmp_path):
+    slicer = LinkedEvalSlicer(frozenset({GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer, FakeWaker())
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = add_job(store, service._settings, hints=STRENGTH_HINTS)
+    await service.evaluate(job.id)
+    assert len(slicer.requests) == 6
+    assert {r.filament for r in slicer.requests} == {GENERIC}
+    assert [r.filament_overrides for r in slicer.requests] == [({"filament_flow_ratio": 0.97},)] * 6
+    assert {r.filament_names for r in slicer.requests} == {("BMCP SUNLU PETG black @P2S 0.4",)}
+    store.close()
+
+
+async def test_a_resolution_that_fails_once_awake_tells_the_owner_why(tmp_path, monkeypatch):
+    import bambu_mcp.service as service_module
+
+    real = service_module.resolve
+
+    def refuse(spool, catalogue, calibrations, profile, nozzle, bases):
+        if bases is not None:
+            raise ValueError("no Generic preset for material 'XYZ' of line sunlu-petg")
+        return real(spool, catalogue, calibrations, profile, nozzle, bases)
+
+    monkeypatch.setattr(service_module, "resolve", refuse)
+    slicer = FakeSlicer(bases=frozenset({GENERIC}))
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    await service.slice_job(job.id)
+    await drain(service)
+    stored = store.job(job.id)
+    assert stored.status == "slice_failed" and "no Generic preset" in stored.error
+    texts = " ".join(m["text"] for m in notifier.sent)
+    assert "no Generic preset" in texts and "внутренняя ошибка сервиса" not in texts
+    assert slicer.requests == []
+    store.close()
+
+
+async def test_a_linked_spool_without_its_own_preset_gets_a_slot_button(tmp_path):
+    service, store, notifier = job_service(tmp_path)
+    add_spool(store)
+    linked = add_spool(store, preset=None, slot=(0, 1))
+    link_spool(store, linked)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert linked in [u.spool.id for u in plan.usable]
+    await service.propose(job.id)
+    await drain(service)
+    assert f"job:{job.id}:slot:2" in notifier.button_ids(0)
+    store.close()
+
+
+async def test_multi_picks_a_linked_spool_without_its_own_preset(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, filament_preset=None)
+    link_spool(store, blue, "blue")
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choices[3].slot == 1 and plan.spools_by_filament[3].id == blue
+    assert plan.presets == (PRESET, PRESET, SUNLU, PRESET)
+    assert plan.resolutions[2] is not None
+    store.close()
+
+
+async def test_multi_slice_of_a_linked_spool_without_its_own_preset_sends_its_copy(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    store.update_spool(blue, filament_preset=None)
+    link_spool(store, blue, "blue")
+    calibrate(store, "colour", "blue", filament_flow_ratio=0.99, pressure_advance=0.03)
+    job = add_multi_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert done.status == "sliced"
+    (req,) = slicer.requests
+    assert req.filaments == (PRESET, PRESET, SUNLU, PRESET)
+    assert req.filament_overrides == (None, None, {"filament_flow_ratio": 0.99, "pressure_advance": 0.03}, None)
+    assert req.filament_names == (None, None, "BMCP SUNLU PETG blue @P2S 0.4", None)
+    assert req.has_copy
+    body = json.loads(req.to_json())
+    assert body["filaments"] == [PRESET, PRESET, SUNLU, PRESET]
+    assert body["filament_overrides"] == [None, None, {"filament_flow_ratio": 0.99, "pressure_advance": 0.03}, None]
+    assert body["filament_names"] == [None, None, "BMCP SUNLU PETG blue @P2S 0.4", None]
+    store.close()
+
+
+# -- the proposal says where each filament's settings come from (Task 6) -------------------
+
+async def test_linked_proposal_says_where_values_come_from(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer(bases=frozenset({SUNLU, GENERIC})))
+    link_spool(store, add_spool(store))
+    calibrate(store, filament_flow_ratio=0.98, pressure_advance=0.025)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    text, _rows = service._proposal(job, plan)
+    assert "Пресет BMCP SUNLU PETG black @P2S 0.4: поток 0.98 и K 0.025 из калибровки 03.12" in text
+    mine = text.split("Пресет BMCP", 1)[1].split("\n")[0]
+    assert "—" not in mine and ";" not in mine
+
+
+async def test_linked_proposal_without_nozzle_calibration_says_so(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Калибровки для сопла 0.4 нет" in text
+
+
+async def test_linked_proposal_names_the_fallback_base(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._resolved(service._plan(job, None, "standard"), lambda: frozenset({GENERIC}))
+    text, _rows = service._proposal(job, plan)
+    assert "всё из Generic PETG" in text
+    assert "Базового пресета SUNLU для P2S нет, беру Generic PETG" in text
+
+
+async def test_unlinked_proposal_text_is_unchanged(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.resolutions == (None,)
+    text, rows = service._proposal(job, plan)
+    today, today_rows = service._proposal(job, replace(plan, resolutions=()))
+    assert rows == today_rows
+    assert text == f"{today}\nРучной пресет {PRESET}, без калибровки из базы"
+
+
+async def test_multi_proposal_mixes_linked_and_manual_presets(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    blue = add_blue_spool(store)
+    link_spool(store, blue, "blue")
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Цвет 3: пресет BMCP SUNLU PETG blue @P2S 0.4" in text
+    assert "Цвет 1: ручной пресет Generic PETG @BBL P2S, без калибровки из базы" in text
+    store.close()
+
+
+# -- low-stock notice (filament KB stage 4, task 5) ---------------------------------------------
+
+
+def _low_spool(store, remaining, *, price=750.0, seller=None, **fields):
+    sid = store.add_spool("SUNLU", "PETG", "белый клей", "#FFFFFF", None, price, 1000.0, seller=seller)
+    store.update_spool(sid, remaining_g=remaining, **fields)
+    return sid
+
+
+async def _low_check(harness, service):
+    """Run the check, deliver the outbox, return (ids notified, texts sent)."""
+    before = len(harness.notifier.sent)
+    ids = service.check_low_stock()
+    await until(lambda: harness.store.outbox_count() == 0)
+    return ids, [m["text"] for m in harness.notifier.sent[before:]]
+
+
+async def test_low_stock_notifies_once_with_the_last_purchase(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 140, seller="Rozetka")
+    ids, sent = await _low_check(harness, service)
+    assert ids == [sid]
+    assert sent == [f"Катушка №{sid} SUNLU PETG белый клей: осталось 140 г. Последняя покупка 750 грн, продавец Rozetka."]
+    stamp = harness.store.spools()[0].low_notified_at
+    assert stamp == harness.clock.now.isoformat()
+    assert await _low_check(harness, service) == ([], [])  # once
+    assert harness.store.spools()[0].low_notified_at == stamp
+
+
+async def test_low_stock_dedupe_key_carries_the_notified_stamp(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert service.check_low_stock() == [sid]
+    stamp = harness.store.spools()[0].low_notified_at
+    assert harness.store.outbox_dedupes() == {f"low|{sid}|{stamp}"}
+
+
+async def test_low_stock_without_seller_or_price_drops_that_part(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    plain = _low_spool(harness.store, 100)
+    free = _low_spool(harness.store, 90, price=0.0, seller="Rozetka")
+    _ids, sent = await _low_check(harness, service)
+    assert sent == [
+        f"Катушка №{plain} SUNLU PETG белый клей: осталось 100 г. Последняя покупка 750 грн.",
+        f"Катушка №{free} SUNLU PETG белый клей: осталось 90 г.",
+    ]
+
+
+async def test_low_stock_shows_the_spool_currency(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    harness.store.set_currency("EUR", "€")
+    _low_spool(harness.store, 100)
+    harness.store.set_currency("UAH", "грн")  # the spool keeps the currency it was bought in
+    _ids, sent = await _low_check(harness, service)
+    assert sent[0].endswith("Последняя покупка 750 EUR.")
+
+
+async def test_low_stock_threshold_per_spool_zero_off_and_default(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    above = _low_spool(harness.store, 140, low_stock_g=100)  # own threshold below the stock
+    off = _low_spool(harness.store, 5, low_stock_g=0)
+    own = _low_spool(harness.store, 300, low_stock_g=300)  # at the threshold counts
+    default = _low_spool(harness.store, 150)  # config default 150, at it counts
+    fine = _low_spool(harness.store, 151)
+    ids, _sent = await _low_check(harness, service)
+    assert ids == [own, default]
+    assert {s.id for s in harness.store.spools() if s.low_notified_at} == {own, default}
+    assert above not in ids and off not in ids and fine not in ids
+
+
+async def test_low_stock_uses_the_config_default(harness):
+    harness.settings = replace(harness.settings, low_stock_g=50)
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert service.check_low_stock() == []
+    harness.store.update_spool(sid, remaining_g=50)
+    assert service.check_low_stock() == [sid]
+
+
+async def test_low_stock_inactive_never_notifies(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 10)
+    harness.store.update_spool(sid, active=False)
+    assert await _low_check(harness, service) == ([], [])
+    assert harness.store.spools(active_only=False)[0].low_notified_at is None
+
+
+async def test_low_stock_weighed_back_up_then_low_again_notifies_again(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    sid = _low_spool(harness.store, 100)
+    assert (await _low_check(harness, service))[0] == [sid]
+    harness.store.update_spool(sid, remaining_g=600)  # a weighing or a correction
+    assert await _low_check(harness, service) == ([], [])
+    assert harness.store.spools()[0].low_notified_at is None  # cleared
+    harness.clock.advance(hours=1)
+    harness.store.adjust_spool(sid, 500)  # a print books it below again
+    ids, sent = await _low_check(harness, service)
+    assert ids == [sid] and len(sent) == 1
+
+
+async def test_low_stock_multicolour_print_notifies_each_crossing_spool_once(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    a = _low_spool(harness.store, 120)
+    b = _low_spool(harness.store, 130)
+    c = _low_spool(harness.store, 900)
+    ids, sent = await _low_check(harness, service)
+    assert ids == [a, b] and len(sent) == 2
+    harness.store.adjust_spool(a, 10)  # a rebook of the same print: still low, no new message
+    harness.store.adjust_spool(c, 10)
+    assert await _low_check(harness, service) == ([], [])
+
+
+async def test_low_stock_text_has_no_dash_or_semicolon(harness):
+    service = await harness.start()  # its loop has run already: spools come after
+    _low_spool(harness.store, 100, seller="Rozetka")
+    _ids, sent = await _low_check(harness, service)
+    assert "—" not in sent[0] and ";" not in sent[0]
+
+
+async def test_low_stock_checked_after_the_spool_press_books_grams(harness):
+    spool = harness.store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    harness.store.update_spool(spool, remaining_g=200)
+    await harness.start()
+    await harness.feed("running_layer0", "running_layer2", "finish")
+    row = harness.store.print_by_identity(("cube", "1795385329", None))
+    harness.store.set_print_fields(row.id, grams=120.0)
+    spool_mid = f"m{len(harness.notifier.sent)}"
+    before = len(harness.notifier.sent)
+    await harness.notifier.press_queue.put(Press(2, spool_mid, f"spool:{row.id}:{spool}", T0))
+    await until(lambda: any("осталось 80 г" in m["text"] for m in harness.notifier.sent[before:]))
+    assert harness.store.spools()[0].low_notified_at
+
+
+def test_low_stock_loop_runs_every_ten_minutes():
+    from bambu_mcp.service import LOW_STOCK_CHECK_INTERVAL_S
+
+    assert LOW_STOCK_CHECK_INTERVAL_S == 600
+
+
+# -- low-stock notice: fix round 1 --------------------------------------------------------------
+
+
+async def test_low_stock_first_run_stamps_low_spools_silently(harness):
+    old = _low_spool(harness.store, 100)  # already low before the service ever ran
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    assert harness.store.outbox_count() == 0 and harness.notifier.sent == []
+    assert harness.store.spools()[0].low_notified_at  # stamped, so it does not notify later
+    assert service.check_low_stock() == []
+    harness.store.update_spool(old, remaining_g=600)  # weighed above
+    assert service.check_low_stock() == []
+    harness.store.adjust_spool(old, 500)  # printed below again
+    ids, sent = await _low_check(harness, service)
+    assert ids == [old] and len(sent) == 1
+
+
+async def test_low_stock_baseline_runs_once(harness):
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    sid = _low_spool(harness.store, 100)  # added after the baseline: a real crossing
+    assert service.check_low_stock() == [sid]
+
+
+async def test_low_stock_check_failure_is_swallowed_and_rolled_back(harness, monkeypatch, caplog):
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    sid = _low_spool(harness.store, 100)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("outbox down")
+
+    monkeypatch.setattr(service, "_enqueue", boom)
+    assert service.check_low_stock() == []
+    assert "low-stock check failed" in caplog.text
+    assert harness.store.spools()[0].low_notified_at is None  # nothing half done: it retries later
+    monkeypatch.undo()
+    assert service.check_low_stock() == [sid]
+
+
+async def test_spool_tool_succeeds_when_the_low_stock_check_fails(harness, monkeypatch):
+    sid = harness.store.add_spool("SUNLU", "PETG", "белый", "#FFFFFF", None, 700.0, 1000.0)
+
+    async def camera():
+        return None
+
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    mcp = mcp_server.build_mcp(service, harness.store, harness.settings, camera)
+    monkeypatch.setattr(service, "_enqueue", lambda *a, **k: 1 / 0)
+    result = await mcp.call_tool("set_spool_weight", {"spool_id": sid, "remaining_g": 50.0})
+    assert not result.is_error
+    assert harness.store.spools()[0].remaining_g == 50.0  # the write stands, no error to retry
+
+
+def _multi_job(store, a, b):
+    job_id = store.add_job("Paw", "part", "{}", "a" * 64, T0)
+    result = {
+        "plates": [{"index": 1, "minutes": 30.0, "grams": {"1": 40.0, "3": 30.0}}],
+        "slot": {"ams": 0, "slot": 0, "spool_id": a, "tray_type": "PLA", "color": "white"},
+        "slots": {"1": {"ams": 0, "slot": 0, "spool_id": a, "tray_type": "PLA"},
+                  "3": {"ams": 0, "slot": 1, "spool_id": b, "tray_type": "PLA"}},
+        "declared": 4,
+    }
+    store.update_job(job_id, status="sliced", result_json=json.dumps(result))
+    return job_id
+
+
+def _job_event(kind, name, at):
+    from bambu_mcp.events import Event
+
+    state = replace(PrinterState.empty(), subtask_name=name, task_id="77", gcode_state="RUNNING", plate=1)
+    return Event(kind, (name, "77", ""), at, state)
+
+
+async def test_low_stock_multicolour_print_booking_notifies_each_crossing_spool_once(harness):
+    from bambu_mcp.events import EventKind
+    from bambu_mcp.journal import rebook_grams
+
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    store = harness.store
+    a = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    b = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    ok = store.add_spool("Elegoo", "PLA", "Grey", "#888888", None, 500.0, 1000.0)
+    store.update_spool(a, remaining_g=170.0)  # 40 g leaves 130
+    store.update_spool(b, remaining_g=160.0)  # 30 g leaves 130
+    job_id = _multi_job(store, a, b)
+    name = f"paw-{job_id}-p1"
+    service._process(_job_event(EventKind.STARTED, name, T0))  # the real booking path
+    await until(lambda: store.outbox_count() == 0)
+    low = [m["text"] for m in harness.notifier.sent if m["text"].startswith("Катушка №")]
+    assert sorted(low) == sorted([
+        f"Катушка №{a} Elegoo PLA White: осталось 130 г. Последняя покупка 600 грн.",
+        f"Катушка №{b} Elegoo PLA Ruby: осталось 130 г. Последняя покупка 800 грн.",
+    ])
+    assert next(s for s in store.spools() if s.id == ok).low_notified_at is None
+    # The same print rebooked (grams corrected, a repeat event): still low, no second message.
+    print_id = store.print_by_identity((name, "77", "")).id
+    rebook_grams(store, print_id, next(s for s in store.spools() if s.id == a), 41.0)
+    service._process(_job_event(EventKind.STARTED, name, T0 + timedelta(minutes=1)))
+    service.check_low_stock()
+    await until(lambda: store.outbox_count() == 0)
+    assert len([m for m in harness.notifier.sent if m["text"].startswith("Катушка №")]) == 2
+
+
+async def test_low_stock_notice_comes_after_the_event_message(harness):
+    from bambu_mcp.events import EventKind
+
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    store = harness.store
+    a = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    b = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    store.update_spool(a, remaining_g=170.0)
+    store.update_spool(b, remaining_g=160.0)
+    job_id = _multi_job(store, a, b)
+    service._process(_job_event(EventKind.STARTED, f"paw-{job_id}-p1", T0))
+    await until(lambda: store.outbox_count() == 0)
+    order = [m["text"].startswith("Катушка №") for m in harness.notifier.sent]
+    assert True in order and False in order
+    assert order.index(False) < order.index(True)
+
+
+async def test_low_stock_weigh_above_then_print_below_notifies_again(harness):
+    from bambu_mcp.events import EventKind
+
+    service = await harness.start()
+    await until(lambda: harness.store.get_meta("low_stock_baseline") is not None)
+    store = harness.store
+    sid = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0, line_id=None)
+    store.update_spool(sid, tare_g=200.0, tare_source="measured", remaining_g=140.0)
+    assert service.check_low_stock() == [sid]  # first crossing
+    await until(lambda: store.outbox_count() == 0)
+    # A real weighing above the threshold (gross 800 - tare 200 = 600 g) clears the mark.
+    mcp = mcp_server.build_mcp(service, store, harness.settings, None)
+    result = await mcp.call_tool("weigh_spool", {"spool_id": sid, "gross_g": 800.0})
+    assert not result.is_error
+    assert store.spools()[0].remaining_g == 600.0 and store.spools()[0].low_notified_at is None
+    # A print booked from it takes it below the threshold again: a second message.
+    store.update_spool(sid, remaining_g=190.0)
+    job_id = store.add_job("Paw", "part", "{}", "a" * 64, T0)
+    result_json = {
+        "plates": [{"index": 1, "minutes": 30.0, "grams": {"PLA": 60.0}}],
+        "slot": {"ams": 0, "slot": 0, "spool_id": sid, "tray_type": "PLA", "color": "white"},
+    }
+    store.update_job(job_id, status="sliced", result_json=json.dumps(result_json))
+    harness.clock.advance(hours=1)
+    service._process(_job_event(EventKind.STARTED, f"paw-{job_id}-p1", harness.clock.now))
+    await until(lambda: store.outbox_count() == 0)
+    low = [m["text"] for m in harness.notifier.sent if m["text"].startswith("Катушка №")]
+    assert len(low) == 2 and low[1].startswith(f"Катушка №{sid} Elegoo PLA White: осталось 130 г.")
+
+
+# -- owner tips in the proposal (stage 4, Task 6) ------------------------------------------
+
+SUNLU_PETG_TIP = "Если открыта дольше 48 часов, посуши 4-6 часов перед печатью."
+
+
+async def test_proposal_adds_the_first_tip_of_the_spools_line(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1
+    assert f"Совет: {md_literal(SUNLU_PETG_TIP)}" in text.split("\n")
+    assert "посуши" in text and "дольше 48" in text and "проскальзывает" not in text  # only the first tip
+    mine = next(line for line in text.split("\n") if line.startswith("Совет:"))
+    assert "—" not in mine and ";" not in mine
+
+
+async def test_proposal_has_no_tip_for_an_unlinked_spool(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет" not in text
+
+
+async def test_proposal_has_no_tip_for_a_line_that_left_the_catalogue(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    link_spool(store, spool)
+    store.update_spool(spool, line_id="gone-line")
+    job = add_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет" not in text
+
+
+async def test_multi_proposal_shows_a_line_s_tip_once(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    blue = add_blue_spool(store)
+    link_spool(store, blue, "blue")  # the same line as the first spool
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1
+
+
+async def test_multi_proposal_tips_only_for_filaments_with_a_line(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)  # unlinked, filaments 1, 2 and 4
+    link_spool(store, add_blue_spool(store), "blue")  # filament 3
+    job = add_multi_job(store, service._settings)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert text.count("Совет:") == 1
+
+
+async def test_proposal_goes_out_without_tips_when_the_catalogue_fails(tmp_path, monkeypatch, caplog):
+    service, store, _notifier = job_service(tmp_path)
+    link_spool(store, add_spool(store))
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.service.catalogue_for", broken)
+    text, rows = service._proposal(job, plan)
+    assert "Совет" not in text and rows
+    assert "tips failed" in caplog.text

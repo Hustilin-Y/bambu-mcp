@@ -13,3 +13,6 @@ spike/out/
 spike/dm/
 spike/cube.gcode.3mf
 /hms*.json
+
+# the tab app's dependencies (npm ci in multiclaude/addon/tab)
+multiclaude/addon/tab/node_modules/

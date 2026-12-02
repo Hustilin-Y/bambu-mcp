@@ -110,9 +110,34 @@ class Manifest:
     estimate_g: float
     source: dict = field(default_factory=dict)
     filaments: tuple[FilamentInfo, ...] = ()  # empty: a single-filament job, as before
+    # The layer height the CAD side built the part for, and why its geometry needs exactly that
+    # layer (magnet pockets, bridges one layer thick). A non-empty `layer_locked` keeps it.
+    layer_mm: float | None = None
+    layer_locked: tuple[str, ...] = ()
 
 
 MAX_FILAMENTS = 16
+MAX_LAYER_MM = 2.0
+MAX_LOCK_REASONS = 20
+MAX_LOCK_REASON_LEN = 300
+
+
+def _layer(profile: dict) -> tuple[float | None, tuple[str, ...]]:
+    """profile.layer_mm and profile.layer_locked, both optional (older CAD builds have neither)."""
+    layer = profile.get("layer_mm")
+    if layer is not None and (not _is_num(layer) or not 0 < layer <= MAX_LAYER_MM):
+        raise ManifestError(f"profile.layer_mm must be a number in (0, {MAX_LAYER_MM:g}]")
+    raw = profile.get("layer_locked", [])
+    if not isinstance(raw, list) or len(raw) > MAX_LOCK_REASONS:
+        raise ManifestError(f"profile.layer_locked must be a list of at most {MAX_LOCK_REASONS} reasons")
+    reasons = []
+    for r in raw:
+        if not isinstance(r, str) or not r.strip() or len(r) > MAX_LOCK_REASON_LEN:
+            raise ManifestError(f"profile.layer_locked: each reason is a non-empty string up to {MAX_LOCK_REASON_LEN} characters")
+        reasons.append(r.strip())
+    if reasons and layer is None:
+        raise ManifestError("profile.layer_locked needs profile.layer_mm: the layer height to keep")
+    return (float(layer) if layer is not None else None), tuple(reasons)
 _COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
 
 
@@ -305,6 +330,7 @@ def parse_manifest(data: object) -> Manifest:
     nozzle = _need(profile, "nozzle_mm", "profile")
     if not _is_num(nozzle) or nozzle <= 0:
         raise ManifestError("profile.nozzle_mm must be a positive number")
+    layer_mm, layer_locked = _layer(profile)
 
     raw_plates = _need(root, "plates")
     if not isinstance(raw_plates, list) or not raw_plates:
@@ -349,7 +375,7 @@ def parse_manifest(data: object) -> Manifest:
         schema=SCHEMA, kind=kind, name=name, file=file, file_sha256=sha.lower(),
         print_ready=True, material=material, nozzle_mm=float(nozzle),
         plates=tuple(plates), checks=checks, hints=hints, estimate_g=grams, source=dict(source),
-        filaments=filaments,
+        filaments=filaments, layer_mm=layer_mm, layer_locked=layer_locked,
     )
 
 

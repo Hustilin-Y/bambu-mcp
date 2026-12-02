@@ -8,12 +8,14 @@ model is named here.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from bambu_mcp.catalogue import Catalogue
 from bambu_mcp.printer.link import TRAY_TYPES
 from bambu_mcp.store.models import Spool
-from bambu_profiles import PrinterProfile
+from bambu_profiles import DryingRange, PrinterProfile
 
 
 @dataclass(frozen=True)
@@ -118,3 +120,33 @@ def dry_preset(spools: Iterable[Spool | str]) -> DryPreset:
         if preset is not None:
             found.append(preset)
     return min(found, key=lambda p: (p.temp, p.type), default=DRY_PRESETS["PLA"])
+
+
+def dry_settings(spools: Iterable[Spool | str], catalogue: Catalogue, rng: DryingRange) -> tuple[DryPreset, int, int]:
+    """The preset (AMS type and cooling) plus the temperature and hours to dry these spools with.
+
+    Temperature: the lowest ``dry_c`` among the spools whose catalogue line has one and the material
+    presets of all the others (safe for every spool). Hours: the longest ``dry_h`` among those lines,
+    else the preset's. Both clamped to the profile's range. No line with drying values: the preset as before."""
+    items = list(spools)
+    preset = dry_preset(items)
+    temps: list[float] = []
+    hours: list[float] = []
+    linked = False  # some line gave a temperature
+    for s in items:
+        line = catalogue.lines.get(s.line_id) if not isinstance(s, str) and s.line_id else None
+        if line is not None and line.dry_c is not None:
+            temps.append(line.dry_c)
+            linked = True
+        elif _has_preset(s):
+            temps.append(dry_preset([s]).temp)
+        if line is not None and line.dry_h is not None:
+            hours.append(line.dry_h)
+    temp = min(temps) if linked else preset.temp
+    hrs = max(hours) if hours else preset.hours
+    return (preset, min(max(round(temp), rng.temp_min), rng.temp_max), min(max(math.ceil(hrs), 1), rng.hours_max))
+
+
+def _has_preset(spool: Spool | str) -> bool:
+    kind = (spool if isinstance(spool, str) else spool.material or "").strip().upper()
+    return _DRY_BASE.get(kind, kind) in DRY_PRESETS

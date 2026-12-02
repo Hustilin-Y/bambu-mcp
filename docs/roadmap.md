@@ -1,0 +1,41 @@
+# Roadmap
+
+What is planned next and in which order, with where each piece is specified. Update the status in
+the same PR that changes it. Open checks and deferred minors stay in `docs/backlog.md`.
+
+Status: **done** (merged and deployed), **planned** (spec and plan in git), **spec** (spec only),
+**idea** (agreed direction, no spec yet).
+
+## Filament knowledge base
+
+Spec: `docs/superpowers/specs/2026-12-01-filament-knowledge-base-design.md`.
+
+| Stage | What | Status | Plan |
+|---|---|---|---|
+| 1 | Catalogue, tare, weighing, drift | done | `plans/2026-12-01-filament-kb-stage1.md` |
+| 2 | Calibrations, overrides, presets, Studio import/export | done (PR #51) | `plans/2026-12-02-filament-kb-stage2.md` |
+| 3 | K on the printer (spike first: MQTT calibration table on P2S) | idea | none yet, spec section 5 |
+| 4 | Drying, tips, low stock | done (PR #52) | `plans/2026-12-02-filament-kb-stage4.md` |
+| 5A | Calibration models in cad-workshop (temp tower, retraction, manifest block) | planned, start 2026-12-05 | `plans/2026-12-01-filament-kb-stage5a-cad-models.md` |
+| 5B | Calibration runs in bambu-mcp (builds, per-layer M104, runs, spool guard, tools) | planned, after 5A | `plans/2026-12-01-filament-kb-stage5b-calibration-runs.md` |
+
+## Print tab v2 (Mini App)
+
+Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
+
+| Step | What | Repo | Status |
+|---|---|---|---|
+| 1 | Data answers for tab requests (`{text, data}`, up to 4 concurrent) | multiclaude | done (deployed), `plans/2026-12-01-print-tab-v2-step1-data-answers.md` |
+| 2 | Thin router (`view`), Preact shell, «Склад» ported at parity | bambu-mcp | done: PR pending, branch `feat/print-tab-v2-step2`, `plans/2026-12-01-print-tab-v2-step2-shell-and-stock.md` |
+| 3 | KB in «Склад»: link to line, «Печатать будет так», badges, line summary and weighings | bambu-mcp | done: PR pending, branch `feat/print-tab-v2-step3`, `plans/2026-12-01-print-tab-v2-step3-kb-in-stock.md` |
+| 4 | Port «Принтер» (slots, picker, drying cards) to the shell | bambu-mcp | idea |
+| 5 | Port «Модели» to the shell, models leave the pushed state | bambu-mcp | idea |
+| 6 | Stage 5 runs in the tab: run list, pick the winner by button | bambu-mcp | idea, after KB 5B and tab step 3 |
+| 7 | Calibration history per line in the tab (read-only) | bambu-mcp | idea |
+
+## Order
+
+1. KB stage 5A, then 5B (from 2026-12-05).
+2. Print tab v2 steps 1, 2, 3 (can run beside stage 5: different files, except `service.py`
+   and `mcp_server.py`, so not two writers at once).
+3. Tab steps 4 to 7 and KB stage 3 as the owner picks.

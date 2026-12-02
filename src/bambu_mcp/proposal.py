@@ -82,6 +82,13 @@ def _valid_entries(settings: Mapping | None, nozzle: str) -> dict[str, object]:
     return out
 
 
+def layer_lock(manifest: Manifest) -> dict[str, object]:
+    """{"layer_height": the CAD part's layer} when its geometry needs that layer, else {}."""
+    if manifest.layer_locked and manifest.layer_mm is not None:
+        return {"layer_height": manifest.layer_mm}
+    return {}
+
+
 def resolve_settings(
     explicit: Mapping,
     last_job: Mapping | None,
@@ -92,8 +99,13 @@ def resolve_settings(
     variant: Mapping | None = None,
     checks: Mapping | None = None,
     nozzle: str = DEFAULT_NOZZLE,
+    locked: Mapping | None = None,
 ) -> dict[str, object]:
-    """Overrides for a slice: explicit > variant > goal base point > last job > hints > named set.
+    """Overrides for a slice: explicit > the part's locked layer > variant > goal base point >
+    last job > hints > named set.
+
+    ``locked`` (``layer_lock``) is what the CAD part's geometry needs: it wins over every
+    layer but the owner's own words.
 
     ``explicit`` is the owner's request: anything outside the whitelist raises ``ValueError``
     (the message names the key). Only explicit fixes a setting (ruling R2). ``variant`` is the
@@ -112,6 +124,7 @@ def resolve_settings(
         **_valid_entries(last_job, nozzle),
         **_valid_entries(goal_base, nozzle),
         **_valid_entries(variant, nozzle),
+        **(locked or {}),
         **explicit,
     }
     for key, value in NAMED_SETS[named_set].items():
@@ -249,11 +262,12 @@ def _loaded(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spoo
 
 
 def usable_slots(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spool]) -> list[UsableSlot]:
-    """Loaded slots mapped to an active spool with a filament preset, in slot order."""
+    """Loaded slots mapped to an active spool with a filament preset, in slot order. A spool linked
+    to a catalogue line counts as having one: its preset comes from the line (filament_resolve)."""
     out = []
     for tray in _loaded(trays, spools_by_slot):
         spool = spools_by_slot.get((tray.ams, tray.slot))
-        if spool is None or not spool.active or not (spool.filament_preset or "").strip():
+        if spool is None or not spool.active or not ((spool.filament_preset or "").strip() or spool.line_id):
             continue
         out.append(UsableSlot(slot_number(tray.ams, tray.slot), tray.ams, tray.slot, spool))
     return out

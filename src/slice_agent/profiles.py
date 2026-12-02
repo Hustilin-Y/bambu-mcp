@@ -9,6 +9,7 @@ Generated files live outside the repo (Bambu presets are AGPL data).
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -23,6 +24,38 @@ _MACHINE_KEEP = {"name", "inherits", "compatible_printers", "from", "type", "set
 _ID_KEY = {"machine": "printer_settings_id", "process": "print_settings_id", "filament": "filament_settings_id"}
 
 Index = dict[str, dict[str, Path]]
+# What resolving a damaged preset tree can raise (a missing preset, a loop, odd JSON shapes).
+RESOLVE_ERRORS = (KeyError, ValueError, OSError, TypeError, AttributeError, RecursionError)
+# Studio's per-extruder-variant lists: one entry per filament_extruder_variant, "nil" = inherit.
+VARIANT_KEY = "filament_extruder_variant"
+STANDARD = "Direct Drive Standard"
+NIL = "nil"
+
+
+def variant_index(variants: object) -> int:
+    """Index of the standard nozzle's variant (calibrations are for nozzle_type "standard"), 0 without one."""
+    if isinstance(variants, list) and STANDARD in variants:
+        return variants.index(STANDARD)
+    return 0
+
+
+def variant_values(base: dict, values: dict[str, list[str]], fill: str | None = None) -> dict[str, list[str]]:
+    """One-element Studio values shaped like ``base``: a key the base holds per variant (a list as
+    long as its ``filament_extruder_variant``, 2 or more) gets the value at the Standard variant's
+    index and, elsewhere, the base's own entries (``fill`` None, a full preset for the CLI) or
+    ``fill`` (``"nil"`` in a user preset that inherits the base). Other keys stay one element."""
+    variants = base.get(VARIANT_KEY)
+    count = len(variants) if isinstance(variants, list) and len(variants) > 1 else 1
+    index = variant_index(variants)
+    out: dict[str, list[str]] = {}
+    for key, value in values.items():
+        base_value = base.get(key)
+        if count > 1 and isinstance(base_value, list) and len(base_value) == count and len(value) == 1:
+            full = list(base_value) if fill is None else [fill] * count
+            full[index] = value[0]
+            value = full
+        out[key] = value
+    return out
 
 
 def preset_roots(cfg: AgentConfig) -> list[Path]:
@@ -36,11 +69,15 @@ def _index(roots: list[Path]) -> Index:
     for kind in KINDS:
         for root in roots:
             for f in sorted((root / kind).glob("*.json")):
-                try:
-                    name = json.loads(f.read_text(encoding="utf-8")).get("name", f.stem)
-                except (ValueError, UnicodeDecodeError):
+                try:  # skip what is not a readable preset object (a stray directory, a JSON list)
+                    data = json.loads(f.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError, UnicodeDecodeError):
                     continue
-                idx[kind].setdefault(name, f)  # earlier roots win
+                if not isinstance(data, dict):
+                    continue
+                name = data.get("name", f.stem)
+                if isinstance(name, str):
+                    idx[kind].setdefault(name, f)  # earlier roots win
     return idx
 
 
@@ -51,7 +88,7 @@ def _resolve(kind: str, name: str, idx: Index, seen: tuple[str, ...] = ()) -> di
         path = idx[kind][name]
     except KeyError:
         raise KeyError(f"{kind} preset not found: {name!r}") from None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     parent = data.get("inherits")
     merged = _resolve(kind, parent, idx, (*seen, name)) if parent else {}
     for inc in data.get("include", []):  # order: parent < included templates < own keys
@@ -123,13 +160,89 @@ def filament_tray_info(preset: dict) -> dict[str, object]:
     }
 
 
-def flatten_all(cfg: AgentConfig) -> list[Path]:
-    """Write machine-<nozzle>, process-<set> and filament-<slug> JSON files; return their paths."""
-    idx = _index(preset_roots(cfg))
+class UnknownFilament(ValueError):
+    """A filament base the Studio presets cannot resolve. The message names it."""
+
+
+def preset_suffix(profile: PrinterProfile) -> str:
+    """The text from " @" on of the profile's first filament preset (" @BBL P2S"), "" without one.
+
+    Mirrors ``bambu_mcp.materials.preset_suffix`` (a test keeps them equal) without importing the
+    service's printer link into the slice-agent.
+    """
+    first = profile.filaments[0] if profile.filaments else ""
+    at = first.find(" @")
+    return first[at:] if at >= 0 else ""
+
+
+def base_file(cfg: AgentConfig, name: str) -> Path:
+    """Where the flattened filament preset ``name`` lives in profiles_dir."""
+    return cfg.profiles_dir / f"filament-{_slug(name)}.json"
+
+
+def _machine_keys(cfg: AgentConfig, idx: Index) -> tuple[dict[str, dict], set[str]]:
     machines = {n: _resolve("machine", name, idx) for n, name in cfg.machine.items()}
-    machine_keys: set[str] = set()
+    keys: set[str] = set()
     for m in machines.values():
-        machine_keys |= set(m) - _MACHINE_KEEP
+        keys |= set(m) - _MACHINE_KEEP
+    return machines, keys
+
+
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def flatten_filament(cfg: AgentConfig, name: str) -> Path:
+    """The flattened filament preset ``name`` in profiles_dir, flattened on first use and cached.
+
+    A cached file is reused only when it was flattened from ``name`` (two names can share a slug).
+    ``UnknownFilament`` when the Studio presets cannot resolve it.
+    """
+    path = base_file(cfg, name)
+    try:
+        if json.loads(path.read_text(encoding="utf-8-sig")).get("inherits") == name:
+            return path
+    except (OSError, ValueError, AttributeError):
+        pass
+    idx = _index(preset_roots(cfg))
+    try:
+        data = _resolve("filament", name, idx)
+    except (KeyError, ValueError) as e:
+        raise UnknownFilament(f"unknown filament base: {name!r}") from e
+    _, machine_keys = _machine_keys(cfg, idx)
+    cfg.profiles_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(path, _finish("filament", name, data, machine_keys))
+    return path
+
+
+def filament_bases(cfg: AgentConfig) -> list[str]:
+    """Sorted filament presets whose name ends with the printer's suffix and that resolve."""
+    suffix = preset_suffix(cfg.profile)
+    if not suffix:
+        return []
+    idx = _index(preset_roots(cfg))
+    out = []
+    for name in idx["filament"]:
+        if not name.endswith(suffix):
+            continue
+        try:
+            _resolve("filament", name, idx)
+        except RESOLVE_ERRORS:  # a damaged preset is not a base, never a 500
+            continue
+        out.append(name)
+    return sorted(out)
+
+
+def flatten_all(cfg: AgentConfig) -> list[Path]:
+    """Write machine-<nozzle>, process-<set> and filament-<slug> JSON files; return their paths.
+
+    Filament files flattened on demand earlier are removed, so they are rebuilt from the current
+    Studio presets on their next use.
+    """
+    idx = _index(preset_roots(cfg))
+    machines, machine_keys = _machine_keys(cfg, idx)
     cfg.profiles_dir.mkdir(parents=True, exist_ok=True)
     out: list[Path] = []
 
@@ -145,5 +258,7 @@ def flatten_all(cfg: AgentConfig) -> list[Path]:
     for key, name in cfg.process_sets.items():
         write(f"process-{key}.json", _finish("process", name, _resolve("process", name, idx), machine_keys))
     for name in cfg.filaments:
-        write(f"filament-{_slug(name)}.json", _finish("filament", name, _resolve("filament", name, idx), machine_keys))
+        write(base_file(cfg, name).name, _finish("filament", name, _resolve("filament", name, idx), machine_keys))
+    for stale in set(cfg.profiles_dir.glob("filament-*.json")) - set(out):
+        stale.unlink(missing_ok=True)
     return out

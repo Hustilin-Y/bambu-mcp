@@ -2,7 +2,16 @@ from __future__ import annotations
 
 import pytest
 
-from bambu_mcp.catalogue import Catalogue, CatalogueError, Line, _load_dir, load_builtin, merge, parse_lines
+from bambu_mcp.catalogue import (
+    Catalogue,
+    CatalogueError,
+    Line,
+    _load_dir,
+    effective_hygroscopic,
+    load_builtin,
+    merge,
+    parse_lines,
+)
 
 MINIMAL = """
 [[line]]
@@ -145,3 +154,71 @@ def test_find_is_case_insensitive():
 
 def test_builtin_loads():
     assert isinstance(load_builtin(), Catalogue)
+
+
+def test_tips_parse():
+    (line,) = parse_lines(doc('tips = ["Сушить перед печатью.", "Хранить в пакете."]'), "mem")
+    assert line.tips == ("Сушить перед печатью.", "Хранить в пакете.")
+    (plain,) = parse_lines(MINIMAL, "mem")
+    assert plain.tips == ()
+
+
+@pytest.mark.parametrize(
+    "tips",
+    [
+        '["Сушить — обязательно."]',
+        '["Сушить; потом печатать."]',
+        '["' + "а" * 141 + '"]',
+        '["раз", "два", "три", "четыре"]',
+        '[""]',
+        '"не список"',
+    ],
+)
+def test_bad_tips_name_the_line(tips):
+    with pytest.raises(CatalogueError) as e:
+        parse_lines(doc(f"tips = {tips}"), "origin.toml")
+    assert "origin.toml" in str(e.value)
+    assert "sunlu-petg" in str(e.value)
+    assert "tips" in str(e.value)
+
+
+def test_tip_of_exactly_140_chars_is_fine():
+    (line,) = parse_lines(doc('tips = ["' + "а" * 140 + '"]'), "mem")
+    assert len(line.tips[0]) == 140
+
+
+def test_effective_hygroscopic_explicit_wins():
+    (line,) = parse_lines(doc('hygroscopic = "low"'), "mem")
+    assert effective_hygroscopic(line) == "low"
+
+
+@pytest.mark.parametrize(
+    ("material", "level"),
+    [
+        ("PA", "high"),
+        ("PC", "high"),
+        ("TPU", "high"),
+        ("PVA", "high"),
+        ("PETG", "medium"),
+        ("PETG-CF", "medium"),
+        ("ABS", "medium"),
+        ("ASA", "medium"),
+        ("PLA", "low"),
+        ("PLA-CF", "low"),
+        ("PLA-S", "low"),
+    ],
+)
+def test_effective_hygroscopic_material_default(material, level):
+    line = Line(id="x", brand="B", name="N", material=material)
+    assert effective_hygroscopic(line) == level
+
+
+@pytest.mark.parametrize(
+    ("material", "level"),
+    [("PA-CF", "high"), ("PAHT-CF", "high"), ("PA12", "high"), ("PPA-CF", "high"), ("PC-ABS", "high"),
+     ("PET-CF", "medium"), ("PETG-HF", "medium"), ("ASA-CF", "medium"), ("pa-cf", "high"),
+     ("PLA-CF", "low"), ("PLA+", "low"), ("", "low")],
+)
+def test_effective_hygroscopic_composites_take_the_base(material, level):
+    line = Line(id="x", brand="B", name="N", material=material)
+    assert effective_hygroscopic(line) == level

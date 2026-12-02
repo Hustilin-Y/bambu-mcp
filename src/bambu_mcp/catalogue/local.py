@@ -28,6 +28,7 @@ def _raw(line: Line) -> dict[str, Any]:
     raw: dict[str, Any] = {
         "id": line.id, "brand": line.brand, "name": line.name, "material": line.material,
         "tags": list(line.tags), "diameter_mm": line.diameter_mm, "notes": list(line.notes),
+        "tips": list(line.tips),
         "sources": list(line.sources), "verified": line.verified, "researched": line.researched,
         "spool": [dataclasses.asdict(s) for s in line.spools],
     }

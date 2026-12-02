@@ -36,6 +36,7 @@ class FakeClient:
         self.posts = []
         self.answers = {}
         self.gets, self.dests = [], []
+        self.reads, self.json_answers = [], {}  # get_json: the paths asked, and the body per path
         self.model_list = [{"id": f"s-{i:016x}", "name": f"m{i}", "folder": f"parts/m{i}", "source": "server",
                             "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
         self.files = {"/v1/camera.jpg": (b"\xff\xd8cam", "image/jpeg"), "/v1/jobs/7/plates/1.png": (b"\x89PNG", "image/png"),
@@ -53,6 +54,12 @@ class FakeClient:
         if self.down:
             raise bambu_client.ServiceDown("x")
         return {"models": self.model_list}
+
+    def get_json(self, path):
+        self.reads.append(path)
+        if self.down:
+            raise bambu_client.ServiceDown("x")
+        return self.json_answers.get(path, {})
 
     def capabilities(self):
         return {"tools": [{"name": "printer_status", "class": "read", "summary": "x"}]}

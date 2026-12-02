@@ -1,6 +1,6 @@
 # Backlog
 
-Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it.
+Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it. Planned stages and their order: `docs/roadmap.md`.
 
 ## Multi-colour printing (PR #37–#42, 2026-11-30)
 
@@ -22,6 +22,12 @@ Full list with the cost if wrong in `.superpowers/sdd/2026-11-30-multicolor-prin
 - On the PC, unused declared filaments get the first used filament's preset.
 
 ## Owner checks, not done yet
+
+### Print tab v2, steps 2 and 3 (PR #56, #58, deployed 2026-12-02)
+
+Checked on the phone 2026-12-02 in the dark theme: the step 2 list (weigh then save, retire and restore, slot picker) and the step 3 list (badges, line link and unlink, «Печатать будет так», line summary, clearing a field, a future purchase date refused, weighings) all pass. The owner's three remarks are done in PR feat/tab-stock-polish: the slot «!» only for «мало» and «пора сушить», the line sources folded, the retired spools as a list of their own.
+
+- [ ] The same checks once in Telegram's light theme (`docs/print-tab-v2-step2-check.md`, `docs/print-tab-v2-step3-check.md`).
 
 ### Timelapse for prints the service starts (PR #29)
 
@@ -51,17 +57,12 @@ Details: `docs/miniapp-spool-inventory-check.md`, table "Checks", steps 1 to 12.
 - [ ] Take a drying spool out: «пусто · №N вынута». Put it back: one Telegram text, «Это №N?», «Да, она» (steps 9, 10, AC6.11). Not checked on the P2S: what the printer reports right after a spool without RFID goes in.
 - [ ] «Убрать со склада» asks once, «Вернуть на склад» (step 11). «Слот пуст» asks once (step 12).
 
-### AMS drying (PR #21, the command not yet sent to the P2S)
+### AMS drying (PR #21, D1 to D4 passed 2026-12-01)
 
 Details: `docs/miniapp-spool-inventory-check.md`, section "AMS drying", D1 to D6. Spec 17.6, AC7.7.
 
-- [ ] D1: start PLA 45 °C for 1 h from the tab with the printer idle. Within 30 s «Сушит», the printer screen shows drying.
-- [ ] D2: if "Принтер не принял команду сушки", stop and note the time: the LAN authorization lock may refuse this command.
-- [ ] D3: stop from the tab, no Telegram text.
-- [ ] D4: a drying that ends by itself sends one text «Сушка AMS 1 закончилась».
 - [ ] D5: during a print the card says drying is not available.
 - [ ] D6: "посуши AMS 1" to the assistant uses `dry_ams`.
-- [ ] After D1 to D4 pass: take `ams_drying` out of `unverified` in `src/bambu_profiles/p2s.toml` (and the three tests that pin it).
 
 Seen live on 2026-11-29 (read only): a drying started from the printer's screen (PLA, 45 °C, 12 h) is read correctly by `ams_status`: status, minutes left, target and the "already drying" reason.
 
