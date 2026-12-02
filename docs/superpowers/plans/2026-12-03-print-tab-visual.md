@@ -328,8 +328,8 @@ Needs a live check on the printer (into the check doc and the backlog until done
 | Printer | Job known (`status.job_id` in `v.jobs`) | Kind |
 |---|---|---|
 | RUNNING, PAUSE, PREPARE | toolpaths (`toolpath` set, `toolpath_kb <= 2048`, plate in the file) | `paths` |
-| same | toolpaths too big | `model` plus a chip «Траектории N МБ» that loads them on tap |
-| same | no toolpaths, `model_id` set | `model` |
+| same | toolpaths too big | `model` (growing) plus a chip «Траектории N МБ» that loads them on tap |
+| same | no toolpaths, `model_id` set | `model` (growing: cut at the print's height) |
 | same | no job, or neither | `frame` (the last camera frame), else `empty` |
 | IDLE, FINISH, FAILED, UNKNOWN, down | any | `frame` when the frame is under 10 min old, else `empty` |
 
@@ -352,7 +352,15 @@ mode changes.
   cumulative lengths), at 40 mm/s of path, wrapping. Illustrative: the printer does not report XY, the
   check doc says so. PAUSE, reduced motion or the budget's 0 fps: the marker sits still at the layer's
   first wall point. No outer wall on that layer: any segment of the layer, none at all: no marker.
-- `model`: `viewer.mount` with the job model (`model_id`, the existing `model` request) and no lines.
+- Marker only in `paths`: `model` has no layer path to walk.
+- `model` (owner, 2026-12-02: a growing model, not a static one): `viewer.mount` with the job model
+  (`model_id`, the existing `model` request) and no lines, cut at the print's height with
+  `handle.setClip(z, rgb)`. `z = clipZ(running, state, bounds)`: `bounds` is the model's own box
+  (`viewer.boundsOf`), `z = z0 + clamp(layer / total, 0, 1) × (z1 − z0)`, `z0` for PREPARE, `z1` for FINISH,
+  null (no cut) when the layer or the total is missing. Same 5 s throttle as the line rebuild. Above the cut
+  the same mesh draws again as a ghost: alpha 0.3, its colour mixed half toward `--bt-text` (darker on the
+  light bed, lighter on the dark one: `--bt-plate` vanished on the light bed in the dev check). No parsing,
+  no extra request. The cut leaves the top open (the model reads hollow), accepted.
 - Pose: fixed (`yaw -36°`, `pitch 32°`, fitted to the bed), no opening spin, inline gestures as the detail
   (turn sideways, the page scrolls vertically), double tap resets. No hint text on the stage.
 
@@ -360,17 +368,26 @@ mode changes.
 
 `mount(canvas, model, opts)` gains `maxDpr` (default `Infinity`: the detail unchanged), `pose: {yaw, pitch}`
 (default the current reset pose), and the handle gains `setMarker(point: [x, y, z] | null, rgb: [r, g, b])`
-(6 line vertices, drawn unlit after the lines, one `redraw()`). Nothing else changes.
+(6 line vertices, drawn unlit after the lines with the depth test off, so the walls never hide it, one
+`redraw()`) and `setClip(z: number | null, rgb = [0.6, 0.6, 0.62])`: the shader gets `varying float vz`,
+`uniform vec2 clip` (fragments outside the band are discarded, `[-1e4, 1e4]` is open: mediump holds about
+2^14) and `uniform vec4 tint` (a colour mixed in). With a cut the triangles draw twice: below `z` solid, above
+`z` as the ghost (blend on, depth writes off). `null` or a non-finite `z` restores the one full draw. The
+detail never calls it, so it is unchanged.
 
 ### Controller
 
-`createStage({request, file, release, changed, makeCanvas, hooks, now, reducedMotion})` in
+`createStage({request, file, changed, makeCanvas, hooks, asked, now, clock, timers, reducedMotion, colors})` in
 `src/printer/stage.js` (same injection pattern as `createViewer` in `src/detail/opened.js`):
-`update(v)` (mode, layer, files), `setVisible(on: boolean)`, `flip()` (frame on / off), `loadBigPaths()`,
-`get() -> {kind, canvas, flipped, error, bigMb}`, `destroy()`. The toolpath file goes through a one-entry
+`update(v)` (mode, layer, files), `setVisible(on: boolean)`, `loadBigPaths()`,
+`get() -> {threeD, canvas, bigMb, error}`, `destroy()`. As built: the camera flip lives in the page state
+(`"printer.stageFrame"`), not in the controller, and `displayKind(v, now, flipped, threeD)` picks what shows,
+so flipping never destroys the 3D handle. What the stage asked the router stays in the page
+(`"printer.stageAsked"`), so a remount after «Слоты» asks nothing again. The toolpath file goes through a one-entry
 parse cache shared with the detail, `src/detail/pathsFile.js`:
-`loadPathsFile(key, url, hooks) -> Promise<parsed>` (the same key twice parses once, a new key drops the old
-one), so opening the running job's detail after the stage does not fetch or parse again.
+`loadPathsFile(key, url | () => Promise<url>, hooks) -> Promise<{tp, read}>` (the same key twice parses once, a new
+key drops the old one, a failed load is not kept), so opening the running job's detail after the stage does
+not fetch or parse again. The url may be a function: asked only on a miss.
 
 ### Performance budget (phone)
 
@@ -415,6 +432,7 @@ one), so opening the running job's detail after the stage does not fetch or pars
 | 1 | `feat/tab-visual-data` | 1 to 4 | service restart only while the printer is idle (state, snapshot), router restart through `assistant relay deploy` |
 | 2 | `feat/tab-visual-look` | 5 to 9 | `install.sh`, `assistant relay deploy` (tab files) |
 | 3 | `feat/tab-visual-stage` | 10 to 12 | same as 2 |
+| 4 (planned) | `feat/tab-foreign-toolpaths` | 13 | service restart while the printer is idle, `install.sh`, `assistant relay deploy` |
 
 PR 2 can start beside PR 1 (it reads the new fields defensively and shows «нет данных» without them), but
 merges after it. PR 3 after PR 2 (it fills PR 2's stage container). Every PR adds its own `changes/` fragment.
@@ -629,13 +647,15 @@ def test_idle_and_finish_targets_are_zero_not_none():  # pushall_idle, finish
 
 **Interfaces:**
 - Produces: `mount(canvas, model, {maxDpr = Infinity, pose = null, ...})`, `handle.setMarker(point | null, rgb)`,
-  `markerVertices(point, size = 3, stem = 10) -> Float32Array` (exported, pure: a cross along x and y plus a
-  stem up z, 3 line pairs, 18 floats).
+  `handle.setClip(z | null, rgb)`, `markerVertices(point, size = 3, stem = 10) -> Float32Array` (exported, pure:
+  a cross along x and y plus a stem up z, 3 line pairs, 18 floats).
 
 - [ ] **Step 1: Failing tests**: `markerVertices([10, 20, 5])` has 18 floats, the stem from z 5 to 15, the cross
   centred on (10, 20, 5); with the fake GL of the existing viewer tests, `maxDpr: 2` and
   `devicePixelRatio = 3` size the canvas at 2 × its client size; `setMarker(null)` deletes its buffer and draws
-  no extra `LINES` call; `pose` sets the first view's yaw and pitch; the detail's existing tests pass unchanged.
+  no extra `LINES` call; `pose` sets the first view's yaw and pitch; `setClip(4)` sets the `clip` uniform to
+  `[-1e4, 4]` then `[4, 1e4]` with two `TRIANGLES` calls and a `tint`, `setClip(null)` one full draw with the
+  band open; the detail's existing tests pass unchanged.
 - [ ] **Step 2-4: Run FAIL, implement, run PASS**.
 - [ ] **Step 5: Commit** `feat(viewer): a nozzle marker, a fixed pose and a pixel ratio cap`
 
@@ -651,7 +671,8 @@ def test_idle_and_finish_targets_are_zero_not_none():  # pushall_idle, finish
 - Consumes: `printerView` (`running`, `jobs[].toolpath`, `toolpath_kb`, `model_id`, `camera`, `status.state`,
   `modelFiles`), `toolpath.parse` / `toolpath.lines`, Task 10's `mount` options and `setMarker`.
 - Produces: `stageMode(v, now) -> {kind: "paths" | "model" | "frame" | "empty", jobId, plate, modelId, bigMb}`,
-  `layerIndex(layers, layer, state) -> number`, `markerPath(plate, index) -> {xyz: Float32Array, cum:
+  `layerIndex(layers, layer, state) -> number`, `clipZ(running, state, bounds) -> number | null`,
+  `markerPath(plate, index) -> {xyz: Float32Array, cum:
   Float32Array, length: number} | null`, `markerAt(path, mm) -> [x, y, z]`, `stageFps(segments) -> 15 | 5 | 0`,
   `createStage({...})` as in "Controller", `loadPathsFile(key, url, hooks) -> Promise<parsed>`,
   `STAGE_HIDDEN`, `PATHS_AUTO_KB = 2048`.
@@ -666,6 +687,8 @@ def test_idle_and_finish_targets_are_zero_not_none():  # pushall_idle, finish
   - `markerPath` uses only `outer_wall` segments of the layer, falls back to any segment, null for an empty
     layer; `markerAt` wraps at `length` and interpolates;
   - `stageFps(150000) === 15`, `(150001) === 5`, `(400001) === 0`;
+  - `clipZ`: layer 50 of 100 on a box 0 to 10 → 5, PREPARE → 0, FINISH → 10, a missing layer or total → null,
+    a layer over the total → the top; the controller sets the clip in `model` and no marker;
   - the controller asks `toolpath` once per job per page life (two `update` calls, one request), never for a
     `frame` / `empty` mode, rebuilds lines once per index change and at most every 5 s, runs no timer while
     `setVisible(false)`, after `destroy()`, in PAUSE, or with `reducedMotion`, falls to `frame` on a
@@ -683,6 +706,44 @@ def test_idle_and_finish_targets_are_zero_not_none():  # pushall_idle, finish
 - [ ] `changes/feat-tab-visual-stage.md`, the stage parts of `docs/print-tab-visual-check.md`, `docs/roadmap.md`
   visual step done with PR numbers, `docs/backlog.md` L6 stays until checked.
 - [ ] **Commit** `docs(tab): stage check list, roadmap`
+
+### Task 13: toolpaths of a print started elsewhere (PR 4, planned, not started)
+
+Today a print started from Bambu Studio or the printer's screen has no job, so the stage shows the frame.
+`foreign.py` / `service._read_plan` already fetch that print's `.gcode.3mf` from the USB stick over FTPS once
+per print (journal row `source == "external"`), in a background task (`asyncio.to_thread`), and delete it
+after reading the grams.
+
+- Service: in `_read_plan`, after `plate_plan` and before the file is deleted, run
+  `slice_agent.toolpath.build_toolpaths(dest, data_dir / "foreign" / f"print-{print_id}.toolpath.bin",
+  max_bytes=..., deadline_s=..., max_segments=FOREIGN_MAX_SEGMENTS)` in the same thread. Keyed by the print
+  id (the journal's identity of the print), kept until the next foreign print starts, then dropped.
+- Guards (workshop's `bambu-service` runs with `MemoryMax=200M`, and a 3-hour print peaked at 150 MB):
+  - `FOREIGN_MAX_SEGMENTS = 1_500_000` (about 12 MB of coordinates against `MAX_SEGMENTS = 8_000_000`, about
+    64 MB): `build_toolpaths` gains a `max_segments` argument, default `MAX_SEGMENTS`, so the slice agent is
+    unchanged;
+  - `max_bytes` stays `MAX_BYTES` (4 MB, thinned above it);
+  - skip a downloaded `.gcode.3mf` over 40 MB (its size on disk, checked before the parse);
+  - parse only there, once per print, never on a tab request;
+  - log once per print on failure (`toolpaths of print N: not written (reason)`), the stage then falls back
+    to the frame quietly;
+  - measure the service's peak RSS during the parse on workshop with the largest file from the stick before
+    merge.
+- Snapshot: for a foreign print, `status.toolpath` (mtime in ms, as a job's `toolpath`) and
+  `status.toolpath_kb`, and a route `/v1/prints/{print_id}/toolpath.bin` next to the job route. The router's
+  `toolpath` action takes `print_id` as well as `job_id`.
+- Tab: `stageMode` treats a running foreign print with `status.toolpath` as a job with `jobId = null`,
+  `printId` set, the file key `toolpath:p<print_id>`. The `model` fallback does not apply (no model).
+- Importable: yes. `slice_agent` ships in the same wheel as `bambu_mcp` (`pyproject.toml`
+  `[tool.hatch.build.targets.wheel] packages = ["src/bambu_mcp", "src/slice_agent", "src/bambu_profiles"]`),
+  workshop installs it with `uv sync --frozen --no-dev` into `/srv/bambu/app/.venv` (`deploy/README.md`), and
+  `foreign.py` already imports `slice_agent.output` in the running service. `toolpath.py` needs only the
+  standard library and `slice_agent.output`.
+- Tests: the service writes the file for a fixture `.gcode.3mf` and the snapshot carries it; over the
+  segment cap or over the size limit no file and one log line; a failure keeps the grams path working; the
+  stage picks `paths` for a foreign print with toolpaths and the frame without.
+- Live check: start a print from Bambu Studio, the stage shows its toolpaths growing within a minute of the
+  start, and `systemctl show bambu-service -p MemoryPeak` stays under 200M.
 
 ## Test list (all PRs)
 
@@ -714,7 +775,8 @@ total about +8.5 KB, so about 47.5 KB. Hard ceiling stays 60 (test). If PR 2 lan
    / Стоп как раньше. Карточка и плитки только на «Задания», на «Слоты» и «История» узкая полоса статуса.
 5. Плитки: значения сверить с экраном принтера (L1 to L5), «нет данных» без значения, свободный принтер.
 6. Сцена: траектории растут по слоям, слой сверить с экраном (L6), маркер двигается и стоит на паузе и при
-   «уменьшить движение», старт чужой печати (снимок вместо 3D), большое задание (чип «Траектории N МБ»),
+   «уменьшить движение», задание без траекторий (модель растёт, сверху бледный силуэт), старт чужой печати
+   (снимок вместо 3D), большое задание (чип «Траектории N МБ»),
    прокрутить сцену из виду и вернуть, свернуть Telegram: телефон не греется, батарея за 10 минут печати.
 7. Слоты: кружки и заполнение, «!», «ПЕЧАТЬ», «❓», внешняя катушка, шторка слота (заголовок по центру,
    крестик, тап мимо, кнопка «Назад»), все действия шага 4 из шторки, сушка.
@@ -733,6 +795,16 @@ total about +8.5 KB, so about 47.5 KB. Hard ceiling stays 60 (test). If PR 2 lan
 5. Infill hidden on the stage: yes.
 6. The full status card with the stage and the tiles only on «Задания», a compact strip on «Слоты» and
    «История» (section "which sub-tab shows what"): owner's change.
+
+## PR 3 as built (2026-12-02)
+
+- The camera fits the model, not the whole bed (the viewer's own fit), so a small part fills the stage.
+- The big-paths chip sits in `StageBox.jsx`, not `Hero.jsx`.
+- The build is minified (`rolldownOptions.output.minify` in `vite.config.js`: a lib ES build keeps
+  whitespace otherwise): 48.9 KB became 43.1 KB gzip. `bundle.test.mjs` accepts any quote in the dynamic
+  imports, the minifier writes backticks.
+- `stage.js` takes the detail's viewer hooks from `opened.js` (`viewerHooks()`), so the tests' fake hooks
+  serve both.
 
 ## Self-review notes
 
