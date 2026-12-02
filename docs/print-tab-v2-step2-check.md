@@ -45,6 +45,7 @@ In the dark theme every text must be readable: nothing black on dark, nothing wh
 | S13 | «Показать убранные ▸», open that spool, «Вернуть на склад» | It is back in the list |
 | S14 | In a spool's card, Telegram's back button (top left) | Back to the list. On a client without it, «‹ Назад» above the card does the same |
 | S15 | Stop `bambu-service` for a minute (printer idle), open «Склад» or toggle «Показать убранные» | The router's Russian error in red above the list, the last list stays. Start the service again |
+| S16 | Scroll a long «Склад» list to the top, then ask the assistant to start a print (or «Остановить…» for a running one) | The confirmation sheet shows at once at the bottom edge of the screen over the list, its buttons work as on «Принтер» |
 
 ### «Принтер»
 

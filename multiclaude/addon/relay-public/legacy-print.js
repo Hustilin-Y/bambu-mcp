@@ -421,6 +421,9 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     forgetGone(v);
     const parts = [];
     if (v.down) parts.push(el("p", { className: "pt-banner" }, v.down));
+    // On the shell's «Склад» this root holds nothing but the sheet, so sticky would leave it under the stock list:
+    // it floats at the screen's bottom edge instead, as it hung over the old list.
+    sheet.className = page === "spools" ? "pt-sheet pt-sheet-float" : "pt-sheet";
     if (page === "spools") {  // the shell's «Склад» is shown: only a start or stop confirmation comes from here
       put(nav);
       put(body);
@@ -1226,6 +1229,7 @@ function style(el) {
   flex: none; align-self: center; }
 .pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
+.pt-sheet-float { position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 25; margin: 0; max-height: 70vh; overflow-y: auto; }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
 .pt-service-text { margin: 10px 0 0; font-size: 13px; }
 .pt-sheet .pt-picture img { max-height: 28vh; object-fit: cover; }

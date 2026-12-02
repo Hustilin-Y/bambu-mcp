@@ -1,6 +1,7 @@
 // The Print tab's view logic (design 2026-11-28, 6.6). Run: node --test tests/tab/
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mountLegacy, view } from "../../multiclaude/addon/relay-public/legacy-print.js";
 
 /* The shell drives one legacy instance: mounted once, its segment switched with show(). */
@@ -999,6 +1000,21 @@ test("a state replayed at mount draws only the given segment, never the printer 
   await ticks();
   assert.ok(!api.requests.some(([a]) => a === "thumbs"), "no thumbnails asked for a printer page never shown");
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
+});
+
+test("on «Склад» a confirmation sheet floats at the screen's bottom, on the printer page it sticks as before", async () => {
+  const { api, root } = fakeApi();
+  const ctl = mountLegacy(root, api, "spools");
+  const pending = [{ message_id: "901", kind: "start", text: "Печатать?", labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5 }];
+  api.listeners[0](state("IDLE", { pending }));
+  const sheet = find(root, (n) => (n.props?.className || "").split(" ").includes("pt-sheet"))[0];
+  assert.equal(sheet.hidden, false);
+  assert.equal(sheet.className, "pt-sheet pt-sheet-float");
+  assert.ok(buttonsNamed(sheet, "Стол чистый, печатать").length);
+  await ctl.show("printer");
+  assert.equal(sheet.className, "pt-sheet");
+  const css = readFileSync(new URL("../../multiclaude/addon/relay-public/legacy-print.js", import.meta.url), "utf8");
+  assert.match(css, /\.pt-sheet-float \{[^}]*position: fixed;[^}]*bottom: 8px;[^}]*z-index:/);
 });
 
 test("legacy asks the shell to switch when it navigates by itself", async () => {
