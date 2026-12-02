@@ -39,7 +39,7 @@ test("theme maps a dark themeParams to the tab's variables as the chat page does
   const vars = themeVars({ bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", button_color: "#5288c1",
     button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" });
   assert.deepEqual(vars, { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
-    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942" });
+    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942", "--bt-field": "#17212b" });
   assert.equal(themeVars({ bg_color: "#17212b", section_bg_color: "#1d2733" })["--bt-card"], "#1d2733");
 });
 
@@ -145,10 +145,22 @@ test("the header says the printer's state, and the outage when there is one", ()
   assert.equal(headerLine({ snapshot: { status: { gcode_state: "ODD" } } }).label, "ODD");
 });
 
-test("the header's labels are legacy's", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
+test("the header's labels are «Принтер»'s", async () => {
+  const { printerView } = await import("../../multiclaude/addon/tab/src/printer/printer.js");
   for (const gcode of ["IDLE", "RUNNING", "PAUSE", "PREPARE", "FINISH", "FAILED", "UNKNOWN"]) {
     const state = { snapshot: { status: { gcode_state: gcode } } };
-    assert.equal(headerLine(state).label, view(state).status.label, gcode);
+    assert.equal(headerLine(state).label, printerView(state).status.label, gcode);
   }
+});
+
+test("request() never rejects: a send failure answers in Russian, for the shell and legacy alike", async () => {
+  const api = createApi(host(() => { throw new Error("the relay answered 502"); }));
+  assert.deepEqual(await api.request("models", {}), { error: "Не отправилось: Релей ответил 502." });
+  assert.deepEqual(await createApi(host(() => { throw "offline"; })).request("camera"), { error: "Не отправилось: offline" });
+});
+
+test("inputs sit on Telegram's bg_color (white in the light theme), not the grey page colour", () => {
+  assert.equal(themeVars({ bg_color: "#ffffff", secondary_bg_color: "#efeff4" })["--bt-field"], "#ffffff");
+  assert.equal(themeVars({ bg_color: "#17212b", secondary_bg_color: "#232e3c" })["--bt-field"], "#17212b");
+  assert.equal(themeVars(undefined)["--bt-field"], "#ffffff");
 });

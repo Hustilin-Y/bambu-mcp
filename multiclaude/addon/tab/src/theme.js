@@ -11,6 +11,7 @@ const VARS = [
   ["--bt-accent-text", ["button_text_color"], "#ffffff"],
   ["--bt-card", ["section_bg_color", "bg_color"], "#ffffff"],
   ["--bt-danger", ["destructive_text_color"], "#e53935"],
+  ["--bt-field", ["bg_color"], "#ffffff"],  // inputs: white in the light theme, never grey inside a white card
 ];
 
 export function themeVars(params) {

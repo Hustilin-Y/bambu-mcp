@@ -46,7 +46,7 @@
 .bambu-tab .bt-field-hint { color: var(--bt-hint); font-size: 13px; }
 .bambu-tab .bt-input {
   appearance: none; box-sizing: border-box; width: 100%; min-height: 44px; margin: 0; padding: 0 12px;
-  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-bg); color: var(--bt-text);
+  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-field); color: var(--bt-text);
   font: inherit; box-shadow: none;
 }
 .bambu-tab select.bt-input { appearance: auto; }
@@ -139,3 +139,144 @@
 .bambu-tab .bt-line-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .bambu-tab .bt-picker { display: flex; flex-direction: column; gap: 6px; max-height: 60vh; overflow-y: auto; }
 .bambu-tab .bt-picker .bt-row { background: var(--bt-bg); }
+
+/* Shared by «Принтер» and the detail (step 4) */
+.bambu-tab .bt-icon { display: inline-block; flex: none; width: 1.1em; height: 1.1em; margin-right: 6px; vertical-align: -0.2em; background: currentColor; }
+.bambu-tab .bt-icon-button { width: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.bambu-tab .bt-icon-button .bt-icon { width: 20px; height: 20px; margin: 0; }
+.bambu-tab .bt-armed { border-color: var(--bt-danger); color: var(--bt-danger); }
+.bambu-tab .bt-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bambu-tab .bt-placeholder { background: var(--bt-bg); box-shadow: inset 0 0 0 1px var(--bt-hint); }
+.bambu-tab .bt-thumb { flex: none; width: 56px; height: 56px; margin: 0; border-radius: 8px; overflow: hidden; }
+.bambu-tab .bt-thumb img { display: block; width: 56px; height: 56px; object-fit: cover; }
+.bambu-tab .bt-thumb figcaption { display: none; }
+.bambu-tab .bt-picture { margin: 0; }
+.bambu-tab .bt-picture img { display: block; width: 100%; border-radius: 10px; }
+.bambu-tab .bt-picture figcaption { margin-top: 4px; }
+.bambu-tab .bt-swatch-square { border-radius: 6px; }
+.bambu-tab .bt-hist { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 4px 0; overflow-wrap: anywhere; }
+
+/* The start or stop confirmation: floats over every screen, the room under the content follows its height */
+.bambu-tab .bt-confirm-room { flex: none; }
+.bambu-tab .bt-confirm {
+  position: fixed; left: 8px; right: 8px; z-index: 25; display: flex; flex-direction: column; gap: 8px;
+  bottom: calc(8px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  box-sizing: border-box; max-height: 70vh; overflow-y: auto; padding: 12px; border-radius: 14px;
+  background: var(--bt-card); color: var(--bt-text); box-shadow: 0 -2px 12px color-mix(in srgb, var(--bt-text) 25%, transparent);
+}
+.bambu-tab .bt-confirm-frame img { max-height: 28vh; object-fit: cover; }
+.bambu-tab .bt-confirm-frame figcaption { display: none; }
+
+/* «Принтер» (printer/): the status card on top, the sub-tabs, then the chosen list */
+.bambu-tab .bt-printer { display: flex; flex-direction: column; gap: 10px; }
+.bambu-tab .bt-banner { margin: 0; padding: 10px 12px; border: 1px solid var(--bt-danger); border-radius: 12px; color: var(--bt-danger); }
+.bambu-tab .bt-skeleton { min-height: 120px; opacity: 0.6; }
+.bambu-tab .bt-skeleton-row { min-height: 44px; border-radius: 10px; background: var(--bt-card); opacity: 0.6; }
+.bambu-tab .bt-hero { display: flex; flex-direction: column; gap: 8px; }
+.bambu-tab .bt-frame-tap {
+  appearance: none; display: block; width: 100%; margin: 0; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; overflow: hidden; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-frame-tap:disabled { cursor: default; }
+.bambu-tab .bt-hero-head { display: flex; align-items: center; gap: 8px; }
+.bambu-tab .bt-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--bt-hint); }
+.bambu-tab .bt-word { flex: 1; min-width: 0; font-size: 18px; font-weight: 600; }
+.bambu-tab .bt-percent { font-size: 18px; font-weight: 600; }
+.bambu-tab .bt-hero-line,
+.bambu-tab .bt-codes { overflow-wrap: anywhere; }
+.bambu-tab .bt-hero-actions { display: grid; gap: 8px; }
+.bambu-tab .bt-tone-run .bt-dot,
+.bambu-tab .bt-tone-done .bt-dot { background: var(--bt-accent); }
+.bambu-tab .bt-tone-pause .bt-dot { background: var(--bt-text); }
+.bambu-tab .bt-tone-error .bt-dot,
+.bambu-tab .bt-tone-down .bt-dot { background: var(--bt-danger); }
+.bambu-tab .bt-tone-error .bt-word,
+.bambu-tab .bt-tone-down .bt-word { color: var(--bt-danger); }
+
+/* Quiet sub-tabs: an underline, not a second segment control */
+.bambu-tab .bt-subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bt-card); }
+.bambu-tab .bt-subtab {
+  appearance: none; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 44px; margin: 0 0 -1px; padding: 0 8px; border: 0; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--bt-hint); font: inherit; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-subtab-on { border-bottom-color: var(--bt-accent); color: var(--bt-text); font-weight: 600; }
+.bambu-tab .bt-subtab-count { color: var(--bt-hint); font-size: 13px; font-weight: 400; }
+.bambu-tab .bt-subtab-mark,
+.bambu-tab .bt-slot-mark {
+  display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--bt-danger); color: var(--bt-accent-text); font-size: 12px; font-weight: 700;
+}
+.bambu-tab .bt-section-head { margin-top: 4px; color: var(--bt-hint); font-size: 13px; font-weight: 600; }
+
+/* Slots: a tile per slot, the picked one opens its panel */
+.bambu-tab .bt-slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
+.bambu-tab .bt-slot-tile {
+  appearance: none; position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  min-height: 72px; margin: 0; padding: 8px 4px; border: 1px solid transparent; border-radius: 12px;
+  background: var(--bt-card); color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-in-use { border-color: var(--bt-hint); }
+.bambu-tab .bt-picked { border-color: var(--bt-accent); box-shadow: inset 0 0 0 1px var(--bt-accent); }
+.bambu-tab .bt-slot-chip { font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+.bambu-tab .bt-slot-tile .bt-slot-mark { position: absolute; top: 4px; right: 4px; }
+.bambu-tab .bt-slot-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; background: var(--bt-card); }
+.bambu-tab .bt-wrap { flex-wrap: wrap; }
+.bambu-tab .bt-question { margin: 0; font-weight: 600; }
+
+/* Jobs */
+.bambu-tab .bt-job { display: flex; flex-direction: column; gap: 8px; }
+.bambu-tab .bt-row-title {
+  appearance: none; align-self: flex-start; min-height: 32px; margin: 0; padding: 0; border: 0; background: transparent;
+  color: var(--bt-text); font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; box-shadow: none; cursor: pointer;
+}
+
+/* The detail: the 3D box on top, the job's card under it */
+.bambu-tab .bt-detail { display: flex; flex-direction: column; gap: 10px; }
+.bambu-tab .bt-viewer { display: flex; flex-direction: column; gap: 8px; }
+.bambu-tab .bt-frame { position: relative; border-radius: 10px; overflow: hidden; background: var(--bt-bg); }
+.bambu-tab .bt-full {
+  position: fixed; inset: 0; z-index: 22; border-radius: 0;
+  padding-top: var(--tg-content-safe-area-inset-top, 0px);
+}
+.bambu-tab .bt-canvas { display: block; width: 100%; height: 300px; touch-action: none; }
+.bambu-tab .bt-full .bt-canvas { height: 100vh; }
+.bambu-tab .bt-canvas-box { width: 100%; }
+.bambu-tab .bt-loading { display: flex; align-items: center; justify-content: center; color: var(--bt-hint); }
+.bambu-tab .bt-hint {
+  position: absolute; left: 8px; right: 8px; bottom: 8px; padding: 6px 8px; border-radius: 8px; pointer-events: none;
+  background: color-mix(in srgb, var(--bt-card) 85%, transparent); color: var(--bt-hint); font-size: 12px; text-align: center;
+}
+.bambu-tab .bt-tools { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; }
+.bambu-tab .bt-tool {
+  appearance: none; min-width: 44px; min-height: 44px; margin: 0; padding: 0 10px; border: 0; border-radius: 10px;
+  background: color-mix(in srgb, var(--bt-card) 85%, transparent); color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-plates-pick { display: grid; gap: 6px; }
+.bambu-tab .bt-plate-pick {
+  appearance: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  min-height: 44px; margin: 0; padding: 4px; border: 1px solid var(--bt-hint); border-radius: 10px;
+  background: transparent; color: var(--bt-text); font: inherit; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-plate-pick-on { border-color: var(--bt-accent); background: var(--bt-accent); color: var(--bt-accent-text); }
+.bambu-tab .bt-plate-pick-on .bt-sub { color: var(--bt-accent-text); }
+.bambu-tab .bt-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.bambu-tab .bt-tile {
+  appearance: none; display: flex; align-items: center; justify-content: center; min-height: 44px; margin: 0; padding: 0 6px;
+  border: 1px solid var(--bt-hint); border-radius: 10px; background: transparent; color: var(--bt-hint);
+  font: inherit; font-size: 13px; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-tile-on { border-color: var(--bt-accent); color: var(--bt-accent); }
+.bambu-tab .bt-range { width: 100%; min-height: 44px; margin: 0; accent-color: var(--bt-accent); }
+.bambu-tab .bt-plates { display: flex; flex-direction: column; gap: 8px; }
+.bambu-tab .bt-plate-row { display: flex; align-items: center; gap: 8px; }
+.bambu-tab .bt-plate-num {
+  flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px;
+  border-radius: 8px; background: var(--bt-bg); font-weight: 600;
+}
+.bambu-tab .bt-plate-picture { margin-top: 6px; }
+.bambu-tab .bt-grid1 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.bambu-tab .bt-grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.bambu-tab .bt-actionbar { display: flex; gap: 8px; padding-top: 8px; border-top: 1px solid var(--bt-bg); }
+.bambu-tab .bt-bar-main { flex: 1; }
+.bambu-tab .bt-log { max-height: 200px; margin: 4px 0 0; overflow: auto; font-size: 12px; white-space: pre-wrap; }
