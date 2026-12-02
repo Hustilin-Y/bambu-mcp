@@ -55,18 +55,14 @@ class AppClient:
         self._url, self._token, self._timeout = url.rstrip("/"), token, timeout
 
     def snapshot(self):
-        return self._get("/v1/snapshot")
+        return self.get_json("/v1/snapshot")
 
     def models(self):
         """The 3D catalog: {"models": [...]}."""
-        return self._get("/v1/models")
-
-    def spools(self, all=False):
-        """The spool inventory: {"spools", "materials", "defaults"} (retired ones too with all)."""
-        return self._get("/v1/spools?all=1" if all else "/v1/spools")
+        return self.get_json("/v1/models")
 
     def capabilities(self):
-        return self._get("/v1/capabilities")
+        return self.get_json("/v1/capabilities")
 
     def post(self, path, body=None):
         """(HTTP status, JSON body) of a POST. ServiceDown on no answer or a 5xx."""
@@ -101,7 +97,8 @@ class AppClient:
                 out.write(chunk)
             return (response.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
 
-    def _get(self, path):
+    def get_json(self, path):
+        """The JSON object a GET answers with 200. ServiceDown for anything else."""
         status, body = self._call("GET", path, None)
         if status != 200:
             raise ServiceDown(f"{path} answered {status}")

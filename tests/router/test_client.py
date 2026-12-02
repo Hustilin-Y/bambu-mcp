@@ -64,12 +64,16 @@ def test_post_returns_status_and_body(server):
     assert server.seen[0][3] == {"job_id": 7, "plate": 1}
 
 
+def test_get_json_returns_the_body(server):
+    assert AppClient(server.url, TOKEN).get_json("/v1/snapshot") == {"status": {"gcode_state": "IDLE"}}
+
+
 def test_service_down_message_has_no_token(server):
     with pytest.raises(ServiceDown) as info:
         AppClient("http://127.0.0.1:1", TOKEN, timeout=1).snapshot()
     assert TOKEN not in str(info.value) and "127.0.0.1" not in str(info.value)
     with pytest.raises(ServiceDown):
-        AppClient(server.url, TOKEN)._get("/v1/boom")
+        AppClient(server.url, TOKEN).get_json("/v1/boom")
 
 
 def test_load_config(tmp_path):
