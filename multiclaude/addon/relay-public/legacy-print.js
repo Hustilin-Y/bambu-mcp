@@ -1219,7 +1219,8 @@ function style(el) {
   border: 1px solid var(--separator); border-radius: 14px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; }
 .pt-seg-card .sub { font-weight: 400; font-size: 11px; }
 .pt-seg-card-on { border: 2px solid var(--accent); }
-.addon-tab:has(> .pt-root) { background: var(--bg); }
+/* the whole tab on the page colour, legacy alone or inside the v2 shell (.bambu-tab): one background, no band */
+.addon-tab:has(> .pt-root), .addon-tab:has(> .bambu-tab) { background: var(--bg); }
 .pt-root { background: var(--bg); min-height: 100%; }
 .pt-button { min-height: 44px; padding: 0 14px; border: 1px solid var(--separator); border-radius: 10px;
   background: transparent; color: var(--text); }

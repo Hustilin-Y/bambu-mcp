@@ -23,6 +23,15 @@ Full list with the cost if wrong in `.superpowers/sdd/2026-11-30-multicolor-prin
 
 ## Owner checks, not done yet
 
+### Print tab v2, step 2 (PR #56, deployed 2026-12-02)
+
+Checked on the phone 2026-12-02 in the dark theme: the three segments open, «Склад» lists the spools with filters, search and the retired toggle, «Новая катушка» is prefilled, «Принтер» (camera, slots, drying card, ready jobs) and «Модели» work as before. The background band under the segments in «Принтер» and «Модели» is fixed in PR fix/print-tab-legacy-bg. Still to press, steps in `docs/print-tab-v2-step2-check.md`:
+
+- [ ] Open a spool, weigh it, then «Сохранить»: the remaining grams stay as weighed (the final-review bug).
+- [ ] Edit a spool, «Убрать со склада» with its confirm, then restore it from «Показать убранные».
+- [ ] «Принтер»: tap a slot, the picker shows «Загружаю катушки…» and then the list, pick a spool.
+- [ ] Everything above once more in Telegram's light theme.
+
 ### Timelapse for prints the service starts (PR #29)
 
 - [ ] After the deploy, one print started from Telegram or the tab: its timelapse shows in Bambu Studio's device page like a Studio print's. If it does not, the P2S may want another flag in `project_file` (Studio's own payload is the reference).
