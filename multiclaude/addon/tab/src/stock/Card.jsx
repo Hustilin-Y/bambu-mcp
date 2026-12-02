@@ -3,7 +3,7 @@ import { Button } from "../ui/Button.jsx";
 import { Card as Box } from "../ui/Card.jsx";
 import { cls } from "../ui/cls.js";
 import { SpoolFields } from "./Form.jsx";
-import { changedValues, draftOf, grossValue, retireQuestion, weighLine, weighNote } from "./stock.js";
+import { changedValues, draftOf, grossValue, retireQuestion, weighLine, weighNote, weighedSpool } from "./stock.js";
 
 const ARMED_MS = 4000;  // the second press of «Убрать со склада» counts this long
 
@@ -32,7 +32,7 @@ function Weigh({ spool, run, onWeighed }) {
     const weighed = weighNote(answer);
     if (weighed) {
       setNote(weighed);
-      onWeighed({ ...spool, ...(answer.weigh.spool || {}), ...(answer.data?.spool || {}) });
+      onWeighed(weighedSpool(answer, spool));
     } else if (answer?.error) {
       setNote({ line: answer.error, warn: true });
     }
@@ -56,6 +56,7 @@ function Weigh({ spool, run, onWeighed }) {
  * run(action, values) sends and answers the router's answer. onDone closes the card. */
 export function Card({ spool, inv, symbol, run, onDone }) {
   const [draft, setDraft] = useState(() => draftOf(spool));
+  const [base, setBase] = useState(spool);  // what the draft is diffed against: the spool, or as weighed since
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
@@ -79,7 +80,7 @@ export function Card({ spool, inv, symbol, run, onDone }) {
   }
 
   function save() {
-    const values = changedValues(draft, spool);
+    const values = changedValues(draft, base);
     if (Object.keys(values).length === 1) return onDone();  // only the id: nothing changed
     return send(values);
   }
@@ -95,7 +96,10 @@ export function Card({ spool, inv, symbol, run, onDone }) {
     <Box class="bt-stock">
       <div class="bt-title">Катушка №{spool.id}</div>
       {active ? (
-        <Weigh spool={spool} run={run} onWeighed={(fresh) => set({ remaining_g: draftOf(fresh).remaining_g })} />
+        <Weigh spool={spool} run={run} onWeighed={(fresh) => {  // the grams follow the scale, and are no edit to send
+          setBase(fresh);
+          set({ remaining_g: draftOf(fresh).remaining_g });
+        }} />
       ) : null}
       <SpoolFields draft={draft} set={set} materials={inv?.materials} existing symbol={symbol} />
       <div class="bt-actions">

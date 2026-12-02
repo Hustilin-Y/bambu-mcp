@@ -87,7 +87,8 @@ def test_slot_answer_passes_the_tips_on(mc):
     mc.client.answers["/v1/slots/2"] = (200, {"slot": 2, "spool_id": 12, "sent": True, "why": None,
                                               "tips": ["Совет один.", "Совет два."]})
     got = mc.bambu.chat_tab_action(OWNER, "slot", {"slot": "2", "spool_id": "12"})
-    assert got == {"text": "Слот 2: №12, отправил на принтер.", "tips": ["Совет один.", "Совет два."]}
+    # the chat host passes only text, error and data of an answer to the page: the tips ride in data
+    assert got == {"text": "Слот 2: №12, отправил на принтер.", "data": {"tips": ["Совет один.", "Совет два."]}}
 
 
 def test_state_carries_the_catalog_and_no_inventory(mc):
@@ -125,11 +126,14 @@ def test_slot_actions_read_no_inventory(mc):
     assert mc.client.reads == []
 
 
-def test_write_succeeds_without_data_when_the_list_read_fails(mc):
+def test_write_succeeds_without_the_list_when_the_list_read_fails(mc):
     mc.client.answers["/v1/spools/4/weigh"] = (200, {"spool": {"id": 4}, "warn": False, "note": ""})
     mc.client.down = True
     answer = mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "800"})
-    assert answer["text"] == "Катушка №4 взвешена." and "data" not in answer
+    assert answer == {"text": "Катушка №4 взвешена.", "data": {"weigh": {"spool": {"id": 4}, "warn": False, "note": ""}}}
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    answer = mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "remaining_g": "5"})
+    assert answer["text"] == "Катушка №4 сохранена." and "data" not in answer
 
 
 def test_router_dry_actions_convert_strings(mc):
@@ -161,8 +165,9 @@ def test_weigh_posts_gross_and_returns_the_result(mc):
     mc.client.answers["/v1/spools/4/weigh"] = (200, {"spool": entry, "warn": True, "note": "Вес меньше."})
     answer = mc.bambu.chat_tab_action(OWNER, "weigh", {"id": "4", "gross_g": "890,5"})
     assert mc.client.posts[-1] == ("/v1/spools/4/weigh", {"gross_g": 890.5})
-    assert answer["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
-    assert set(answer["data"]) == {"spool", "spools"} and answer["data"]["spool"]["id"] == 4
+    assert set(answer) == {"text", "data"}  # the chat host drops any other key on its way to the page
+    assert answer["data"]["weigh"] == {"spool": entry, "warn": True, "note": "Вес меньше."}
+    assert set(answer["data"]) == {"spool", "spools", "weigh"} and answer["data"]["spool"]["id"] == 4
     assert [x["id"] for x in answer["data"]["spools"]["spools"]] == [1, 2, 3, 4]
 
 

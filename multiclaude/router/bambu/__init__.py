@@ -121,7 +121,8 @@ def reading():
 
 
 def chat_tab_action(user, action, values):
-    """A request from the Print tab: {"text"} or {"error"}, within the client's timeout."""
+    """A request from the Print tab: {"text"} or {"error"}, and {"data"} for the page, within the client's timeout.
+    The chat host passes only these three keys on to the page: anything else for it goes into data."""
     if not is_owner(user):
         return {"error": OWNER_ONLY}
     values = values if isinstance(values, dict) else {}
@@ -138,7 +139,9 @@ def chat_tab_action(user, action, values):
         elif action == "models":
             answer = _models(user)
         elif action == "view":
-            answer = _view(values)
+            return _view(values)  # a read: nothing about the printer changed, no quick reads after it
+        elif action == "spools":
+            return _spool_action(user, action, values)  # a read as well
         elif action in SPOOL_ACTIONS:
             answer = _spool_action(user, action, values)
         elif action in ("dry", "drystop"):
@@ -581,9 +584,9 @@ def _spool_action(user, action, values):
         status, answer = _service().post(f"/v1/spools/{spool_id}/weigh", {"gross_g": gross})
         if status != 200:
             return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
-        return {"text": f"Катушка №{spool_id} взвешена.", **_spool_data(spool_id),
-                "weigh": {"spool": answer.get("spool") or {}, "warn": bool(answer.get("warn")),
-                          "note": str(answer.get("note") or "")}}
+        weighed = {"spool": answer.get("spool") or {}, "warn": bool(answer.get("warn")), "note": str(answer.get("note") or "")}
+        listed = _spool_data(spool_id).get("data", {})
+        return {"text": f"Катушка №{spool_id} взвешена.", "data": {**listed, "weigh": weighed}}
     slot = _number(values.get("slot"), minimum=0)
     if slot is None:
         return {"error": "Не понял, какой слот."}
@@ -609,7 +612,7 @@ def _spool_action(user, action, values):
         text = " ".join(filter(None, [f"{name}: №{spool_id} сохранена.", answer.get("why")]))
     raw = answer.get("tips")
     tips = [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
-    return {"text": text, "tips": tips} if tips else {"text": text}
+    return {"text": text, "data": {"tips": tips}} if tips else {"text": text}
 
 
 def _spool_data(spool_id):

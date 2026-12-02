@@ -1011,10 +1011,17 @@ test("on «Склад» a confirmation sheet floats at the screen's bottom, on t
   assert.equal(sheet.hidden, false);
   assert.equal(sheet.className, "pt-sheet pt-sheet-float");
   assert.ok(buttonsNamed(sheet, "Стол чистый, печатать").length);
+  // room below the stock list, so the floating sheet never hides its last rows
+  const room = () => find(root, (n) => n.props?.className === "pt-sheet-room").length;
+  assert.equal(room(), 1);
+  api.listeners[0](state("IDLE"));
+  assert.equal(room(), 0);
+  api.listeners[0](state("IDLE", { pending }));
   await ctl.show("printer");
   assert.equal(sheet.className, "pt-sheet");
+  assert.equal(room(), 0);
   const css = readFileSync(new URL("../../multiclaude/addon/relay-public/legacy-print.js", import.meta.url), "utf8");
-  assert.match(css, /\.pt-sheet-float \{[^}]*position: fixed;[^}]*bottom: 8px;[^}]*z-index:/);
+  assert.match(css, /\.pt-sheet-float \{[^}]*position: fixed;[^}]*bottom: calc\(8px \+ var\(--tg-safe-area-inset-bottom, env\(safe-area-inset-bottom, 0px\)\)\);[^}]*z-index:/);
 });
 
 test("legacy asks the shell to switch when it navigates by itself", async () => {

@@ -94,13 +94,21 @@ export function weighLine(spool) {
 }
 
 /* The line under «Взвесить» from the weigh action's answer: the grams left, and the drift note when the
- * service warns. null for an answer without a weighing (an error). */
+ * service warns. null for an answer without a weighing (an error). The result rides in data.weigh: the chat
+ * host passes only text, error and data to the page. */
 export function weighNote(answer) {
-  const w = answer?.weigh;
+  const w = answer?.data?.weigh;
   if (!w) return null;
-  const spool = answer.data?.spool || w.spool || {};
+  const spool = answer.data.spool || w.spool || {};
   const left = `Осталось ${g(spool.remaining_g)}${NB}г`;
   return { line: w.warn && w.note ? `${left}. ${w.note}` : left, warn: Boolean(w.warn) };
+}
+
+/* The spool as the service books it after a weighing (the fresh list's entry over the weigh result's), null
+ * without one. The card's draft takes its grams and diffs against it, so «Сохранить» sends no stale grams. */
+export function weighedSpool(answer, spool) {
+  const w = answer?.data?.weigh;
+  return w ? { ...spool, ...(w.spool || {}), ...(answer.data.spool || {}) } : null;
 }
 
 /* The scale reading in grams ("890,5" too), null when it is not a positive number. */

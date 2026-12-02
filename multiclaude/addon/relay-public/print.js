@@ -248,11 +248,25 @@ e = h.slice, t = { __e: function(e, t, n, r) {
 	return e.__v.__b - t.__v.__b;
 }, D.__r = 0, s = Math.random().toString(8), c = "__d" + s, l = "__a" + s, u = /(PointerCapture)$|Capture$/i, d = 0, f = N(!1), p = N(!0);
 // src/api.js
-var le = (e) => `Не отправилось: ${e?.message || e}`;
-function ue(e) {
+var le = {
+	"too many requests": "Слишком много запросов сразу. Повтори через пару секунд.",
+	"answer too large": "Ответ слишком большой для вкладки.",
+	"answer not JSON": "Ответ не прочитался.",
+	"nothing came back": "Ответа нет.",
+	"that add-in can't do it now": "Дополнение сейчас не может это сделать."
+};
+function I(e) {
+	let t = String(e ?? ""), n = /^the relay answered (\d+)$/.exec(t);
+	return n ? `Релей ответил ${n[1]}.` : Object.hasOwn(le, t) ? le[t] : t;
+}
+var ue = (e) => `Не отправилось: ${I(e?.message || e)}`, de = (e) => e?.error ? {
+	...e,
+	error: I(e.error)
+} : e;
+function fe(e) {
 	let t = /* @__PURE__ */ new Set(), n = !1, r = null;
 	async function i(t, n = {}) {
-		return e.request(t, n);
+		return de(await e.request(t, n));
 	}
 	async function a(t, n = {}) {
 		let r = { name: t };
@@ -261,9 +275,9 @@ function ue(e) {
 		try {
 			i = await e.request("view", r);
 		} catch (e) {
-			throw le(e);
+			throw ue(e);
 		}
-		if (i?.error) throw i.error;
+		if (i?.error) throw I(i.error);
 		return i?.data;
 	}
 	function o(i) {
@@ -279,24 +293,24 @@ function ue(e) {
 	};
 }
 // node_modules/preact/hooks/dist/hooks.module.js
-var I, L, R, de, z = 0, fe = [], B = t, pe = B.__b, me = B.__r, he = B.diffed, ge = B.__c, _e = B.unmount, ve = B.__;
+var L, R, pe, me, z = 0, he = [], B = t, ge = B.__b, _e = B.__r, ve = B.diffed, ye = B.__c, be = B.unmount, xe = B.__;
 function V(e, t) {
-	B.__h && B.__h(L, e, z || t), z = 0;
-	var n = L.__H || (L.__H = {
+	B.__h && B.__h(R, e, z || t), z = 0;
+	var n = R.__H || (R.__H = {
 		__: [],
 		__h: []
 	});
 	return e >= n.__.length && n.__.push({}), n.__[e];
 }
 function H(e) {
-	return z = 1, ye(Te, e);
+	return z = 1, Se(Oe, e);
 }
-function ye(e, t, n) {
-	var r = V(I++, 2);
-	if (r.t = e, !r.__c && (r.__ = [n ? n(t) : Te(void 0, t), function(e) {
+function Se(e, t, n) {
+	var r = V(L++, 2);
+	if (r.t = e, !r.__c && (r.__ = [n ? n(t) : Oe(void 0, t), function(e) {
 		var t = r.__N ? r.__N[0] : r.__[0], n = r.t(t, e);
 		t !== n && (r.__N = [n, r.__[1]], r.__c.setState({}));
-	}], r.__c = L, !L.__f)) {
+	}], r.__c = R, !R.__f)) {
 		var i = function(e, t, n) {
 			if (!r.__c.__H) return !0;
 			var i = !1, o = r.__c.props !== e;
@@ -312,33 +326,33 @@ function ye(e, t, n) {
 			}
 			return !i || o;
 		};
-		L.__f = !0;
-		var a = L.shouldComponentUpdate, o = L.componentWillUpdate;
-		L.componentWillUpdate = function(e, t, n) {
+		R.__f = !0;
+		var a = R.shouldComponentUpdate, o = R.componentWillUpdate;
+		R.componentWillUpdate = function(e, t, n) {
 			if (this.__e) {
 				var r = a;
 				a = void 0, i(e, t, n), a = r;
 			}
 			o && o.call(this, e, t, n);
-		}, L.shouldComponentUpdate = i;
+		}, R.shouldComponentUpdate = i;
 	}
 	return r.__N || r.__;
 }
 function U(e, t) {
-	var n = V(I++, 3);
-	!B.__s && we(n.__H, t) && (n.__ = e, n.u = t, L.__H.__h.push(n));
+	var n = V(L++, 3);
+	!B.__s && De(n.__H, t) && (n.__ = e, n.u = t, R.__H.__h.push(n));
 }
 function W(e) {
-	return z = 5, be(function() {
+	return z = 5, Ce(function() {
 		return { current: e };
 	}, []);
 }
-function be(e, t) {
-	var n = V(I++, 7);
-	return we(n.__H, t) && (n.__ = e(), n.__H = t, n.__h = e), n.__;
+function Ce(e, t) {
+	var n = V(L++, 7);
+	return De(n.__H, t) && (n.__ = e(), n.__H = t, n.__h = e), n.__;
 }
-function xe() {
-	for (var e; e = fe.shift();) {
+function we() {
+	for (var e; e = he.shift();) {
 		var t = e.__H;
 		if (e.__P && t) try {
 			t.__h.some(G), t.__h.some(K), t.__h = [];
@@ -348,21 +362,21 @@ function xe() {
 	}
 }
 B.__b = function(e) {
-	L = null, pe && pe(e);
+	R = null, ge && ge(e);
 }, B.__ = function(e, t) {
-	e && t.__k && t.__k.__m && (e.__m = t.__k.__m), ve && ve(e, t);
+	e && t.__k && t.__k.__m && (e.__m = t.__k.__m), xe && xe(e, t);
 }, B.__r = function(e) {
-	me && me(e), I = 0;
-	var t = (L = e.__c).__H;
-	t && (R === L ? (t.__h = [], L.__h = [], t.__.some(function(e) {
+	_e && _e(e), L = 0;
+	var t = (R = e.__c).__H;
+	t && (pe === R ? (t.__h = [], R.__h = [], t.__.some(function(e) {
 		e.__N && (e.__ = e.__N), e.u = e.__N = void 0;
-	})) : (t.__h.some(G), t.__h.some(K), t.__h = [], I = 0)), R = L;
+	})) : (t.__h.some(G), t.__h.some(K), t.__h = [], L = 0)), pe = R;
 }, B.diffed = function(e) {
-	he && he(e);
+	ve && ve(e);
 	var t = e.__c;
-	t && t.__H && (t.__H.__h.length && (fe.push(t) !== 1 && de === B.requestAnimationFrame || ((de = B.requestAnimationFrame) || Ce)(xe)), t.__H.__.some(function(e) {
+	t && t.__H && (t.__H.__h.length && (he.push(t) !== 1 && me === B.requestAnimationFrame || ((me = B.requestAnimationFrame) || Ee)(we)), t.__H.__.some(function(e) {
 		e.u &&= (e.__H = e.u, void 0);
-	})), R = L = null;
+	})), pe = R = null;
 }, B.__c = function(e, t) {
 	t.some(function(e) {
 		try {
@@ -374,9 +388,9 @@ B.__b = function(e) {
 				e.__h &&= [];
 			}), t = [], B.__e(n, e.__v);
 		}
-	}), ge && ge(e, t);
+	}), ye && ye(e, t);
 }, B.unmount = function(e) {
-	_e && _e(e);
+	be && be(e);
 	var t, n = e.__c;
 	n && n.__H && (n.__H.__.some(function(e) {
 		try {
@@ -386,31 +400,31 @@ B.__b = function(e) {
 		}
 	}), n.__H = void 0, t && B.__e(t, n.__v));
 };
-var Se = typeof requestAnimationFrame == "function";
-function Ce(e) {
+var Te = typeof requestAnimationFrame == "function";
+function Ee(e) {
 	var t, n = function() {
-		clearTimeout(r), Se && cancelAnimationFrame(t), setTimeout(e);
+		clearTimeout(r), Te && cancelAnimationFrame(t), setTimeout(e);
 	}, r = setTimeout(n, 35);
-	Se && (t = requestAnimationFrame(n));
+	Te && (t = requestAnimationFrame(n));
 }
 function G(e) {
-	var t = L, n = e.__c;
-	typeof n == "function" && (e.__c = void 0, n()), L = t;
+	var t = R, n = e.__c;
+	typeof n == "function" && (e.__c = void 0, n()), R = t;
 }
 function K(e) {
-	var t = L;
-	e.__c = e.__(), L = t;
+	var t = R;
+	e.__c = e.__(), R = t;
 }
-function we(e, t) {
+function De(e, t) {
 	return !e || e.length !== t.length || t.some(function(t, n) {
 		return t !== e[n];
 	});
 }
-function Te(e, t) {
+function Oe(e, t) {
 	return typeof t == "function" ? t(e) : t;
 }
 // src/segment.js
-var Ee = [
+var ke = [
 	{
 		id: "printer",
 		label: "Принтер"
@@ -423,24 +437,24 @@ var Ee = [
 		id: "spools",
 		label: "Склад"
 	}
-], De = "bambu-tab.segment", Oe = "printer";
-function ke(e) {
-	return Ee.some((t) => t.id === e) ? e : Oe;
+], Ae = "bambu-tab.segment", je = "printer";
+function Me(e) {
+	return ke.some((t) => t.id === e) ? e : je;
 }
-function Ae(e = globalThis.localStorage) {
+function Ne(e = globalThis.localStorage) {
 	try {
-		return ke(e?.getItem(De));
+		return Me(e?.getItem(Ae));
 	} catch {
-		return Oe;
+		return je;
 	}
 }
-function je(e, t = globalThis.localStorage) {
+function Pe(e, t = globalThis.localStorage) {
 	try {
-		t?.setItem(De, e);
+		t?.setItem(Ae, e);
 	} catch {}
 }
 // src/status.js
-var Me = {
+var Fe = {
 	IDLE: "Свободен",
 	RUNNING: "Печатает",
 	PAUSE: "На паузе",
@@ -449,7 +463,7 @@ var Me = {
 	FAILED: "Ошибка",
 	UNKNOWN: "Нет данных"
 };
-function Ne(e) {
+function Ie(e) {
 	let t = e?.down || null;
 	if (!e?.snapshot) return {
 		label: "Загрузка…",
@@ -457,12 +471,12 @@ function Ne(e) {
 	};
 	let n = e.snapshot.status?.gcode_state || "UNKNOWN";
 	return {
-		label: Me[n] || n,
+		label: Fe[n] || n,
 		down: t
 	};
 }
 // src/ui/cls.js
-var q = (...e) => e.filter(Boolean).join(" "), Pe = 0;
+var q = (...e) => e.filter(Boolean).join(" "), Le = 0;
 Array.isArray;
 function J(e, n, r, i, a, o) {
 	n ||= {};
@@ -479,7 +493,7 @@ function J(e, n, r, i, a, o) {
 		__e: null,
 		__c: null,
 		constructor: void 0,
-		__v: --Pe,
+		__v: --Le,
 		__i: -1,
 		__u: 0,
 		__source: a,
@@ -506,7 +520,7 @@ function X({ class: e, children: t, ...n }) {
 	});
 }
 // src/stock/stock.js
-var Fe = [
+var Re = [
 	{
 		hex: "#FFFFFF",
 		name: "белый"
@@ -571,41 +585,41 @@ var Fe = [
 		hex: "#F2F2F2",
 		name: "прозрачный"
 	}
-], Ie = " ", Le = /^#[0-9a-fA-F]{6}$/, Re = "Нет тары: укажи линейку или взвесь пустую катушку", ze = (e) => `${Math.round(Number(e) || 0)}`, Be = (e) => Array.isArray(e.slots) ? e.slots : e.slot == null ? [] : [e.slot], Ve = (e) => e === 0 ? "с внешней катушки" : `из слота ${e}`;
-function He(e) {
-	let t = Be(e);
+], ze = " ", Be = /^#[0-9a-fA-F]{6}$/, Ve = "Нет тары: укажи линейку или взвесь пустую катушку", He = (e) => `${Math.round(Number(e) || 0)}`, Ue = (e) => Array.isArray(e.slots) ? e.slots : e.slot == null ? [] : [e.slot], We = (e) => e === 0 ? "с внешней катушки" : `из слота ${e}`;
+function Ge(e) {
+	let t = Ue(e);
 	return {
 		id: e.id,
 		number: `№${e.id}`,
 		label: e.label || e.material || "",
 		brand: e.brand || "",
 		colorName: e.color_name || "",
-		color: Le.test(e.color_hex || "") ? e.color_hex : null,
+		color: Be.test(e.color_hex || "") ? e.color_hex : null,
 		active: e.active !== !1,
 		title: [e.label || e.material, e.color_name].filter(Boolean).join(" "),
-		left: `${ze(e.remaining_g)} из ${ze(e.net_g)}${Ie}г`,
+		left: `${He(e.remaining_g)} из ${He(e.net_g)}${ze}г`,
 		pct: e.net_g > 0 ? Math.max(0, Math.min(100, Math.round(100 * e.remaining_g / e.net_g))) : 0,
 		slotNumber: e.slot ?? null,
 		slot: t.length ? t.map((e) => e === 0 ? "Внешняя" : `Слот ${e}`).join(", ") : "на складе",
 		raw: e
 	};
 }
-function Ue(e, t = "", n = "", { retired: r = !1 } = {}) {
+function Ke(e, t = "", n = "", { retired: r = !1 } = {}) {
 	let i = String(t || "").trim().toLowerCase().replace(/^№/, "");
-	return (e || []).map(He).filter((e) => (e.active || r) && (!n || e.label === n) && (!i || String(e.id) === i || [
+	return (e || []).map(Ge).filter((e) => (e.active || r) && (!n || e.label === n) && (!i || String(e.id) === i || [
 		e.brand,
 		e.colorName,
 		e.label,
 		e.title
 	].some((e) => e.toLowerCase().includes(i)))).sort((e, t) => (e.slotNumber == null) - (t.slotNumber == null) || (e.slotNumber ?? 0) - (t.slotNumber ?? 0) || t.id - e.id);
 }
-function We(e) {
-	return [...new Set((e || []).map(He).filter((e) => e.active && e.label).map((e) => e.label))].sort();
+function qe(e) {
+	return [...new Set((e || []).map(Ge).filter((e) => e.active && e.label).map((e) => e.label))].sort();
 }
-function Ge(e) {
+function Je(e) {
 	return (e?.spools || []).filter((e) => e.key).sort((e, t) => t.id - e.id)[0]?.key || e?.materials?.[0]?.key || "";
 }
-function Ke(e, t) {
+function Ye(e, t) {
 	let n = (e?.defaults || {})[t] || {};
 	return {
 		material: t || "",
@@ -627,13 +641,13 @@ function Z(e) {
 		remaining_g: e.remaining_g == null ? "" : String(Math.round(e.remaining_g))
 	};
 }
-function qe(e) {
+function Xe(e) {
 	return {
 		...e,
 		remaining_g: e.net_g
 	};
 }
-function Je(e, t) {
+function Ze(e, t) {
 	let n = {
 		brand: e.brand,
 		material: e.material,
@@ -648,37 +662,45 @@ function Je(e, t) {
 	for (let [e, t] of Object.entries(n)) t != null && String(t) !== String(r[e] ?? "") && (i[e] = String(t));
 	return i;
 }
-function Ye(e) {
+function Qe(e) {
 	return e?.tare_g == null ? {
-		line: Re,
+		line: Ve,
 		disabled: !0
 	} : {
 		line: "",
 		disabled: !1
 	};
 }
-function Xe(e) {
-	let t = e?.weigh;
+function $e(e) {
+	let t = e?.data?.weigh;
 	if (!t) return null;
-	let n = `Осталось ${ze((e.data?.spool || t.spool || {}).remaining_g)}${Ie}г`;
+	let n = `Осталось ${He((e.data.spool || t.spool || {}).remaining_g)}${ze}г`;
 	return {
 		line: t.warn && t.note ? `${n}. ${t.note}` : n,
 		warn: !!t.warn
 	};
 }
-function Ze(e) {
+function et(e, t) {
+	let n = e?.data?.weigh;
+	return n ? {
+		...t,
+		...n.spool || {},
+		...e.data.spool || {}
+	} : null;
+}
+function tt(e) {
 	let t = Number(String(e ?? "").trim().replace(",", "."));
 	return String(e ?? "").trim() && t > 0 ? t : null;
 }
-function Qe(e) {
-	let t = Be(e);
-	return t.length ? `Убрать №${e.id}? Она уйдёт ${t.map(Ve).join(" и ")}` : "Точно убрать?";
+function nt(e) {
+	let t = Ue(e);
+	return t.length ? `Убрать №${e.id}? Она уйдёт ${t.map(We).join(" и ")}` : "Точно убрать?";
 }
-function $e(e) {
+function rt(e) {
 	let t = /№(\d+) добавлена/.exec(e || "");
 	return t ? Number(t[1]) : null;
 }
-function et(e) {
+function it(e) {
 	return e ? { all: !0 } : {};
 }
 // src/stock/Form.jsx
@@ -701,7 +723,7 @@ function $({ draft: e, name: t, set: n, ...r }) {
 		...r
 	});
 }
-function tt({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial: a }) {
+function at({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial: a }) {
 	let o = (e.color_hex || "").toUpperCase();
 	return /* @__PURE__ */ J(S, { children: [
 		/* @__PURE__ */ J(Q, {
@@ -724,7 +746,7 @@ function tt({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial
 			title: "Цвет",
 			children: [/* @__PURE__ */ J("div", {
 				class: "bt-palette",
-				children: Fe.map((e) => /* @__PURE__ */ J("button", {
+				children: Re.map((e) => /* @__PURE__ */ J("button", {
 					type: "button",
 					class: q("bt-pick", o === e.hex && "bt-pick-on"),
 					style: { background: e.hex },
@@ -778,7 +800,7 @@ function tt({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial
 				}), /* @__PURE__ */ J("button", {
 					type: "button",
 					class: "bt-button bt-button-plain",
-					onClick: () => t(qe(e)),
+					onClick: () => t(Xe(e)),
 					children: "Полная катушка"
 				})]
 			})
@@ -808,12 +830,12 @@ function tt({ draft: e, set: t, materials: n, existing: r, symbol: i, onMaterial
 	] });
 }
 // src/stock/Card.jsx
-var nt = 4e3;
-function rt({ spool: e, run: t, onWeighed: n }) {
-	let [r, i] = H(""), [a, o] = H(null), [s, c] = H(!1), l = Ye(e);
+var ot = 4e3;
+function st({ spool: e, run: t, onWeighed: n }) {
+	let [r, i] = H(""), [a, o] = H(null), [s, c] = H(!1), l = Qe(e);
 	async function u() {
 		if (s) return;
-		let i = Ze(r);
+		let i = tt(r);
 		if (i == null) {
 			o({
 				line: "Введи вес с катушкой в граммах.",
@@ -831,12 +853,8 @@ function rt({ spool: e, run: t, onWeighed: n }) {
 		} finally {
 			c(!1);
 		}
-		let l = Xe(a);
-		l ? (o(l), n({
-			...e,
-			...a.weigh.spool || {},
-			...a.data?.spool || {}
-		})) : a?.error && o({
+		let l = $e(a);
+		l ? (o(l), n(et(a, e))) : a?.error && o({
 			line: a.error,
 			warn: !0
 		});
@@ -875,38 +893,38 @@ function rt({ spool: e, run: t, onWeighed: n }) {
 		]
 	});
 }
-function it({ spool: e, inv: t, symbol: n, run: r, onDone: i }) {
-	let [a, o] = H(() => Z(e)), [s, c] = H(!1), [l, u] = H(!1), d = (e) => o((t) => ({
+function ct({ spool: e, inv: t, symbol: n, run: r, onDone: i }) {
+	let [a, o] = H(() => Z(e)), [s, c] = H(e), [l, u] = H(!1), [d, f] = H(!1), p = (e) => o((t) => ({
 		...t,
 		...e
 	}));
 	U(() => {
-		if (!s) return;
-		let e = setTimeout(() => c(!1), nt);
+		if (!l) return;
+		let e = setTimeout(() => u(!1), ot);
 		return () => clearTimeout(e);
-	}, [s]);
-	async function f(e) {
-		if (l) return;
-		u(!0);
+	}, [l]);
+	async function m(e) {
+		if (d) return;
+		f(!0);
 		let t;
 		try {
 			t = await r("spool", e);
 		} finally {
-			u(!1);
+			f(!1);
 		}
 		t?.text && !t.error && i();
 	}
-	function p() {
-		let t = Je(a, e);
-		return Object.keys(t).length === 1 ? i() : f(t);
+	function h() {
+		let e = Ze(a, s);
+		return Object.keys(e).length === 1 ? i() : m(e);
 	}
-	function m() {
-		return s ? (c(!1), f({
+	function g() {
+		return l ? (u(!1), m({
 			id: String(e.id),
 			active: "0"
-		})) : c(!0);
+		})) : u(!0);
 	}
-	let h = e.active !== !1;
+	let _ = e.active !== !1;
 	return /* @__PURE__ */ J(X, {
 		class: "bt-stock",
 		children: [
@@ -914,14 +932,16 @@ function it({ spool: e, inv: t, symbol: n, run: r, onDone: i }) {
 				class: "bt-title",
 				children: ["Катушка №", e.id]
 			}),
-			h ? /* @__PURE__ */ J(rt, {
+			_ ? /* @__PURE__ */ J(st, {
 				spool: e,
 				run: r,
-				onWeighed: (e) => d({ remaining_g: Z(e).remaining_g })
+				onWeighed: (e) => {
+					c(e), p({ remaining_g: Z(e).remaining_g });
+				}
 			}) : null,
-			/* @__PURE__ */ J(tt, {
+			/* @__PURE__ */ J(at, {
 				draft: a,
-				set: d,
+				set: p,
 				materials: t?.materials,
 				existing: !0,
 				symbol: n
@@ -929,18 +949,18 @@ function it({ spool: e, inv: t, symbol: n, run: r, onDone: i }) {
 			/* @__PURE__ */ J("div", {
 				class: "bt-actions",
 				children: [/* @__PURE__ */ J(Y, {
-					disabled: l,
-					onClick: p,
+					disabled: d,
+					onClick: h,
 					children: "Сохранить"
-				}), h ? /* @__PURE__ */ J(Y, {
+				}), _ ? /* @__PURE__ */ J(Y, {
 					kind: "danger",
-					disabled: l,
-					onClick: m,
-					children: s ? Qe(e) : "Убрать со склада"
+					disabled: d,
+					onClick: g,
+					children: l ? nt(e) : "Убрать со склада"
 				}) : /* @__PURE__ */ J(Y, {
 					kind: "plain",
-					disabled: l,
-					onClick: () => f({
+					disabled: d,
+					onClick: () => m({
 						id: String(e.id),
 						active: "1"
 					}),
@@ -951,7 +971,7 @@ function it({ spool: e, inv: t, symbol: n, run: r, onDone: i }) {
 	});
 }
 // src/ui/Chip.jsx
-function at({ on: e = !1, class: t, children: n, ...r }) {
+function lt({ on: e = !1, class: t, children: n, ...r }) {
 	return /* @__PURE__ */ J("button", {
 		type: "button",
 		class: q("bt-chip", e && "bt-chip-on", t),
@@ -961,7 +981,7 @@ function at({ on: e = !1, class: t, children: n, ...r }) {
 	});
 }
 // src/stock/List.jsx
-function ot({ row: e, onOpen: t }) {
+function ut({ row: e, onOpen: t }) {
 	return /* @__PURE__ */ J("button", {
 		type: "button",
 		class: q("bt-row", !e.active && "bt-row-retired"),
@@ -1000,8 +1020,8 @@ function ot({ row: e, onOpen: t }) {
 		})]
 	});
 }
-function st({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, onToggle: o, onOpen: s, onNew: c }) {
-	let l = e?.spools || [], u = Ue(l, n, r, { retired: t }), d = We(l);
+function dt({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, onToggle: o, onOpen: s, onNew: c }) {
+	let l = e?.spools || [], u = Ke(l, n, r, { retired: t }), d = qe(l);
 	return /* @__PURE__ */ J(S, { children: [
 		/* @__PURE__ */ J(Y, {
 			onClick: c,
@@ -1017,17 +1037,17 @@ function st({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, 
 		}),
 		d.length > 1 ? /* @__PURE__ */ J("div", {
 			class: "bt-chips",
-			children: [/* @__PURE__ */ J(at, {
+			children: [/* @__PURE__ */ J(lt, {
 				on: r === "",
 				onClick: () => a(""),
 				children: "Все"
-			}), d.map((e) => /* @__PURE__ */ J(at, {
+			}), d.map((e) => /* @__PURE__ */ J(lt, {
 				on: r === e,
 				onClick: () => a(e),
 				children: e
 			}, e))]
 		}) : null,
-		u.length ? u.map((e) => /* @__PURE__ */ J(ot, {
+		u.length ? u.map((e) => /* @__PURE__ */ J(ut, {
 			row: e,
 			onOpen: s
 		}, e.id)) : /* @__PURE__ */ J("p", {
@@ -1043,13 +1063,13 @@ function st({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, 
 	] });
 }
 // src/stock/NewSpool.jsx
-function ct({ inv: e, symbol: t, run: n, onDone: r }) {
-	let [i, a] = H(() => Ke(e, Ge(e))), [o, s] = H(null), [c, l] = H(!1), u = (e) => a((t) => ({
+function ft({ inv: e, symbol: t, run: n, onDone: r }) {
+	let [i, a] = H(() => Ye(e, Je(e))), [o, s] = H(null), [c, l] = H(!1), u = (e) => a((t) => ({
 		...t,
 		...e
 	}));
 	function d(t) {
-		let n = Ke(e, t);
+		let n = Ye(e, t);
 		u({
 			material: t,
 			brand: n.brand,
@@ -1062,12 +1082,12 @@ function ct({ inv: e, symbol: t, run: n, onDone: r }) {
 		l(!0);
 		let e;
 		try {
-			e = await n("spool", Je(i, null));
+			e = await n("spool", Ze(i, null));
 		} finally {
 			l(!1);
 		}
 		if (!e?.text || e.error) return;
-		let t = $e(e.text);
+		let t = rt(e.text);
 		t ? s(t) : r();
 	}
 	return o ? /* @__PURE__ */ J(X, {
@@ -1094,7 +1114,7 @@ function ct({ inv: e, symbol: t, run: n, onDone: r }) {
 				class: "bt-title",
 				children: "Новая катушка"
 			}),
-			/* @__PURE__ */ J(tt, {
+			/* @__PURE__ */ J(at, {
 				draft: i,
 				set: u,
 				materials: e?.materials,
@@ -1113,12 +1133,12 @@ function ct({ inv: e, symbol: t, run: n, onDone: r }) {
 	});
 }
 // src/stock/Stock.jsx
-function lt({ api: e, host: t, toast: n, symbol: r }) {
+function pt({ api: e, host: t, toast: n, symbol: r }) {
 	let [i, a] = H(null), [o, s] = H(!1), [c, l] = H(null), [u, d] = H(""), [f, p] = H(""), [m, h] = H(null), g = W(0), _ = W(null);
 	async function v(t) {
 		let n = ++g.current;
 		try {
-			let r = await e.view("spools", et(t));
+			let r = await e.view("spools", it(t));
 			if (n !== g.current) return;
 			r && a(r), l(null);
 		} catch (e) {
@@ -1133,7 +1153,7 @@ function lt({ api: e, host: t, toast: n, symbol: r }) {
 		try {
 			i = await e.request(t, r);
 		} catch (e) {
-			i = { error: `Не отправилось: ${e?.message || e}` };
+			i = { error: `Не отправилось: ${I(e?.message || e)}` };
 		}
 		return i?.error ? n(i.error) : i?.text && n(i.text), i?.data?.spools ? (g.current++, a(i.data.spools), l(null)) : i?.text && !i.error && v(o), i;
 	}
@@ -1153,7 +1173,7 @@ function lt({ api: e, host: t, toast: n, symbol: r }) {
 		class: "bt-stock-loading",
 		children: "Загружаю склад…"
 	});
-	else if (m === "new") C = /* @__PURE__ */ J(ct, {
+	else if (m === "new") C = /* @__PURE__ */ J(ft, {
 		inv: i,
 		symbol: r,
 		run: y,
@@ -1161,7 +1181,7 @@ function lt({ api: e, host: t, toast: n, symbol: r }) {
 	});
 	else if (x) {
 		let e = (i.spools || []).find((e) => e.id === m);
-		C = e ? /* @__PURE__ */ J(it, {
+		C = e ? /* @__PURE__ */ J(ct, {
 			spool: e,
 			inv: i,
 			symbol: r,
@@ -1171,7 +1191,7 @@ function lt({ api: e, host: t, toast: n, symbol: r }) {
 			class: "bt-note",
 			children: "Катушки больше нет в списке."
 		});
-	} else C = /* @__PURE__ */ J(st, {
+	} else C = /* @__PURE__ */ J(dt, {
 		inv: i,
 		all: o,
 		query: u,
@@ -1201,7 +1221,7 @@ function lt({ api: e, host: t, toast: n, symbol: r }) {
 	});
 }
 // src/ui/Segments.jsx
-function ut({ items: e, value: t, onChange: n, label: r }) {
+function mt({ items: e, value: t, onChange: n, label: r }) {
 	return /* @__PURE__ */ J("div", {
 		class: "bt-segs",
 		role: "tablist",
@@ -1217,7 +1237,7 @@ function ut({ items: e, value: t, onChange: n, label: r }) {
 	});
 }
 // src/ui/Toast.jsx
-function dt({ text: e, onDone: t, ms: n = 2500 }) {
+function ht({ text: e, onDone: t, ms: n = 2500 }) {
 	return U(() => {
 		if (!e) return;
 		let r = setTimeout(() => t?.(), n);
@@ -1229,10 +1249,10 @@ function dt({ text: e, onDone: t, ms: n = 2500 }) {
 	}) : null;
 }
 // src/shell.jsx
-function ft({ host: e, api: t, loadLegacy: n }) {
-	let [r, i] = H(Ae), [a, o] = H(null), [s, c] = H(""), [l, u] = H(null), d = W(null), f = W(null), p = W(r);
+function gt({ host: e, api: t, loadLegacy: n }) {
+	let [r, i] = H(Ne), [a, o] = H(null), [s, c] = H(""), [l, u] = H(null), d = W(null), f = W(null), p = W(r);
 	function m(e) {
-		p.current = e, i(e), je(e), h(e);
+		p.current = e, i(e), Pe(e), h(e);
 	}
 	function h(e) {
 		Promise.resolve(f.current?.show(e)).catch(() => {});
@@ -1241,6 +1261,7 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 	U(() => t.onState(o), []), U(() => {
 		let r = !0, i = {
 			...e,
+			request: t.request,
 			onState: t.onState,
 			view: t.view,
 			toast: g
@@ -1253,7 +1274,7 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 			r = !1;
 		};
 	}, []);
-	let _ = Ne(a);
+	let _ = Ie(a);
 	return /* @__PURE__ */ J("div", {
 		class: "bt-shell",
 		children: [
@@ -1267,8 +1288,8 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 					children: _.down
 				}) : null]
 			}),
-			/* @__PURE__ */ J(ut, {
-				items: Ee,
+			/* @__PURE__ */ J(mt, {
+				items: ke,
 				value: r,
 				onChange: m,
 				label: "Разделы"
@@ -1277,7 +1298,7 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 				class: "bt-error",
 				children: l
 			}) : null,
-			r === "spools" ? /* @__PURE__ */ J(lt, {
+			r === "spools" ? /* @__PURE__ */ J(pt, {
 				api: t,
 				host: e,
 				toast: g,
@@ -1287,7 +1308,7 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 				class: "bt-legacy",
 				ref: d
 			}),
-			/* @__PURE__ */ J(dt, {
+			/* @__PURE__ */ J(ht, {
 				text: s,
 				onDone: () => c("")
 			})
@@ -1295,11 +1316,11 @@ function ft({ host: e, api: t, loadLegacy: n }) {
 	});
 }
 // src/styles.css?inline
-var pt = ".bambu-tab{background:var(--bt-bg);color:var(--bt-text)}.bambu-tab .bt-shell{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-header{flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:4px 2px 0;display:flex}.bambu-tab .bt-state{font-weight:600}.bambu-tab .bt-down{color:var(--bt-danger);font-size:13px}.bambu-tab .bt-error{color:var(--bt-danger);margin:0}.bambu-tab .bt-segs{background:var(--bt-card);border-radius:10px;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:2px;padding:2px;display:grid}.bambu-tab .bt-seg,.bambu-tab .bt-chip,.bambu-tab .bt-button{appearance:none;box-sizing:border-box;min-height:44px;color:var(--bt-text);font:inherit;text-align:center;text-transform:none;letter-spacing:normal;box-shadow:none;cursor:pointer;background:0 0;border:1px solid #0000;border-radius:8px;margin:0;padding:0 14px}.bambu-tab .bt-seg-on{background:var(--bt-bg);font-weight:600}.bambu-tab .bt-chip{border-color:var(--bt-hint);border-radius:18px;min-height:36px;padding:0 12px}.bambu-tab .bt-chip-on{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-primary{background:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-plain{border-color:var(--bt-accent);color:var(--bt-accent)}.bambu-tab .bt-button-danger{border-color:var(--bt-danger);color:var(--bt-danger)}.bambu-tab .bt-seg:disabled,.bambu-tab .bt-chip:disabled,.bambu-tab .bt-button:disabled{opacity:.5;cursor:default}.bambu-tab .bt-card{background:var(--bt-card);color:var(--bt-text);border-radius:12px;padding:12px}.bambu-tab .bt-field{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-field-label,.bambu-tab .bt-field-hint{color:var(--bt-hint);font-size:13px}.bambu-tab .bt-input{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);width:100%;min-height:44px;color:var(--bt-text);font:inherit;box-shadow:none;border-radius:8px;margin:0;padding:0 12px}.bambu-tab select.bt-input{appearance:auto}.bambu-tab .bt-input:focus{outline:2px solid var(--bt-accent);outline-offset:-1px}.bambu-tab .bt-sheet-back{z-index:20;background:#00000059;background:color-mix(in srgb, var(--bt-text) 35%, transparent);align-items:flex-end;display:flex;position:fixed;inset:0}.bambu-tab .bt-sheet{box-sizing:border-box;background:var(--bt-bg);width:100%;max-height:85vh;color:var(--bt-text);border-radius:16px 16px 0 0;padding:16px;overflow-y:auto}.bambu-tab .bt-sheet-title{margin-bottom:12px;font-weight:600}.bambu-tab .bt-toast{z-index:30;background:var(--bt-text);color:var(--bt-bg);text-align:center;border-radius:10px;padding:10px 14px;position:fixed;bottom:16px;left:16px;right:16px}.bambu-tab .bt-stock{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-stock-loading{color:var(--bt-hint);margin:0}.bambu-tab .bt-link{appearance:none;min-height:44px;color:var(--bt-accent);font:inherit;text-align:left;box-shadow:none;cursor:pointer;background:0 0;border:0;align-self:flex-start;margin:0;padding:0}.bambu-tab .bt-chips{flex-wrap:wrap;gap:6px;display:flex}.bambu-tab .bt-row{appearance:none;box-sizing:border-box;background:var(--bt-card);width:100%;min-height:44px;color:var(--bt-text);font:inherit;text-align:left;box-shadow:none;cursor:pointer;border:0;border-radius:12px;align-items:center;gap:10px;margin:0;padding:8px 10px;display:flex}.bambu-tab .bt-row-retired{opacity:.6}.bambu-tab .bt-row-text{overflow-wrap:anywhere;flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}.bambu-tab .bt-sub{color:var(--bt-hint);font-size:.875em}.bambu-tab .bt-swatch{width:22px;height:22px;box-shadow:inset 0 0 0 1px var(--bt-hint);border-radius:50%;flex:none}.bambu-tab .bt-bar{background:var(--bt-bg);border-radius:3px;height:6px;overflow:hidden}.bambu-tab .bt-bar-fill{background:var(--bt-accent);height:100%;display:block}.bambu-tab .bt-title{font-weight:600}.bambu-tab .bt-group{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-line{align-items:center;gap:8px;display:flex}.bambu-tab .bt-line>.bt-input{flex:1;min-width:0}.bambu-tab .bt-line>.bt-button{flex:none}.bambu-tab .bt-palette{grid-template-columns:repeat(8,1fr);gap:6px;display:grid}.bambu-tab .bt-pick{appearance:none;min-height:44px;box-shadow:inset 0 0 0 1px var(--bt-hint);cursor:pointer;border:0;border-radius:10px;margin:0;padding:0}.bambu-tab .bt-pick-on{box-shadow:0 0 0 3px var(--bt-bg), 0 0 0 5px var(--bt-accent)}.bambu-tab .bt-color{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);border-radius:8px;flex:none;width:52px;min-height:44px;margin:0;padding:2px}.bambu-tab .bt-note{color:var(--bt-hint);margin:0}.bambu-tab .bt-note-warn{color:var(--bt-danger)}.bambu-tab .bt-actions{flex-wrap:wrap;gap:8px;display:flex}.bambu-tab .bt-done{text-align:center;flex-direction:column;align-items:center;gap:8px;display:flex}.bambu-tab .bt-done p{margin:0}.bambu-tab .bt-number{font-size:48px;font-weight:700}", mt = [
+var _t = ".bambu-tab{color:var(--bt-text)}.bambu-tab .bt-shell{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-header{flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:4px 2px 0;display:flex}.bambu-tab .bt-state{font-weight:600}.bambu-tab .bt-down{color:var(--bt-danger);font-size:13px}.bambu-tab .bt-error{color:var(--bt-danger);margin:0}.bambu-tab .bt-segs{background:var(--bt-card);border-radius:10px;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:2px;padding:2px;display:grid}.bambu-tab .bt-seg,.bambu-tab .bt-chip,.bambu-tab .bt-button{appearance:none;box-sizing:border-box;min-height:44px;color:var(--bt-text);font:inherit;text-align:center;text-transform:none;letter-spacing:normal;box-shadow:none;cursor:pointer;background:0 0;border:1px solid #0000;border-radius:8px;margin:0;padding:0 14px}.bambu-tab .bt-seg-on{background:var(--bt-accent);color:var(--bt-accent-text);font-weight:600}.bambu-tab .bt-chip{border-color:var(--bt-hint);border-radius:18px;min-height:36px;padding:0 12px}.bambu-tab .bt-chip-on{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-primary{background:var(--bt-accent);color:var(--bt-accent-text)}.bambu-tab .bt-button-plain{border-color:var(--bt-accent);color:var(--bt-accent)}.bambu-tab .bt-button-danger{border-color:var(--bt-danger);color:var(--bt-danger)}.bambu-tab .bt-seg:disabled,.bambu-tab .bt-chip:disabled,.bambu-tab .bt-button:disabled{opacity:.5;cursor:default}.bambu-tab .bt-card{background:var(--bt-card);color:var(--bt-text);border-radius:12px;padding:12px}.bambu-tab .bt-field{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-field-label,.bambu-tab .bt-field-hint{color:var(--bt-hint);font-size:13px}.bambu-tab .bt-input{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);width:100%;min-height:44px;color:var(--bt-text);font:inherit;box-shadow:none;border-radius:8px;margin:0;padding:0 12px}.bambu-tab select.bt-input{appearance:auto}.bambu-tab .bt-input:focus{outline:2px solid var(--bt-accent);outline-offset:-1px}.bambu-tab .bt-sheet-back{z-index:20;background:#00000059;background:color-mix(in srgb, var(--bt-text) 35%, transparent);align-items:flex-end;display:flex;position:fixed;inset:0}.bambu-tab .bt-sheet{box-sizing:border-box;background:var(--bt-bg);width:100%;max-height:85vh;color:var(--bt-text);border-radius:16px 16px 0 0;padding:16px;overflow-y:auto}.bambu-tab .bt-sheet-title{margin-bottom:12px;font-weight:600}.bambu-tab .bt-toast{z-index:30;background:var(--bt-text);color:var(--bt-bg);text-align:center;border-radius:10px;padding:10px 14px;position:fixed;bottom:16px;left:16px;right:16px}.bambu-tab .bt-stock{flex-direction:column;gap:10px;display:flex}.bambu-tab .bt-stock-loading{color:var(--bt-hint);margin:0}.bambu-tab .bt-link{appearance:none;min-height:44px;color:var(--bt-accent);font:inherit;text-align:left;box-shadow:none;cursor:pointer;background:0 0;border:0;align-self:flex-start;margin:0;padding:0}.bambu-tab .bt-chips{flex-wrap:wrap;gap:6px;display:flex}.bambu-tab .bt-row{appearance:none;box-sizing:border-box;background:var(--bt-card);width:100%;min-height:44px;color:var(--bt-text);font:inherit;text-align:left;box-shadow:none;cursor:pointer;border:0;border-radius:12px;align-items:center;gap:10px;margin:0;padding:8px 10px;display:flex}.bambu-tab .bt-row-retired{opacity:.6}.bambu-tab .bt-row-text{overflow-wrap:anywhere;flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}.bambu-tab .bt-sub{color:var(--bt-hint);font-size:.875em}.bambu-tab .bt-swatch{width:22px;height:22px;box-shadow:inset 0 0 0 1px var(--bt-hint);border-radius:50%;flex:none}.bambu-tab .bt-bar{background:var(--bt-bg);border-radius:3px;height:6px;overflow:hidden}.bambu-tab .bt-bar-fill{background:var(--bt-accent);height:100%;display:block}.bambu-tab .bt-title{font-weight:600}.bambu-tab .bt-group{flex-direction:column;gap:4px;display:flex}.bambu-tab .bt-line{align-items:center;gap:8px;display:flex}.bambu-tab .bt-line>.bt-input{flex:1;min-width:0}.bambu-tab .bt-line>.bt-button{flex:none}.bambu-tab .bt-palette{grid-template-columns:repeat(8,1fr);gap:6px;display:grid}.bambu-tab .bt-pick{appearance:none;min-height:44px;box-shadow:inset 0 0 0 1px var(--bt-hint);cursor:pointer;border:0;border-radius:10px;margin:0;padding:0}.bambu-tab .bt-pick-on{box-shadow:0 0 0 3px var(--bt-bg), 0 0 0 5px var(--bt-accent)}.bambu-tab .bt-color{appearance:none;box-sizing:border-box;border:1px solid var(--bt-hint);background:var(--bt-bg);border-radius:8px;flex:none;width:52px;min-height:44px;margin:0;padding:2px}.bambu-tab .bt-note{color:var(--bt-hint);margin:0}.bambu-tab .bt-note-warn{color:var(--bt-danger)}.bambu-tab .bt-actions{flex-wrap:wrap;gap:8px;display:flex}.bambu-tab .bt-done{text-align:center;flex-direction:column;align-items:center;gap:8px;display:flex}.bambu-tab .bt-done p{margin:0}.bambu-tab .bt-number{font-size:48px;font-weight:700}", vt = [
 	[
 		"--bt-bg",
-		["bg_color"],
-		"#ffffff"
+		["secondary_bg_color"],
+		"#efeff4"
 	],
 	[
 		"--bt-text",
@@ -1323,8 +1344,8 @@ var pt = ".bambu-tab{background:var(--bt-bg);color:var(--bt-text)}.bambu-tab .bt
 	],
 	[
 		"--bt-card",
-		["secondary_bg_color", "section_bg_color"],
-		"#f1f1f1"
+		["section_bg_color", "bg_color"],
+		"#ffffff"
 	],
 	[
 		"--bt-danger",
@@ -1332,29 +1353,29 @@ var pt = ".bambu-tab{background:var(--bt-bg);color:var(--bt-text)}.bambu-tab .bt
 		"#e53935"
 	]
 ];
-function ht(e) {
+function yt(e) {
 	let t = {};
-	for (let [n, r, i] of mt) t[n] = r.map((t) => e?.[t]).find((e) => typeof e == "string" && e) || i;
+	for (let [n, r, i] of vt) t[n] = r.map((t) => e?.[t]).find((e) => typeof e == "string" && e) || i;
 	return t;
 }
-function gt(e, t = globalThis.Telegram?.WebApp) {
+function bt(e, t = globalThis.Telegram?.WebApp) {
 	let n = () => {
-		for (let [n, r] of Object.entries(ht(t?.themeParams))) e.style.setProperty(n, r);
+		for (let [n, r] of Object.entries(yt(t?.themeParams))) e.style.setProperty(n, r);
 	};
 	return n(), t?.onEvent?.("themeChanged", n), () => t?.offEvent?.("themeChanged", n);
 }
 // src/main.jsx
-var _t = () => import("./legacy-print.js");
-function vt(e, t) {
+var xt = () => import("./legacy-print.js");
+function St(e, t) {
 	let n = e.ownerDocument || globalThis.document, r = n.createElement("div");
 	r.className = "bambu-tab";
 	let i = n.createElement("style");
-	i.textContent = pt;
+	i.textContent = _t;
 	let a = n.createElement("div");
-	r.append(i, a), e.append(r), gt(r), ce(/* @__PURE__ */ J(ft, {
+	r.append(i, a), e.append(r), bt(r), ce(/* @__PURE__ */ J(gt, {
 		host: t,
-		api: ue(t),
-		loadLegacy: _t
+		api: fe(t),
+		loadLegacy: xt
 	}), a);
 }
-export { vt as mount };
+export { St as mount };

@@ -34,11 +34,13 @@ test("the segment choice is kept in storage, and missing or broken storage is no
   assert.doesNotThrow(() => saveSegment("models", undefined));
 });
 
-test("theme maps a dark themeParams to the tab's variables", () => {
+test("theme maps a dark themeParams to the tab's variables as the chat page does", () => {
+  // the chat page (app.css): the page on secondary_bg_color, cards on section_bg_color, else bg_color
   const vars = themeVars({ bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", button_color: "#5288c1",
     button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" });
-  assert.deepEqual(vars, { "--bt-bg": "#17212b", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
-    "--bt-accent-text": "#ffffff", "--bt-card": "#232e3c", "--bt-danger": "#ec3942" });
+  assert.deepEqual(vars, { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
+    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942" });
+  assert.equal(themeVars({ bg_color: "#17212b", section_bg_color: "#1d2733" })["--bt-card"], "#1d2733");
 });
 
 test("theme falls back to readable colours when Telegram gives none", () => {
@@ -47,7 +49,8 @@ test("theme falls back to readable colours when Telegram gives none", () => {
     assert.match(vars[name], /^#[0-9a-f]{6}$/i, name);
   }
   assert.notEqual(vars["--bt-bg"], vars["--bt-text"]);
-  assert.equal(themeVars({ bg_color: "#000000" })["--bt-bg"], "#000000");
+  assert.equal(themeVars({ secondary_bg_color: "#000000" })["--bt-bg"], "#000000");
+  assert.notEqual(vars["--bt-bg"], vars["--bt-card"]);
   assert.equal(themeVars({ section_bg_color: "#111111" })["--bt-card"], "#111111");
 });
 
@@ -73,6 +76,25 @@ test("view() rejects with the router's Russian error", async () => {
 test("view() rejects in Russian when the request could not be sent", async () => {
   const api = createApi(host(() => { throw new Error("offline"); }));
   await assert.rejects(api.view("spools"), (e) => e === "Не отправилось: offline");
+});
+
+test("the chat host's English errors reach the page in Russian", async () => {
+  const cases = {
+    "too many requests": "Слишком много запросов сразу. Повтори через пару секунд.",
+    "answer too large": "Ответ слишком большой для вкладки.",
+    "answer not JSON": "Ответ не прочитался.",
+    "nothing came back": "Ответа нет.",
+    "that add-in can't do it now": "Дополнение сейчас не может это сделать.",
+    "the relay answered 502": "Релей ответил 502.",
+    "Сервис печати не отвечает.": "Сервис печати не отвечает.",
+  };
+  for (const [english, russian] of Object.entries(cases)) {
+    assert.deepEqual(await createApi(host({ error: english })).request("spool", {}), { error: russian }, english);
+    await assert.rejects(createApi(host({ error: english })).view("spools"), (e) => e === russian, english);
+    for (const text of Object.values(cases)) assert.ok(!/[;—]/.test(text));
+  }
+  await assert.rejects(createApi(host(() => { throw new Error("the relay answered 503"); })).view("spools"),
+    (e) => e === "Не отправилось: Релей ответил 503.");
 });
 
 test("request() and onState() pass through to the host", async () => {

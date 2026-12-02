@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import {
   PALETTE, addedNumber, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue, materialChips,
-  newSpoolDefaults, retireQuestion, viewParams, weighLine, weighNote,
+  newSpoolDefaults, retireQuestion, viewParams, weighLine, weighNote, weighedSpool,
 } from "../../multiclaude/addon/tab/src/stock/stock.js";
 
 const spool = (id, extra = {}) => ({ id, brand: "SUNLU", material: "PETG", key: "Generic PETG", label: "PETG",
@@ -100,17 +100,33 @@ test("weighLine: no tare disables the field and says what to do", () => {
   assert.deepEqual(weighLine(spool(6, { tare_g: 250 })), { line: "", disabled: false });
 });
 
-test("weighNote shows the remaining grams and the drift note", () => {
+/* The weigh answer as the chat host passes it on: only text, error and data reach the page. */
+const weighAnswer = (entry, warn, note, listed = entry) => ({ text: `Катушка №${entry.id} взвешена.`,
+  data: { ...(listed ? { spool: listed, spools: { spools: [listed] } } : {}), weigh: { spool: entry, warn, note } } });
+
+test("weighNote shows the remaining grams and the drift note from the host-shaped answer", () => {
   const entry = spool(3, { remaining_g: 640.4, tare_g: 250 });
-  assert.deepEqual(weighNote({ text: "Катушка №3 взвешена.", weigh: { spool: entry, warn: false, note: "" } }),
-    { line: "Осталось 640 г", warn: false });
-  const drift = weighNote({ weigh: { spool: entry, warn: true, note: "Вес на весах на 60 г меньше, чем в учёте (700 г)." } });
+  assert.deepEqual(weighNote(weighAnswer(entry, false, "")), { line: "Осталось 640 г", warn: false });
+  const drift = weighNote(weighAnswer(entry, true, "Вес на весах на 60 г меньше, чем в учёте (700 г)."));
   assert.equal(drift.warn, true);
   assert.equal(drift.line, "Осталось 640 г. Вес на весах на 60 г меньше, чем в учёте (700 г).");
   assert.equal(weighNote({ error: "нет" }), null);
-  // the fresh list's entry wins over the weigh result's spool
-  assert.equal(weighNote({ data: { spool: { ...entry, remaining_g: 500 } }, weigh: { spool: entry, warn: false, note: "" } }).line,
-    "Осталось 500 г");
+  assert.equal(weighNote({ text: "Катушка №3 взвешена.", weigh: { spool: entry, warn: false, note: "" } }), null, "a top-level key never arrives");
+  // the fresh list's entry wins over the weigh result's spool, and a failed list read still gives the line
+  assert.equal(weighNote(weighAnswer(entry, false, "", { ...entry, remaining_g: 500 })).line, "Осталось 500 г");
+  assert.equal(weighNote(weighAnswer(entry, false, "", null)).line, "Осталось 640 г");
+});
+
+test("«Сохранить» after a weighing sends no stale remaining grams", () => {
+  const before = spool(3, { remaining_g: 640, tare_g: 250 });
+  const draft = draftOf(before);
+  const fresh = weighedSpool(weighAnswer({ ...before, remaining_g: 540 }, false, ""), before);
+  assert.equal(fresh.remaining_g, 540);
+  // the card's draft follows the weighing and diffs against the weighed spool: nothing about remaining is sent
+  assert.deepEqual(changedValues({ ...draft, remaining_g: draftOf(fresh).remaining_g }, fresh), { id: "3" });
+  // the old way (draft unchanged against the fresh list's spool) would send the old 640 back
+  assert.deepEqual(changedValues(draft, fresh), { id: "3", remaining_g: "640" });
+  assert.equal(weighedSpool({ error: "нет" }, before), null);
 });
 
 test("the scale reading takes a comma and refuses nonsense", () => {

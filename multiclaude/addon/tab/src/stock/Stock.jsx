@@ -3,6 +3,7 @@ import { Button } from "../ui/Button.jsx";
 import { Card } from "./Card.jsx";
 import { List } from "./List.jsx";
 import { NewSpool } from "./NewSpool.jsx";
+import { hostError } from "../api.js";
 import { viewParams } from "./stock.js";
 
 /* «Склад» (print tab v2, step 2): the list from the stock view, a spool's card, a new spool. The list comes
@@ -40,7 +41,7 @@ export function Stock({ api, host, toast, symbol }) {
     try {
       answer = await api.request(action, values);
     } catch (reason) {
-      answer = { error: `Не отправилось: ${reason?.message || reason}` };
+      answer = { error: `Не отправилось: ${hostError(reason?.message || reason)}` };
     }
     if (answer?.error) toast(answer.error);
     else if (answer?.text) toast(answer.text);

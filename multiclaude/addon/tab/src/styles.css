@@ -3,8 +3,8 @@
  * what a page-wide button or input rule could otherwise give them. The legacy views keep their own CSS, and the
  * host's font: the tab sets none of its own, every bt- control inherits it. */
 
+/* No background of its own: the chat page's shows through, the same behind the shell and the legacy views. */
 .bambu-tab {
-  background: var(--bt-bg);
   color: var(--bt-text);
 }
 
@@ -27,7 +27,7 @@
   border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--bt-text);
   font: inherit; text-align: center; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer;
 }
-.bambu-tab .bt-seg-on { background: var(--bt-bg); font-weight: 600; }
+.bambu-tab .bt-seg-on { background: var(--bt-accent); color: var(--bt-accent-text); font-weight: 600; }
 
 .bambu-tab .bt-chip { min-height: 36px; padding: 0 12px; border-color: var(--bt-hint); border-radius: 18px; }
 .bambu-tab .bt-chip-on { background: var(--bt-accent); border-color: var(--bt-accent); color: var(--bt-accent-text); }

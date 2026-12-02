@@ -8,7 +8,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Print tab dev</title>
   <style>
-    body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 12px; font: 16px/1.35 -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", Roboto, sans-serif;
+      background: #efeff3; }
     .dev-bar { display: flex; gap: 8px; margin-bottom: 12px; }
   </style>
 </head>
@@ -34,7 +35,7 @@
     themeButton.onclick = () => {
       dark = !dark;
       Telegram.WebApp.themeParams = dark ? THEMES.dark : THEMES.light;
-      document.body.style.background = Telegram.WebApp.themeParams.bg_color;
+      document.body.style.background = Telegram.WebApp.themeParams.secondary_bg_color;  // the chat page's own (app.css)
       themeButton.textContent = `Тема: ${dark ? "тёмная" : "светлая"}`;
       for (const fn of handlers.themeChanged) fn();
     };
@@ -104,7 +105,7 @@
         const warn = Math.abs(left - spool.remaining_g) > 50;
         const note = warn ? `Вес на весах на ${Math.round(Math.abs(left - spool.remaining_g))} г ${left < spool.remaining_g ? "меньше" : "больше"}, чем в учёте (${Math.round(spool.remaining_g)} г).` : "";
         spool.remaining_g = left;
-        return { text: `Катушка №${id} взвешена.`, data: { spool: { ...spool }, spools: inventory(true) }, weigh: { spool: { ...spool }, warn, note } };
+        return { text: `Катушка №${id} взвешена.`, data: { spool: { ...spool }, spools: inventory(true), weigh: { spool: { ...spool }, warn, note } } };
       }
       const patch = Object.fromEntries(Object.entries(values).filter(([k]) => k !== "id")
         .map(([k, v]) => [k, NUMBERS.includes(k) ? Number(v) : k === "active" ? v === "1" : v]));
@@ -120,6 +121,15 @@
       return { text: `Катушка №${spool.id} добавлена. Напиши №${spool.id} на катушке.`, data: { spool: { ...spool }, spools: inventory(true) } };
     }
 
+    function answer(action, values) {
+      if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
+      if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
+      if (action === "slot" && values.spool_id) {
+        return { text: `Слот ${values.slot}: №${values.spool_id} сохранена.`, data: { tips: ["Если открыта дольше 48 часов, посуши перед печатью."] } };
+      }
+      return { text: `ok: ${action}` };
+    }
+
     const listeners = [];
     const push = (next) => { state = { ...next, updated: Math.floor(Date.now() / 1000) }; for (const fn of listeners) fn(state); };
 
@@ -129,9 +139,9 @@
       async request(action, values) {
         console.log("request", action, values);
         await new Promise((r) => setTimeout(r, 300));
-        if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
-        if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
-        return { text: `ok: ${action}` };
+        // as the chat host does: only text, error and data of an add-in's answer reach the page
+        const { text, error, data } = answer(action, values);
+        return Object.fromEntries(Object.entries({ text, error, data }).filter(([, v]) => v !== undefined));
       },
       toast(text) { console.log("toast", text); },
     };

@@ -35,7 +35,7 @@ export function Shell({ host, api, loadLegacy }) {
 
   useEffect(() => {
     let live = true;
-    const legacyApi = { ...host, onState: api.onState, view: api.view, toast };
+    const legacyApi = { ...host, request: api.request, onState: api.onState, view: api.view, toast };
     loadLegacy().then((mod) => {
       if (live) legacy.current = mod.mountLegacy(box.current, legacyApi, chosen.current, { go: choose });
     }, (error) => {

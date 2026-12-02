@@ -150,7 +150,8 @@ export function spoolsUi(host) {
   async function putSpool(num, id) {
     const answer = await host.ask("slot", { slot: num, spool_id: String(id) });
     if (answer === undefined) return;  // a duplicate tap while the action runs: the first one's answer decides
-    const tip = Array.isArray(answer?.tips) ? answer.tips.find((t) => typeof t === "string" && t) : null;
+    const tips = answer?.data?.tips;  // in data: the chat host passes only text, error and data to the page
+    const tip = Array.isArray(tips) ? tips.find((t) => typeof t === "string" && t) : null;
     if (tip) placedTips.set(Number(num), { id, tip }); else placedTips.delete(Number(num));
     host.draw();
   }

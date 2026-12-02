@@ -1,14 +1,15 @@
 /* The tab's colours: --bt-* variables on the .bambu-tab element from Telegram.WebApp.themeParams,
- * re-applied on themeChanged. Every colour in styles.css comes from these. */
+ * re-applied on themeChanged. Every colour in styles.css comes from these. As the chat page (app.css) and the
+ * legacy views have them: the page on secondary_bg_color, cards on section_bg_color or bg_color. */
 
 const VARS = [
   // [variable, themeParams keys in order of preference, fallback (Telegram's light theme)]
-  ["--bt-bg", ["bg_color"], "#ffffff"],
+  ["--bt-bg", ["secondary_bg_color"], "#efeff4"],
   ["--bt-text", ["text_color"], "#000000"],
   ["--bt-hint", ["hint_color"], "#999999"],
   ["--bt-accent", ["button_color", "link_color"], "#2481cc"],
   ["--bt-accent-text", ["button_text_color"], "#ffffff"],
-  ["--bt-card", ["secondary_bg_color", "section_bg_color"], "#f1f1f1"],
+  ["--bt-card", ["section_bg_color", "bg_color"], "#ffffff"],
   ["--bt-danger", ["destructive_text_color"], "#e53935"],
 ];
 

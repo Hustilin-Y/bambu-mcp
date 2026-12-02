@@ -25,7 +25,7 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 
 | Step | What | Repo | Status |
 |---|---|---|---|
-| 1 | Data answers for tab requests (`{text, data}`, up to 4 concurrent) | multiclaude | planned: `plans/2026-12-01-print-tab-v2-step1-data-answers.md` |
+| 1 | Data answers for tab requests (`{text, data}`, up to 4 concurrent) | multiclaude | done (deployed), `plans/2026-12-01-print-tab-v2-step1-data-answers.md` |
 | 2 | Thin router (`view`), Preact shell, «Склад» ported at parity | bambu-mcp | done: PR pending, branch `feat/print-tab-v2-step2`, `plans/2026-12-01-print-tab-v2-step2-shell-and-stock.md` |
 | 3 | KB in «Склад»: link to line, «Печатать будет так», badges, line summary and weighings | bambu-mcp | planned: `plans/2026-12-01-print-tab-v2-step3-kb-in-stock.md` |
 | 4 | Port «Принтер» (slots, picker, drying cards) to the shell | bambu-mcp | idea |

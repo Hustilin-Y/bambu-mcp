@@ -208,7 +208,7 @@ test("a put that answers with tips shows the first one under the slot", async ()
   const { api, root } = fakeApi();
   const TIP = "Если открыта дольше 48 часов, посуши 4-6 часов перед печатью.";
   api.request = async function (action, values) { this.requests.push([action, values]);
-    return action === "slot" ? { text: "Слот 2: №7 сохранена.", tips: [TIP, "Второй совет."] } : { text: "ok" }; };
+    return action === "slot" ? { text: "Слот 2: №7 сохранена.", data: { tips: [TIP, "Второй совет."] } } : { text: "ok" }; };
   api.stock = inv([spool(7)]);
   mount(root, api);
   api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })]));
@@ -228,7 +228,7 @@ test("a duplicate tap while a put runs does not wipe the shown tip", async () =>
   let slow = false;
   api.request = async function (action, values) { this.requests.push([action, values]);
     if (slow) await new Promise((r) => setTimeout(r, 20));
-    return action === "slot" ? { text: "ok", tips: ["Совет один."] } : { text: "ok" }; };
+    return action === "slot" ? { text: "ok", data: { tips: ["Совет один."] } } : { text: "ok" }; };
   api.stock = inv([spool(7)]);
   mount(root, api);
   api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })]));
@@ -246,7 +246,7 @@ test("a duplicate tap while a put runs does not wipe the shown tip", async () =>
 test("the tip goes away when the slot is emptied by other means", async () => {
   const { api, root } = fakeApi();
   api.request = async function (action, values) { this.requests.push([action, values]);
-    return action === "slot" ? { text: "ok", tips: ["Совет один."] } : { text: "ok" }; };
+    return action === "slot" ? { text: "ok", data: { tips: ["Совет один."] } } : { text: "ok" }; };
   api.stock = inv([spool(7)]);
   mount(root, api);
   api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })]));
@@ -260,7 +260,7 @@ test("the tip goes away when the slot is emptied by other means", async () => {
 test("a put without tips shows no tip line", async () => {
   const { api, root } = fakeApi();
   api.request = async function (action, values) { this.requests.push([action, values]);
-    return action === "slot" ? { text: "Слот 2: №7 сохранена.", tips: [] } : { text: "ok" }; };
+    return action === "slot" ? { text: "Слот 2: №7 сохранена." } : { text: "ok" }; };
   api.stock = inv([spool(7)]);
   mount(root, api);
   api.listeners[0](state("IDLE", [snapSlot(2, { spool: null })]));

@@ -80,3 +80,18 @@ def test_view_pushes_no_state(mc):
 def test_view_owner_only(mc):
     assert mc.bambu.chat_tab_action(MEMBER, "view", {"name": "spools"}) == {"error": "Только для владельца."}
     assert mc.client.reads == []
+
+
+def test_reads_for_the_page_do_not_speed_up_polling(mc):
+    """A view (and the old spools read) changes nothing on the printer: no quick read, no fast minute."""
+    from .test_hooks import tick_and_wait
+    mc.chat.open = {"alice"}
+    tick_and_wait(mc, now=0)
+    person = mc.bambu._people["alice"]
+    due, fast = person.due, person.fast_until
+    mc.client.json_answers["/v1/spools"] = {"spools": []}
+    assert view(mc, name="spools")["text"] == "ok"
+    assert mc.bambu.chat_tab_action(OWNER, "spools", {})["text"]
+    assert (person.due, person.fast_until) == (due, fast)
+    mc.bambu.chat_tab_action(OWNER, "prepare", {"job_id": "7", "plate": "1"})  # an action still does
+    assert person.due == 0.0

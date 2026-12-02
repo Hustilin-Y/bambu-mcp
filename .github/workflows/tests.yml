@@ -24,6 +24,6 @@ jobs:
       - name: Build the tab
         working-directory: multiclaude/addon/tab
         run: npm ci && npm run build
-      - run: node --test tests/tab/
+      - run: node --test "tests/tab/*.test.mjs"  # a glob pattern: Node 22 takes it, not a bare directory
       - name: The committed print.js is a fresh build
         run: git diff --exit-code multiclaude/addon/relay-public/print.js

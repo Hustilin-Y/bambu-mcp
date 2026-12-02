@@ -1,6 +1,24 @@
 /* The tab's api over the host's (the chat page's mount api): requests, data views and the pushed state. */
 
-const sendError = (error) => `Не отправилось: ${error?.message || error}`;
+/* The chat host's own errors for a tab request (multiclaude chat add-in and relay page) are English: the known
+ * ones in Russian, anything else (the router's, already Russian) as is. */
+const HOST_ERRORS = {
+  "too many requests": "Слишком много запросов сразу. Повтори через пару секунд.",
+  "answer too large": "Ответ слишком большой для вкладки.",
+  "answer not JSON": "Ответ не прочитался.",
+  "nothing came back": "Ответа нет.",
+  "that add-in can't do it now": "Дополнение сейчас не может это сделать.",
+};
+
+export function hostError(error) {
+  const text = String(error ?? "");
+  const relay = /^the relay answered (\d+)$/.exec(text);
+  if (relay) return `Релей ответил ${relay[1]}.`;
+  return Object.hasOwn(HOST_ERRORS, text) ? HOST_ERRORS[text] : text;
+}
+
+const sendError = (error) => `Не отправилось: ${hostError(error?.message || error)}`;
+const translated = (answer) => (answer?.error ? { ...answer, error: hostError(answer.error) } : answer);
 
 export function createApi(host) {
   const listeners = new Set();
@@ -8,7 +26,7 @@ export function createApi(host) {
   let last = null;  // {state}: the newest push, for a listener that comes later (legacy loads after the first)
 
   async function request(action, values = {}) {
-    return host.request(action, values);
+    return translated(await host.request(action, values));
   }
 
   /* A data view (router action "view"): resolves to its data, rejects with the router's Russian error.
@@ -25,7 +43,7 @@ export function createApi(host) {
     } catch (error) {
       throw sendError(error);
     }
-    if (answer?.error) throw answer.error;
+    if (answer?.error) throw hostError(answer.error);
     return answer?.data;
   }
 

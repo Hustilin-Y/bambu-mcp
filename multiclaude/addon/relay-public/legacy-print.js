@@ -426,9 +426,12 @@ export function mountLegacy(root, api, segment = "printer", { go } = {}) {
     sheet.className = page === "spools" ? "pt-sheet pt-sheet-float" : "pt-sheet";
     if (page === "spools") {  // the shell's «Склад» is shown: only a start or stop confirmation comes from here
       put(nav);
-      put(body);
       viewerBox.hidden = true;
       drawSheet(v.confirm, v);
+      // room under the stock list as tall as the sheet, so its last rows can scroll above it
+      const room = v.confirm ? el("div", { className: "pt-sheet-room" }) : null;
+      put(body, room);
+      if (room && sheet.offsetHeight) room.style.height = `${sheet.offsetHeight + 16}px`;
       return;
     }
     if (v.loading) {
@@ -1229,7 +1232,8 @@ function style(el) {
   flex: none; align-self: center; }
 .pt-sheet { position: sticky; bottom: 0; margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card);
   box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.25); }
-.pt-sheet-float { position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 25; margin: 0; max-height: 70vh; overflow-y: auto; }
+.pt-sheet-float { position: fixed; left: 8px; right: 8px; bottom: calc(8px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))); z-index: 25; margin: 0; max-height: 70vh; overflow-y: auto; }
+.pt-sheet-room { height: 40vh; }
 .pt-confirm { white-space: pre-wrap; margin-bottom: 8px; }
 .pt-service-text { margin: 10px 0 0; font-size: 13px; }
 .pt-sheet .pt-picture img { max-height: 28vh; object-fit: cover; }
