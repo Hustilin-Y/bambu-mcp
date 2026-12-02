@@ -324,6 +324,15 @@ test("an edit with every field and clear stays under the host's 20 values, all s
   for (const v of Object.values(values)) assert.equal(typeof v, "string");
 });
 
+test("the card's fields are off while a save is in flight", () => {
+  const source = Object.fromEntries(readdirSync(new URL("../../multiclaude/addon/tab/src/stock/", import.meta.url))
+    .map((name) => [name, readFileSync(new URL(`../../multiclaude/addon/tab/src/stock/${name}`, import.meta.url), "utf8")]));
+  // a save that stays on the card starts the drafts again from its answer: nothing may be typed meanwhile
+  assert.match(source["LinePicker.jsx"], /<fieldset[^>]*disabled=\{busy\}/);
+  assert.match(source["Card.jsx"], /<LinePicker[^>]*busy=\{busy\}/);
+  assert.match(source["Card.jsx"], /<fieldset[^>]*disabled=\{busy\}[^>]*>\s*<SpoolFields/);
+});
+
 // -- the screen's source: Russian text and colours ------------------------------------------------
 
 const STOCK = new URL("../../multiclaude/addon/tab/src/stock/", import.meta.url);

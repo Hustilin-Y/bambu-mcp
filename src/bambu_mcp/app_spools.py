@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from bambu_mcp.catalogue import Catalogue
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Settings
 from bambu_mcp.materials import material_key, material_of, materials, preset_name
@@ -144,10 +145,25 @@ def _fields(body: dict[str, Any], store: Store, settings: Settings, current: Spo
         out["active"] = body["active"]
     if current is not None:  # the knowledge-base fields and clear: the same checks as MCP update_spool
         try:
-            out.update(check_kb_fields(body, store, catalogue_for(store), current))
+            out.update(check_kb_fields(body, store, _catalogue_if_needed(body, store), current))
         except KbRefused as exc:
             raise _Bad(str(exc)) from None
     return out
+
+
+KB_BROKEN_EDIT = "база филаментов сейчас не читается, линейку не сменить. Подробности в журнале сервиса"
+
+
+def _catalogue_if_needed(body: dict[str, Any], store: Store) -> Catalogue | None:
+    """The catalogue only for an edit that names a line or a kind (the only checks that read it): a broken local
+    knowledge base must not stop an edit of price or grams."""
+    if body.get("line_id") is None and body.get("spool_kind") is None:
+        return None
+    try:
+        return catalogue_for(store)
+    except Exception:
+        log.exception("spool edit: the catalogue could not be read")
+        raise _Bad(KB_BROKEN_EDIT) from None
 
 
 def _raise(reason: str) -> Any:

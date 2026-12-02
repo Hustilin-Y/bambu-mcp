@@ -75,8 +75,9 @@ function Search({ view, onPick, onClose }) {
 /* The knowledge-base fields of a spool's card (KB item 1): «Линейка» (search over the catalogue, «отвязать»),
  * the spool kind from the line's kinds, the tare with its source, batch, colour slug, seller, purchase date and
  * the «мало» threshold. kb is the caller's draft (strings), set(patch) changes it. card: GET /v1/spools/{id}.
- * view(name, params): the shell's data view. */
-export function LinePicker({ kb, set, card, view }) {
+ * view(name, params): the shell's data view. busy: a save is in flight, every control is off until it answers
+ * (a save that stays on the card starts the draft again from the answer, typing meanwhile would be lost). */
+export function LinePicker({ kb, set, card, view, busy = false }) {
   const spool = card.spool;
   const [picking, setPicking] = useState(false);
   const [line, setLine] = useState(null);  // the picked line in full, for its kinds
@@ -114,7 +115,7 @@ export function LinePicker({ kb, set, card, view }) {
   const fallback = spool.low_stock_default != null ? `${Math.round(spool.low_stock_default)}` : "";
 
   return (
-    <section class="bt-section" aria-label="Линейка">
+    <fieldset class="bt-section bt-fieldset" disabled={busy} aria-label="Линейка">
       <div class="bt-group" role="group" aria-label="Линейка">
         <span class="bt-field-label">Линейка</span>
         <div class="bt-line">
@@ -150,6 +151,6 @@ export function LinePicker({ kb, set, card, view }) {
       <Text kb={kb} set={set} name="bought_on" title="Куплена" type="date" />
       <Text kb={kb} set={set} name="low_stock_g" title="Порог «мало», г" inputMode="numeric"
         placeholder={fallback ? `по умолчанию ${fallback}` : "0 выключает"} />
-    </section>
+    </fieldset>
   );
 }

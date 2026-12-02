@@ -503,3 +503,20 @@ def test_snapshot_of_an_empty_ams_reads_no_knowledge_base(api, monkeypatch):
     monkeypatch.setattr(sc, "catalogue_for", reads.append)
     assert all(s["spool"] is None for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"])
     assert reads == []
+
+
+def test_plain_edit_needs_no_catalogue(api, monkeypatch):
+    # final review: a broken local knowledge base must not 500 an edit of price or grams
+    spool_id = create(api)["id"]
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.app_spools.catalogue_for", broken)
+    r = _edit(api, spool_id, {"price": 650, "remaining_g": 500, "batch": "B2", "clear": ["seller"]})
+    assert r.status_code == 200, r.text
+    saved = next(x for x in api.store.spools(active_only=False) if x.id == spool_id)
+    assert saved.price_uah == 650 and saved.remaining_g == 500 and saved.batch == "B2"
+    # a line needs the catalogue: refused in Russian, not a 500
+    r = _edit(api, spool_id, {"line_id": "sunlu-petg"})
+    assert r.status_code == 422 and "база филаментов" in r.json()["error"]

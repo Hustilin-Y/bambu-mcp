@@ -19,6 +19,7 @@ from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Settings
 from bambu_mcp.filament_resolve import SCOPES, Resolution, resolve
 from bambu_mcp.materials import Material, material_key, materials
+from bambu_mcp.messages import value_word
 from bambu_mcp.proposal import slot_number
 from bambu_mcp.service import default_plate_type, dry_due_days
 from bambu_mcp.spool_lines import effective_tare
@@ -47,17 +48,32 @@ ROWS = (  # «Печатать будет так», always shown in this order
     ("filament_retraction_length", "ретракт"),
     ("filament_max_volumetric_speed", "макс. расход"),
 )
-EXTRA_LABELS = {  # other overridden keys, shown after ROWS
-    "nozzle_temperature_initial_layer": "сопло, первый слой",
-    "nozzle_temperature_range_low": "сопло от",
-    "nozzle_temperature_range_high": "сопло до",
-    "filament_retraction_speed": "скорость ретракта",
-    "fan_min_speed": "обдув мин.",
-    "fan_max_speed": "обдув макс.",
-    "overhang_fan_speed": "обдув нависаний",
-    "filament_density": "плотность",
-    "slow_down_layer_time": "мин. время слоя",
-}
+# Other overridden keys, shown after ROWS: the word of messages.value_word (one table) and what tells keys that
+# share a word apart. A key with no word shows OTHER_KEY, never the raw English key.
+PLATE_WORDS = {"textured": "текстурный", "cool": "холодный", "eng": "инженерный", "hot": "высокотемпературный"}
+QUALIFIERS = (  # (key suffix, words after the label)
+    ("_initial_layer", "первый слой"),
+    ("_range_low", "от"),
+    ("_range_high", "до"),
+    ("_retraction_speed", "скорость"),
+    ("fan_min_speed", "мин."),
+    ("fan_max_speed", "макс."),
+    ("overhang_fan_speed", "нависания"),
+)
+OTHER_KEY = "другой параметр пресета"
+
+
+def row_label(key: str) -> str:
+    """The Russian label of an extra «Печатать будет так» row."""
+    word = value_word(key)
+    if word is None:
+        return OTHER_KEY
+    parts = [word]
+    plate = key.split("_plate_temp")[0] if "_plate_temp" in key else None
+    if plate in PLATE_WORDS:
+        parts.append(PLATE_WORDS[plate])
+    parts += [words for suffix, words in QUALIFIERS if key.endswith(suffix)]
+    return ", ".join(parts)
 NO_NOZZLE = "принтер ещё не сообщил сопло"
 KB_BROKEN = "база филаментов сейчас не читается, подробности в журнале сервиса"
 BAD_VALUES = ("сохранённые значения не прошли проверку, пресет не собрать. "
@@ -171,7 +187,7 @@ def _rows(r: Resolution, plate_key: str) -> list[dict[str, Any]]:
     shown = {row["key"] for row in rows}
     for key, v in r.values.items():
         if key not in shown:
-            rows.append({"key": key, "label": EXTRA_LABELS.get(key, key), "value": v.value, "source": v.source,
+            rows.append({"key": key, "label": row_label(key), "value": v.value, "source": v.source,
                          "layer": v.layer})
     return rows
 

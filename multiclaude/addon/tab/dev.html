@@ -35,6 +35,7 @@
     themeButton.onclick = () => {
       dark = !dark;
       Telegram.WebApp.themeParams = dark ? THEMES.dark : THEMES.light;
+      Telegram.WebApp.colorScheme = dark ? "dark" : "light";
       document.body.style.background = Telegram.WebApp.themeParams.secondary_bg_color;  // the chat page's own (app.css)
       themeButton.textContent = `Тема: ${dark ? "тёмная" : "светлая"}`;
       for (const fn of handlers.themeChanged) fn();

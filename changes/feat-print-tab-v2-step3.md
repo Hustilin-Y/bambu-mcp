@@ -10,7 +10,10 @@
 ### Changed
 - The router's `spool` action forwards `line_id`, `spool_kind`, `batch`, `colour_slug`, `seller`, `bought_on`, `low_stock_g` and `clear`. The chat host passes only strings to the add-in, so `clear` comes from the page comma-separated ("line_id,seller"): the router checks every name against its copy of `spool_edit.CLEARABLE` (a test keeps them equal), refuses an unknown one in Russian without calling the service, and posts a JSON list.
 - After a `spool` or `weigh` write the router's `data.spool` is the spool's card (`GET /v1/spools/{id}`), not its list entry. `data.spools` stays the list. A card that can't be read gives `data.spool: null` (the write went through).
+- An extra row of «Печатать будет так» (a key beyond the six) is labelled in Russian from the chat's own word table (`messages.value_word`, now public), with the plate and "первый слой", "от", "до" where keys share a word. A key without a word shows «другой параметр пресета», never the raw key.
+- The tab's spool edit reads the catalogue only when `line_id` or `spool_kind` is given: a broken local knowledge base no longer stops an edit of price or grams, and a line change then gets a Russian 422.
+- The tab sets CSS `color-scheme` from Telegram's theme, so native date and select controls draw for the dark theme. The card's fields are off while a save is in flight.
 - `bought_on` in the future is refused (`add_spool` and `update_spool` too), an empty `batch` or `seller` is refused (use `clear`).
 
 ### Removed
-- `update_spool(low_stock_default=true)`: use `clear=["low_stock_g"]`. `multiclaude/addon/rules.md` says so.
+- `update_spool(low_stock_default=true)`: an old call with `low_stock_default` is now ignored (the MCP server drops unknown arguments), the spool keeps its own threshold. Use `clear=["low_stock_g"]` to go back to the service default. `multiclaude/addon/rules.md` says so.

@@ -120,6 +120,10 @@
 .bambu-tab .bt-badge-warn { border-color: var(--bt-danger); color: var(--bt-danger); }
 .bambu-tab .bt-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .bambu-tab .bt-section { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--bt-bg); }
+/* A fieldset disables its controls while a save is in flight. No frame of its own. */
+.bambu-tab .bt-fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.bambu-tab .bt-fieldset.bt-section { padding-top: 10px; border-top: 1px solid var(--bt-bg); }
+.bambu-tab .bt-fieldset:disabled { opacity: 0.6; }
 .bambu-tab .bt-section-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 600; }
 .bambu-tab .bt-preset { overflow-wrap: anywhere; }
 .bambu-tab .bt-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; }

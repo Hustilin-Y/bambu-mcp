@@ -83,14 +83,15 @@ def _clear_list(raw: object) -> list[str]:
     return names
 
 
-def check_kb_fields(raw: Mapping[str, object], store: Store, catalogue: Catalogue, current: Spool,
+def check_kb_fields(raw: Mapping[str, object], store: Store, catalogue: Catalogue | None, current: Spool,
                     *, today: date | None = None) -> dict[str, Any]:
     """Store fields from the given knowledge-base fields and ``clear``, or ``KbRefused``.
 
     A None value counts as not given. Cleared fields come back as None. Clearing ``line_id`` also
     clears ``spool_kind``. A new line or kind (or a cleared one) drops a catalogue tare so the spool
     follows the new kind's tare live, a measured tare stays. ``store`` is part of the interface for
-    checks that need the owner's data, none does yet.
+    checks that need the owner's data, none does yet. ``catalogue`` may be None when neither ``line_id``
+    nor ``spool_kind`` is given (the only checks that read it).
     """
     clear = _clear_list(raw.get("clear"))
     given = {k: v for k, v in raw.items() if k in CLEARABLE and v is not None}
@@ -120,6 +121,8 @@ def check_kb_fields(raw: Mapping[str, object], store: Store, catalogue: Catalogu
         raise KbRefused("тип катушки без линейки: сначала выберите линейку",
                         "spool_kind needs a line_id: the spool has none")
     if (line_given is not None or kind_given is not None) and line_ref is not None:
+        if catalogue is None:
+            raise TypeError("check_kb_fields needs the catalogue for line_id or spool_kind")
         try:
             line = catalogue.get(line_ref)
         except KeyError:

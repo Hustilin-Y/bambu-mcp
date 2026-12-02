@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEGMENTS, SEGMENT_KEY, loadSegment, pickSegment, saveSegment } from "../../multiclaude/addon/tab/src/segment.js";
-import { themeVars } from "../../multiclaude/addon/tab/src/theme.js";
+import { applyTheme, colorScheme, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
 import { createApi } from "../../multiclaude/addon/tab/src/api.js";
 import { headerLine } from "../../multiclaude/addon/tab/src/status.js";
 
@@ -41,6 +41,21 @@ test("theme maps a dark themeParams to the tab's variables as the chat page does
   assert.deepEqual(vars, { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
     "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942" });
   assert.equal(themeVars({ bg_color: "#17212b", section_bg_color: "#1d2733" })["--bt-card"], "#1d2733");
+});
+
+test("the tab's color-scheme follows Telegram's, so native date and select icons read on dark", () => {
+  assert.equal(colorScheme({ colorScheme: "dark" }), "dark");
+  assert.equal(colorScheme({ colorScheme: "light" }), "light");
+  assert.equal(colorScheme(undefined), "light");
+  const handlers = {};
+  const webApp = { colorScheme: "dark", themeParams: {}, onEvent: (name, fn) => { handlers[name] = fn; }, offEvent: () => {} };
+  const set = {};
+  const node = { style: { setProperty: (name, value) => { set[name] = value; } } };
+  applyTheme(node, webApp);
+  assert.equal(set["color-scheme"], "dark");
+  webApp.colorScheme = "light";
+  handlers.themeChanged();
+  assert.equal(set["color-scheme"], "light");
 });
 
 test("theme falls back to readable colours when Telegram gives none", () => {

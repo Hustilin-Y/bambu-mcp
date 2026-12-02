@@ -322,3 +322,20 @@ def test_card_degrades_when_the_knowledge_base_breaks(env, monkeypatch):
     monkeypatch.setattr(sc, "catalogue_for", lambda _: (_ for _ in ()).throw(TypeError("bad")))
     out = card(spool, store, settings, service)
     assert out["print_as"]["notes"] == [sc.KB_BROKEN] and out["spool"]["tare_g"] is None
+
+
+def test_row_labels_are_russian_and_distinct_for_every_preset_key():
+    # final review: an extra row never shows a raw English key, and one label table (messages.value_word)
+    import re
+
+    from bambu_profiles.filament_keys import KEYS
+
+    from bambu_mcp.spool_card import OTHER_KEY, row_label
+    labels = {key: row_label(key) for key in KEYS}
+    for key, label in labels.items():
+        assert not re.search(r"[A-Za-z]", label.replace("K", "", 1) if key == "pressure_advance" else label), (key, label)
+    assert len(set(labels.values())) == len(labels), labels
+    assert labels["textured_plate_temp_initial_layer"] == "стол, текстурный, первый слой"
+    assert labels["nozzle_temperature_range_low"] == "диапазон сопла, от"
+    assert row_label("filament_some_future_key") == OTHER_KEY
+    assert not re.search(r"[A-Za-z]", OTHER_KEY)

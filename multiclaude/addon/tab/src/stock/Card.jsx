@@ -149,7 +149,7 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
       </div>
       {card && kb ? (
         <>
-          <LinePicker kb={kb} set={setKbPatch} card={card} view={view} />
+          <LinePicker kb={kb} set={setKbPatch} card={card} view={view} busy={busy} />
           <PrintAs card={card} />
           <LineSummary line={card.line} />
           <Weighings weighings={card.weighings} />
@@ -167,7 +167,9 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
           takeCard(answer?.data?.spool, false);  // the new weighing shows in «Взвешивания»
         }} />
       ) : null}
-      <SpoolFields draft={draft} set={set} materials={inv?.materials} existing symbol={symbol} />
+      <fieldset class="bt-fieldset bt-stock" disabled={busy} aria-label="Катушка">
+        <SpoolFields draft={draft} set={set} materials={inv?.materials} existing symbol={symbol} />
+      </fieldset>
       <div class="bt-actions">
         <Button disabled={busy} onClick={save}>Сохранить</Button>
         {active ? (
