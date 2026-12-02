@@ -2,6 +2,21 @@
 
 Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it. Planned stages and their order: `docs/roadmap.md`.
 
+## Printer controls in the Print tab (deferred from the visual step, 2026-12-02)
+
+The owner wants light, fan, temperature and speed controls in the tab, but not in the visual step
+(`docs/superpowers/plans/2026-12-03-print-tab-visual.md`, which only reads them). Needs its own spec first:
+
+- What to control: chamber and work light (`lights_report` is already in every P2S report), part / aux /
+  chamber fans, nozzle and bed targets, speed level (`spd_lvl` 1 to 4).
+- Each is a new service POST under `/v1/` with the profile's allowed ranges, refused while the service
+  is down, logged in the journal. Not a start, resume or stop: those stay presses on the service's own
+  Telegram buttons.
+- Which MQTT commands the P2S takes for each (ledctrl, print speed, G-code M106 / M104 / M140 through
+  `gcode_line`) and what it echoes: a spike on the printer first, like stage 3's.
+- Whether a temperature change during a print needs a confirmation in Telegram.
+- The tiles of the visual step become the entry points (a tap opens the control sheet).
+
 ## Multi-colour printing (PR #37–#42, 2026-11-30)
 
 Spec: `docs/superpowers/specs/2026-11-30-multicolor-prints-design.md`, plan: `docs/superpowers/plans/2026-11-30-multicolor-prints.md`, live check: `docs/multicolor-golden-test.md`.
@@ -22,6 +37,18 @@ Full list with the cost if wrong in `.superpowers/sdd/2026-11-30-multicolor-prin
 - On the PC, unused declared filaments get the first used filament's preset.
 
 ## Owner checks, not done yet
+
+### Print tab visual step, PR 1: telemetry fields (not deployed yet)
+
+Details: `docs/print-tab-visual-check.md`, L1 to L6 and G1 to G3. The field names come from the recorded
+reports in `tests/fixtures/p2s/`, their meaning is not yet checked against the printer's screen.
+
+- [ ] L1: `device.ctc.info.temp` is the chamber temperature.
+- [ ] L2, L3: `big_fan1_speed` is the aux (side) fan, `big_fan2_speed` the chamber fan, airduct part 32 the aux fan, and the 0..15 to percent rounding matches the screen.
+- [ ] L4: the packed `device.extruder` / `device.bed` temperatures (low 16 bits current, high 16 target) hold while heating, and whether deltas ever carry them without the plain keys.
+- [ ] L5: `spd_mag` and the screen's names for speed levels 1, 3, 4.
+- [ ] L6: `layer_num` against the toolpath layer numbers (for the stage, PR 3).
+- [ ] G1 to G3: the logo file on workshop, replaced, and a bad file.
 
 ### Print tab v2, steps 2 and 3 (PR #56, #58, deployed 2026-12-02)
 
