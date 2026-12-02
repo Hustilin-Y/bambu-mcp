@@ -96,8 +96,9 @@ MEMBER = SimpleNamespace(name="bob", entry={"role": "member"}, chat_id=101)
 
 
 @pytest.fixture
-def mc(monkeypatch):
-    """A fake multiclaude: chat on, service-notify's press_from_app recorded, logs kept."""
+def mc(monkeypatch, tmp_path):
+    """A fake multiclaude: chat on, service-notify's press_from_app recorded, logs kept. No logo file
+    unless a test writes one at mc.logo."""
     chat = FakeChat()
     pressed, logs = [], []
     reason = {"value": None}
@@ -133,9 +134,11 @@ def mc(monkeypatch):
     bambu = importlib.reload(bambu)
     fake = FakeClient()
     monkeypatch.setattr(bambu, "make_client", lambda: fake)
+    logo = tmp_path / "tab-logo.png"
+    monkeypatch.setattr(bambu, "LOGO", logo)  # never the real ~/.config/bambu one
     frames_due = bambu._frames_due
     monkeypatch.setattr(bambu, "_frames_due", lambda *a: [])  # camera frames: only in the tests that turn them on
-    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put,
+    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put, logo=logo,
                            frames_on=lambda: monkeypatch.setattr(bambu, "_frames_due", frames_due))
 
 
@@ -750,3 +753,96 @@ def test_toolpath_refusals(mc):
     mc.client.files["/v1/jobs/8/toolpath.bin"] = bambu_client.FileRefused(404, "траекторий нет, нарежь заново")
     assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"job_id": "8"}) == {"error": "траекторий нет, нарежь заново"}
     assert mc.put["calls"] == []
+
+
+# -- the tab's private logo (plan 2026-12-03-print-tab-visual, Task 3) ---------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+
+
+def test_a_logo_file_is_put_once_and_named_in_the_state(mc):
+    import os
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)  # no camera frames in the way
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    assert mc.put["calls"][-1] == ("alice", "bambu", PNG, "image/png")
+    state = states(mc)[-1]
+    assert state["logo"]["key"] == "K" * 32 and state["logo"]["at"] > 0
+    assert all(f["name"] != "logo" for f in state["files"])  # never one of the pictures that change
+    calls = len(mc.put["calls"])
+    _read_now(mc)
+    assert len(mc.put["calls"]) == calls
+    mc.logo.write_bytes(PNG + b"new")  # replaced: another size and time
+    os.utime(mc.logo, (2_000_000_000, 2_000_000_000))
+    _read_now(mc)
+    assert mc.put["calls"][-1][2] == PNG + b"new"
+
+
+def test_no_logo_file_means_no_logo_and_the_read_goes_on(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    _read_now(mc)
+    state = states(mc)[-1]
+    assert "logo" not in state and state["snapshot"]["status"]["gcode_state"] == "IDLE"
+    assert mc.put["calls"] == [] and mc.logs == []
+
+
+@pytest.mark.parametrize("data", [b"just some text", b"<svg onload=alert(1)>", PNG + b"x" * (200 * 1024)])
+def test_a_bad_logo_file_shows_nothing_and_is_logged_once(mc, data):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(data)
+    _read_now(mc)
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1] and mc.put["calls"] == []
+    assert len(mc.logs) == 1
+
+
+def test_a_logo_the_relay_refuses_is_left_out(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    mc.put["key"] = None
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1]
+
+
+def test_a_removed_logo_file_leaves_the_state(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    assert "logo" in states(mc)[-1]
+    mc.logo.unlink()
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1]
+
+
+def test_an_old_logo_is_put_again_before_the_relay_drops_it(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    _read_now(mc)
+    clock[0] += mc.bambu.THUMB_STALE_S + 1
+    _read_now(mc)
+    assert len(mc.put["calls"]) == 2
+
+
+def test_new_camera_frames_never_push_the_logo_out(mc):
+    mc.chat.open = {"alice"}
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    for _ in range(mc.bambu.FILES_KEPT + 1):
+        mc.bambu.chat_tab_action(OWNER, "camera", {})
+    assert states(mc)[-1]["logo"]["key"] == "K" * 32
+
+
+@pytest.mark.parametrize("head, kind", [
+    (PNG, "image/png"), (b"\xff\xd8\xff\xe0rest", "image/jpeg"), (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
+    (b"<svg xmlns=", None), (b"GIF89a", None), (b"", None),
+])
+def test_logo_type_by_its_first_bytes(mc, head, kind):
+    assert mc.bambu._logo_type(head) == kind

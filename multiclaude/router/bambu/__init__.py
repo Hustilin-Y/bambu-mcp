@@ -44,6 +44,11 @@ THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
 THUMB_STALE_S = THUMB_FRESH_S - 3600  # shown no longer than this: the page asks again before the relay drops it
 THUMB_RETRY_S = 3600  # a picture the service has not: asked again after this
 NO_FILES = "Файлы недоступны: relay не принял картинку."
+# The owner's logo for the tab's header: private, so a file on this machine beside miniapp.json, never in
+# the repo or relay-public. Put for the page like a camera frame, shown when present (plan 2026-12-03-print-tab-visual).
+LOGO = client.CONFIG.parent / "tab-logo.png"
+LOGO_MAX = 200 * 1024
+LOGO_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
 CAMERA_EVERY = 60  # seconds between frames while printing with the page open (design 15.6)
 CAMERA_STATES = ("RUNNING", "PAUSE")
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
@@ -76,6 +81,8 @@ class _Person:
         self.framed = {}       # message id of a start confirmation -> when its frame was last asked
         self.lock = threading.RLock()  # files and the state put on the page: one writer at a time
         self.camera_tried = 0.0  # when the camera was last asked while printing
+        self.logo = None       # {"key", "at", "stamp"}: the logo put for the page, stamp = the file's (mtime, size)
+        self.logo_bad = None   # the stamp of a logo file already logged as unusable
 
 
 def make_client():
@@ -447,6 +454,8 @@ def _put_state(user, person):
 def _state(person):
     state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
     state["files"] = list(person.files)
+    if person.logo:
+        state["logo"] = {"key": person.logo["key"], "at": person.logo["at"]}
     fresh = time.time() - THUMB_STALE_S
     thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
     state["thumbs"] = thumbs
@@ -732,6 +741,7 @@ def _read(chat, user, person):
     except Exception as e:  # noqa: BLE001 - a background read: logged, tried again later
         person.down = type(e).__name__
         _log(f"bambu: reading the printer's snapshot failed: {e!r}")
+    _ensure_logo(user, person)
     try:
         now = time.time()
         every = client.POLL_ACTIVE if now < person.fast_until else client.poll_every(person.snapshot)
@@ -754,6 +764,44 @@ def _read(chat, user, person):
                                  daemon=True).start()
     finally:
         person.reading = False
+
+
+def _logo_type(head):
+    """The logo's content type from its first bytes: PNG, JPEG or WebP, None for anything else (SVG too)."""
+    for magic, kind in LOGO_TYPES:
+        if head.startswith(magic):
+            return kind
+    return "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None
+
+
+def _ensure_logo(user, person):
+    """Put the logo file for the page when it is new, changed or about to expire on the relay. A missing
+    file clears it quietly, an unusable one is logged once. Never fails the read."""
+    try:
+        info = LOGO.stat()
+    except OSError:
+        person.logo = None
+        return
+    stamp = (info.st_mtime, info.st_size)
+    kept = person.logo
+    if kept and kept["stamp"] == stamp and time.time() - kept["at"] < THUMB_STALE_S:
+        return
+    try:
+        if not LOGO.is_file() or info.st_size > LOGO_MAX:
+            raise ValueError(f"not a file or over {LOGO_MAX} bytes")
+        with open(LOGO, "rb") as f:
+            kind = _logo_type(f.read(16))
+        if kind is None:
+            raise ValueError("not a PNG, JPEG or WebP")
+        key = _chat_module().put_file(user, ADDON, str(LOGO), kind)
+    except Exception as e:  # noqa: BLE001 - the logo is decoration: the tab works without it
+        person.logo = None
+        if person.logo_bad != stamp:
+            person.logo_bad = stamp
+            _log(f"bambu: the tab's logo is not used: {e!r}")
+        return
+    with person.lock:
+        person.logo = {"key": key, "at": time.time(), "stamp": stamp} if key else None
 
 
 def _read_soon(user):

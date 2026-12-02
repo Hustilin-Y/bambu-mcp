@@ -740,3 +740,72 @@ def test_snapshot_lists_the_filaments_of_a_multi_colour_job(tmp_path):
     ]
     assert "filaments" not in jobs[single]
     env.store.close()
+
+
+# -- the visual step's data (plan 2026-12-03-print-tab-visual, Task 2) -------------------------
+
+from bambu_mcp.mcp_server import _status  # noqa: E402
+
+TELEMETRY_KEYS = {"nozzle", "nozzle_target", "bed", "bed_target", "chamber", "fan_part", "fan_aux",
+                  "fan_chamber", "speed_level", "speed_percent"}
+
+
+def test_snapshot_carries_the_telemetry(tmp_path):
+    env = _env(tmp_path, nozzle_temp=254.6, nozzle_target=255.0, bed_temp=70.0, bed_target=70.0,
+               chamber_temp=39.0, fan_part=90, fan_aux=50, fan_chamber=50, speed_level=2, speed_percent=100)
+    assert build_snapshot(*env, now=NOW)["status"]["telemetry"] == {
+        "nozzle": 255, "nozzle_target": 255, "bed": 70, "bed_target": 70, "chamber": 39, "fan_part": 90,
+        "fan_aux": 50, "fan_chamber": 50, "speed_level": 2, "speed_percent": 100}
+    env.store.close()
+
+
+def test_snapshot_telemetry_is_null_before_a_report(api_env):
+    telemetry = build_snapshot(*api_env, now=NOW)["status"]["telemetry"]
+    assert set(telemetry) == TELEMETRY_KEYS and all(v is None for v in telemetry.values())
+
+
+def test_the_mcp_status_shape_has_no_telemetry(api_env):
+    assert "telemetry" not in _status(api_env.service.state, LinkStatus.CONNECTED)
+
+
+def test_snapshot_names_the_running_job_and_plate(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    job_id = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    other = env.store.open_print(("bracket", "776", "1700000000"), T0, "job")
+    env.store.set_print_fields(other, job_id=job_id, plate=1)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (None, None)  # another print's row
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "job")
+    env.store.set_print_fields(row, job_id=job_id, plate=2)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (job_id, 2)
+    env.store.close()
+
+
+def test_snapshot_running_job_is_null_for_a_print_started_elsewhere(tmp_path):
+    env = _env(tmp_path)
+    env.store.open_print(("bracket", "777", None), T0, "external")
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (None, None)
+    env.store.close()
+
+
+def test_snapshot_gives_the_toolpath_size(tmp_path):
+    env = _env(tmp_path)
+    drawn = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    bare = env.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    for job_id, name in ((drawn, "bracket-1-p1.gcode.3mf"), (bare, "hook-2-p1.gcode.3mf")):
+        env.store.update_job(job_id, status="sliced", sliced_file=name, result_json="{}")
+    folder = job_dir(env.settings, drawn)
+    folder.mkdir(parents=True)
+    (folder / "toolpath.bin").write_bytes(b"CWTP" + b"\0" * 2048)
+    jobs = {j["id"]: j["toolpath_kb"] for j in build_snapshot(*env, now=NOW)["jobs"]}
+    assert jobs == {drawn: 3, bare: None}  # 2052 bytes: rounded up
+    env.store.close()
+
+
+def test_snapshot_slot_spool_has_its_net_grams(api_env):
+    spool = api_env.store.add_spool("SUNLU", "PETG", "синий", "#3C74C9", None, 500.0, 1000.0)
+    api_env.store.map_slot(0, 1, spool)
+    slots = {s["slot"]: s for s in build_snapshot(*api_env, now=NOW)["slots"]}
+    assert slots[2]["spool"]["net_g"] == 1000 and slots[2]["spool"]["remaining_g"] == 1000

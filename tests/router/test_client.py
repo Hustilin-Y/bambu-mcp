@@ -118,6 +118,13 @@ def test_tab_state_cut():
     assert state["snapshot"]["history"] == [] and state["snapshot"]["jobs"][0]["id"] == 0
 
 
+def test_tab_state_cut_keeps_the_status_telemetry_and_running_job():
+    snap = _snapshot(n_jobs=200, n_history=200, name_len=400)
+    snap["status"].update(telemetry={"nozzle": 220, "fan_part": 90}, job_id=7, job_plate=2)
+    status = tab_state(snap, 1.0, 1.0, None)["snapshot"]["status"]
+    assert status["telemetry"] == {"nozzle": 220, "fan_part": 90} and (status["job_id"], status["job_plate"]) == (7, 2)
+
+
 def test_poll_every_follows_profile():
     assert poll_every(_snapshot()) == 5
     idle = _snapshot()
