@@ -23,6 +23,10 @@ assistant addon enable bambu                 # asks for IP, serial, access code 
 
 Root steps it may print: `sudo loginctl enable-linger <bot user>`.
 
+### The tab's logo (optional, private)
+
+The tab's header shows a logo square when the file `~/.config/bambu/tab-logo.png` exists in the home of the user the router runs as (beside `miniapp.json`). PNG, JPEG or WebP (told by its first bytes, the name stays `.png`), at most 200 KB, square, 176 × 176 px suggested. The router puts it for the page like a camera frame, so it never goes into the repo or `relay-public/`. To install: `scp logo.png <server>:~/.config/bambu/tab-logo.png`, then `chmod 600` it there, close and reopen the tab. No restart. To remove: delete the file and reopen the tab. A file the router cannot use is logged once and the header shows the sections alone.
+
 ## Trust
 
 On multiclaude every assistant runs as the bot's Linux user. Any assistant on this machine can read the printer's access code and the service tokens in `~/.config/bambu/.env`, and could start a print over MQTT itself. The Telegram button guards against a model misreading consent, not against an assistant set on forging it. One owner on the machine and `"frontdesk": "router"` in `config.json` keep the risk small.

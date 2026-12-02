@@ -28,3 +28,9 @@ test("the built print.js loads legacy-print.js beside itself, not bundled", () =
   assert.match(source, /"\.\/toolpath\.js"/);
   assert.ok(!source.includes("/@fs/") && !/[A-Z]:[\\/]/.test(source), "no local paths in the output");
 });
+
+test("relay-public holds only code: no picture, no logo (the owner's logo stays on the server)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const names = readdirSync(new URL("../../multiclaude/addon/relay-public/", import.meta.url));
+  assert.deepEqual(names.filter((n) => !n.endsWith(".js")), []);
+});
