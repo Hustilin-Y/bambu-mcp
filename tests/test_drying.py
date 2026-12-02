@@ -597,3 +597,28 @@ def test_mcp_mark_dried_refuses_a_future_date(h):
     assert h.call_raw("mark_dried", spool_id=s, dried_on=(today + timedelta(days=1)).isoformat()).get("isError")
     assert h.store.spools()[0].last_dried_on is None
     assert h.call("mark_dried", spool_id=s, dried_on=today.isoformat())["last_dried_on"] == today.isoformat()
+
+
+from bambu_mcp.service import dry_due_days  # noqa: E402
+
+
+@pytest.mark.parametrize("material,dried_days,line_level,due", [
+    ("PA", 8, None, (True, 8)),
+    ("PA", 7, None, (False, 7)),
+    ("PETG", 22, None, (True, 22)),
+    ("PETG", 21, None, (False, 21)),
+    ("PA", None, None, (True, None)),  # never dried: due, the days unknown
+    ("PLA", 400, None, (False, 400)),  # low: never due
+    ("PA-CF", 8, None, (True, 8)),  # a composite takes its base polymer's level
+    ("PETG", 8, "high", (True, 8)),  # the line's own level wins over the material's
+])
+def test_dry_due_days(material, dried_days, line_level, due):
+    today = date(2026, 12, 2)
+    s = spool(1, material)
+    if dried_days is not None:
+        s = dataclasses.replace(s, last_dried_on=(today - timedelta(days=dried_days)).isoformat())
+    line = None
+    if line_level is not None:
+        line = dataclasses.replace(load_builtin().get("sunlu-petg"), hygroscopic=line_level)
+        s = dataclasses.replace(s, line_id=line.id)
+    assert dry_due_days(s, line, Settings(), today) == due

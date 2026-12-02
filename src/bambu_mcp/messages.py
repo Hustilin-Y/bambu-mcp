@@ -1019,10 +1019,16 @@ _VALUE_WORDS = {
 _CALIBRATION_PREFIX = "калибровка "
 
 
-def _value_word(key: str) -> str:
+def value_word(key: str) -> str | None:
+    """The Russian word for a filament preset key (the chat's settings lines and the tab's spool card), None
+    for a key without one."""
     if key.endswith("_plate_temp") or key.endswith("_plate_temp_initial_layer"):
         return "стол"
-    return _VALUE_WORDS.get(key, key)
+    return _VALUE_WORDS.get(key)
+
+
+def _value_word(key: str) -> str:
+    return value_word(key) or key
 
 
 def _source_words(source: str) -> str:

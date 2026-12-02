@@ -35,6 +35,7 @@
     themeButton.onclick = () => {
       dark = !dark;
       Telegram.WebApp.themeParams = dark ? THEMES.dark : THEMES.light;
+      Telegram.WebApp.colorScheme = dark ? "dark" : "light";
       document.body.style.background = Telegram.WebApp.themeParams.secondary_bg_color;  // the chat page's own (app.css)
       themeButton.textContent = `Тема: ${dark ? "тёмная" : "светлая"}`;
       for (const fn of handlers.themeChanged) fn();
@@ -59,9 +60,9 @@
         printer: { model: "P2S", stoppable_states: ["PAUSE", "PREPARE", "RUNNING"], ams_units: 1 },
         slots: [
           { slot: 1, tray_type: "PLA", color_rgba: "FF0000FF", present: true,
-            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#FF0000", remaining_g: 640 } },
+            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#FF0000", remaining_g: 640, badges: ["dry_due"] } },
           { slot: 2, tray_type: "PETG", color_rgba: "1E4FC8FF", present: true,
-            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210 } },
+            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210, badges: ["low", "no_line"] } },
           { slot: "external", tray_type: null, color_rgba: null, spool: null },
         ],
         jobs: [{ id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
@@ -80,24 +81,65 @@
     const MATERIALS = [{ key: "Generic PLA", label: "PLA", type: "PLA" }, { key: "Generic PETG", label: "PETG", type: "PETG" }];
     const STOCK = [
       { id: 3, brand: "SUNLU", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "красный", color_hex: "#D32F2F",
-        net_g: 1000, remaining_g: 640, price: 600, active: true, slot: 1, slots: [1], tare_g: 160, tare_source: "measured" },
+        net_g: 1000, remaining_g: 640, price: 600, active: true, slot: 1, slots: [1], tare_g: 160, tare_source: "measured",
+        line_id: "sunlu-pla-matte", spool_kind: "plastic", batch: "B12", colour_slug: "red", seller: "Rozetka", bought_on: "2026-10-01",
+        low_stock_g: null, badges: ["dry_due"], last_dried_on: "2026-10-20" },
       { id: 12, brand: "Elegoo", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "синий", color_hex: "#1E4FC8",
-        net_g: 1000, remaining_g: 210, price: 700, active: true, slot: 2, slots: [2], tare_g: null, tare_source: null },
+        net_g: 1000, remaining_g: 210, price: 700, active: true, slot: 2, slots: [2], tare_g: null, tare_source: null,
+        line_id: null, badges: ["no_line"], last_dried_on: null },
       { id: 14, brand: "SUNLU", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "белый", color_hex: "#FFFFFF",
-        net_g: 1000, remaining_g: 1000, price: 600, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue" },
+        net_g: 1000, remaining_g: 1000, price: 600, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue",
+        line_id: "gone-line", badges: ["no_line"], last_dried_on: null },
       { id: 2, brand: "Kingroon", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "чёрный", color_hex: "#161616",
         net_g: 1000, remaining_g: 40, price: 650, active: false, slot: null, slots: [], tare_g: 180, tare_source: "measured" },
     ];
     const inventory = (all) => ({ spools: STOCK.filter((x) => all || x.active).map((x) => ({ ...x })), materials: MATERIALS,
       defaults: { "Generic PLA": { brand: "SUNLU", price: 600, net_g: 1000 }, "Generic PETG": { brand: "Elegoo", price: 700, net_g: 1000 } } });
-    const NUMBERS = ["price", "net_g", "remaining_g"];
+    const NUMBERS = ["price", "net_g", "remaining_g", "low_stock_g"];
+    // The knowledge base as GET /v1/catalogue/lines and /v1/catalogue/lines/{id} answer (a sample).
+    const LINES = [
+      { id: "sunlu-pla-matte", brand: "SUNLU", name: "PLA Matte", material: "PLA", tags: ["matte"], local: false },
+      { id: "sunlu-petg", brand: "SUNLU", name: "PETG", material: "PETG", tags: [], local: false },
+      { id: "elegoo-rapid-petg", brand: "Elegoo", name: "Rapid PETG", material: "PETG", tags: ["high-speed"], local: false },
+      { id: "my-mix", brand: "Noname", name: "Mix", material: "PLA", tags: [], local: true },
+    ];
+    const lineFull = (l) => ({ ...l, verified: false, researched: "2026-11", diameter_mm: 1.75, base_preset: `${l.brand} ${l.material} @BBL P2S`,
+      values: {}, reference: { nozzle_c: [210, 230], bed_c: [55, 65], density: 1.24 }, reference_label: "справка, не применяется",
+      drying: { c: 55, h: 8 }, hygroscopic: "medium",
+      spools: [{ kind: "plastic", net_g: 1000, tare_g: 160, tare_source: "community" }, { kind: "cardboard", net_g: 1000, tare_g: 140, tare_source: "maker" }],
+      tips: ["Перед печатью посуши, если катушка открыта дольше двух дней.", "Стол без клея."], sources: ["https://example.com/pla-matte", "форум"] });
+    const WEIGHINGS = { 3: [{ at: "2026-11-30T10:00:00Z", date: "2026-11-30", gross_g: 800, remaining_g: 640, drift_g: -12 },
+      { at: "2026-11-01T10:00:00Z", date: "2026-11-01", gross_g: 1000, remaining_g: 840, drift_g: 3 }] };
+    function cardOf(spool) {
+      const line = LINES.find((l) => l.id === spool.line_id);
+      const hand = `${spool.key || "Generic PLA"} @BBL P2S`;
+      const print_as = !spool.line_id ? { preset: hand, base: null, nozzle: "0.4", manual: true, rows: [], notes: [] }
+        : !line ? { preset: hand, base: null, nozzle: null, manual: true, rows: [], notes: [`линейка ${spool.line_id} не найдена`] }
+          : { preset: `BMCP ${line.brand} ${line.name} ${spool.colour_slug || ""} @P2S 0.4`.replace(/\s+/g, " "), base: `${line.brand} ${line.material} @BBL P2S`,
+            nozzle: "0.4", manual: false, notes: spool.id === 3 ? [] : ["калибровки для сопла 0.4 нет"], rows: [
+              spool.id === 3 ? { key: "filament_flow_ratio", label: "поток", value: 0.97, source: "калибровка 20.11, flow", layer: "colour" }
+                : { key: "filament_flow_ratio", label: "поток", source: `базовый пресет ${line.brand} ${line.material}` },
+              { key: "pressure_advance", label: "K", source: `базовый пресет ${line.brand} ${line.material}` },
+              { key: "nozzle_temperature", label: "сопло", value: [220], source: "каталог", layer: "catalogue" },
+              { key: "textured_plate_temp", label: "стол", value: [60], source: "каталог", layer: "catalogue" },
+              { key: "filament_retraction_length", label: "ретракт", value: [0.8], source: "калибровка 21.11, retraction", layer: "line" },
+              { key: "filament_max_volumetric_speed", label: "макс. расход", source: `базовый пресет ${line.brand} ${line.material}` }] };
+      return { spool: { ...spool, low_stock_default: 150, filament_preset: hand }, print_as, line: line ? lineFull(line) : null,
+        weighings: WEIGHINGS[spool.id] || [] };
+    }
     let down = false;
     const downButton = document.getElementById("down");
     downButton.onclick = () => { down = !down; downButton.textContent = `Сервис: ${down ? "лежит" : "работает"}`; };
     function stockAction(action, values) {
       if (down) return { error: "Сервис печати не отвечает." };
-      if (action === "view") return values.name === "spools" ? { text: "ok", data: inventory(values.all === true || values.all === "1") }
-        : { error: "Нет такого вида." };
+      if (action === "view") {
+        if (values.name === "spools") return { text: "ok", data: inventory(values.all === true || values.all === "1") };
+        if (values.name === "spool") return { text: "ok", data: cardOf(STOCK.find((x) => x.id === Number(values.id))) };
+        if (values.name === "lines") return { text: "ok", data: { lines: LINES } };
+        const line = LINES.find((l) => l.id === values.id);
+        if (values.name === "line" && line) return { text: "ok", data: lineFull(line) };
+        return { error: "Не понял, что показать." };
+      }
       const id = Number(values.id);
       let spool = STOCK.find((x) => x.id === id);
       if (action === "weigh") {
@@ -105,20 +147,23 @@
         const warn = Math.abs(left - spool.remaining_g) > 50;
         const note = warn ? `Вес на весах на ${Math.round(Math.abs(left - spool.remaining_g))} г ${left < spool.remaining_g ? "меньше" : "больше"}, чем в учёте (${Math.round(spool.remaining_g)} г).` : "";
         spool.remaining_g = left;
-        return { text: `Катушка №${id} взвешена.`, data: { spool: { ...spool }, spools: inventory(true), weigh: { spool: { ...spool }, warn, note } } };
+        return { text: `Катушка №${id} взвешена.`, data: { spool: cardOf(spool), spools: inventory(true), weigh: { spool: { ...spool }, warn, note } } };
       }
-      const patch = Object.fromEntries(Object.entries(values).filter(([k]) => k !== "id")
+      const patch = Object.fromEntries(Object.entries(values).filter(([k]) => k !== "id" && k !== "clear")
         .map(([k, v]) => [k, NUMBERS.includes(k) ? Number(v) : k === "active" ? v === "1" : v]));
       if (patch.material) patch.label = MATERIALS.find((m) => m.key === patch.material)?.label || patch.material;
       if (patch.material) patch.key = patch.material;
+      for (const name of String(values.clear || "").split(",").filter(Boolean)) patch[name] = null;
+      if (values.clear?.includes("line_id")) patch.spool_kind = null;
       if (spool) {
         Object.assign(spool, patch);
-        return { text: `Катушка №${id} сохранена.`, data: { spool: { ...spool }, spools: inventory(true) } };
+        spool.badges = spool.line_id && LINES.some((l) => l.id === spool.line_id) ? [] : ["no_line"];
+        return { text: `Катушка №${id} сохранена.`, data: { spool: cardOf(spool), spools: inventory(true) } };
       }
       spool = { id: Math.max(...STOCK.map((x) => x.id)) + 1, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue",
         remaining_g: patch.net_g, ...patch };
       STOCK.push(spool);
-      return { text: `Катушка №${spool.id} добавлена. Напиши №${spool.id} на катушке.`, data: { spool: { ...spool }, spools: inventory(true) } };
+      return { text: `Катушка №${spool.id} добавлена. Напиши №${spool.id} на катушке.`, data: { spool: cardOf(spool), spools: inventory(true) } };
     }
 
     function answer(action, values) {

@@ -88,6 +88,51 @@ def test_edit_spool_fields_and_material(api):
     assert api.post("/v1/spools/999", headers=APP, json={"remaining_g": 1}).status_code == 404
 
 
+def _edit(api, spool_id, body):
+    return api.post(f"/v1/spools/{spool_id}", headers=APP, json=body)
+
+
+def test_edit_takes_the_kb_fields_and_clear(api):
+    spool_id = create(api)["id"]
+    r = _edit(api, spool_id, {"line_id": "sunlu-petg", "spool_kind": "plastic", "batch": " B1 ", "seller": "Rozetka",
+                              "bought_on": "2026-11-30", "colour_slug": "jet-black", "low_stock_g": 150})
+    assert r.status_code == 200, r.text
+    stored = api.store.spools()[0]
+    assert (stored.line_id, stored.spool_kind, stored.batch, stored.seller, stored.bought_on, stored.colour_slug,
+            stored.low_stock_g) == ("sunlu-petg", "plastic", "B1", "Rozetka", "2026-11-30", "jet-black", 150)
+    r = _edit(api, spool_id, {"clear": ["line_id", "batch", "low_stock_g"]})
+    assert r.status_code == 200, r.text
+    stored = api.store.spools()[0]
+    assert (stored.line_id, stored.spool_kind, stored.batch, stored.low_stock_g) == (None, None, None, None)
+    assert (stored.seller, stored.colour_slug) == ("Rozetka", "jet-black")
+    assert r.json()["line_id"] is None
+
+
+@pytest.mark.parametrize("body,reason", [
+    ({"line_id": "nope"}, "линейка nope не найдена"),
+    ({"bought_on": "2026-13-01"}, "дата покупки"),
+    ({"bought_on": "2999-01-01"}, "дата покупки"),
+    ({"low_stock_g": -5}, "порог"),
+    ({"colour_slug": "Black"}, "colour_slug"),
+    ({"clear": ["brand"]}, "нельзя очистить"),
+    ({"clear": "batch"}, "список"),
+    ({"clear": ["batch"], "batch": "x"}, "и задан, и очищается"),
+    ({"spool_kind": "plastic"}, "тип катушки"),
+])
+def test_edit_refuses_bad_kb_fields_in_russian_and_saves_nothing(api, body, reason):
+    spool_id = create(api)["id"]
+    r = _edit(api, spool_id, {**body, "remaining_g": 100})
+    assert r.status_code == 422 and reason in r.json()["error"]
+    assert api.store.spools()[0].remaining_g == 1000
+
+
+def test_edit_with_a_kb_field_checks_low_stock(api):
+    spool_id = create(api)["id"]
+    before = api.service.low_checks
+    assert _edit(api, spool_id, {"low_stock_g": 300}).status_code == 200
+    assert api.service.low_checks == before + 1
+
+
 def test_spools_list_with_materials_and_defaults(api):
     old = create(api, brand="Elegoo", price=780)
     create(api, brand="SUNLU", price=700)
@@ -387,3 +432,91 @@ def test_put_still_places_and_answers_when_the_tips_fail(api, monkeypatch):
     r = api.post("/v1/slots/2", headers=APP, json={"spool_id": spool["id"]})
     assert r.status_code == 200 and r.json()["sent"] is True and r.json()["tips"] == []
     assert api.store.slot_spool(0, 1).id == spool["id"]
+
+
+def test_spools_list_carries_badges_and_last_dried_on(api):
+    spool_id = create(api)["id"]
+    api.store.update_spool(spool_id, last_dried_on="2026-11-30")
+    first = api.get("/v1/spools", headers=APP).json()["spools"][0]
+    assert first["last_dried_on"] == "2026-11-30"
+    assert "no_line" in first["badges"]
+
+
+def test_spool_card_route(api):
+    api.service.state = replace(api.service.state, nozzle_diameter=0.4)
+    spool_id = create(api)["id"]
+    _edit(api, spool_id, {"line_id": "sunlu-petg", "spool_kind": "plastic", "colour_slug": "jet-black"})
+    r = api.get(f"/v1/spools/{spool_id}", headers=APP)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body) == {"spool", "print_as", "line", "weighings"}
+    assert body["spool"]["id"] == spool_id and body["spool"]["colour_slug"] == "jet-black"
+    assert body["line"]["id"] == "sunlu-petg" and body["weighings"] == []
+    assert body["print_as"]["manual"] is False and body["print_as"]["nozzle"] == "0.4"
+    assert "no_calibration" in body["spool"]["badges"]
+    assert api.get("/v1/spools/999", headers=APP).json() == {"error": "нет такой катушки"}
+    assert api.get("/v1/spools/999", headers=APP).status_code == 404
+
+
+def test_spool_card_route_of_a_removed_line(api):  # Review Focus 1, through HTTP
+    api.store.put_local_line("my-petg", {"brand": "Mine", "name": "PETG", "material": "PETG"})
+    spool_id = create(api)["id"]
+    assert _edit(api, spool_id, {"line_id": "my-petg"}).status_code == 200
+    api.store.delete_local_line("my-petg")
+    r = api.get(f"/v1/spools/{spool_id}", headers=APP)
+    assert r.status_code == 200, r.text
+    assert r.json()["print_as"]["notes"][0] == "линейка my-petg не найдена"
+    assert api.get("/v1/spools", headers=APP).status_code == 200
+
+
+def test_snapshot_slot_carries_badges(api):
+    spool = create(api)
+    api.store.map_slot(0, 2, spool["id"])
+    slots = {s["slot"]: s for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"]}
+    assert "no_line" in slots[3]["spool"]["badges"]
+    assert slots[2]["spool"] is None
+
+
+def test_snapshot_list_and_card_survive_a_broken_knowledge_base(api, monkeypatch):
+    import bambu_mcp.spool_card as sc
+
+    spool = create(api)
+    api.store.map_slot(0, 2, spool["id"])
+
+    def broken(_):
+        raise TypeError("odd local data")
+
+    monkeypatch.setattr(sc, "catalogue_for", broken)
+    r = api.get("/v1/snapshot", headers=APP)
+    assert r.status_code == 200, r.text
+    assert {s["slot"]: s for s in r.json()["slots"]}[3]["spool"]["badges"] == []
+    r = api.get("/v1/spools", headers=APP)
+    assert r.status_code == 200 and r.json()["spools"][0]["badges"] == []
+    r = api.get(f"/v1/spools/{spool['id']}", headers=APP)
+    assert r.status_code == 200 and r.json()["print_as"]["notes"] == [sc.KB_BROKEN]
+
+
+def test_snapshot_of_an_empty_ams_reads_no_knowledge_base(api, monkeypatch):
+    import bambu_mcp.spool_card as sc
+
+    reads = []
+    monkeypatch.setattr(sc, "catalogue_for", reads.append)
+    assert all(s["spool"] is None for s in build_snapshot(api.service, api.store, api.settings, NOW)["slots"])
+    assert reads == []
+
+
+def test_plain_edit_needs_no_catalogue(api, monkeypatch):
+    # final review: a broken local knowledge base must not 500 an edit of price or grams
+    spool_id = create(api)["id"]
+
+    def broken(_store):
+        raise RuntimeError("corrupt local catalogue")
+
+    monkeypatch.setattr("bambu_mcp.app_spools.catalogue_for", broken)
+    r = _edit(api, spool_id, {"price": 650, "remaining_g": 500, "batch": "B2", "clear": ["seller"]})
+    assert r.status_code == 200, r.text
+    saved = next(x for x in api.store.spools(active_only=False) if x.id == spool_id)
+    assert saved.price_uah == 650 and saved.remaining_g == 500 and saved.batch == "B2"
+    # a line needs the catalogue: refused in Russian, not a 500
+    r = _edit(api, spool_id, {"line_id": "sunlu-petg"})
+    assert r.status_code == 422 and "база филаментов" in r.json()["error"]

@@ -866,6 +866,24 @@ test("the strip draws chips, the in-use one with a mark, a tap shows the slot's 
 });
 
 
+test("a slot's spool badges show as labels in the strip, the chip text stays", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
+  const slots = [{ ...STRIP[0], spool: { ...STRIP[0].spool, id: 4, badges: ["low", "dry_due", "no_calibration", "no_line", "new_one"] } },
+    STRIP[1], { slot: 3, present: false, tray_type: null, spool: { id: 9, material: "PLA", remaining_g: 5, badges: ["low"] } }];
+  const v = view(state("IDLE", { slots }), NOW);
+  assert.deepEqual(v.slots.map((s) => s.badges), [["мало", "пора сушить", "нет калибровки", "без линейки"], [], []]);
+  assert.equal(v.slots[0].chip, "PETG 994 г");
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](state("IDLE", { slots }));
+  const chips = find(root, (n) => n.tag === "button" && /pt-chip/.test(n.props?.className || ""));
+  assert.match(chips[0].props.title, /мало, пора сушить, нет калибровки, без линейки/);
+  chips[0].props.onclick();
+  const text = textNodes(root).join(" ");
+  for (const label of ["мало", "пора сушить", "нет калибровки", "без линейки"]) assert.ok(text.includes(label), label);
+});
+
+
 // -- UX step 2: review fixes ----------------------------------------------------------------------
 
 test("after a stop or a failure without a grave HMS the tab still lets the owner print", async () => {

@@ -2228,10 +2228,41 @@ def test_a_locked_layer_holds_in_every_variant_and_slice(jh):
     assert dict(jh.slicer.requests[-1].overrides)["layer_height"] == 0.12
 
 
-def test_update_spool_low_stock_default_drops_the_own_threshold(h):
+def test_update_spool_clear_low_stock_g_drops_the_own_threshold(h):
     spool = h.call("add_spool", brand="X", material="PETG", color_name="X", color_hex="#000000",
                    price_uah=1.0, net_g=1000, low_stock_g=200)
-    back = h.call("update_spool", spool_id=spool["id"], low_stock_default=True)
+    back = h.call("update_spool", spool_id=spool["id"], clear=["low_stock_g"])
     assert back["low_stock_g"] is None
-    assert h.call_raw("update_spool", spool_id=spool["id"], low_stock_g=100,
-                      low_stock_default=True)["isError"] is True
+    assert "low_stock_g" in _err(h.call_raw("update_spool", spool_id=spool["id"], low_stock_g=100,
+                                            clear=["low_stock_g"]))
+
+
+def test_update_spool_has_clear_and_no_low_stock_default_any_more(h):
+    tools = {t["name"]: t for t in h.rpc("tools/list")["tools"]}
+    props = tools["update_spool"]["inputSchema"]["properties"]
+    assert "clear" in props and "low_stock_default" not in props
+
+
+def test_update_spool_clear_empties_fields(h):
+    spool = _line_spool(h, batch="B1", seller="Rozetka", bought_on="2026-11-30", colour_slug="jet-black",
+                        low_stock_g=200)
+    got = h.call("update_spool", spool_id=spool["id"],
+                 clear=["batch", "seller", "bought_on", "colour_slug", "low_stock_g"])
+    assert (got["batch"], got["seller"], got["bought_on"], got["colour_slug"], got["low_stock_g"]) == (
+        None, None, None, None, None)
+    assert got["line_id"] == "sunlu-petg"
+
+
+def test_update_spool_clear_line_clears_kind_and_the_catalogue_tare_but_not_the_colour(h):
+    spool = _line_spool(h, colour_slug="jet-black")
+    got = h.call("update_spool", spool_id=spool["id"], clear=["line_id"])
+    assert (got["line_id"], got["spool_kind"], got["tare_g"], got["colour_slug"]) == (None, None, None, "jet-black")
+
+
+def test_update_spool_clear_refusals_save_nothing(h):
+    spool = _line_spool(h, batch="B1")
+    assert "brand" in _err(h.call_raw("update_spool", spool_id=spool["id"], clear=["brand"]))
+    assert "batch" in _err(h.call_raw("update_spool", spool_id=spool["id"], clear=["batch"], batch="x"))
+    assert "bought_on" in _err(h.call_raw("update_spool", spool_id=spool["id"], bought_on="2999-01-01",
+                                          batch="B2"))
+    assert h.call("spools")["spools"][0]["batch"] == "B1"

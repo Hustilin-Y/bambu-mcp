@@ -21,10 +21,16 @@ export function themeVars(params) {
   return out;
 }
 
-/* Sets the variables on node now and on every theme change; returns the unsubscribe. */
+/* The CSS color-scheme of Telegram's theme: native controls (date and select icons) draw for it. */
+export function colorScheme(webApp) {
+  return webApp?.colorScheme === "dark" ? "dark" : "light";
+}
+
+/* Sets the variables and the color-scheme on node now and on every theme change; returns the unsubscribe. */
 export function applyTheme(node, webApp = globalThis.Telegram?.WebApp) {
   const apply = () => {
     for (const [name, value] of Object.entries(themeVars(webApp?.themeParams))) node.style.setProperty(name, value);
+    node.style.setProperty("color-scheme", colorScheme(webApp));
   };
   apply();
   webApp?.onEvent?.("themeChanged", apply);
