@@ -1,0 +1,67 @@
+/* The shell's styles, injected as a <style> inside the tab. Every selector sits under .bambu-tab, so the chat
+ * page's CSS and this one stay apart, and every colour is a --bt-* variable (theme.js). The bt- controls set
+ * what a page-wide button or input rule could otherwise give them. The legacy views keep their own CSS. */
+
+.bambu-tab {
+  background: var(--bt-bg);
+  color: var(--bt-text);
+  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.bambu-tab .bt-shell { display: flex; flex-direction: column; gap: 10px; }
+
+.bambu-tab .bt-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 4px 2px 0; }
+.bambu-tab .bt-state { font-weight: 600; }
+.bambu-tab .bt-down { color: var(--bt-danger); font-size: 13px; }
+.bambu-tab .bt-error { margin: 0; color: var(--bt-danger); }
+
+.bambu-tab .bt-segs {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px;
+  padding: 2px; border-radius: 10px; background: var(--bt-card);
+}
+
+.bambu-tab .bt-seg,
+.bambu-tab .bt-chip,
+.bambu-tab .bt-button {
+  appearance: none; box-sizing: border-box; min-height: 44px; margin: 0; padding: 0 14px;
+  border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--bt-text);
+  font: inherit; text-align: center; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-seg-on { background: var(--bt-bg); font-weight: 600; }
+
+.bambu-tab .bt-chip { min-height: 36px; padding: 0 12px; border-color: var(--bt-hint); border-radius: 18px; }
+.bambu-tab .bt-chip-on { background: var(--bt-accent); border-color: var(--bt-accent); color: var(--bt-accent-text); }
+
+.bambu-tab .bt-button-primary { background: var(--bt-accent); color: var(--bt-accent-text); }
+.bambu-tab .bt-button-plain { border-color: var(--bt-accent); color: var(--bt-accent); }
+.bambu-tab .bt-button-danger { border-color: var(--bt-danger); color: var(--bt-danger); }
+.bambu-tab .bt-seg:disabled,
+.bambu-tab .bt-chip:disabled,
+.bambu-tab .bt-button:disabled { opacity: 0.5; cursor: default; }
+
+.bambu-tab .bt-card { padding: 12px; border-radius: 12px; background: var(--bt-card); color: var(--bt-text); }
+
+.bambu-tab .bt-field { display: flex; flex-direction: column; gap: 4px; }
+.bambu-tab .bt-field-label,
+.bambu-tab .bt-field-hint { color: var(--bt-hint); font-size: 13px; }
+.bambu-tab .bt-input {
+  appearance: none; box-sizing: border-box; width: 100%; min-height: 44px; margin: 0; padding: 0 12px;
+  border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-bg); color: var(--bt-text);
+  font: inherit; box-shadow: none;
+}
+.bambu-tab .bt-input:focus { outline: 2px solid var(--bt-accent); outline-offset: -1px; }
+
+.bambu-tab .bt-sheet-back {
+  position: fixed; inset: 0; z-index: 20; display: flex; align-items: flex-end;
+  background: color-mix(in srgb, var(--bt-text) 35%, transparent);
+}
+.bambu-tab .bt-sheet {
+  box-sizing: border-box; width: 100%; max-height: 85vh; overflow-y: auto; padding: 16px;
+  border-radius: 16px 16px 0 0; background: var(--bt-bg); color: var(--bt-text);
+}
+.bambu-tab .bt-sheet-title { margin-bottom: 12px; font-weight: 600; }
+
+.bambu-tab .bt-toast {
+  position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 30; padding: 10px 14px;
+  border-radius: 10px; background: var(--bt-text); color: var(--bt-bg); text-align: center;
+}

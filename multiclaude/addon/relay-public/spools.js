@@ -1,6 +1,6 @@
 /*
  * The Склад page of the Print tab and the slot controls (bambu-mcp design 2026-11-28, section 16).
- * Imported by print.js. Pure view functions first (the tests check them), then the drawing, which
+ * Imported by legacy-print.js. Pure view functions first (the tests check them), then the drawing, which
  * gets the host's el, ask and draw. Nothing private here: the inventory comes through the signed
  * feed, every change is an api.request the router checks.
  */

@@ -5,7 +5,15 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { changedValues, draftOf, dryView, fullSpool, inventoryView, newSpoolDraft, pickerView, slotView, stepDry, weighView, PALETTE }
   from "../../multiclaude/addon/relay-public/spools.js";
-import { mount, view } from "../../multiclaude/addon/relay-public/print.js";
+import { mountLegacy, view } from "../../multiclaude/addon/relay-public/legacy-print.js";
+
+/* The shell drives one legacy instance: mounted once, its segment switched with show(). */
+let legacy = null;
+function mount(root, api, options) {
+  legacy = mountLegacy(root, api, "printer", options);
+  return legacy;
+}
+const segment = (id) => legacy.show(id);
 
 const spool = (id, extra = {}) => ({ id, brand: "SUNLU", material: "PETG", key: "Generic PETG", label: "PETG",
   color_name: "синий", color_hex: "#1E4FC8", net_g: 1000, remaining_g: 640, price: 700, currency: "UAH",
@@ -146,7 +154,7 @@ test("the Склад segment asks for the inventory and draws it", async () => {
   const { api, root } = fakeApi();
   mount(root, api);
   api.listeners[0](state("IDLE", [snapSlot(1)], inv([spool(12, { slot: 1 })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   assert.deepEqual(api.requests.at(-1), ["spools", {}]);
   assert.ok(texts(root).includes("№12"));
   assert.ok(!texts(root).includes("null"));
@@ -259,7 +267,7 @@ test("a new spool is sent as strings and shows its number", async () => {
     return action === "spool" ? { text: "Катушка №13 добавлена. Напиши №13 на катушке." } : { text: "ok" }; };
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   button(root, "+ Новая катушка").props.onclick();
   await button(root, "Добавить").props.onclick();
   const [action, values] = api.requests.at(-1);
@@ -272,7 +280,7 @@ test("retiring asks once before it sends", async () => {
   const { api, root } = fakeApi();
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([spool(4, { slot: 2 })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   button(root, "Убрать со склада").props.onclick();
   assert.ok(!api.requests.some(([a]) => a === "spool"));
@@ -302,7 +310,7 @@ test("a new spool starts on the newest spool's material", async () => {
   const { api, root } = fakeApi();
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([spool(3), spool(9, { key: "Generic PLA", label: "PLA" })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   button(root, "+ Новая катушка").props.onclick();
   await button(root, "Добавить").props.onclick();
   assert.equal(api.requests.at(-1)[1].material, "Generic PLA");
@@ -430,7 +438,7 @@ test("retiring the external spool names it in the spec's form", async () => {
   const { api, root } = fakeApi();
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([spool(12, { slot: 0, slots: [0] })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   button(root, "Убрать со склада").props.onclick();
   assert.ok(button(root, "Убрать №12? Она уйдёт с внешней катушки"));
@@ -489,7 +497,7 @@ test("typing in the Склад search survives a poll redraw with its caret", as
   mount(root, api);
   const data = state("IDLE", [], inv([spool(12)]));
   api.listeners[0](data);
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   const input = find(root, (n) => n.tag === "input" && n.props.type === "search")[0];
   const calls = focusHarness(root, input);
   Object.assign(input, { value: "sun", selectionStart: 1, selectionEnd: 2 });
@@ -512,7 +520,7 @@ test("typing in a spool card's field survives a poll redraw", async () => {
   mount(root, api);
   const data = state("IDLE", [], inv([spool(12)]));
   api.listeners[0](data);
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   const input = find(root, (n) => n.tag === "input" && n.props.placeholder === "Бренд")[0];
   const calls = focusHarness(root, input);
@@ -558,7 +566,7 @@ test("«Взвесить» is off while its weighing runs, a second tap sends no
   };
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([spool(3, { tare_g: 250, tare_source: "measured" })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   const gross = find(root, (n) => n.tag === "input" && n.props.placeholder === "0")[0];
   const weighButton = button(root, "Взвесить");
@@ -581,7 +589,7 @@ test("a refused weighing turns «Взвесить» back on", async () => {
   };
   mount(root, api);
   api.listeners[0](state("IDLE", [], inv([spool(3, { tare_g: 250, tare_source: "measured" })])));
-  await button(root, "Склад").props.onclick();
+  await segment("spools");
   find(root, (n) => n.props?.className === "sp-row")[0].props.onclick();
   find(root, (n) => n.tag === "input" && n.props.placeholder === "0")[0].props.oninput({ target: { value: "100" } });
   const weighButton = button(root, "Взвесить");

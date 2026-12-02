@@ -1,0 +1,31 @@
+/* The tab's colours: --bt-* variables on the .bambu-tab element from Telegram.WebApp.themeParams,
+ * re-applied on themeChanged. Every colour in styles.css comes from these. */
+
+const VARS = [
+  // [variable, themeParams keys in order of preference, fallback (Telegram's light theme)]
+  ["--bt-bg", ["bg_color"], "#ffffff"],
+  ["--bt-text", ["text_color"], "#000000"],
+  ["--bt-hint", ["hint_color"], "#999999"],
+  ["--bt-accent", ["button_color", "link_color"], "#2481cc"],
+  ["--bt-accent-text", ["button_text_color"], "#ffffff"],
+  ["--bt-card", ["secondary_bg_color", "section_bg_color"], "#f1f1f1"],
+  ["--bt-danger", ["destructive_text_color"], "#e53935"],
+];
+
+export function themeVars(params) {
+  const out = {};
+  for (const [name, keys, fallback] of VARS) {
+    out[name] = keys.map((k) => params?.[k]).find((v) => typeof v === "string" && v) || fallback;
+  }
+  return out;
+}
+
+/* Sets the variables on node now and on every theme change; returns the unsubscribe. */
+export function applyTheme(node, webApp = globalThis.Telegram?.WebApp) {
+  const apply = () => {
+    for (const [name, value] of Object.entries(themeVars(webApp?.themeParams))) node.style.setProperty(name, value);
+  };
+  apply();
+  webApp?.onEvent?.("themeChanged", apply);
+  return () => webApp?.offEvent?.("themeChanged", apply);
+}

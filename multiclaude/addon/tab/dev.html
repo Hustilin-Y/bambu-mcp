@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- Local preview of the tab (not shipped): `npx vite` in multiclaude/addon/tab, then open /dev.html.
+     A fake host api stands in for the chat page: canned answers, a sample snapshot, a light/dark theme toggle. -->
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Print tab dev</title>
+  <style>
+    body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; }
+    .dev-bar { display: flex; gap: 8px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="dev-bar"><button id="theme" type="button">Тема: светлая</button></div>
+  <div id="root"></div>
+  <script type="module">
+    import { mount } from "/src/main.jsx";
+
+    const THEMES = {
+      light: { bg_color: "#ffffff", text_color: "#000000", hint_color: "#999999", link_color: "#2481cc", button_color: "#2481cc",
+        button_text_color: "#ffffff", secondary_bg_color: "#efeff3", destructive_text_color: "#e53935" },
+      dark: { bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", link_color: "#6ab3f3", button_color: "#5288c1",
+        button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" },
+    };
+    const handlers = { themeChanged: [] };
+    window.Telegram = { WebApp: { themeParams: THEMES.light,
+      onEvent: (name, fn) => handlers[name]?.push(fn),
+      offEvent: (name, fn) => { handlers[name] = (handlers[name] || []).filter((f) => f !== fn); } } };
+    let dark = false;
+    const themeButton = document.getElementById("theme");
+    themeButton.onclick = () => {
+      dark = !dark;
+      Telegram.WebApp.themeParams = dark ? THEMES.dark : THEMES.light;
+      document.body.style.background = Telegram.WebApp.themeParams.bg_color;
+      themeButton.textContent = `Тема: ${dark ? "тёмная" : "светлая"}`;
+      for (const fn of handlers.themeChanged) fn();
+    };
+
+    /* The chat page's DOM helper: properties for known keys and handlers, attributes for the rest. */
+    function el(tag, props = {}, ...children) {
+      const node = document.createElement(tag);
+      for (const [key, value] of Object.entries(props || {})) {
+        if (value === null || value === undefined || value === false) continue;
+        if (key.startsWith("on") || ["className", "value", "checked", "disabled", "hidden", "type"].includes(key)) node[key] = value;
+        else node.setAttribute(key, value === true ? "" : value);
+      }
+      node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+      return node;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    let state = {
+      snapshot: {
+        status: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", layer: 30, total_layers: 120, remaining_min: 72, hms: [] },
+        printer: { model: "P2S", stoppable_states: ["PAUSE", "PREPARE", "RUNNING"], ams_units: 1 },
+        slots: [
+          { slot: 1, tray_type: "PLA", color_rgba: "FF0000FF", present: true,
+            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#FF0000", remaining_g: 640 } },
+          { slot: 2, tray_type: "PETG", color_rgba: "1E4FC8FF", present: true,
+            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210 } },
+          { slot: "external", tray_type: null, color_rgba: null, spool: null },
+        ],
+        jobs: [{ id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
+          variants: null, on_server: true, plates: [{ index: 1, minutes: 72, grams: 14.2, cost: 31 }] }],
+        history: [{ id: 1, name: "hook", outcome: "finished", ended_at: now - 3600, minutes: 40, grams: 8, cost: 12 }],
+        pending: [], notes: [], goals: [{ key: "balanced", label: "Обычно" }, { key: "speed", label: "Быстро" }],
+        currency: { code: "UAH", symbol: "грн" }, tasks: {},
+      },
+      files: [], thumbs: {}, models: null, down: null, updated: now,
+    };
+    const MODELS = [
+      { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
+      { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: now - 7200, has_png: false, synced_at: now - 600, printable: false },
+    ];
+    const listeners = [];
+    const push = (next) => { state = { ...next, updated: Math.floor(Date.now() / 1000) }; for (const fn of listeners) fn(state); };
+
+    const api = {
+      el,
+      onState(fn) { listeners.push(fn); },
+      async request(action, values) {
+        console.log("request", action, values);
+        await new Promise((r) => setTimeout(r, 300));
+        if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
+        if (action === "view") return { text: "ok", data: {} };
+        return { text: `ok: ${action}` };
+      },
+      toast(text) { console.log("toast", text); },
+    };
+    mount(document.getElementById("root"), api);
+    setTimeout(() => push(state), 400);  // the first push comes a little after the mount, as in the chat page
+    setInterval(() => push(state), 5000);  // polling
+  </script>
+</body>
+</html>

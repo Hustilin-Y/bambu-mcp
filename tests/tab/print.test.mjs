@@ -1,7 +1,15 @@
 // The Print tab's view logic (design 2026-11-28, 6.6). Run: node --test tests/tab/
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { view } from "../../multiclaude/addon/relay-public/print.js";
+import { mountLegacy, view } from "../../multiclaude/addon/relay-public/legacy-print.js";
+
+/* The shell drives one legacy instance: mounted once, its segment switched with show(). */
+let legacy = null;
+function mount(root, api, options) {
+  legacy = mountLegacy(root, api, "printer", options);
+  return legacy;
+}
+const segment = (id) => legacy.show(id);
 
 const printer = { model: "P2S", stoppable_states: ["PAUSE", "PREPARE", "RUNNING"], ams_units: 4 };
 
@@ -119,7 +127,6 @@ function find(n, pred, out = []) {
 
 test("mount draws every state without throwing, and buttons send strings", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const pending = [{ message_id: "901", kind: "start", text: "go?", labels: ["Стол чистый, печатать", "Отмена"], expires_at: 5 },
     control(["▶️ Продолжить", "Остановить…"])];
@@ -149,7 +156,6 @@ test("view lists the pictures the state names", () => {
 
 test("the camera button asks for a picture in the tab, a plate row asks for its plate", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] }] }));
   await find(root, (n) => n.tag === "button" && n.children.includes("Снимок"))[0].props.onclick();
@@ -161,7 +167,6 @@ test("the camera button asks for a picture in the tab, a plate row asks for its 
 test("a picture shows from api.file, an expired one says so", async () => {
   const { api, root } = fakeApi();
   api.file = async (key) => { if (key === "old") throw new Error("expired"); return `blob:${key}`; };
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const s = state("IDLE");
   s.files = [{ name: "camera", key: "k1", at: 100 }];
@@ -177,7 +182,6 @@ test("a picture shows from api.file, an expired one says so", async () => {
 
 test("the plate button shows only where the service kept a picture", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [
     { index: 1, minutes: 5, grams: 1, cost: 2, picture: true }, { index: 2, minutes: 5, grams: 1, cost: 2, picture: false }] }] }));
@@ -189,7 +193,6 @@ test("a picture the state no longer names is released", async () => {
   const { api, root } = fakeApi();
   const released = [];
   api.file = Object.assign(async (key) => `blob:${key}`, { release: (key) => released.push(key) });
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const s = state("IDLE");
   s.files = [{ name: "camera", key: "k1", at: 100 }];
@@ -219,15 +222,14 @@ test("view lists the models with where they come from", () => {
 
 test("the models list asks for the catalog and a model, a job's 3D button asks for its model", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const s = state("IDLE", { jobs: [{ id: 7, name: "bracket", status: "sliced", model_id: "j-7", plates: [] }] });
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   api.listeners[0]({ ...s, models: MODELS });
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   goBack(root);
-  find(root, (n) => n.tag === "button" && n.children.includes("Принтер") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  segment("printer");
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();  // the job's detail: its 3D on top
   assert.deepEqual(api.requests, [["models", {}], ["model", { id: "p-00000000000000aa" }], ["model", { id: "j-7" }]]);
 });
@@ -235,7 +237,7 @@ test("the models list asks for the catalog and a model, a job's 3D button asks f
 test("an opened model is drawn by the viewer, with a plate switch for a kit", async () => {
   const { api, root } = fakeApi();
   api.file = async (key) => `blob:${key}`;
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const mounted = [];
   mod.setViewerHooks({
     bytes: async (url) => new TextEncoder().encode(url).buffer,
@@ -244,11 +246,11 @@ test("an opened model is drawn by the viewer, with a plate switch for a kit", as
       mount: (canvas, model) => { mounted.push(model); return { setPlate: (n) => mounted.push(n), destroy() {} }; },
     }),
   });
-  mod.mount(root, api);
+  mount(root, api);
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -262,13 +264,13 @@ test("an opened model is drawn by the viewer, with a plate switch for a kit", as
 test("a preview that won't read says so", async () => {
   const { api, root } = fakeApi();
   api.file = async (key) => `blob:${key}`;
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
-  mod.mount(root, api);
+  mount(root, api);
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -285,7 +287,7 @@ function goBack(root) {
 
 async function openWith(api, root, mod, s, name) {
   goBack(root);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes(name))[0].props.onclick();
 }
 const ticks = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
@@ -293,9 +295,9 @@ const ticks = async () => { for (let i = 0; i < 6; i++) await new Promise((r) =>
 test("a model that won't read offers its picture, and the picture shows", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
-  mod.mount(root, api);
+  mount(root, api);
   const s = { ...state("IDLE"), models: MODELS };
   api.listeners[0](s);
   await openWith(api, root, mod, s, "lamp");
@@ -310,9 +312,9 @@ test("a model that won't read offers its picture, and the picture shows", async 
 test("a job model has no picture to offer", async () => {
   const { api, root } = fakeApi();
   api.file = async (key) => `blob:${key}`;
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   mod.setViewerHooks({ bytes: async () => new ArrayBuffer(4), module: async () => ({ parse: () => { throw new Error("bad"); }, mount() {} }) });
-  mod.mount(root, api);
+  mount(root, api);
   const s = { ...state("IDLE"), models: MODELS };
   api.listeners[0](s);
   await openWith(api, root, mod, s, "bracket");
@@ -324,12 +326,12 @@ test("a job model has no picture to offer", async () => {
 test("reopening a model waits for its new file and lets the old viewer go", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const events = [];
   mod.setViewerHooks({ bytes: async (url) => new TextEncoder().encode(url).buffer,
     module: async () => ({ parse: (b) => ({ plates: [], key: new TextDecoder().decode(b) }),
       mount: (c, model) => { events.push(`mount ${model.key}`); return { setPlate() {}, destroy: () => events.push(`destroy ${model.key}`) }; } }) });
-  mod.mount(root, api);
+  mount(root, api);
   const s = { ...state("IDLE"), models: MODELS };
   api.listeners[0](s);
   await openWith(api, root, mod, s, "lamp");
@@ -346,11 +348,10 @@ test("reopening a model waits for its new file and lets the old viewer go", asyn
 
 test("the search field stays the same field while typing and polling", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const s = { ...state("IDLE"), models: MODELS };
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   const before = find(root, (n) => n.tag === "input")[0];
   api.listeners[0]({ ...s, updated: 2 });
   assert.equal(find(root, (n) => n.tag === "input")[0], before);
@@ -405,11 +406,11 @@ test("view gives a job its choices, progress and variants", () => {
 
 test("an opened PC model offers a build, a printable one a job", async () => {
   const { api, root } = fakeApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks({ bytes: async () => new ArrayBuffer(0), module: async () => ({ parse() { throw new Error("x"); }, mount() {} }) });
   mount(root, api);
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   await find(root, (n) => n.tag === "button" && n.children.includes("🛠 Собрать на ПК"))[0].props.onclick();
   goBack(root);
@@ -424,10 +425,9 @@ test("an opened PC model offers a build, a printable one a job", async () => {
 
 test("a running build shows its time, a failed one its reason, and a done one refreshes the list", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   api.listeners[0](flowState({ tasks: { [PC]: { kind: "build", state: "running", elapsed_s: 65 } } }));
   assert.ok(find(root, (n) => n.children?.includes?.("Сборка… 1:05")).length);
@@ -444,7 +444,6 @@ test("a running build shows its time, a failed one its reason, and a done one re
 
 test("a job sends its slot and goal with slice and evaluate, and a variant is chosen", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = [{ id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: null, progress: null,
     variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }, { n: 2, ok: true, minutes: 52, grams: 15, cost: 7, chosen: false },
@@ -469,7 +468,6 @@ test("a job sends its slot and goal with slice and evaluate, and a variant is ch
 
 test("a slicing job shows its progress and offers nothing, a sliced one says whether the PC wakes", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const slicing = { id: 4, name: "hook", kind: "part", status: "slicing", plates: [], slot: null, goal: null,
     progress: { done: 3, total: 6, variants: [] }, variants: null, on_server: false };
@@ -487,14 +485,13 @@ test("a slicing job shows its progress and offers nothing, a sliced one says whe
 test("print.js stays under its size budget", async () => {
   const { readFileSync } = await import("node:fs");
   const { gzipSync } = await import("node:zlib");
-  const source = readFileSync(new URL("../../multiclaude/addon/relay-public/print.js", import.meta.url));
+  const source = readFileSync(new URL("../../multiclaude/addon/relay-public/legacy-print.js", import.meta.url));
   assert.ok(gzipSync(source).length < 60 * 1024);
 });
 
 
 test("slicing after an evaluation keeps its winner: the stored goal is not sent again", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = [{ id: 3, name: "clip", kind: "part", status: "new", plates: [], slot: 1, goal: "speed", progress: null,
     variants: [{ n: 1, ok: true, minutes: 70, grams: 18, cost: 9, chosen: true }], on_server: false }];
@@ -539,7 +536,7 @@ const textNodes = (n, out = []) => {
 
 test("no state ever puts the text null on the page", async () => {
   const { api, root } = browserApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks({ bytes: async () => new ArrayBuffer(0), module: async () => ({ parse() { throw new Error("bad"); }, mount() {} }) });
   mount(root, api);
   const jobs = [{ id: 7, name: "b", kind: "part", status: "sliced", plates: [{ index: 1, minutes: 85.13, grams: 14.2, cost: 30.987, picture: true }],
@@ -551,7 +548,7 @@ test("no state ever puts the text null on the page", async () => {
     assert.ok(!textNodes(root).includes("null"), `null in ${s?.snapshot?.status?.gcode_state || "loading"}`);
   }
   api.listeners[0](flowState());
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("hook"))[0].props.onclick();
   await ticks();
   assert.ok(!textNodes(root).includes("null"), "null in an opened model");
@@ -559,7 +556,7 @@ test("no state ever puts the text null on the page", async () => {
 });
 
 test("numbers read as a person writes them", async () => {
-  const { minutes, money, grams } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { minutes, money, grams } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const nb = " ";
   assert.equal(minutes(85.13), `1${nb}ч 25${nb}мин`);
   assert.equal(minutes(45.6), `46${nb}мин`);
@@ -573,7 +570,6 @@ test("numbers read as a person writes them", async () => {
 
 test("a plate row shows rounded time, grams and money", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 85.13, grams: 14.2, cost: 30.987 }] }] }));
   const text = textNodes(root).join(" ");
@@ -584,7 +580,6 @@ test("a plate row shows rounded time, grams and money", async () => {
 
 test("the style keeps cards apart from the page and targets at 44 px", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
   assert.match(css, /\.pt-root\s*\{[^}]*background:\s*var\(--bg\)/);
@@ -598,7 +593,6 @@ test("the style keeps cards apart from the page and targets at 44 px", async () 
 
 test("a slot names its spool's colour", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { slots: [{ slot: 2, tray_type: "PETG", color_rgba: "0000FFFF",
     spool: { material: "PETG", color_name: "синий", color_hex: "#0000FF", remaining_g: 994.4 } }] }));
@@ -611,7 +605,7 @@ test("a slot names its spool's colour", async () => {
 
 test("a kit opens on its first plate, and opening a model scrolls it into view", async () => {
   const { api, root } = browserApi();
-  const mod = await import("../../multiclaude/addon/relay-public/print.js");
+  const mod = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const options = [];
   mod.setViewerHooks({
     bytes: async (url) => new TextEncoder().encode(url).buffer,
@@ -620,11 +614,11 @@ test("a kit opens on its first plate, and opening a model scrolls it into view",
       mount: (canvas, model, opts) => { options.push(opts); return { setPlate() {}, destroy() {} }; },
     }),
   });
-  mod.mount(root, api);
+  mount(root, api);
   const s = state("IDLE");
   s.models = MODELS;
   api.listeners[0](s);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   const box = find(root, (n) => n.props?.className === "pt-viewer")[0];
   assert.equal(box.scrolled, 1);
@@ -640,24 +634,22 @@ test("a kit opens on its first plate, and opening a model scrolls it into view",
 
 
 test("job statuses read in Russian and titles carry no job id", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const jobs = ["new", "slicing", "sliced", "slice_failed", "odd"].map((status, i) => ({ id: i + 1, name: `p${i}`, status, plates: [] }));
   assert.deepEqual(view(state("IDLE", { jobs })).jobs.map((j) => j.statusLabel),
     ["Новое", "Нарезается…", "Готово к печати", "Не нарезалось", "odd"]);
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { jobs }));
   const titles = find(root, (n) => n.props?.className === "pt-row-title").flatMap((n) => n.children.filter((c) => typeof c === "string"));
   assert.ok(titles.length && titles.every((t) => !/\(j\d+\)/.test(t)), titles.join("|"));
-  assert.ok(find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || "")).length);
+  assert.equal(find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || "")).length, 0);  // the shell draws the segments
   assert.equal(find(root, (n) => n.props?.className === "pt-head" && n.children.includes("3D")).length, 0);
 });
 
 test("the slicer's plate picture is a small thumbnail, and a job without 3D says so", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = [
     { id: 7, name: "drawer", status: "sliced", model_id: null, plates: [{ index: 1, minutes: 5, grams: 1, cost: 2, picture: true }] },
@@ -742,7 +734,6 @@ test("service down: says so with the age of what it shows", () => {
 
 test("the hero card draws Stop as a separate red text button and the progress bar", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("RUNNING"));
   const stop = find(root, (n) => n.tag === "button" && n.children.includes("Стоп"))[0];
@@ -769,7 +760,6 @@ const sliced = (id, extra = {}) => ({ id, name: `p${id}`, kind: "part", status: 
 
 test("jobs fall into ready and in-work groups, each row with one primary button", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = [sliced(7), { id: 8, name: "hook", kind: "part", status: "new", plates: [] },
     sliced(9, { kind: "kit", plates: [{ index: 1, minutes: 10, grams: 2, cost: 1 }, { index: 2, minutes: 20, grams: 3, cost: 2 }] })];
@@ -785,7 +775,6 @@ test("jobs fall into ready and in-work groups, each row with one primary button"
 
 test("Открыть shows the job's full controls and hides them again", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [], slot: null, goal: null }] }));
   const open = find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0];
@@ -796,7 +785,7 @@ test("Открыть shows the job's full controls and hides them again", async 
 });
 
 test("a disabled Печать says why", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const running = state("RUNNING", { jobs: [sliced(7)], status: { gcode_state: "RUNNING", remaining_min: 30, percent: 10, hms: [] } });
   assert.match(view(running, NOW).jobs[0].printBlocked, /^Принтер занят до \d\d:\d\d$/);
   const waiting = state("IDLE", { jobs: [sliced(7)], pending: [{ message_id: "1", kind: "start", text: "t", labels: ["a"] }] });
@@ -807,7 +796,6 @@ test("a disabled Печать says why", async () => {
 
 test("history shows the last three, all of them on a tap", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const history = Array.from({ length: 5 }, (_, i) => ({ name: `h${i}`, outcome: "finished", grams: 1, cost: 1 }));
   api.listeners[0](state("IDLE", { history }));
@@ -818,7 +806,6 @@ test("history shows the last three, all of them on a tap", async () => {
 
 test("history says why the grams of a print started elsewhere are unknown", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const history = [{ name: "ring", outcome: "finished", grams: null, grams_note: "файла печати нет на флешке принтера", cost: 1 }];
   api.listeners[0](state("IDLE", { history }));
@@ -829,7 +816,6 @@ test("history says why the grams of a print started elsewhere are unknown", asyn
 test("rows ask for their thumbnails once, at most 12 at a time, and show them", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = Array.from({ length: 15 }, (_, i) => sliced(i + 1));
   api.listeners[0](state("IDLE", { jobs }));
@@ -858,7 +844,7 @@ const STRIP = [
 ];
 
 test("slots are chips with material and grams, the one in use marked while printing", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const printing = view(state("RUNNING", { slots: STRIP, status: { gcode_state: "RUNNING", slot_in_use: 2, hms: [] } }), NOW);
   assert.deepEqual(printing.slots.map((s) => [s.chip, s.inUse]), [["PETG 994 г", false], ["PLA 120 г", true], ["Внешняя", false]]);
   const idle = view(state("IDLE", { slots: STRIP, status: { gcode_state: "IDLE", slot_in_use: 2, hms: [] } }), NOW);
@@ -867,7 +853,6 @@ test("slots are chips with material and grams, the one in use marked while print
 
 test("the strip draws chips, the in-use one with a mark, a tap shows the slot's full line", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("RUNNING", { slots: STRIP, status: { gcode_state: "RUNNING", slot_in_use: 2, percent: 1, hms: [] } }));
   const chips = find(root, (n) => n.tag === "button" && /pt-chip/.test(n.props?.className || ""));
@@ -882,7 +867,7 @@ test("the strip draws chips, the in-use one with a mark, a tap shows the slot's 
 // -- UX step 2: review fixes ----------------------------------------------------------------------
 
 test("after a stop or a failure without a grave HMS the tab still lets the owner print", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const failed = view(state("FAILED", { jobs: [sliced(7)], status: { gcode_state: "FAILED", hms: [] } }), NOW);
   assert.equal(failed.hero.word, "Печать прервана");
   assert.notEqual(failed.hero.tone, "error");
@@ -894,7 +879,7 @@ test("after a stop or a failure without a grave HMS the tab still lets the owner
 });
 
 test("paused: a row says the printer is paused, and without the service's button where to resume", async () => {
-  const { view } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   const v = view(state("PAUSE", { jobs: [sliced(7)], status: { gcode_state: "PAUSE", remaining_min: 30, hms: [] } }), NOW);
   assert.equal(v.jobs[0].printBlocked, "Принтер на паузе");
   assert.match(v.hero.line, /продолжить можно на принтере/);
@@ -902,7 +887,6 @@ test("paused: a row says the printer is paused, and without the service's button
 
 test("with the service down a ready row keeps its Печать, greyed with the reason", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("IDLE", { jobs: [sliced(7)] }), down: "x" });
   const button = find(root, (n) => n.tag === "button" && n.children.includes("Печать"))[0];
@@ -913,7 +897,6 @@ test("with the service down a ready row keeps its Печать, greyed with the 
 test("a row's thumbnail keeps its place while it loads", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(() => new Promise(() => {}), { release() {} });  // never comes
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("IDLE", { jobs: [sliced(7)] }), thumbs: { "plate:7:1": { key: "t", at: 1 } } });
   const row = find(root, (n) => n.props?.className === "pt-card pt-job")[0];
@@ -924,7 +907,6 @@ test("a row's thumbnail keeps its place while it loads", async () => {
 test("a thumbnail that left the state (old, or the job re-sliced) is asked for again", async () => {
   const { api, root } = fakeApi();
   api.file = Object.assign(async (key) => `blob:${key}`, { release() {} });
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const jobs = [sliced(7)];
   api.listeners[0](state("IDLE", { jobs }));
@@ -959,23 +941,21 @@ function backApi() {
   return made;
 }
 
-test("a segmented control switches between the printer and the models", async () => {
+test("show() switches the one instance between the printer and the models", async () => {
   const { api, root } = backApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState());
-  const models = find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0];
-  await models.props.onclick();
+  await segment("models");
   assert.ok(api.requests.some(([a]) => a === "models"));
   assert.ok(find(root, (n) => n.tag === "input").length);  // the search
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 0);
-  find(root, (n) => n.tag === "button" && n.children.includes("Принтер") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  segment("printer");
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
 });
 
 test("a job row opens the job's detail, with Back through the Telegram button", async () => {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [], slot: null, goal: null };
@@ -992,7 +972,6 @@ test("a job row opens the job's detail, with Back through the Telegram button", 
 
 test("without api.back the detail view has its own Назад", async () => {
   const { api, root } = fakeApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [] }] }));
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
@@ -1002,9 +981,43 @@ test("without api.back the detail view has its own Назад", async () => {
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
 });
 
+test("legacy starts on the segment it is given and draws no segment control", async () => {
+  const { api, root } = fakeApi();
+  mountLegacy(root, api, "models");
+  api.listeners[0](flowState({}, MODELS));
+  await ticks();
+  assert.ok(api.requests.some(([a]) => a === "models"));
+  assert.ok(find(root, (n) => n.tag === "button" && textNodes(n).includes("hook")).length);
+  assert.equal(find(root, (n) => n.tag === "button" && /(^| )pt-seg( |$)/.test(n.props?.className || "")).length, 0);
+});
+
+test("legacy asks the shell to switch when it navigates by itself", async () => {
+  const { api, root } = fakeApi();
+  const asked = [];
+  const ctl = mount(root, api, { go: (id) => asked.push(id) });
+  api.listeners[0](state("IDLE"));
+  await buttonsNamed(root, "К моделям")[0].props.onclick();
+  assert.deepEqual(asked, ["models"]);
+  assert.ok(!api.requests.some(([a]) => a === "models"));  // the shell's show() does the switch
+  await ctl.show("models");
+  assert.ok(api.requests.some(([a]) => a === "models"));
+});
+
+test("switching the segment leaves an open detail", async () => {
+  const { api, root } = backApi();
+  mount(root, api);
+  api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", plates: [] }] }));
+  find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
+  assert.equal(typeof api.backs.at(-1), "function");
+  await segment("models");
+  assert.equal(api.backs.at(-1), null);
+  assert.ok(find(root, (n) => n.tag === "input").length);  // the models search, not the job
+  segment("printer");
+  assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-hero")).length, 1);
+});
+
 test("a job without a model preview says so where the 3D would be", async () => {
   const { api, root } = backApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 7, name: "drawer", kind: "part", status: "new", plates: [], model_id: null }] }));
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
@@ -1016,12 +1029,12 @@ test("a job without a model preview says so where the 3D would be", async () => 
 test("the detail's viewer shows the size, fades its hint on a touch, resets and goes full screen", async () => {
   const { api, root } = backApi();
   const log = [];
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub(log));
   mount(root, api);
   const s = flowState({}, MODELS);
   api.listeners[0](s);
-  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
@@ -1049,7 +1062,7 @@ test("a model opened while another request runs still loads", async () => {
   const slow = new Promise((r) => { release = r; });
   const requests = [];
   api.request = async (action, values) => { requests.push([action, values]); if (action === "camera") await slow; return { text: "ok" }; };
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [] }] }));
@@ -1064,7 +1077,6 @@ test("Back before a failed model answer leaves nothing broken", async () => {
   const { api, root } = backApi();
   let answer;
   api.request = (action) => (action === "model" ? new Promise((r) => { answer = r; }) : Promise.resolve({ text: "ok" }));
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](flowState({ jobs: [{ id: 8, name: "hook", kind: "part", status: "new", model_id: "j-8", plates: [] }] }));
   find(root, (n) => n.tag === "button" && n.children.includes("Открыть"))[0].props.onclick();
@@ -1077,12 +1089,12 @@ test("Back before a failed model answer leaves nothing broken", async () => {
 test("Back in full screen leaves full screen first", async () => {
   const { api, root } = backApi();
   const log = [];
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub(log));
   mount(root, api);
   const s = flowState({}, MODELS);
   api.listeners[0](s);
-  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
@@ -1095,12 +1107,12 @@ test("Back in full screen leaves full screen first", async () => {
 test("the first touch hides the hint without rebuilding the frame", async () => {
   const { api, root } = backApi();
   const log = [];
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub(log));
   mount(root, api);
   const s = flowState({}, MODELS);
   api.listeners[0](s);
-  find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  segment("models");
   await find(root, (n) => n.tag === "button" && textNodes(n).includes("lamp"))[0].props.onclick();
   api.listeners[0]({ ...s, files: [{ name: "model:s-0000000000000001", key: "k9", at: 1 }] });
   await ticks();
@@ -1114,7 +1126,6 @@ test("the first touch hides the hint without rebuilding the frame", async () => 
 
 test("canvases let the page scroll, and a job without a preview gets a short note, once", async () => {
   const { api, root } = backApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
   assert.match(css, /\.pt-canvas\s*\{[^}]*touch-action:\s*pan-y/);
@@ -1160,7 +1171,6 @@ test("a start without facts keeps the service's text, a short spool is flagged",
 
 test("the sheet draws the checklist: frame, lines, the first button primary, the service's text small", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("IDLE", { pending: startPending({ ...FACTS, grams: 2000 }) }), files: [{ name: "confirm:901", key: "F".repeat(32), at: 1 }] });
   await new Promise((r) => setTimeout(r, 0));
@@ -1179,7 +1189,6 @@ test("the sheet draws the checklist: frame, lines, the first button primary, the
 
 test("a start whose frame has not come says so", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE", { pending: startPending() }));
   const sheet = find(root, (n) => n.props?.className === "pt-sheet")[0];
@@ -1205,7 +1214,6 @@ const buttonsNamed = (root, label) => find(root, (n) => n.tag === "button" && te
 
 test("a pressed Печать shows its own wait, the row says it is preparing, other starts wait too", async () => {
   const { api, root, held } = heldApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs());
   const print = buttonsNamed(root, "Печать")[0];
@@ -1222,7 +1230,6 @@ test("a pressed Печать shows its own wait, the row says it is preparing, o
 
 test("a confirm waits while a prepare runs, other buttons stay usable", async () => {
   const { api, root } = heldApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs({ pending: startPending() }));
   buttonsNamed(root, "Печать")[0]?.props.onclick();
@@ -1237,7 +1244,6 @@ test("a confirm waits while a prepare runs, other buttons stay usable", async ()
 
 test("a tap on the camera frame asks a new one, not twice at once", async () => {
   const { api, root } = heldApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("RUNNING"), files: [{ name: "camera", key: "C".repeat(32), at: 1 }] });
   await new Promise((r) => setTimeout(r, 0));
@@ -1252,7 +1258,6 @@ test("a tap on the camera frame asks a new one, not twice at once", async () => 
 
 test("the sheet shows the plate's thumbnail when the router has it", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...state("IDLE", { pending: startPending() }), thumbs: { "plate:7:2": { key: "T".repeat(32), at: Date.now() / 1000 } } });
   await new Promise((r) => setTimeout(r, 0));
@@ -1263,7 +1268,6 @@ test("the sheet shows the plate's thumbnail when the router has it", async () =>
 
 test("the service's prepare in flight keeps the wait after the request answered", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs({ preparing: { job_id: 7, plate: 1 } }));
   assert.ok(buttonsNamed(root, "⏳ Готовлю…").length >= 1);
@@ -1277,7 +1281,6 @@ test("the service's prepare in flight keeps the wait after the request answered"
 
 test("a start sheet's Отмена never waits for another start", async () => {
   const { api, root } = heldApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](twoJobs({ pending: startPending(), preparing: { job_id: 7, plate: 1 } }));
   assert.equal(buttonsNamed(root, "Стол чистый, печатать")[0].props.disabled, true);
@@ -1286,7 +1289,6 @@ test("a start sheet's Отмена never waits for another start", async () => {
 
 test("a request that throws clears its wait and says so", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.request = async () => { throw new Error("offline"); };
   api.listeners[0](state("RUNNING"));
@@ -1317,10 +1319,9 @@ function fakeObserver() {
 }
 
 async function onModels(api, root, models) {
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE"));
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   api.listeners[0]({ ...state("IDLE"), models });
 }
 
@@ -1387,20 +1388,18 @@ const skeletons = (root) => find(root, (n) => /pt-skeleton/.test(n.props?.classN
 
 test("loading shows skeleton cards, the models page skeleton cells", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](null);
   assert.equal(skeletons(root).length, 3);
   api.listeners[0](state("IDLE"));
   assert.equal(skeletons(root).length, 0);
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   assert.equal(skeletons(root).length, 6);
   for (const s of skeletons(root)) assert.equal(s.props["aria-hidden"], "true");
 });
 
 test("no jobs says how to make one and leads to the models", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0](state("IDLE"));
   assert.ok(textNodes(root).some((t) => t === "Нет заданий. Открой модель и нажми «Создать задание»"));
@@ -1411,11 +1410,10 @@ test("no jobs says how to make one and leads to the models", async () => {
 
 test("a catalog that won't load says why and retries", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.request = async function (action, values) { this.requests.push([action, values]); return { error: "Сервис принтера не отвечает." }; };
   api.listeners[0](state("IDLE"));
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   assert.ok(textNodes(root).includes("Сервис принтера не отвечает."));
   assert.equal(skeletons(root).length, 0);
   api.request = async function (action, values) { this.requests.push([action, values]); return { text: "ok" }; };
@@ -1426,7 +1424,6 @@ test("a catalog that won't load says why and retries", async () => {
 
 test("icons are CSS masks, hidden from screen readers, and buttons keep their words", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.listeners[0]({ ...twoJobs(), models: MODELS });
   const css = find(root, (n) => n.tag === "style")[0].children.join("");
@@ -1440,7 +1437,7 @@ test("icons are CSS masks, hidden from screen readers, and buttons keep their wo
   const camera = buttonsNamed(root, "Снимок")[0];
   assert.ok(find(camera, (n) => /pt-i-camera/.test(n.props?.className || "")).length);
   assert.ok(!textNodes(root).some((t) => /[🖨📷]/u.test(t)), "no decorative emoji left");
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   api.listeners[0]({ ...twoJobs(), models: MODELS });
   assert.ok(find(cells(root)[1], (n) => /pt-i-pc/.test(n.props?.className || "")).length);
 });
@@ -1454,11 +1451,10 @@ test("a PC model's view says when it was synced", async () => {
 
 test("a catalog request that throws, or a late older answer, never leaves the page stuck", async () => {
   const { api, root } = browserApi();
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   mount(root, api);
   api.request = async function (action, values) { this.requests.push([action, values]); throw new Error("offline"); };
   api.listeners[0](state("IDLE"));
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   assert.ok(textNodes(root).some((t) => /^Не отправилось/.test(t)));
   assert.equal(buttonsNamed(root, "Повторить").length, 1);
   let releaseOld;
@@ -1467,7 +1463,7 @@ test("a catalog request that throws, or a late older answer, never leaves the pa
     return this.requests.length === 2 ? new Promise((r) => { releaseOld = () => r({ error: "старая ошибка" }); }) : Promise.resolve({ text: "ok" });
   };
   const older = buttonsNamed(root, "Повторить")[0].props.onclick();  // slow, will fail
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   api.listeners[0]({ ...state("IDLE"), models: MODELS });
   releaseOld();
   await older;
@@ -1502,7 +1498,7 @@ test("typing in the search keeps focus through redraws", async () => {
 
 test("source filter chips are 44 px targets and a failed thumbs request can be asked again", async () => {
   const { api, root } = browserApi();
-  const css = (await (async () => { const { mount } = await import("../../multiclaude/addon/relay-public/print.js"); mount(root, api); api.listeners[0](state("IDLE")); return find(root, (n) => n.tag === "style")[0].children.join(""); })());
+  const css = (await (async () => { mount(root, api); api.listeners[0](state("IDLE")); return find(root, (n) => n.tag === "style")[0].children.join(""); })());
   assert.match(css, /\.pt-filter \{[^}]*min-height: 44px/);
   const { api: api2, root: root2 } = browserApi();
   let fail = true;
@@ -1549,7 +1545,7 @@ const toolpathJob = (extra = {}) => sliced(8, { model_id: "j-8", toolpath: true,
 
 async function openPathsDetail(log, jobExtra = {}, file) {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(pathsStub(log, file));
   mount(root, api);
   const s = flowState({ jobs: [toolpathJob(jobExtra)] });
@@ -1713,7 +1709,7 @@ test("Back from the toolpaths destroys the viewer", async () => {
 test("a refused toolpath answer is shown", async () => {
   const { api, root } = backApi();
   api.request = async (action) => (action === "toolpath" ? { error: "траекторий нет, нарежь заново" } : { text: "ok" });
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(pathsStub([]));
   mount(root, api);
   api.listeners[0](flowState({ jobs: [toolpathJob()] }));
@@ -1773,13 +1769,12 @@ test("mount survives a state handed over at once, as the real api does with a ca
   const { api, root } = fakeApi();
   const s = state("IDLE", { jobs: [{ id: 7, name: "b", status: "sliced", plates: [{ index: 1, minutes: 5, grams: 1, cost: 2 }] }] });
   api.onState = function (fn) { this.listeners.push(fn); fn(s); };
-  const { mount } = await import("../../multiclaude/addon/relay-public/print.js");
   assert.doesNotThrow(() => mount(root, api));
 });
 
 test("a sliced kit's detail: a row per plate with icon buttons, and the print bar for the first plate", async () => {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 9, name: "flakes", kind: "kit", status: "sliced", plates: [
@@ -1797,13 +1792,13 @@ test("a sliced kit's detail: a row per plate with icon buttons, and the print ba
 
 test("a model opened from Модели shows its job the same way as the job itself", async () => {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 9, name: "lamp", kind: "kit", status: "sliced", model_id: SRV, slot: null, goal: null,
     plates: [{ index: 1, minutes: 119, grams: 19, cost: 40 }, { index: 2, minutes: 121, grams: 19, cost: 41 }] };
   api.listeners[0](flowState({ jobs: [job] }));
-  await find(root, (n) => n.tag === "button" && n.children.includes("Модели") && /pt-seg/.test(n.props.className || ""))[0].props.onclick();
+  await segment("models");
   find(root, (n) => n.tag === "button" && /pt-cell/.test(n.props?.className || "") && textNodes(n).includes("lamp"))[0].props.onclick();
   assert.equal(find(root, (n) => (n.props?.className || "").split(" ").includes("pt-plate-row")).length, 2);
   assert.equal(find(root, (n) => n.tag === "button" && textNodes(n).includes("Печатать стол 1")).length, 1);
@@ -1825,7 +1820,7 @@ test("the print bar follows the plate picked in the viewer", async () => {
 
 test("a blocked print disables the plate row's print button too", async () => {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 9, name: "flakes", kind: "kit", status: "sliced", slot: null, goal: null,
@@ -1840,7 +1835,7 @@ test("after a cancelled print (FAILED) a kit's plate buttons and print bar stay 
   // The service starts from IDLE, FINISH and FAILED: the tab once allowed only IDLE and FINISH, so
   // after a cancel every print button was dead while the chat's confirmation still worked.
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 14, name: "hex-spool", kind: "kit", status: "sliced", slot: null, goal: null,
@@ -1857,7 +1852,7 @@ test("after a cancelled print (FAILED) a kit's plate buttons and print bar stay 
 
 test("while printing a kit's plate buttons and print bar are disabled", async () => {
   const { api, root } = backApi();
-  const { mount, setViewerHooks } = await import("../../multiclaude/addon/relay-public/print.js");
+  const { setViewerHooks } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
   setViewerHooks(viewerStub());
   mount(root, api);
   const job = { id: 14, name: "hex-spool", kind: "kit", status: "sliced", slot: null, goal: null,
