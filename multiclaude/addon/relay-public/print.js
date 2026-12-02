@@ -606,7 +606,7 @@ function qe(e) {
 }
 function Je(e, t = "", n = "", { retired: r = !1 } = {}) {
 	let i = String(t || "").trim().toLowerCase().replace(/^№/, "");
-	return (e || []).map(qe).filter((e) => (e.active || r) && (!n || e.label === n) && (!i || String(e.id) === i || [
+	return (e || []).map(qe).filter((e) => e.active !== r && (!n || e.label === n) && (!i || String(e.id) === i || [
 		e.brand,
 		e.colorName,
 		e.label,
@@ -1227,45 +1227,53 @@ function zt(e, t) {
 	n?.openLink && (e.preventDefault(), n.openLink(t));
 }
 function Bt({ line: e }) {
-	let t = xt(e);
-	return t ? /* @__PURE__ */ G("section", {
+	let [t, n] = B(!1), r = xt(e);
+	return r ? /* @__PURE__ */ G("section", {
 		class: "bt-section",
 		"aria-label": "Линейка в базе",
 		children: [
 			/* @__PURE__ */ G("span", {
 				class: "bt-section-title",
-				children: [t.title, t.unverified ? /* @__PURE__ */ G("span", {
+				children: [r.title, r.unverified ? /* @__PURE__ */ G("span", {
 					class: "bt-badge",
-					children: t.unverified
+					children: r.unverified
 				}) : null]
 			}),
-			t.facts.length ? /* @__PURE__ */ G(S, { children: [t.reference ? /* @__PURE__ */ G("span", {
+			r.facts.length ? /* @__PURE__ */ G(S, { children: [r.reference ? /* @__PURE__ */ G("span", {
 				class: "bt-sub",
-				children: t.reference
+				children: r.reference
 			}) : null, /* @__PURE__ */ G("dl", {
 				class: "bt-kv",
-				children: t.facts.map(([e, t]) => /* @__PURE__ */ G("div", {
+				children: r.facts.map(([e, t]) => /* @__PURE__ */ G("div", {
 					class: "bt-kv-row",
 					children: [/* @__PURE__ */ G("dt", { children: e }), /* @__PURE__ */ G("dd", { children: t })]
 				}, e))
 			})] }) : null,
-			t.more.length ? /* @__PURE__ */ G("dl", {
+			r.more.length ? /* @__PURE__ */ G("dl", {
 				class: "bt-kv",
-				children: t.more.map(([e, t]) => /* @__PURE__ */ G("div", {
+				children: r.more.map(([e, t]) => /* @__PURE__ */ G("div", {
 					class: "bt-kv-row",
 					children: [/* @__PURE__ */ G("dt", { children: e }), /* @__PURE__ */ G("dd", { children: t })]
 				}, e))
 			}) : null,
-			t.tips.length ? /* @__PURE__ */ G("ul", {
+			r.tips.length ? /* @__PURE__ */ G("ul", {
 				class: "bt-tips",
-				children: t.tips.map((e) => /* @__PURE__ */ G("li", { children: e }, e))
+				children: r.tips.map((e) => /* @__PURE__ */ G("li", { children: e }, e))
 			}) : null,
-			t.sources.length ? /* @__PURE__ */ G("div", {
+			r.sources.length ? /* @__PURE__ */ G("div", {
 				class: "bt-sources",
-				children: [/* @__PURE__ */ G("span", {
-					class: "bt-sub",
-					children: "Источники:"
-				}), t.sources.map((e) => e.href ? /* @__PURE__ */ G("a", {
+				children: [/* @__PURE__ */ G("button", {
+					type: "button",
+					class: "bt-link",
+					"aria-expanded": t,
+					onClick: () => n(!t),
+					children: [
+						"Источники (",
+						r.sources.length,
+						") ",
+						t ? "▾" : "▸"
+					]
+				}), t && r.sources.map((e) => e.href ? /* @__PURE__ */ G("a", {
 					class: "bt-source",
 					href: e.href,
 					target: "_blank",
@@ -1609,9 +1617,17 @@ function qt({ row: e, onOpen: t }) {
 	});
 }
 function Jt({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, onToggle: o, onOpen: s, onNew: c }) {
-	let l = e?.spools || [], u = Je(l, n, r, { retired: t }), d = Ye(l);
+	let l = e?.spools || [], u = Je(l, n, t ? "" : r, { retired: t }), d = t ? [] : Ye(l), f = n || r && !t ? "Ничего не нашлось." : t ? "Убранных катушек нет." : "Катушек пока нет. Добавь первую.";
 	return /* @__PURE__ */ G(S, { children: [
-		/* @__PURE__ */ G(K, {
+		t ? /* @__PURE__ */ G(S, { children: [/* @__PURE__ */ G("button", {
+			type: "button",
+			class: "bt-link",
+			onClick: o,
+			children: "‹ Склад"
+		}), /* @__PURE__ */ G("span", {
+			class: "bt-section-title",
+			children: "Убранные"
+		})] }) : /* @__PURE__ */ G(K, {
 			onClick: c,
 			children: "+ Новая катушка"
 		}),
@@ -1640,13 +1656,13 @@ function Jt({ inv: e, all: t, query: n, material: r, onQuery: i, onMaterial: a, 
 			onOpen: s
 		}, e.id)) : /* @__PURE__ */ G("p", {
 			class: "bt-note",
-			children: n || r ? "Ничего не нашлось." : "Катушек пока нет. Добавь первую."
+			children: f
 		}),
-		/* @__PURE__ */ G("button", {
+		t ? null : /* @__PURE__ */ G("button", {
 			type: "button",
 			class: "bt-link",
 			onClick: o,
-			children: t ? "Скрыть убранные" : "Показать убранные ▸"
+			children: "Убранные ▸"
 		})
 	] });
 }

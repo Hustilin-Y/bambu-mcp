@@ -883,6 +883,22 @@ test("a slot's spool badges show as labels in the strip, the chip text stays", a
   for (const label of ["мало", "пора сушить", "нет калибровки", "без линейки"]) assert.ok(text.includes(label), label);
 });
 
+test("a slot tile's «!» is only for what asks for an action: low or dry_due", async () => {
+  const { view } = await import("../../multiclaude/addon/relay-public/legacy-print.js");
+  const withBadges = (badges) => [{ ...STRIP[0], spool: { ...STRIP[0].spool, id: 4, badges } }];
+  const alert = (badges) => view(state("IDLE", { slots: withBadges(badges) }), NOW).slots[0].alert;
+  assert.equal(alert(["no_calibration"]), false);
+  assert.equal(alert(["no_line", "no_calibration"]), false);
+  assert.equal(alert(["low"]), true);
+  assert.equal(alert(["dry_due", "no_calibration"]), true);
+  const { api, root } = fakeApi();
+  mount(root, api);
+  api.listeners[0](state("IDLE", { slots: withBadges(["no_calibration"]) }));
+  assert.equal(find(root, (n) => /pt-slot-mark/.test(n.props?.className || "")).length, 0);
+  api.listeners[0](state("IDLE", { slots: withBadges(["low"]) }));
+  assert.equal(find(root, (n) => /pt-slot-mark/.test(n.props?.className || "")).length, 1);
+});
+
 
 // -- UX step 2: review fixes ----------------------------------------------------------------------
 

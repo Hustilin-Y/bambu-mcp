@@ -35,10 +35,11 @@ export function spoolRow(s) {
 
 /* The rows the list shows: search by number, brand, colour or material, the material chip, retired ones only
  * when asked (a write answers with them all). Slotted first by slot, the rest newest first. */
+/* The rows to show: the active spools, or with retired only the retired ones (their own list). */
 export function filterSpools(spools, query = "", material = "", { retired = false } = {}) {
   const words = String(query || "").trim().toLowerCase().replace(/^№/, "");
   return (spools || []).map(spoolRow)
-    .filter((r) => (r.active || retired) && (!material || r.label === material)
+    .filter((r) => r.active !== retired && (!material || r.label === material)
       && (!words || String(r.id) === words || [r.brand, r.colorName, r.label, r.title].some((t) => t.toLowerCase().includes(words))))
     .sort((a, b) => (a.slotNumber == null) - (b.slotNumber == null) || (a.slotNumber ?? 0) - (b.slotNumber ?? 0) || b.id - a.id);
 }
