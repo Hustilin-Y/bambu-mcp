@@ -24,15 +24,22 @@ export function stageKind(v, now = Date.now() / 1000, flipped = false) {
   return flipped ? (auto === "frame" ? "empty" : "frame") : auto;
 }
 
-/* What the stage would show: "paths" (the running job's toolpaths), "model" (its model, cut at the print's height)
- * or stageKind's frame / empty. big: the owner tapped «Траектории N МБ». bigMb: the toolpaths waiting for that tap. */
+/* What the stage would show: "paths" (the running job's toolpaths, or those the service built for a print started
+ * elsewhere), "model" (the job's model, cut at the print's height) or stageKind's frame / empty. big: the owner tapped
+ * «Траектории N МБ». bigMb: the toolpaths waiting for that tap. printId: the foreign print the toolpaths are of. */
 export function stageMode(v, now = Date.now() / 1000, big = false) {
-  const base = { kind: stageKind(v, now), jobId: null, plate: null, modelId: null, bigMb: null };
+  const base = { kind: stageKind(v, now), jobId: null, printId: null, plate: null, modelId: null, bigMb: null };
   if (!v || v.down || !BUSY.includes(v.status?.state)) return base;
   const jobId = v.running?.jobId;
+  const foreign = jobId == null ? v.running?.paths : null;
+  if (foreign) {  // no model to fall back on: the frame while big ones wait for the tap
+    const out = { ...base, printId: foreign.printId, plate: foreign.plate ?? v.running.plate ?? 1 };
+    if (foreign.kb == null || foreign.kb <= PATHS_AUTO_KB || big) return { ...out, kind: "paths" };
+    return { ...out, bigMb: Math.round((foreign.kb / 1024) * 10) / 10 };
+  }
   const job = jobId == null ? null : (v.jobs || []).find((j) => j.id === jobId);
-  if (!job) return base;  // a print started elsewhere, or a job cut from the snapshot
-  const out = { jobId, plate: v.running.plate ?? job.plates?.[0]?.index ?? 1, modelId: job.model_id || null, bigMb: null };
+  if (!job) return base;  // a print started elsewhere without toolpaths, or a job cut from the snapshot
+  const out = { ...base, jobId, plate: v.running.plate ?? job.plates?.[0]?.index ?? 1, modelId: job.model_id || null };
   if (job.toolpath) {
     const kb = job.toolpathKb;
     if (kb == null || kb <= PATHS_AUTO_KB || big) return { ...out, kind: "paths" };
@@ -217,7 +224,9 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
         let model = { groups: [], plates: [] };
         let loaded = null;
         if (want.kind === "paths") {
-          [viewer, loaded] = await Promise.all([hk.module(), loadPathsFile(key, () => file(key), hk)]);
+          // a foreign print's file is keyed by its print too, so another print's parse never serves it
+          const cached = want.printId != null ? `p${want.printId}:${key}` : key;
+          [viewer, loaded] = await Promise.all([hk.module(), loadPathsFile(cached, () => file(key), hk)]);
         } else {
           const url = await file(key);
           const [buffer, module] = await Promise.all([hk.bytes(url), hk.module()]);
@@ -256,11 +265,13 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
       return;
     }
     const paths = mode.kind === "paths";
-    const id = paths ? `tp:${mode.jobId}` : mode.modelId;
+    const foreign = paths && mode.printId != null;
+    const id = foreign ? `tp:p${mode.printId}` : paths ? `tp:${mode.jobId}` : mode.modelId;
     const ask = `${mode.kind}:${id}`;
     if (!asked.has(ask)) {
       asked.add(ask);
-      request(paths ? "toolpath" : "model", paths ? { job_id: String(mode.jobId) } : { id: mode.modelId });
+      request(paths ? "toolpath" : "model", foreign ? { print_id: String(mode.printId) }
+        : paths ? { job_id: String(mode.jobId) } : { id: mode.modelId });
     }
     if (load && load.id !== id) { drop(); changed(); }
     const f = v.modelFiles?.[id];

@@ -40,7 +40,7 @@ export function printerView(state, now = Date.now() / 1000) {
         : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят";
   const hero = heroOf(snap, state, buttons, now);
   const running = { jobId: whole(status.job_id), plate: whole(status.job_plate) ?? whole(status.plate),
-    layer: whole(status.layer), total: whole(status.total_layers) };
+    layer: whole(status.layer), total: whole(status.total_layers), paths: foreignPaths(status) };
   return {
     loading: false,
     down,
@@ -193,6 +193,14 @@ export function tilesOf(t) {
 function chipsOf(t) {
   const x = t && typeof t === "object" ? t : {};
   return { nozzle: heat(x.nozzle, x.nozzle_target), bed: heat(x.bed, x.bed_target) };
+}
+
+/* A print started elsewhere's toolpaths, built by the service from its file (plan 2026-12-03-print-tab-visual,
+ * Task 13): the journal's print id, the file's version, size and plate. null without them. */
+function foreignPaths(status) {
+  const id = whole(status.toolpath_print);
+  if (id == null || status.job_id != null || !status.toolpath) return null;
+  return { printId: id, version: status.toolpath, kb: whole(status.toolpath_kb), plate: whole(status.toolpath_plate) };
 }
 
 /* The status card's task row: the running job's thumbnail, its name and plate, percent, time left, layer. Without a

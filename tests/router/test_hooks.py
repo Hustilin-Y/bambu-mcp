@@ -755,6 +755,20 @@ def test_toolpath_refusals(mc):
     assert mc.put["calls"] == []
 
 
+def test_toolpath_of_a_print_started_elsewhere(mc):
+    """Addressed by the journal's print id: the service's route, never a path on the server."""
+    mc.chat.open = {"alice"}
+    mc.client.files["/v1/prints/12/toolpath.bin"] = (b"CWTP", "application/octet-stream")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": "12"}) == {"text": "Траектории готовы."}
+    assert mc.client.gets[-1] == "/v1/prints/12/toolpath.bin"
+    assert states(mc)[-1]["files"][0]["name"] == "toolpath:p12"
+    for bad in ("", "x", "-1", "0", "../12", "12/../../etc"):
+        assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": bad}) == {"error": "Не понял, какая печать."}
+    mc.client.files["/v1/prints/13/toolpath.bin"] = bambu_client.FileRefused(404, "траекторий этой печати нет")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": "13"}) == {"error": "траекторий этой печати нет"}
+    assert mc.client.posts == []  # a read: nothing sent to the printer
+
+
 # -- the tab's private logo (plan 2026-12-03-print-tab-visual, Task 3) ---------------------------
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
