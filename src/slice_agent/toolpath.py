@@ -291,12 +291,13 @@ def _le(s: array) -> bytes:
     return swapped.tobytes()
 
 
-def _read_plates(sliced: Path, until: float | None = None) -> list[tuple[int, list[_Layer]]] | None:
+def _read_plates(sliced: Path, until: float | None = None,
+                 max_segments: int | None = None) -> list[tuple[int, list[_Layer]]] | None:
     try:
         z = zipfile.ZipFile(sliced)
     except (zipfile.BadZipFile, OSError):
         return None
-    budget = [MAX_SEGMENTS]
+    budget = [MAX_SEGMENTS if max_segments is None else max_segments]
     plates = []
     with z:
         found = sorted(int(m.group(1)) for n in z.namelist() if (m := _PLATE_RE.fullmatch(n)))
@@ -319,15 +320,17 @@ def _read_plates(sliced: Path, until: float | None = None) -> list[tuple[int, li
     return plates
 
 
-def build_toolpaths(sliced: Path, dest: Path, max_bytes: int = MAX_BYTES, deadline_s: float | None = None) -> dict | None:
+def build_toolpaths(sliced: Path, dest: Path, max_bytes: int = MAX_BYTES, deadline_s: float | None = None,
+                    max_segments: int | None = None) -> dict | None:
     """Write the CWTP file of `sliced` to `dest`. Returns {"plates", "layers", "segments", "simplified"},
-    or None when there is nothing to draw (no plate gcode, not a zip, too many segments, past
-    `deadline_s` seconds of reading)."""
+    or None when there is nothing to draw (no plate gcode, not a zip, more than `max_segments` segments read
+    (default `MAX_SEGMENTS`), past `deadline_s` seconds of reading). The service passes a lower `max_segments` for a print
+    started elsewhere: it builds in its own process, under a tighter memory limit than the slice agent."""
     until = None if deadline_s is None else time.monotonic() + deadline_s
     try:
-        plates = _read_plates(sliced, until)
+        plates = _read_plates(sliced, until, max_segments)
     except _TooMany:
-        log.warning("toolpaths: over %s segments, not written", MAX_SEGMENTS)
+        log.warning("toolpaths: over %s segments, not written", MAX_SEGMENTS if max_segments is None else max_segments)
         return None
     except _Late:
         log.warning("toolpaths: not done in %s s, not written", deadline_s)
