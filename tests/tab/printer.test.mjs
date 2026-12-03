@@ -288,7 +288,7 @@ test("the task row: percent, time left, layer and the end time, the running job'
   assert.equal(plain(v.task.layer), `Слой 50/120 · до ${until}`);
   assert.equal(v.task.title, "bracket · стол 2");
   assert.deepEqual(v.task.thumb, thumb);
-  assert.deepEqual(v.running, { jobId: 7, plate: 2, layer: 50, total: 120 });
+  assert.deepEqual(v.running, { jobId: 7, plate: 2, layer: 50, total: 120, paths: null });
   assert.equal(view(withStatus("RUNNING", { job_id: null })).task.thumb, null);
 });
 
@@ -338,4 +338,13 @@ test("the task row does not repeat «на паузе» under the word, a reason 
   const why = view(state("PAUSE", { pending: [control(["▶️ Продолжить"])],
     status: { gcode_state: "PAUSE", percent: 50, hms: [{ code: "1", severity: "serious", text: "Filament runout" }] } }), NOW);
   assert.equal(why.task.line, "Filament runout");
+});
+
+test("a print started elsewhere carries the service's toolpaths, only without a job", () => {
+  const paths = { toolpath_print: 12, toolpath: 1700000000123, toolpath_kb: 640, toolpath_plate: 2 };
+  assert.deepEqual(view(withStatus("RUNNING", { job_id: null, ...paths })).running.paths,
+    { printId: 12, version: 1700000000123, kb: 640, plate: 2 });
+  assert.equal(view(withStatus("RUNNING", { job_id: 7, ...paths })).running.paths, null);
+  assert.equal(view(withStatus("RUNNING", { job_id: null })).running.paths, null);
+  assert.equal(view(withStatus("RUNNING", { job_id: null, ...paths, toolpath: null })).running.paths, null);
 });

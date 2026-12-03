@@ -790,6 +790,77 @@ def test_snapshot_running_job_is_null_for_a_print_started_elsewhere(tmp_path):
     env.store.close()
 
 
+# -- toolpaths of a print started elsewhere (plan 2026-12-03-print-tab-visual, Task 13) -----------------------
+
+FOREIGN_CWTP = b"CWTP" + (2).to_bytes(2, "little") + bytes(2) + (1).to_bytes(2, "little") + (3).to_bytes(2, "little") + b"rest"
+
+
+def _foreign_file(settings, print_id, data=FOREIGN_CWTP):
+    from bambu_mcp.foreign import FOREIGN_DIR, toolpath_file
+
+    path = toolpath_file(settings.data_dir / FOREIGN_DIR, print_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_snapshot_gives_a_foreign_print_its_toolpaths(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "external")
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert not {"toolpath", "toolpath_kb", "toolpath_plate", "toolpath_print"} & set(status)  # not built yet
+    path = _foreign_file(env.settings, row)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert status["toolpath_print"] == row and status["toolpath_plate"] == 3 and status["toolpath_kb"] == 1
+    assert status["toolpath"] == round(path.stat().st_mtime * 1000) and status["job_id"] is None
+    assert str(env.settings.data_dir) not in json.dumps(status)
+    env.store.close()
+
+
+def test_snapshot_shows_no_foreign_toolpaths_for_our_job_or_another_print(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    job_id = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    old = env.store.open_print(("bracket", "776", "1700000000"), T0, "external")
+    _foreign_file(env.settings, old)  # an earlier print's file, not the running one's
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "job")
+    env.store.set_print_fields(row, job_id=job_id, plate=1)
+    _foreign_file(env.settings, row)
+    assert "toolpath" not in build_snapshot(*env, now=NOW)["status"]
+    env.store.close()
+
+
+def test_snapshot_ignores_a_foreign_file_that_is_not_toolpaths(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "external")
+    _foreign_file(env.settings, row, b"CW")
+    assert "toolpath" not in build_snapshot(*env, now=NOW)["status"]
+    env.store.close()
+
+
+def test_foreign_toolpath_route_serves_only_a_foreign_prints_file(app_client, monkeypatch):
+    from slice_agent import toolpath
+
+    built = []
+    monkeypatch.setattr(toolpath, "build_toolpaths", lambda *a, **k: built.append(a))
+    row = app_client.store.open_print(("bracket", "777", None), T0, "external")
+    missing = app_client.get(f"/v1/prints/{row}/toolpath.bin", headers=APP)
+    assert missing.status_code == 404 and missing.json()["error"] == "траекторий этой печати нет"
+    assert str(app_client.settings.data_dir) not in missing.text
+    assert not any((app_client.settings.data_dir / "foreign").glob("*.toolpath.bin")) and built == []  # never built here
+    _foreign_file(app_client.settings, row)
+    r = app_client.get(f"/v1/prints/{row}/toolpath.bin", headers=APP)
+    assert r.status_code == 200 and r.content == FOREIGN_CWTP and r.headers["cache-control"] == "no-store"
+    assert app_client.get("/v1/prints/0/toolpath.bin", headers=APP).status_code == 404
+    assert app_client.get("/v1/prints/9999/toolpath.bin", headers=APP).status_code == 404
+    assert app_client.get(f"/v1/prints/{row}/toolpath.bin",
+                          headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}).status_code == 403
+    job_id = app_client.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    ours = app_client.store.open_print(("hook", "778", None), T0, "job")
+    app_client.store.set_print_fields(ours, job_id=job_id)
+    _foreign_file(app_client.settings, ours)
+    assert app_client.get(f"/v1/prints/{ours}/toolpath.bin", headers=APP).status_code == 404  # our job: its own route
+
+
 def test_snapshot_gives_the_toolpath_size(tmp_path):
     env = _env(tmp_path)
     drawn = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)

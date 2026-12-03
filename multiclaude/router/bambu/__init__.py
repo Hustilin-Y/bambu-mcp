@@ -191,6 +191,11 @@ def _file(user, action, values):
             return {"error": "Не понял, какая это модель."}
         kind = "preview.bin" if action == "model" else "png"
         name, path = f"{action}:{model}", f"/v1/models/{model}/{kind}"
+    elif action == "toolpath" and "print_id" in values:  # a print started elsewhere, by its journal id
+        print_id = _number(values.get("print_id"))
+        if print_id is None:
+            return {"error": "Не понял, какая печать."}
+        name, path = f"toolpath:p{print_id}", f"/v1/prints/{print_id}/toolpath.bin"
     elif action == "toolpath":
         job_id = _number(values.get("job_id"))
         if job_id is None:

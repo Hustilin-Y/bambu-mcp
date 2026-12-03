@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from starlette.routing import Route
 
 from bambu_mcp.app_drying import ams_entries, drying_routes
 from bambu_mcp.config import Settings
-from bambu_mcp.foreign import note_text
+from bambu_mcp.foreign import FOREIGN_DIR, note_text, toolpath_file
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
@@ -52,7 +53,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
     state = service.state
     code, symbol = store.currency()
     snapshot: dict[str, Any] = {
-        "status": _status_extras(_status(state, service.link_status), state, service, store),
+        "status": _status_extras(_status(state, service.link_status), state, service, store, settings),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings, service),
         "ams": ams_entries(service, settings),
@@ -161,9 +162,10 @@ def _slot(number: int | str, tray: Any, spool: Spool | None, ask: bool,
     }
 
 
-def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Store) -> dict[str, Any]:
+def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Store,
+                   settings: Settings | None = None) -> dict[str, Any]:
     """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts, the
-    read-only telemetry and the job the running print came from."""
+    read-only telemetry, the job the running print came from, and a print started elsewhere's toolpaths."""
     tray = getattr(state, "tray_now", None)
     status["slot_in_use"] = tray + 1 if isinstance(tray, int) and 0 <= tray <= 15 else "external" if tray == 254 else None
     status["plate"] = getattr(state, "plate", None)
@@ -174,7 +176,24 @@ def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Stor
     row = _running_print(state, store)
     status["job_id"] = row.job_id if row else None
     status["job_plate"] = row.plate if row else None
+    if row is not None and row.job_id is None and settings is not None:
+        status.update(_foreign_paths(toolpath_file(settings.data_dir / FOREIGN_DIR, row.id), row.id))
     return status
+
+
+def _foreign_paths(path: Path, print_id: int) -> dict[str, Any]:
+    """A print started elsewhere with toolpaths built: which print (the route's id, never a path), the file's
+    version (mtime in ms), its size in KB and the plate it holds. Empty without them, so the keys are absent."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            size = os.fstat(f.fileno())
+    except OSError:
+        return {}
+    if len(head) < 12 or head[:4] != b"CWTP":
+        return {}
+    return {"toolpath_print": print_id, "toolpath": round(size.st_mtime * 1000),
+            "toolpath_kb": math.ceil(size.st_size / 1024), "toolpath_plate": int.from_bytes(head[10:12], "little")}
 
 
 def _telemetry(state: Any) -> dict[str, Any]:
@@ -546,6 +565,16 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "траекторий нет, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
+    async def foreign_toolpath(request: Request) -> Response:
+        """A print started elsewhere's toolpaths, by its journal id: only that print's file, only while it is one
+        started elsewhere. Read here, never built here: the service built it when the print started."""
+        print_id = request.path_params["print_id"]
+        row = store.print_by_id(print_id) if print_id > 0 else None
+        path = toolpath_file(settings.data_dir / FOREIGN_DIR, print_id) if row is not None and row.job_id is None else None
+        if path is None or not path.is_file():
+            return JSONResponse({"error": "траекторий этой печати нет"}, status_code=404)
+        return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+
     from bambu_mcp.app_catalogue import catalogue_routes
     from bambu_mcp.app_spools import spool_routes
 
@@ -558,6 +587,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/toolpath.bin", toolpath, methods=["GET"]),
+        Route("/v1/prints/{print_id:int}/toolpath.bin", foreign_toolpath, methods=["GET"]),
         Route("/v1/snapshot", snapshot, methods=["GET"]),
         Route("/v1/capabilities", capabilities, methods=["GET"]),
         Route("/v1/pause", pause, methods=["POST"]),

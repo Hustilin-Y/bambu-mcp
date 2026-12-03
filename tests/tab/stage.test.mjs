@@ -272,3 +272,45 @@ test("the parse cache reads a key once and again for a new one", async () => {
   await loadPathsFile("other", () => "u2", hooks);
   assert.equal(reads, 2);
 });
+
+/* A print started elsewhere (plan Task 13): the service's toolpaths of its file, by the journal's print id. */
+const foreign = (extra = {}, paths = {}) => busy("RUNNING", { jobs: [],
+  running: { jobId: null, plate: 1, layer: 1, total: 2, paths: { printId: 12, version: 5, kb: 100, plate: 1, ...paths } },
+  ...extra });
+
+test("modes: a print started elsewhere with toolpaths, too big ones, without them", () => {
+  assert.deepEqual(stageMode(foreign(), NOW), { kind: "paths", jobId: null, printId: 12, plate: 1, modelId: null, bigMb: null });
+  assert.equal(stageMode(foreign({}, { plate: 3 }), NOW).plate, 3);
+  const huge = foreign({}, { kb: 3000 });
+  assert.deepEqual([stageMode(huge, NOW).kind, stageMode(huge, NOW).bigMb], ["frame", 2.9]);  // no model to show
+  assert.equal(stageMode(huge, NOW, true).kind, "paths");
+  assert.equal(stageMode(foreign({ running: { jobId: null, plate: 1, paths: null } }), NOW).kind, "frame");
+  assert.equal(stageMode(foreign({ status: { state: "FINISH" } }), NOW).kind, "frame");
+  assert.equal(stageMode(foreign({ down: "x" }), NOW).kind, "frame");
+});
+
+test("a print started elsewhere asks its toolpaths by print id once, parsed under its own key", async () => {
+  const r = rig();
+  const stage = r.make();
+  stage.update(foreign());
+  stage.update(foreign());
+  assert.deepEqual(r.requests, [["toolpath", { print_id: "12" }]]);
+  stage.update(withFile(foreign(), { "tp:p12": { key: "k9", at: 1 } }));
+  await ticks();
+  assert.equal(stage.get().threeD, "paths");
+  assert.equal(r.timers.count("interval"), 1);
+  // the same relay key under another print (never in practice) is fetched and parsed again
+  const other = { running: { jobId: null, plate: 1, layer: 1, total: 2, paths: { printId: 13, version: 6, kb: 100, plate: 1 } } };
+  stage.update(withFile(foreign(other), { "tp:p13": { key: "k9", at: 1 } }));
+  await ticks();
+  assert.deepEqual(r.requests.at(-1), ["toolpath", { print_id: "13" }]);
+  assert.equal(r.log.filter(([w]) => w === "bytes").length, 2);
+  stage.destroy();
+});
+
+test("a print started elsewhere without its toolpaths stays on the frame and asks nothing", () => {
+  const r = rig();
+  const stage = r.make();
+  stage.update(foreign({ running: { jobId: null, plate: 1, layer: 1, total: 2, paths: null } }));
+  assert.deepEqual([stage.get().threeD, r.requests.length], [null, 0]);
+});
