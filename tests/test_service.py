@@ -17,7 +17,8 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from bambu_mcp import jobs as jobs_module
-from bambu_mcp import mcp_server
+from bambu_mcp import app_api, mcp_server
+from bambu_mcp import service as service_module
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.evaluation import GOALS
 from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced
@@ -4369,6 +4370,7 @@ async def _foreign_print(harness, fetcher, *, sdcard=True, name="Spool Ring", pe
     await _printing(harness, printer, task_id="5693", name=name)
     row = harness.store.history(None, 1)[0]
     await until(lambda: harness.store.print_by_id(row.id).plan_note is not None or harness.store.print_by_id(row.id).plan_g is not None)
+    await until(lambda: not service._plan_tasks)  # its toolpaths too: the file goes after them
     printer["print"].update(mc_percent=percent)
     await running(harness, printer, task_id="5693", name=name, state=state)
     await until(lambda: harness.store.outbox_count() == 0)
@@ -4424,6 +4426,112 @@ async def test_our_own_print_never_reads_the_stick(harness):
     await _printing(harness, printer, task_id="5693", name=name)
     await asyncio.sleep(0.05)
     assert fetcher.calls == []
+
+
+# -- toolpaths of a print started elsewhere (plan 2026-12-03-print-tab-visual, Task 13) --------------------
+
+PATHS_GCODE = """; HEADER_BLOCK_START
+G90
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+G1 Z0.2
+; FEATURE: Outer wall
+G1 X20 Y10 E0.5
+G1 X20 Y20 E0.5
+"""
+
+
+def sliced_with_paths(gcode: str = PATHS_GCODE) -> bytes:
+    """sliced_bytes' one-plate file with G-code that draws."""
+    src = zipfile.ZipFile(io.BytesIO(sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))))
+    buf = io.BytesIO()
+    with src, zipfile.ZipFile(buf, "w") as z:
+        for name in src.namelist():
+            z.writestr(name, gcode if name == "Metadata/plate_1.gcode" else src.read(name))
+    return buf.getvalue()
+
+
+def _paths_of(harness, print_id: int) -> Path:
+    return harness.settings.data_dir / "foreign" / f"print-{print_id}.toolpath.bin"
+
+
+async def test_foreign_print_gets_its_toolpaths_from_the_same_file(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    harness.settings.data_dir.joinpath("foreign").mkdir(parents=True, exist_ok=True)
+    old = _paths_of(harness, 999)
+    old.write_bytes(b"CWTPold")  # an earlier print started elsewhere
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    assert row.plan_g == 20.0 and len(fetcher.calls) == 1  # one fetch for the grams and the toolpaths
+    assert _paths_of(harness, row.id).read_bytes()[:4] == b"CWTP"
+    assert not old.exists()  # only the current print's file stays
+    assert sorted(p.name for p in (harness.settings.data_dir / "foreign").iterdir()) == [f"print-{row.id}.toolpath.bin"]
+    status = app_api.build_snapshot(service, harness.store, harness.settings, harness.clock.now.timestamp())["status"]
+    assert status["toolpath_print"] == row.id and status["toolpath_plate"] == 1 and status["job_id"] is None
+
+
+async def test_foreign_toolpaths_are_built_once_per_print(harness, monkeypatch):
+    calls = []
+    real = service_module.foreign_toolpaths
+
+    def counted(*a):
+        calls.append(a[2])
+        return real(*a)
+
+    monkeypatch.setattr(service_module, "foreign_toolpaths", counted)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    await service._build_foreign_paths(row.id, Path("never-read"), harness.settings.data_dir / "foreign")
+    assert calls == [row.id]
+
+
+async def test_a_foreign_file_read_at_the_end_draws_no_toolpaths(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    service, _job, printer = await print_harness(harness)
+    service._fetcher = fetcher
+    printer["print"].update(mc_percent=10)
+    printer["print"]["ams"]["tray_now"] = "0"
+    await _printing(harness, printer, task_id="5693", name="Spool Ring")
+    row = harness.store.history(None, 1)[0]
+    await until(lambda: not service._plan_tasks and harness.store.print_by_id(row.id).plan_g is not None)
+    _paths_of(harness, row.id).unlink()
+    service._paths_for = None  # as after a restart mid-print
+    harness.store.set_print_fields(row.id, plan_g=None)
+    printer["print"].update(mc_percent=100)
+    await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")
+    await until(lambda: harness.store.print_by_id(row.id).grams is not None)
+    await until(lambda: not service._plan_tasks)
+    assert len(fetcher.calls) == 2 and not _paths_of(harness, row.id).exists()
+
+
+async def test_foreign_toolpaths_over_the_file_cap_are_skipped_and_logged_once(harness, monkeypatch, caplog):
+    from bambu_mcp import foreign
+
+    monkeypatch.setattr(foreign, "TOOLPATH_MAX_FILE", 100)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    with caplog.at_level(logging.WARNING):
+        _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_g == 20.0  # the grams do not wait on the toolpaths
+    assert not _paths_of(harness, row.id).exists()
+    assert caplog.text.count(f"print {row.id}: toolpaths not written") == 1
+
+
+async def test_foreign_toolpaths_over_the_segment_cap_are_not_written(harness, monkeypatch):
+    from bambu_mcp import foreign
+
+    monkeypatch.setattr(foreign, "TOOLPATH_SEGMENTS", 1)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_g == 20.0 and not _paths_of(harness, row.id).exists()
+
+
+async def test_foreign_fetch_failure_builds_no_toolpaths(harness):
+    fetcher = FakeFetcher({}, error=RuntimeError("boom"))
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    assert row.plan_note == "ftps_failed"
+    assert not any((harness.settings.data_dir / "foreign").glob("*.toolpath.bin"))
+    status = app_api.build_snapshot(service, harness.store, harness.settings, harness.clock.now.timestamp())["status"]
+    assert "toolpath" not in status  # the stage stays on the camera frame
 
 
 # -- mid-print progress and "📷 Снимок сейчас" (2026-11-29) -------------------------
@@ -4523,6 +4631,7 @@ async def test_foreign_print_whose_start_was_missed_reads_its_file_at_the_end(ha
     await _printing(harness, printer, task_id="5693", name="Spool Ring")
     row = harness.store.history(None, 1)[0]
     await until(lambda: harness.store.print_by_id(row.id).plan_g is not None)
+    await until(lambda: not service._plan_tasks)
     harness.store.set_print_fields(row.id, plan_g=None)  # as if the service restarted before reading
     printer["print"].update(mc_percent=100)
     await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")

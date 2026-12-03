@@ -62,7 +62,7 @@ from bambu_mcp.evaluation import (
     strength_proxy,
 )
 from bambu_mcp.filament_resolve import Resolution, resolve
-from bambu_mcp.foreign import Plan, file_picker, plate_plan
+from bambu_mcp.foreign import FOREIGN_DIR, Plan, file_picker, foreign_toolpaths, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
@@ -184,7 +184,6 @@ DEFAULT_ENV = "/srv/bambu/.env"
 DB_NAME = "bambu.db"
 SNAPSHOT_NAME = "snapshot.jpg"
 LOCAL_KEY_META = "control_local"
-FOREIGN_DIR = "foreign"  # under data_dir: the file of a print started elsewhere, while it is read
 FOREIGN_FETCH_TIMEOUT_S = 300.0
 SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY, EventKind.FINISHED, EventKind.FAILED})
 SNAP_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY})  # their message has "📷 Снимок сейчас"
@@ -646,6 +645,7 @@ class Service:
         self._snap_minute: int | None = None  # the minute of the last camera frame queued on request
         self._plan_tasks: set[asyncio.Task] = set()  # file lookups of prints started elsewhere
         self._plan_reading: set[int] = set()  # journal rows whose file is being read now
+        self._paths_for: int | None = None  # the journal row whose toolpaths were last built or tried (once each)
         self._watch_s = watch_s
         self._report_wait_s = report_wait_s
         self._upload_timeout_s = upload_timeout_s
@@ -1790,33 +1790,57 @@ class Service:
         assert settings.ca_file is not None  # _ftps_problem
         folder = settings.data_dir / FOREIGN_DIR
         dest = folder / f"print-{print_id}.3mf"
+        fetched = False
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            fetch = asyncio.to_thread(
-                self._fetcher,
-                secrets.host,
-                secrets.serial,
-                secrets.access_code,
-                settings.ca_file,
-                file_picker(name, gcode_file),
-                dest,
-            )
-            await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
-            plan = await asyncio.to_thread(plate_plan, dest, plate)
-        except StorageReadError as exc:
-            plan = Plan(None, exc.code)
-        except Exception as exc:  # the message may echo the printer's secrets: its type only
-            log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
-            plan = Plan(None, "ftps_failed")
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                fetch = asyncio.to_thread(
+                    self._fetcher,
+                    secrets.host,
+                    secrets.serial,
+                    secrets.access_code,
+                    settings.ca_file,
+                    file_picker(name, gcode_file),
+                    dest,
+                )
+                await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
+                fetched = True
+                plan = await asyncio.to_thread(plate_plan, dest, plate)
+            except StorageReadError as exc:
+                plan = Plan(None, exc.code)
+            except Exception as exc:  # the message may echo the printer's secrets: its type only
+                log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
+                plan = Plan(None, "ftps_failed")
+            log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+            try:
+                self._journal.set_plan(print_id, plan)
+            except Exception:
+                log.exception("recording a foreign print's grams failed")
+            self.check_low_stock()  # the plan may have booked grams
+            if fetched:
+                await self._build_foreign_paths(print_id, dest, folder)
         finally:
             with contextlib.suppress(OSError):
                 dest.unlink(missing_ok=True)
-        log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+
+    async def _build_foreign_paths(self, print_id: int, sliced: Path, folder: Path) -> None:
+        """The tab's 3D stage for a print started elsewhere: its toolpaths from the file just read for the grams
+        (never fetched again, never on a tab request), once per print, in a thread, only while it still runs (a
+        file read at the end, after a restart, is not drawn). A failure is logged once and leaves the stage on
+        the camera frame."""
+        if self._paths_for == print_id or self._state.gcode_state not in ACTIVE_STATES:
+            return
+        self._paths_for = print_id
         try:
-            self._journal.set_plan(print_id, plan)
-        except Exception:
-            log.exception("recording a foreign print's grams failed")
-        self.check_low_stock()  # the plan may have booked grams
+            info = await asyncio.to_thread(foreign_toolpaths, sliced, folder, print_id)
+        except Exception as exc:  # a broken file: its type only, like the grams
+            log.warning("print %d: toolpaths failed: %s", print_id, type(exc).__name__)
+            return
+        if info is None:
+            log.warning("print %d: toolpaths not written (file too big, too many segments, too slow or empty)", print_id)
+        else:
+            log.info("print %d: toolpaths of %d segments%s", print_id, info["segments"],
+                     ", thinned" if info["simplified"] else "")
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
