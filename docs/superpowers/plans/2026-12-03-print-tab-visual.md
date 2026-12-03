@@ -432,7 +432,7 @@ not fetch or parse again. The url may be a function: asked only on a miss.
 | 1 | `feat/tab-visual-data` | 1 to 4 | service restart only while the printer is idle (state, snapshot), router restart through `assistant relay deploy` |
 | 2 | `feat/tab-visual-look` | 5 to 9 | `install.sh`, `assistant relay deploy` (tab files) |
 | 3 | `feat/tab-visual-stage` | 10 to 12 | same as 2 |
-| 4 (planned) | `feat/tab-foreign-toolpaths` | 13 | service restart while the printer is idle, `install.sh`, `assistant relay deploy` |
+| 4 | `feat/tab-visual-foreign` | 13 | service restart while the printer is idle, `install.sh`, `assistant relay deploy` |
 
 PR 2 can start beside PR 1 (it reads the new fields defensively and shows «нет данных» without them), but
 merges after it. PR 3 after PR 2 (it fills PR 2's stage container). Every PR adds its own `changes/` fragment.
@@ -707,43 +707,69 @@ def test_idle_and_finish_targets_are_zero_not_none():  # pushall_idle, finish
   visual step done with PR numbers, `docs/backlog.md` L6 stays until checked.
 - [ ] **Commit** `docs(tab): stage check list, roadmap`
 
-### Task 13: toolpaths of a print started elsewhere (PR 4, planned, not started)
+### Task 13: toolpaths of a print started elsewhere (PR 4)
 
-Today a print started from Bambu Studio or the printer's screen has no job, so the stage shows the frame.
-`foreign.py` / `service._read_plan` already fetch that print's `.gcode.3mf` from the USB stick over FTPS once
-per print (journal row `source == "external"`), in a background task (`asyncio.to_thread`), and delete it
-after reading the grams.
+A print started from Bambu Studio or the printer's screen has no job, so before PR 4 the stage showed the frame.
+`service._read_plan` already fetches that print's `.gcode.3mf` from the USB stick over FTPS once per print
+(journal row `source == "external"`), in a background task, for the grams. PR 4 draws the same file.
 
-- Service: in `_read_plan`, after `plate_plan` and before the file is deleted, run
-  `slice_agent.toolpath.build_toolpaths(dest, data_dir / "foreign" / f"print-{print_id}.toolpath.bin",
-  max_bytes=..., deadline_s=..., max_segments=FOREIGN_MAX_SEGMENTS)` in the same thread. Keyed by the print
-  id (the journal's identity of the print), kept until the next foreign print starts, then dropped.
-- Guards (workshop's `bambu-service` runs with `MemoryMax=200M`, and a 3-hour print peaked at 150 MB):
-  - `FOREIGN_MAX_SEGMENTS = 1_500_000` (about 12 MB of coordinates against `MAX_SEGMENTS = 8_000_000`, about
-    64 MB): `build_toolpaths` gains a `max_segments` argument, default `MAX_SEGMENTS`, so the slice agent is
-    unchanged;
+- Service (`_read_plan`, `_build_foreign_paths`): after the grams are recorded, while the file is still on
+  disk, `foreign.foreign_toolpaths(sliced, folder, print_id)` runs in `asyncio.to_thread`, so MQTT handling and
+  the tab's requests never wait on it. Then the file is deleted as before. Never fetched twice, never built on a
+  tab request (the route and the snapshot only read).
+- Once per print: `_paths_for` holds the journal id last built or tried, and the build runs only while the
+  printer is PREPARE, RUNNING or PAUSE. A file read again at the end (the start missed by a restart) draws
+  nothing.
+- On disk: `data_dir/foreign/print-<id>.toolpath.bin`, keyed by the journal id (the print's identity). Every
+  other `print-*.toolpath.bin` is removed before a build, so at most the current foreign print's file stays.
+- Guards (workshop's `bambu-service` runs with `MemoryMax=200M`, about 84 MB idle, 150 MB at the peak of a
+  3-hour print):
+  - `foreign.TOOLPATH_SEGMENTS = 1_500_000`: `build_toolpaths(..., max_segments=None)` takes a cap, the slice
+    agent keeps `MAX_SEGMENTS = 8_000_000`;
+  - `foreign.TOOLPATH_MAX_FILE = 40 MB`: a bigger `.gcode.3mf` is not read for toolpaths;
+  - `foreign.TOOLPATH_DEADLINE_S = 180`;
   - `max_bytes` stays `MAX_BYTES` (4 MB, thinned above it);
-  - skip a downloaded `.gcode.3mf` over 40 MB (its size on disk, checked before the parse);
-  - parse only there, once per print, never on a tab request;
-  - log once per print on failure (`toolpaths of print N: not written (reason)`), the stage then falls back
-    to the frame quietly;
-  - measure the service's peak RSS during the parse on workshop with the largest file from the stick before
-    merge.
-- Snapshot: for a foreign print, `status.toolpath` (mtime in ms, as a job's `toolpath`) and
-  `status.toolpath_kb`, and a route `/v1/prints/{print_id}/toolpath.bin` next to the job route. The router's
-  `toolpath` action takes `print_id` as well as `job_id`.
-- Tab: `stageMode` treats a running foreign print with `status.toolpath` as a job with `jobId = null`,
-  `printId` set, the file key `toolpath:p<print_id>`. The `model` fallback does not apply (no model).
+  - one log line per print on failure (`print N: toolpaths not written (...)` or `print N: toolpaths failed:
+    <type>`), the stage stays on the frame.
+- Measured 2026-12-03 on the PC (Windows, Python 3.12, peak working set over the process after imports, the
+  slice agent's real files):
+
+  | File | Segments read | Cap | Written | Time | Peak |
+  |---|---|---|---|---|---|
+  | speaker-tensegrity kit, 18.6 MB | 2 882 804 | none | 400 515, thinned | 26 s | +36 MB |
+  | same | over 1.5M | 1.5M | refused | 11 s | +13 MB |
+  | snowflakes kit, 17.4 MB | 1 096 098 | 1.5M | 422 456, thinned | 13 s | +13 MB |
+  | paw-names kit, 16.1 MB | 903 139 | none | 412 515, thinned | 9 s | +13 MB |
+  | coupon plate, 5.5 MB | 468 548 | none | 468 548 | 3 s | +5 MB |
+
+  About 12.5 bytes per segment read, so 1.5M peaks near +20 MB at worst. That is about 105 MB idle and about
+  170 MB at the long print's peak, under 200M. 8M would be about +100 MB. A kit holds every plate, a file Studio
+  sends to the printer holds one, so most foreign prints are well under the cap. The parse is pure Python in a
+  thread: it shares the GIL with the event loop (MQTT stays responsive, slower) for up to a minute on the old
+  laptop.
+- Snapshot (`_status_extras`): for a running print started elsewhere with the file built, `status.toolpath_print`
+  (the journal id), `status.toolpath` (mtime in ms), `status.toolpath_kb` and `status.toolpath_plate` (read from
+  the file's first plate header). Absent otherwise, and absent for our own jobs (their `jobs[].toolpath`).
+- Route: `GET /v1/prints/{print_id}/toolpath.bin`, only for a journal row with no job, 404 «траекторий этой
+  печати нет» otherwise. No path on the server is ever sent.
+- Router: `toolpath` with `print_id` (a whole number, else «Не понял, какая печать.») gets that route and puts
+  the file as `toolpath:p<print_id>`. Still a read, nothing sent to the printer, no import of `bambu_mcp`.
+- Tab: `printerView` gives `running.paths = {printId, version, kb, plate}` only when `job_id` is null. `stageMode`
+  returns `{kind: "paths", jobId: null, printId, plate}` for it (the file's plate, else the printer's), over
+  `PATHS_AUTO_KB` the frame with the «Траектории N МБ» chip (no model to grow). The controller asks
+  `toolpath {print_id}` once per print per page life and parses under the key `p<print_id>:<relay key>`.
 - Importable: yes. `slice_agent` ships in the same wheel as `bambu_mcp` (`pyproject.toml`
   `[tool.hatch.build.targets.wheel] packages = ["src/bambu_mcp", "src/slice_agent", "src/bambu_profiles"]`),
   workshop installs it with `uv sync --frozen --no-dev` into `/srv/bambu/app/.venv` (`deploy/README.md`), and
   `foreign.py` already imports `slice_agent.output` in the running service. `toolpath.py` needs only the
   standard library and `slice_agent.output`.
-- Tests: the service writes the file for a fixture `.gcode.3mf` and the snapshot carries it; over the
-  segment cap or over the size limit no file and one log line; a failure keeps the grams path working; the
-  stage picks `paths` for a foreign print with toolpaths and the frame without.
-- Live check: start a print from Bambu Studio, the stage shows its toolpaths growing within a minute of the
-  start, and `systemctl show bambu-service -p MemoryPeak` stays under 200M.
+- Tests: `tests/slice_agent/test_toolpath.py` (the caller's cap), `tests/test_service.py` (built from the same
+  fetch, old file removed, once per print, not at the end, file cap with one log line, segment cap, fetch
+  failure leaves no toolpaths), `tests/test_app_api.py` (snapshot fields present and absent, the route reads
+  only, never builds), `tests/router/test_hooks.py` (`print_id`), `tests/tab/stage.test.mjs` and
+  `printer.test.mjs` (modes, request, parse key).
+- Live check (`docs/print-tab-visual-check.md`, F1 to F6): a print started from Bambu Studio, its toolpaths
+  within a minute or two of the start, and the service's memory during the build.
 
 ## Test list (all PRs)
 

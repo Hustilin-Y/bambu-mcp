@@ -2,16 +2,15 @@
 
 Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it. Planned stages and their order: `docs/roadmap.md`.
 
-## Print tab: 3D stage for prints started elsewhere (visual step PR 4, planned 2026-12-02)
+## Print tab: 3D stage for prints started elsewhere (visual step PR 4, built 2026-12-03, not deployed)
 
-Plan: `docs/superpowers/plans/2026-12-03-print-tab-visual.md`, Task 13. A print started from Bambu Studio or
-the printer's screen shows the camera frame on the stage, because it has no job and no toolpaths. The service
-already fetches its `.gcode.3mf` over FTPS for the grams: run `slice_agent.toolpath.build_toolpaths` on the
-same file in the same background thread, keyed by the print id, and serve it to the stage. Guards for
-`MemoryMax=200M`: a segment cap of 1.5M (new `max_segments` argument), skip files over 40 MB, once per print,
-log once on failure, fall back to the frame. `slice_agent` is importable in the service's venv (same wheel,
-`foreign.py` already imports it). Live check on a print started from Bambu Studio, with the service's peak
-memory.
+Plan: `docs/superpowers/plans/2026-12-03-print-tab-visual.md`, Task 13. Live check: F1 to F6 in
+`docs/print-tab-visual-check.md`. Open:
+
+- [ ] A print started from Bambu Studio shows its toolpaths on the stage.
+- [ ] The service's memory during the build stays under `MemoryMax=200M` (1.5M segments peaked at +13 MB on the
+  PC, the old laptop may differ).
+- [ ] How long the build takes on workshop, and that the bot answers meanwhile.
 
 ## Printer controls in the Print tab (deferred from the visual step, 2026-12-02)
 
