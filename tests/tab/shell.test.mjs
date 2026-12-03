@@ -185,3 +185,14 @@ test("the logo is a picture of the state's own, kept while named", () => {
   assert.equal(picturesOf([]).logo, null);
   assert.ok(namedKeys({ files: [], logo: { key: "k", at: 1 } }).has("k"));
 });
+
+test("the shell owns every segment: no legacy loader, «Модели» is its own (step 5)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = (name) => readFileSync(new URL(`../../multiclaude/addon/tab/src/${name}`, import.meta.url), "utf8");
+  const main = src("main.jsx");
+  const shell = src("shell.jsx");
+  assert.ok(!/loadLegacy|__LEGACY_URL__/.test(main), "main.jsx still loads legacy");
+  assert.ok(!/mountLegacy|loadLegacy|bt-legacy/.test(shell), "shell.jsx still mounts legacy");
+  assert.match(shell, /<Models \/>/);
+  assert.ok(!/state\?\.models|next\?\.models/.test(shell + src("detail/Detail.jsx")), "the catalog is no longer pushed");
+});

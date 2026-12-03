@@ -1,6 +1,7 @@
 /* Pictures the router put for the page (camera, a start's bed frame, plates, thumbnails, a model's PNG): fetched
  * through the host's api.file once per key (a blob URL) and let go when the state no longer names them. This store
- * releases only keys it fetched itself: legacy («Модели») keeps its own model thumbnails. Pure, no DOM. */
+ * releases only keys it fetched itself, and is the tab's only fetcher: «Модели» thumbnails go through it too.
+ * Pure, no DOM. */
 
 /* The pictures a state names, by what they are. modelFiles: "<id>" a model's preview, "png:<id>" its picture,
  * "tp:<job>" a job's toolpaths. logo: the state's own (the router keeps it apart from the files). */

@@ -1,10 +1,10 @@
 /* The shell's styles, injected as a <style> inside the tab. Every selector sits under .bambu-tab, so the chat
  * page's CSS and this one stay apart, and every colour is a --bt-* variable (theme.js). The bt- controls set
- * what a page-wide button or input rule could otherwise give them. The legacy views keep their own CSS, and the
- * host's font: the tab sets none of its own, every bt- control inherits it. The v3 look (plan
+ * what a page-wide button or input rule could otherwise give them. The tab keeps the host's font: it sets none of
+ * its own, every bt- control inherits it. The v3 look (plan
  * 2026-12-03-print-tab-visual): big radii, raised cards, tiles in a tint of the card. */
 
-/* No background of its own: the chat page's shows through, the same behind the shell and the legacy views. */
+/* No background of its own: the chat page's shows through (its tab box takes the page colour, main.jsx HOST_CSS). */
 .bambu-tab {
   color: var(--bt-text);
   --bt-r-xl: 24px; --bt-r-lg: 22px; --bt-r-md: 18px; --bt-r-sm: 14px; --bt-r-xs: 11px; --bt-r-sheet: 28px;
@@ -456,3 +456,30 @@
 .bambu-tab .bt-actionbar { display: flex; gap: 8px; padding-top: 8px; border-top: 1px solid var(--bt-line); }
 .bambu-tab .bt-bar-main { flex: 1; }
 .bambu-tab .bt-log { max-height: 200px; margin: 4px 0 0; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+
+/* «Модели»: search, source chips, a two-column grid of model cards (print tab v2 step 5) */
+.bambu-tab .bt-models-page { gap: 10px; }
+.bambu-tab .bt-models { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bambu-tab .bt-model {
+  appearance: none; display: flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 0; margin: 0;
+  padding: 0 0 12px; border: 0; border-radius: var(--bt-r-lg); overflow: hidden; font: inherit; text-align: left; cursor: pointer;
+}
+.bambu-tab .bt-model-pic {
+  display: flex; align-items: center; justify-content: center; aspect-ratio: 1 / 1; margin-bottom: 6px; overflow: hidden;
+  background: radial-gradient(120% 90% at 50% 20%, var(--bt-stage-in) 0%, var(--bt-stage-out) 75%);
+}
+.bambu-tab .bt-model-pic img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.bambu-tab .bt-model-empty { position: relative; display: flex; align-items: center; justify-content: center; color: var(--bt-hint); }
+.bambu-tab .bt-model-empty .bt-plate, .bambu-tab .bt-model-empty .bt-plate-top { display: block; }
+.bambu-tab .bt-model-empty .bt-plate-top { width: 84px; height: 84px; background-size: 12px 12px; }
+.bambu-tab .bt-model-empty .bt-icon { position: absolute; width: 30px; height: 30px; margin: 0; }
+.bambu-tab .bt-model-name {
+  padding: 0 12px; font-size: 15px; font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow-wrap: anywhere;
+}
+.bambu-tab .bt-model-src { display: flex; align-items: center; gap: 4px; padding: 0 12px; color: var(--bt-hint); font-size: 13px; }
+.bambu-tab .bt-model-src .bt-icon { width: 14px; height: 14px; margin: 0; }
+.bambu-tab .bt-model-skeleton { cursor: default; }
+.bambu-tab .bt-model-skeleton .bt-model-pic { background: var(--bt-track); opacity: 0.6; }
+.bambu-tab .bt-skeleton-bar { display: block; height: 12px; margin: 4px 12px 0; border-radius: 999px; background: var(--bt-track); opacity: 0.6; }
+.bambu-tab .bt-skeleton-short { width: 45%; }
