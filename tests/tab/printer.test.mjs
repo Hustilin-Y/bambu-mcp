@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { money } from "../../multiclaude/addon/tab/src/format.js";
-import { createThumbs, jobNumbers, jobsLayout, printable, printerView as view, speedName, tilesOf } from "../../multiclaude/addon/tab/src/printer/printer.js";
+import { createThumbs, jobNumbers, jobsLayout, printable, printerView as view, speedName, stepOf, tilesOf } from "../../multiclaude/addon/tab/src/printer/printer.js";
 import { SUBTAB_KEY, loadSubtab, pickSubtab, saveSubtab, subtabItems } from "../../multiclaude/addon/tab/src/printer/subtabs.js";
 
 const NOW = 1_700_000_000;
@@ -288,7 +288,7 @@ test("the task row: percent, time left, layer and the end time, the running job'
   assert.equal(plain(v.task.layer), `Слой 50/120 · до ${until}`);
   assert.equal(v.task.title, "bracket · стол 2");
   assert.deepEqual(v.task.thumb, thumb);
-  assert.deepEqual(v.running, { jobId: 7, plate: 2, layer: 50, total: 120, paths: null });
+  assert.deepEqual(v.running, { jobId: 7, plate: 2, layer: 50, total: 120, paths: null, step: null, preparing: false, still: false });
   assert.equal(view(withStatus("RUNNING", { job_id: null })).task.thumb, null);
 });
 
@@ -347,4 +347,23 @@ test("a print started elsewhere carries the service's toolpaths, only without a 
   assert.equal(view(withStatus("RUNNING", { job_id: 7, ...paths })).running.paths, null);
   assert.equal(view(withStatus("RUNNING", { job_id: null })).running.paths, null);
   assert.equal(view(withStatus("RUNNING", { job_id: null, ...paths, toolpath: null })).running.paths, null);
+});
+
+test("the printer's step: preparing before the first layer, the head still on any step but printing", () => {
+  const step = (code, text) => ({ stage: { code, text } });
+  const prep = view(withStatus("RUNNING", { layer: 0, total_layers: 120, ...step(11, "Определение пластины") }), NOW);
+  assert.deepEqual([prep.running.preparing, prep.running.still], [true, true]);
+  assert.equal(plain(prep.task.layer).startsWith("Подготовка: Определение пластины"), true);
+  assert.ok(!plain(prep.task.layer).includes("Слой"));
+  const unknown = view(withStatus("RUNNING", { layer: 0, total_layers: 120, ...step(99, "Подготовка") }), NOW);
+  assert.ok(plain(unknown.task.layer).startsWith("Подготовка") && !plain(unknown.task.layer).includes("Подготовка:"));
+  const printing = view(withStatus("RUNNING", { layer: 50, total_layers: 120, ...step(0, "Печать") }), NOW);
+  assert.deepEqual([printing.running.preparing, printing.running.still], [false, false]);
+  assert.ok(plain(printing.task.layer).startsWith("Слой 50/120"));
+  const change = view(withStatus("RUNNING", { layer: 50, total_layers: 120, ...step(4, "Смена пластика") }), NOW);
+  assert.deepEqual([change.running.preparing, change.running.still], [false, true]);  // a stop mid-print
+  assert.deepEqual([view(withStatus("PREPARE", {}), NOW).running.preparing, view(withStatus("PAUSE", {}), NOW).running.still], [true, true]);
+  const old = view(withStatus("RUNNING", { layer: 0, total_layers: 120 }), NOW);  // an older service: no step
+  assert.deepEqual([old.running.step, old.running.preparing, old.running.still], [null, false, false]);
+  assert.equal(stepOf({ stage: { code: "x" } }, "RUNNING").step, null);
 });

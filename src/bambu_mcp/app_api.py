@@ -173,6 +173,7 @@ def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Stor
     for entry in status.get("hms") or []:
         entry["text"] = text(entry["code"]) if callable(text) else None
     status["telemetry"] = _telemetry(state)
+    status["stage"] = _stage(state)
     row = _running_print(state, store)
     status["job_id"] = row.job_id if row else None
     status["job_plate"] = row.plate if row else None
@@ -194,6 +195,35 @@ def _foreign_paths(path: Path, print_id: int) -> dict[str, Any]:
         return {}
     return {"toolpath_print": print_id, "toolpath": round(size.st_mtime * 1000),
             "toolpath_kb": math.ceil(size.st_size / 1024), "toolpath_plate": int.from_bytes(head[10:12], "little")}
+
+
+# stg_cur, the printer's step within a print, in the owner's words (the tab's stage waits while it prepares). The
+# codes are the community list of Bambu printers' stages (ha-bambulab, pybambu/const.py CURRENT_STAGE_IDS, no
+# official source); the P2S reported 11 at the start (tests/fixtures/p2s/running_layer0.json). 0 is printing,
+# -1 and 255 idle. Any other code is «Подготовка».
+STAGE_TEXTS: dict[int, str] = {
+    0: "Печать", 1: "Калибровка стола", 2: "Нагрев стола", 3: "Компенсация вибраций", 4: "Смена пластика",
+    5: "Пауза", 6: "Кончился пластик", 7: "Нагрев сопла", 8: "Калибровка экструзии", 9: "Сканирование стола",
+    10: "Проверка первого слоя", 11: "Определение пластины", 12: "Калибровка лидара", 13: "Парковка головы",
+    14: "Очистка сопла", 15: "Проверка температуры сопла", 16: "Пауза", 17: "Пауза: крышка",
+    18: "Калибровка лидара", 19: "Калибровка потока", 20: "Пауза: температура сопла",
+    21: "Пауза: температура стола", 22: "Выгрузка пластика", 23: "Пауза: пропуск шагов", 24: "Загрузка пластика",
+    25: "Калибровка моторов", 26: "Пауза: AMS не отвечает", 27: "Пауза: вентилятор", 28: "Пауза: камера",
+    29: "Охлаждение камеры", 30: "Пауза из G-code", 31: "Калибровка моторов", 32: "Пауза: пластик на сопле",
+    33: "Пауза: резак", 34: "Пауза: первый слой", 35: "Пауза: засор сопла", 40: "Калибровка стола",
+    47: "Калибровка стола", 48: "Калибровка стола", 49: "Нагрев камеры", 54: "Нагрев стола",
+    58: "Прогрев", 64: "Подготовка сопла", 69: "Охлаждение сопла", 70: "Парковка головы",
+    74: "Проверка стола", 76: "Прочистка сопла", 77: "Подготовка AMS", 82: "Стабилизация стола",
+}
+IDLE_STAGES = (-1, 255)
+
+
+def _stage(state: Any) -> dict[str, Any] | None:
+    """{code, text} of the printer's step, None until it says or while idle."""
+    code = getattr(state, "stage", None)
+    if not isinstance(code, int) or isinstance(code, bool) or code in IDLE_STAGES:
+        return None
+    return {"code": code, "text": STAGE_TEXTS.get(code, "Подготовка")}
 
 
 def _telemetry(state: Any) -> dict[str, Any]:

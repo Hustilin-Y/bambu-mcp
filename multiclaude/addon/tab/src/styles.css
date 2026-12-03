@@ -269,6 +269,9 @@
 .bambu-tab .bt-chip-over small { color: var(--bt-hint); font-size: 11px; }
 .bambu-tab .bt-chip-nozzle { top: 12px; left: 12px; }
 .bambu-tab .bt-chip-bed { right: 12px; bottom: 12px; }
+/* The printer's step while it prepares or stops mid-print, centred under the top row */
+.bambu-tab .bt-chip-step { top: 58px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
 .bambu-tab .bt-stage-cam {
   appearance: none; position: absolute; top: 10px; right: 10px; display: inline-flex; align-items: center; justify-content: center;
   width: 44px; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 50%;

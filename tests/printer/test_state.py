@@ -347,3 +347,22 @@ def test_fan_scale_rounds_to_tens():
     def fan(raw):
         return apply(PrinterState.empty(), {"print": {"cooling_fan_speed": raw}}).fan_part
     assert [fan("0"), fan("1"), fan("7"), fan("13"), fan("15"), fan(15)] == [0, 10, 50, 90, 100, 100]
+
+
+# -- stg_cur: the printer's step within a print (the stage waits for preparation) ---------------------------
+
+def test_stage_from_the_recorded_reports():
+    assert apply(PrinterState.empty(), load("running_layer0")).stage == 11  # identifying the build plate
+    assert apply(PrinterState.empty(), load("running_layer1")).stage == 0
+    assert apply(PrinterState.empty(), load("running_mid")).stage == 0
+    assert apply(PrinterState.empty(), load("finish")).stage == -1
+    assert apply(PrinterState.empty(), load("pushall_idle")).stage == -1
+    assert PrinterState.empty().stage is None
+
+
+@pytest.mark.synthetic
+def test_a_delta_without_stg_cur_keeps_the_stage():
+    s = apply(apply(PrinterState.empty(), load("running_layer0")), {"print": {"mc_percent": 1}})
+    assert s.stage == 11
+    assert apply(s, {"print": {"stg_cur": 0}}).stage == 0
+    assert apply(s, {"print": {"stg_cur": "x"}}).stage is None

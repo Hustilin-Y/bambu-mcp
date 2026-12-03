@@ -154,9 +154,10 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
-const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; varying vec3 vn; varying vec3 vc;
-varying float vz;
-void main() { vn = n; vc = c; vz = p.z; gl_Position = m * vec4(p, 1.0); }`;
+// place: the print head's spot (xyz) and scale (w), (0, 0, 0, 1) for everything else
+const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; uniform vec4 place; varying vec3 vn;
+varying vec3 vc; varying float vz;
+void main() { vec3 q = p * place.w + place.xyz; vn = n; vc = c; vz = q.z; gl_Position = m * vec4(q, 1.0); }`;
 // clip: the band of z drawn (the growing model of the status card's stage), tint: a colour mixed in (its ghost)
 const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; varying float vz; uniform vec3 light; uniform float lit;
 uniform float alpha; uniform vec2 clip; uniform vec4 tint;
@@ -167,12 +168,41 @@ const MODEL_GHOST_ALPHA = 0.3;  // the model above the clip: faint, so the shape
 const MODEL_GHOST_TINT = 0.5;  // half its own colour, so it shows on a light bed and a dark one
 const OPEN = [-1e4, 1e4];  // no clip (mediump holds 2^14)
 
-/* The nozzle marker as line pairs: a cross of size mm along x and y and a stem of stem mm up z, at point. */
-export function markerVertices([x, y, z], size = 3, stem = 10) {
-  return new Float32Array([x - size, y, z, x + size, y, z, x, y - size, z, x, y + size, z, x, y, z, x, y, z + stem]);
+/* A generic print head with its nozzle tip at the origin, in mm: a cone nozzle (nozzle mm tall, radius r at its top)
+ * under a box carriage (size x size x height). {tri, normals: triangles, lines: the outline as line pairs}, built
+ * once per mount and moved by the place uniform. No maker's shape: a box on a cone. */
+export function headMesh(size = 20, height = 14, nozzle = 12, r = 4, sides = 8) {
+  const tri = [];
+  const normals = [];
+  const lines = [];
+  const h = size / 2;
+  const [z0, z1] = [nozzle, nozzle + height];
+  const corner = (i) => [[-h, -h], [h, -h], [h, h], [-h, h]][i % 4];
+  const quad = (a, b, c, d, nv) => { tri.push(...a, ...b, ...c, ...a, ...c, ...d); for (let k = 0; k < 6; k++) normals.push(...nv); };
+  quad([-h, -h, z1], [h, -h, z1], [h, h, z1], [-h, h, z1], [0, 0, 1]);
+  quad([-h, -h, z0], [-h, h, z0], [h, h, z0], [h, -h, z0], [0, 0, -1]);
+  for (let i = 0; i < 4; i++) {
+    const [ax, ay] = corner(i);
+    const [bx, by] = corner(i + 1);
+    const nv = norm([ax + bx, ay + by, 0]);
+    quad([ax, ay, z0], [bx, by, z0], [bx, by, z1], [ax, ay, z1], nv);
+    lines.push(ax, ay, z0, bx, by, z0, ax, ay, z1, bx, by, z1, ax, ay, z0, ax, ay, z1);
+  }
+  for (let i = 0; i < sides; i++) {
+    const [a0, a1] = [(2 * Math.PI * i) / sides, (2 * Math.PI * (i + 1)) / sides];
+    const [p0, p1] = [[r * Math.cos(a0), r * Math.sin(a0), z0], [r * Math.cos(a1), r * Math.sin(a1), z0]];
+    tri.push(0, 0, 0, ...p1, ...p0);
+    const mid = (a0 + a1) / 2;
+    const nv = norm([Math.cos(mid) * nozzle, Math.sin(mid) * nozzle, r]);
+    for (let k = 0; k < 3; k++) normals.push(...nv);
+    lines.push(...p0, ...p1);
+    if (i % 2 === 0) lines.push(0, 0, 0, ...p0);
+  }
+  return { tri: new Float32Array(tri), normals: new Float32Array(normals), lines: new Float32Array(lines) };
 }
+const HEAD_OUTLINE = 0.45;  // the outline's share of the head's colour: darker, so the head reads on both themes
 
-/* Draw model on canvas: {setPlate(n), setLines(lines), setMarker(point, rgb), setClip(z, rgb), destroy()}. bed: [x, y]
+/* Draw model on canvas: {setPlate(n), setLines(lines), setHead(point, rgb, scale), setClip(z, rgb), destroy()}. bed: [x, y]
  * mm, drawn as an outline under the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn
  * unlit after the model. maxDpr caps the canvas's pixel ratio, pose {yaw, pitch} (radians) the first view. */
 export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0, inline: startInline = true, spin = true, onTouch,
@@ -191,7 +221,8 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   gl.useProgram(program);
   const loc = { p: gl.getAttribLocation(program, "p"), n: gl.getAttribLocation(program, "n"), c: gl.getAttribLocation(program, "c"),
     m: gl.getUniformLocation(program, "m"), light: gl.getUniformLocation(program, "light"), lit: gl.getUniformLocation(program, "lit"),
-    alpha: gl.getUniformLocation(program, "alpha"), clip: gl.getUniformLocation(program, "clip"), tint: gl.getUniformLocation(program, "tint") };
+    alpha: gl.getUniformLocation(program, "alpha"), clip: gl.getUniformLocation(program, "clip"), tint: gl.getUniformLocation(program, "tint"),
+    place: gl.getUniformLocation(program, "place") };
   const buffers = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer() };
   let centre = [0, 0, 0];
   let radius = 1;
@@ -200,7 +231,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   let view = { ...home, pan: [...home.pan] };
   let lost = false;
   let extra = null;  // the line layer: {p, c, count, bounds}
-  let marker = null;  // the nozzle marker: {p, c, count}
+  let head = null;  // the print head: {mesh buffers, at: [x, y, z], scale, rgb} once set, at null while hidden
   let clip = null;  // {z, rgb}: the model drawn up to z, the rest as a ghost in rgb
   const look = { yaw: pose?.yaw ?? -0.7, pitch: pose?.pitch ?? 0.6 };
 
@@ -286,6 +317,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     gl.uniform1f(loc.lit, 1);
     gl.uniform1f(loc.alpha, 1);
     gl.uniform4f(loc.tint, 0, 0, 0, 0);
+    gl.uniform4f(loc.place, 0, 0, 0, 1);
     gl.uniform2f(loc.clip, OPEN[0], clip ? clip.z : OPEN[1]);
     attribute(loc.p, buffers.p);
     attribute(loc.n, buffers.n);
@@ -328,12 +360,25 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       gl.disable(gl.BLEND);
       gl.uniform1f(loc.alpha, 1);
     }
-    if (marker) {  // over everything: the nozzle never hides behind the walls it prints
-      gl.disable(gl.DEPTH_TEST);
-      attribute(loc.p, marker.p);
-      attribute(loc.c, marker.c);
-      gl.drawArrays(gl.LINES, 0, marker.count);
-      gl.enable(gl.DEPTH_TEST);
+    if (head?.at) {  // over everything (the depth cleared): the head never hides behind the walls it prints
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.uniform4f(loc.place, head.at[0], head.at[1], head.at[2], head.scale);
+      gl.uniform1f(loc.lit, 1);
+      attribute(loc.p, head.p);
+      attribute(loc.n, head.n);
+      attribute(loc.c, head.c);
+      gl.drawArrays(gl.TRIANGLES, 0, head.count);
+      gl.uniform1f(loc.lit, 0);
+      if (loc.n >= 0) {
+        gl.disableVertexAttribArray(loc.n);
+        gl.vertexAttrib3f(loc.n, 0, 0, 1);
+      }
+      gl.depthFunc(gl.LEQUAL);  // the outline on the box's own edges
+      attribute(loc.p, head.lp);
+      attribute(loc.c, head.lc);
+      gl.drawArrays(gl.LINES, 0, head.lines);
+      gl.depthFunc(gl.LESS);
+      gl.uniform4f(loc.place, 0, 0, 0, 1);
     }
   }
 
@@ -439,7 +484,6 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     requestAnimationFrame(step);
   }
   let shownPlate = first;
-  const drop = (set) => { if (set) { gl.deleteBuffer(set.p); gl.deleteBuffer(set.c); } };
 
   return {
     setPlate(plate) { spinning = null; shownPlate = plate; upload(plate); },
@@ -466,18 +510,30 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       if (!model.groups.length && extra && extra.bounds.join() !== before) { spinning = null; upload(shownPlate); }
       else redraw();
     },
-    /* The nozzle marker at point [x, y, z] mm in rgb (0..1), null: none. Drawn unlit after the lines. */
-    setMarker(point, rgb = [0.2, 0.5, 0.8]) {
-      drop(marker);
-      marker = null;
-      if (point) {
-        const pos = markerVertices(point);
-        marker = { p: gl.createBuffer(), c: gl.createBuffer(), count: pos.length / 3 };
-        gl.bindBuffer(gl.ARRAY_BUFFER, marker.p);
-        gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, marker.c);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(Array.from({ length: marker.count }, () => rgb).flat()), gl.STATIC_DRAW);
+    /* The print head with its nozzle tip at point [x, y, z] mm, in rgb (0..1) with a darker outline, scale times
+     * headMesh's size. null: hidden. The mesh is uploaded once, a new point only moves it, a new colour recolours it. */
+    setHead(point, rgb = [0.2, 0.5, 0.8], scale = 1) {
+      if (!point) {
+        if (head) head.at = null;
+        redraw();
+        return;
       }
+      if (!head) {
+        const mesh = headMesh();
+        const upload = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
+        head = { p: upload(mesh.tri), n: upload(mesh.normals), lp: upload(mesh.lines), c: gl.createBuffer(), lc: gl.createBuffer(),
+          count: mesh.tri.length / 3, lines: mesh.lines.length / 3, rgb: null };
+      }
+      if (head.rgb?.join() !== rgb.join()) {
+        const fill = (n, c) => new Float32Array(Array.from({ length: n }, () => c).flat());
+        gl.bindBuffer(gl.ARRAY_BUFFER, head.c);
+        gl.bufferData(gl.ARRAY_BUFFER, fill(head.count, rgb), gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, head.lc);
+        gl.bufferData(gl.ARRAY_BUFFER, fill(head.lines, rgb.map((v) => v * HEAD_OUTLINE)), gl.STATIC_DRAW);
+        head.rgb = [...rgb];
+      }
+      head.at = [point[0], point[1], point[2]];
+      head.scale = scale > 0 ? scale : 1;
       redraw();
     },
     /* The model drawn up to z mm, the rest as a faint ghost in rgb (0..1). null: the whole model. */

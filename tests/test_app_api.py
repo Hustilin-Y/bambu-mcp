@@ -880,3 +880,21 @@ def test_snapshot_slot_spool_has_its_net_grams(api_env):
     api_env.store.map_slot(0, 1, spool)
     slots = {s["slot"]: s for s in build_snapshot(*api_env, now=NOW)["slots"]}
     assert slots[2]["spool"]["net_g"] == 1000 and slots[2]["spool"]["remaining_g"] == 1000
+
+
+# -- the printer's step within a print (stg_cur) ---------------------------------------------------------------
+
+
+def test_snapshot_names_the_printers_step(tmp_path):
+    for code, want in ((11, {"code": 11, "text": "Определение пластины"}), (0, {"code": 0, "text": "Печать"}),
+                       (2, {"code": 2, "text": "Нагрев стола"}), (99, {"code": 99, "text": "Подготовка"}),
+                       (-1, None), (255, None), (None, None)):
+        env = _env(tmp_path / str(code), stage=code)
+        assert build_snapshot(*env, now=NOW)["status"]["stage"] == want, code
+        env.store.close()
+
+
+def test_stage_texts_have_no_dash_or_semicolon():
+    from bambu_mcp.app_api import STAGE_TEXTS
+
+    assert all("—" not in t and ";" not in t and t for t in STAGE_TEXTS.values())

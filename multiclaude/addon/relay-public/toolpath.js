@@ -91,9 +91,10 @@ function boundsOf(plate) {
  * upTo: the current layer (default the last), drawn at full colour, the ones below dimmer. above: draw the
  * layers over it too, as solid. ghost: the layers over it as a see-through set of their own ({pos, col,
  * count}, drawn translucent by the viewer), so the current layer shows in place. hidden: features left out. */
+// upTo -1: no layer printed yet (the status card's stage while the printer prepares), everything a ghost.
 export function lines(plate, { upTo, above = false, ghost = false, hidden = new Set() } = {}) {
   const top = plate.layers.length - 1;
-  const current = upTo == null ? top : Math.max(0, Math.min(top, upTo));
+  const current = upTo == null ? top : Math.max(-1, Math.min(top, upTo));
   const last = above || upTo == null ? top : current;
   const out = pack(plate, 0, last, (l) => (l === current ? 1 : DIM), hidden);
   out.bounds = boundsOf(plate);

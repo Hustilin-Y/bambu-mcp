@@ -40,7 +40,7 @@ export function printerView(state, now = Date.now() / 1000) {
         : status.remaining_min != null ? `Принтер занят до ${clock(now + status.remaining_min * 60)}` : "Принтер занят";
   const hero = heroOf(snap, state, buttons, now);
   const running = { jobId: whole(status.job_id), plate: whole(status.job_plate) ?? whole(status.plate),
-    layer: whole(status.layer), total: whole(status.total_layers), paths: foreignPaths(status) };
+    layer: whole(status.layer), total: whole(status.total_layers), paths: foreignPaths(status), ...stepOf(status, gcode) };
   return {
     loading: false,
     down,
@@ -195,6 +195,17 @@ function chipsOf(t) {
   return { nozzle: heat(x.nozzle, x.nozzle_target), bed: heat(x.bed, x.bed_target) };
 }
 
+/* What the printer does within the print (stg_cur, status.stage from the service): its step, whether it still
+ * prepares (PREPARE, or RUNNING before the first layer with the step known: heating, levelling, the plate check),
+ * and whether the head stands (preparing, a pause, a stop mid-print such as a filament change). Without the step
+ * (an older service) RUNNING counts as printing, as before. */
+export function stepOf(status, gcode) {
+  const s = status.stage;
+  const step = s && Number.isInteger(s.code) ? { code: s.code, text: typeof s.text === "string" && s.text ? s.text : "Подготовка" } : null;
+  const preparing = gcode === "PREPARE" || (gcode === "RUNNING" && step != null && !(whole(status.layer) >= 1));
+  return { step, preparing, still: preparing || gcode === "PAUSE" || (step != null && step.code !== 0) };
+}
+
 /* A print started elsewhere's toolpaths, built by the service from its file (plan 2026-12-03-print-tab-visual,
  * Task 13): the journal's print id, the file's version, size and plate. null without them. */
 function foreignPaths(status) {
@@ -207,7 +218,9 @@ function foreignPaths(status) {
  * percent the state's word (hero) is the big text. */
 function taskOf(status, hero, running, thumbs, now) {
   const left = hero.progress != null && status.remaining_min != null && status.gcode_state === "RUNNING" ? status.remaining_min : null;
-  const layer = status.layer != null && status.total_layers ? `Слой ${status.layer}/${status.total_layers}` : "";
+  const named = running.step && running.step.code !== 0 && running.step.text !== "Подготовка" ? running.step.text : null;
+  const layer = running.preparing ? (named ? `Подготовка: ${named}` : "Подготовка")
+    : status.layer != null && status.total_layers ? `Слой ${status.layer}/${status.total_layers}` : "";
   const until = left != null ? `до ${clock(now + left * 60)}` : "";
   const plate = running.plate;
   return {
@@ -215,7 +228,7 @@ function taskOf(status, hero, running, thumbs, now) {
     title: [status.job_name, status.job_name && plate ? `стол ${plate}` : ""].filter(Boolean).join(" · ") || null,
     percent: hero.progress,
     left: left != null ? `ещё ${minutes(left)}` : null,
-    layer: hero.progress != null ? [layer, until].filter(Boolean).join(" · ") || null : null,
+    layer: hero.progress != null || running.preparing ? [layer, until].filter(Boolean).join(" · ") || null : null,
     word: hero.word, tone: hero.tone, codes: hero.codes,
     // the word says it already: a pause without a reason does not repeat «на паузе» under «На паузе»
     line: (hero.progress != null && hero.tone === "run") || hero.line?.toLowerCase() === hero.word.toLowerCase() ? null : hero.line,
