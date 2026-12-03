@@ -94,6 +94,9 @@ class PrinterState:
     fan_chamber: int | None = None  # percent, big_fan2_speed (0..15)
     speed_level: int | None = None  # spd_lvl: 1 silent, 2 standard, 3 sport, 4 ludicrous
     speed_percent: int | None = None  # spd_mag
+    # stg_cur: what the printer is doing within a print. 0 printing, -1 / 255 idle, else a preparation step
+    # (heating, levelling, plate check, ...) or a mid-print stop (filament change, pause). None until said.
+    stage: int | None = None
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -378,6 +381,7 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         ("task_id", "task_id", _str),
         ("gcode_start_time", "gcode_start_time", _str),
         ("gcode_file", "gcode_file", _str),
+        ("stg_cur", "stage", _int),
     ):
         if key in p:
             changes[field] = conv(p[key])
