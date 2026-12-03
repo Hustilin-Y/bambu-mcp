@@ -28,7 +28,7 @@ test("the camera button turns the stage to the other one, only with a frame", ()
 // -- PR 3: the 3D modes and the controller ------------------------------------------------------
 import { readFileSync } from "node:fs";
 import { clearPathsFile, loadPathsFile } from "../../multiclaude/addon/tab/src/detail/pathsFile.js";
-import { clipZ, createStage, displayKind, layerIndex, markerAt, markerPath, stageFps, stageMode }
+import { clipZ, createStage, displayKind, headScale, layerIndex, markerAt, markerPath, shownLayer, stageFps, stageMode, stepChip }
   from "../../multiclaude/addon/tab/src/printer/stage.js";
 import * as toolpath from "../../multiclaude/addon/relay-public/toolpath.js";
 
@@ -137,7 +137,7 @@ function rig({ reducedMotion = false, mountThrows = false } = {}) {
       mount: (canvas, model, opts) => {
         if (mountThrows) throw new Error("WebGL is off");
         const handle = { opts, lost: opts.onLost, destroyed: false,
-          setLines: (l) => log.push(["setLines", l?.count]), setMarker: (p) => log.push(["marker", p]),
+          setLines: (l) => log.push(["setLines", l?.count]), setHead: (p, rgb, scale) => log.push(["marker", p, scale]),
           setClip: (z) => log.push(["clip", z]), destroy() { this.destroyed = true; log.push(["destroy"]); } };
         handles.push(handle);
         return handle;
@@ -313,4 +313,50 @@ test("a print started elsewhere without its toolpaths stays on the frame and ask
   const stage = r.make();
   stage.update(foreign({ running: { jobId: null, plate: 1, layer: 1, total: 2, paths: null } }));
   assert.deepEqual([stage.get().threeD, r.requests.length], [null, 0]);
+});
+
+/* The printer prepares (heating, levelling, the plate check) before the first layer: nothing grows, the head waits. */
+const prep = (extra = {}) => ({ jobId: 7, plate: 1, layer: 0, total: 2, step: { code: 11, text: "Определение пластины" },
+  preparing: true, still: true, ...extra });
+
+test("preparing: every layer a ghost, the model's cut at the bed, the head's scale for the part", () => {
+  assert.equal(shownLayer({ layers: [{ number: 1 }, { number: 2 }] }, prep(), "RUNNING"), -1);
+  assert.equal(shownLayer({ layers: [{ number: 1 }, { number: 2 }] }, { layer: 2 }, "RUNNING"), 1);
+  assert.equal(clipZ(prep({ layer: 1 }), "RUNNING", [0, 0, 2, 10, 10, 12]), 2);
+  assert.equal(toolpath.lines(PLATE, { upTo: -1, ghost: true }).count, 0, "nothing solid");
+  assert.equal(toolpath.lines(PLATE, { upTo: -1, ghost: true }).ghost.count, 8, "all four segments as the ghost");
+  assert.equal(headScale([0, 0, 0, 80, 40, 10]), 1);
+  assert.equal(headScale([0, 0, 0, 10, 10, 10]), 0.5);
+  assert.equal(headScale([0, 0, 0, 250, 250, 10]), 1.5);
+  assert.equal(headScale(null), 1);
+});
+
+test("preparing: no growth and no motion until the step is printing and the layer at least 1", async () => {
+  const r = rig();
+  const stage = r.make();
+  const at = (running) => withFile(busy("RUNNING", { running }), { "tp:7": { key: "k1", at: 1 } });
+  stage.update(at(prep()));
+  await ticks();
+  assert.deepEqual(r.log.filter(([w]) => w === "lines").map(([, i]) => i), [-1]);
+  assert.equal(r.timers.count("interval"), 0, "the head waits");
+  const parked = r.log.filter(([w]) => w === "marker").at(-1)[1];
+  const plate = toolpath.parse(fixture("kit.toolpath.bin")).plates[0];
+  assert.deepEqual(parked, markerAt(markerPath(plate, 0), 0), "over the first layer's first point");
+  r.tick(6000);
+  stage.update(at({ jobId: 7, plate: 1, layer: 1, total: 2, step: { code: 0, text: "Печать" }, preparing: false, still: false }));
+  assert.deepEqual(r.log.filter(([w]) => w === "lines").map(([, i]) => i), [-1, 0]);
+  assert.equal(r.timers.count("interval"), 1, "printing: the head runs");
+  stage.update(at({ jobId: 7, plate: 1, layer: 1, total: 2, step: { code: 4, text: "Смена пластика" }, preparing: false, still: true }));
+  assert.equal(r.timers.count("interval"), 0, "a filament change mid-print: the head stands");
+  stage.destroy();
+});
+
+test("the step chip: while preparing or stopped mid-print, never while printing or down", () => {
+  assert.equal(stepChip(busy("RUNNING", { running: prep() })), "Определение пластины");
+  assert.equal(stepChip(busy("PREPARE", { running: prep({ step: null }) })), "Подготовка");
+  assert.equal(stepChip(busy("RUNNING", { running: prep({ step: { code: 4, text: "Смена пластика" }, preparing: false }) })), "Смена пластика");
+  assert.equal(stepChip(busy("RUNNING", { running: prep({ step: { code: 0, text: "Печать" }, preparing: false }) })), null);
+  assert.equal(stepChip(busy("RUNNING", { running: { jobId: 7, layer: 5 } })), null, "an older service: as before");
+  assert.equal(stepChip(busy("RUNNING", { running: prep(), down: "x" })), null);
+  assert.equal(stepChip(busy("IDLE", { running: prep() })), null);
 });

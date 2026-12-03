@@ -48,6 +48,15 @@ export function stageMode(v, now = Date.now() / 1000, big = false) {
   return out.modelId ? { ...out, kind: "model" } : { ...out, kind: base.kind };
 }
 
+/* The printer's step over the stage: while it prepares («Нагрев стола», else «Подготовка») or stops mid-print
+ * («Смена пластика»). Nothing while it prints, idles or the service is down. */
+export function stepChip(v) {
+  if (!v || v.down || !BUSY.includes(v.status?.state)) return null;
+  const step = v.running?.step;
+  if (step && step.code !== 0) return step.text;
+  return v.running?.preparing ? "Подготовка" : null;
+}
+
 /* What the stage shows now: the 3D view when it is up (the camera button turns it to the frame), else the frame or
  * the empty plate. threeD: the controller's "paths" | "model" | null. */
 export function displayKind(v, now, flipped, threeD) {
@@ -66,13 +75,18 @@ export function layerIndex(layers, layer, state) {
   return index;
 }
 
+/* The layer drawn solid on the stage: -1 (all a ghost) while the printer prepares, else layerIndex's. */
+export function shownLayer(plate, running, state) {
+  return running?.preparing ? -1 : layerIndex(plate?.layers, running?.layer, state);
+}
+
 /* The model's cut: bounds [x0, y0, z0, x1, y1, z1] mm at the share of layers printed. The bed for PREPARE, the top
  * for FINISH, null (the whole model) when the printer has not said. */
 export function clipZ(running, state, bounds) {
   if (!bounds) return null;
   const [z0, z1] = [bounds[2], bounds[5]];
   if (state === "FINISH") return z1;
-  if (state === "PREPARE") return z0;
+  if (state === "PREPARE" || running?.preparing) return z0;
   if (!(running?.total > 0) || running?.layer == null) return null;
   return z0 + Math.max(0, Math.min(1, running.layer / running.total)) * (z1 - z0);
 }
@@ -114,7 +128,15 @@ export function markerAt(path, mm) {
   return at(i, path.len[i] ? Math.min(1, (m - path.cum[i]) / path.len[i]) : 0);
 }
 
-/* How often the marker may move for the lines drawn: 15 fps, 5 fps, or still. */
+/* The print head's scale for the part's footprint (bounds [x0, y0, z0, x1, y1, z1] mm): the 20 mm head at 80 mm,
+ * smaller over a small part so it does not hide it, larger over a big one so it still reads. */ 
+export function headScale(bounds) {
+  if (!bounds) return 1;
+  const span = Math.max(bounds[3] - bounds[0], bounds[4] - bounds[1]);
+  return Number.isFinite(span) && span > 0 ? Math.max(0.5, Math.min(1.5, span / 80)) : 1;
+}
+
+/* How often the head may move for the lines drawn: 15 fps, 5 fps, or still. */
 export function stageFps(segments) {
   return segments <= 150000 ? 15 : segments <= 400000 ? 5 : 0;
 }
@@ -157,17 +179,18 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     load = null;
   }
 
-  /* The marker runs while printing, shown, and the lines leave it frames. Else it stands at the layer's start. */
+  /* The head runs while printing (not preparing, paused or stopped mid-print), shown, and the lines leave it frames.
+   * Else it stands at the layer's start: preparing, the first layer's, where the print begins. */
   function placeMarker() {
     const x = load;
     if (!x?.handle || x.kind !== "paths" || x.error) { stopMarker(); return; }
     const path = marker.path;
-    if (!path) { stopMarker(); x.handle.setMarker?.(null); return; }
+    if (!path) { stopMarker(); x.handle.setHead?.(null); return; }
     const fps = stageFps(x.segments || 0);
-    const run = visible && !destroyed && v?.status?.state === "RUNNING" && !reducedMotion && fps > 0;
+    const run = visible && !destroyed && v?.status?.state === "RUNNING" && !v?.running?.still && !reducedMotion && fps > 0;
     if (!run) {
       stopMarker();
-      x.handle.setMarker?.(markerAt(path, marker.mm), colors().accent);
+      x.handle.setHead?.(markerAt(path, marker.mm), colors().accent, x.scale);
       return;
     }
     if (marker.timer && marker.fps === fps) return;
@@ -175,7 +198,7 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     marker.fps = fps;
     marker.timer = timers.setInterval(() => {
       marker.mm += MARKER_MM_S / fps;
-      load?.handle?.setMarker?.(markerAt(marker.path, marker.mm), colors().accent);
+      load?.handle?.setHead?.(markerAt(marker.path, marker.mm), colors().accent, load.scale);
     }, 1000 / fps);
   }
 
@@ -185,7 +208,7 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     const x = load;
     if (!x?.handle || x.error) return;
     const state = v?.status?.state;
-    const due = x.kind === "paths" ? layerIndex(x.plate.layers, v?.running?.layer, state) !== x.index
+    const due = x.kind === "paths" ? shownLayer(x.plate, v?.running, state) !== x.index
       : clipZ(v?.running, state, x.bounds) !== x.z;
     if (!due) { placeMarker(); return; }
     const wait = REBUILD_MS - (clock() - rebuiltAt);
@@ -199,11 +222,13 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     rebuiltAt = clock();
     const state = v?.status?.state;
     if (x.kind === "paths") {
-      x.index = layerIndex(x.plate.layers, v?.running?.layer, state);
+      x.index = shownLayer(x.plate, v?.running, state);
       const lines = x.tp.lines(x.plate, { upTo: x.index, ghost: true, hidden: STAGE_HIDDEN });
       x.handle.setLines(lines);
       x.segments = lines.count / 2;
-      marker = { ...marker, path: markerPath(x.plate, x.index), mm: 0 };
+      x.scale = headScale(lines.bounds);
+      // preparing: the head parked over the first layer's first point, where the print will begin
+      marker = { ...marker, path: markerPath(x.plate, Math.max(0, x.index)), mm: 0 };
       stopMarker();
       placeMarker();
     } else {

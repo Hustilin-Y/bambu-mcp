@@ -164,12 +164,17 @@ async function mounted(opts = {}, model = { groups: [], plates: [] }) {
   return { handle, calls, canvas, flush };
 }
 
-test("the marker is a cross on the point and a stem up z", async () => {
-  const { markerVertices } = await import("../../multiclaude/addon/relay-public/viewer.js");
-  const v = markerVertices([10, 20, 5]);
-  assert.equal(v.length, 18);
-  assert.deepEqual([...v.slice(12)], [10, 20, 5, 10, 20, 15]);
-  assert.deepEqual([...v.slice(0, 6)], [7, 20, 5, 13, 20, 5]);
+test("the head: a box carriage over a cone nozzle whose tip is the origin, with an outline", async () => {
+  const { headMesh } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const m = headMesh();
+  assert.equal(m.tri.length, (12 + 8) * 9, "12 box triangles and 8 nozzle ones");
+  assert.equal(m.normals.length, m.tri.length);
+  const zs = [...m.tri].filter((_, i) => i % 3 === 2);
+  assert.deepEqual([Math.min(...zs), Math.max(...zs)], [0, 26], "the tip on the point, the box 14 mm over a 12 mm nozzle");
+  const xs = [...m.tri].filter((_, i) => i % 3 === 0);
+  assert.deepEqual([Math.min(...xs), Math.max(...xs)], [-10, 10], "20 mm wide");
+  assert.equal(m.lines.length % 6, 0);
+  assert.ok(m.normals.every(Number.isFinite));
 });
 
 test("maxDpr caps the canvas's pixel ratio, the detail keeps the device's", async () => {
@@ -179,18 +184,35 @@ test("maxDpr caps the canvas's pixel ratio, the detail keeps the device's", asyn
   assert.deepEqual([full.canvas.width, full.canvas.height], [300, 150]);
 });
 
-test("setMarker draws one more LINES call, null deletes its buffer and the call", async () => {
+test("setHead uploads the mesh once, moves it by the place uniform, null hides it", async () => {
   const s = await mounted();
-  const lines = () => s.calls.filter(([w, mode]) => w === "drawArrays" && mode === "LINES").length;
+  const count = (w, mode) => s.calls.filter(([c, m]) => c === w && (mode == null || m === mode)).length;
+  const places = () => s.calls.filter(([w, name]) => w === "uniform4f" && name === "place").map((c) => c.slice(2));
   s.calls.length = 0;
-  s.handle.setMarker([1, 2, 3], [0, 0, 1]);
+  s.handle.setClip(null);  // one plain frame to count against
   s.flush();
-  const withMarker = lines();
+  const plainTriangles = count("drawArrays", "TRIANGLES");
+  const plainLines = count("drawArrays", "LINES");
   s.calls.length = 0;
-  s.handle.setMarker(null);
+  s.handle.setHead([1, 2, 3], [0, 0, 1], 0.5);
   s.flush();
-  assert.equal(s.calls.filter(([w]) => w === "deleteBuffer").length, 2);
-  assert.equal(lines(), withMarker - 1);
+  assert.equal(count("createBuffer"), 5, "positions, normals, outline, two colours");
+  assert.deepEqual(places().filter(([, , , w]) => w === 0.5).at(-1), [1, 2, 3, 0.5]);
+  assert.equal(count("drawArrays", "TRIANGLES"), plainTriangles + 1);
+  assert.equal(count("drawArrays", "LINES"), plainLines + 1);
+  assert.ok(s.calls.some(([w, bit]) => w === "clear" && bit === "DEPTH_BUFFER_BIT"), "drawn over the walls");
+  assert.ok(plainTriangles >= 1 && plainLines >= 1);
+  s.calls.length = 0;
+  s.handle.setHead([4, 5, 6], [0, 0, 1], 0.5);
+  s.flush();
+  assert.equal(count("createBuffer") + count("bufferData"), 0, "a move uploads nothing");
+  assert.deepEqual(places().filter(([, , , w]) => w === 0.5).at(-1), [4, 5, 6, 0.5]);
+  s.calls.length = 0;
+  s.handle.setHead(null);
+  s.flush();
+  assert.equal(count("drawArrays", "TRIANGLES"), plainTriangles);
+  assert.equal(count("drawArrays", "LINES"), plainLines);
+  assert.ok(places().every(([x, y, z, w]) => x === 0 && y === 0 && z === 0 && w === 1));
 });
 
 test("setClip passes the cut to the shader and draws the ghost, null restores the full draw", async () => {

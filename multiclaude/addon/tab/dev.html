@@ -25,7 +25,10 @@
     <button id="confirm" type="button">Подтверждение: нет</button>
     <button id="back" type="button">Назад (Telegram)</button>
     <select id="stage"><option value="paths">сцена: траектории</option><option value="model">сцена: модель</option>
-      <option value="big">сцена: большие траектории</option><option value="none">сцена: нет 3D</option></select></div>
+      <option value="big">сцена: большие траектории</option><option value="none">сцена: нет 3D</option></select>
+    <select id="step"><option value="0">шаг: печать</option><option value="11">шаг: определение пластины</option>
+      <option value="2">шаг: нагрев стола</option><option value="4">шаг: смена пластика</option>
+      <option value="">шаг: старый сервис</option></select></div>
   <div id="root"></div>
   <script type="module">
     import { mount } from "/src/main.jsx";
@@ -165,6 +168,8 @@
     const BLOBS = { tp7: URL.createObjectURL(new Blob([conePaths()])), mdl7: URL.createObjectURL(new Blob([coneModel()])) };
     let stageMode = "paths";
     let layerNow = 50;
+    let stepNow = 0;  // stg_cur: 0 printing, 11 and 2 preparing (layer 0), 4 a filament change mid-print, null an older service
+    const STEP_TEXTS = { 0: "Печать", 2: "Нагрев стола", 4: "Смена пластика", 11: "Определение пластины" };
     const asked = new Set();
     const now = Math.floor(Date.now() / 1000);
     const TELEMETRY = { nozzle: 220.4, nozzle_target: 220, bed: 60.2, bed_target: 60, chamber: 34, fan_part: 90, fan_aux: 50,
@@ -217,8 +222,11 @@
     /* The state the router would push for the dev bar's choices. */
     function build() {
       const at = Math.floor(Date.now() / 1000);
-      const status = { ...STATUSES[printerState], layer: STATUSES[printerState].layer ? layerNow : undefined,
-        percent: STATUSES[printerState].percent ? Math.round((layerNow / LAYERS) * 100) : undefined };
+      const preparing = printerState === "running" && (stepNow === 11 || stepNow === 2);
+      const shown = preparing ? 0 : layerNow;
+      const status = { ...STATUSES[printerState], layer: STATUSES[printerState].layer ? shown : undefined,
+        percent: STATUSES[printerState].percent ? Math.round((shown / LAYERS) * 100) : undefined,
+        stage: stepNow == null || !STATUSES[printerState].layer ? null : { code: stepNow, text: STEP_TEXTS[stepNow] } };
       const jobs = state.snapshot.jobs.map((j) => (j.id !== 7 ? j : { ...j,
         toolpath: stageMode === "paths" || stageMode === "big" ? 2 : null, toolpath_kb: stageMode === "big" ? 3000 : 70,
         model_id: stageMode === "none" ? null : j.model_id }));
@@ -296,7 +304,11 @@
     }
     document.getElementById("printer").onchange = (event) => { printerState = event.target.value; push(build()); };
     document.getElementById("stage").onchange = (event) => { stageMode = event.target.value; push(build()); };
-    setInterval(() => { if (printerState === "running") { layerNow = layerNow >= LAYERS ? 1 : layerNow + 2; push(build()); } }, 3000);
+    document.getElementById("step").onchange = (event) => {
+      stepNow = event.target.value === "" ? null : Number(event.target.value);
+      push(build());
+    };
+    setInterval(() => { if (printerState === "running" && (stepNow === 0 || stepNow == null)) { layerNow = layerNow >= LAYERS ? 1 : layerNow + 2; push(build()); } }, 3000);
     const logoButton = document.getElementById("logo");
     logoButton.onclick = () => { logoOn = !logoOn; logoButton.textContent = `Логотип: ${logoOn ? "есть" : "нет"}`; push(build()); };
     const confirmButton = document.getElementById("confirm");

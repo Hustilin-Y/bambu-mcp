@@ -3,7 +3,7 @@ import { NB } from "../format.js";
 import { Tab, usePageState } from "../tab.js";
 import { cls } from "../ui/cls.js";
 import { Icon } from "../ui/Icon.jsx";
-import { createStage, displayKind, rgbOf } from "./stage.js";
+import { createStage, displayKind, rgbOf, stepChip } from "./stage.js";
 
 /* The stage's 3D controller for the status card: made when «Задания» opens, destroyed when it closes (another
  * sub-tab, segment or a detail), so only one WebGL context ever lives. What it asked the router stays in the page. */
@@ -48,6 +48,7 @@ export function StageBox({ v, stage, flipped, onFlip }) {
   const threeD = kind === "paths" || kind === "model";
   const got = kind === "frame" ? pictures.get(v.camera.key) : null;
   const down = Boolean(v.down);
+  const step = stepChip(v);
   const root = useRef(null);
   const box = useRef(null);
   const seen = useRef({ near: true, page: true, threeD });
@@ -98,6 +99,7 @@ export function StageBox({ v, stage, flipped, onFlip }) {
       {kind === "frame" && got && got.status !== "ready" ? <span class="bt-stage-note">{got.status === "loading" ? "Загружаю снимок…" : "Снимок не загрузился"}</span> : null}
       <Chip where="bt-chip-nozzle" icon="nozzle" value={v.chips?.nozzle} dim={down} />
       <Chip where="bt-chip-bed" icon="bed" value={v.chips?.bed} dim={down} />
+      {step ? <span class="bt-chip-over bt-chip-step">{step}</span> : null}
       {s.bigMb && !flipped ? (
         <button type="button" class="bt-chip-over bt-chip-big" onClick={() => stage.loadBigPaths()}>
           Траектории {String(s.bigMb).replace(".", ",")}{NB}МБ
