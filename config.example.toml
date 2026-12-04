@@ -61,3 +61,18 @@ timezone = "Europe/Kyiv"
 # it must have a PLA entry (the fallback for other materials).
 # [power_w]
 # PLA = 200.0
+
+# Empty-plate check before a print start (advisory: the owner's press still starts the print).
+# Scores are gray levels (0..255) of the block difference against the stored reference of the
+# empty plate. Tune with the MCP tool check_plate, then restart the service while the printer is idle.
+# [plate_check]
+# enabled = true
+# empty_max = 12.0      # below this the plate is empty
+# occupied_min = 25.0   # a block above this means something is on the plate. Between: unsure
+# floor_max = 20.0      # a median block score above this: the frame is not like the reference
+# dark_mean = 25.0      # a frame darker than this inside the ROI cannot be judged
+# gain_min = 0.5        # light differences beyond these factors cannot be judged
+# gain_max = 2.0
+# timeout_s = 8.0       # how long a start question waits for the camera
+# roi = [[0.03, 0.44], [0.15, 0.33], [0.30, 0.29], [0.70, 0.28], [0.88, 0.31],
+#        [0.97, 0.42], [0.97, 0.78], [0.50, 0.64], [0.10, 0.50]]  # the bed, x and y from 0 to 1

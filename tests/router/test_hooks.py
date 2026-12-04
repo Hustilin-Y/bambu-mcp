@@ -865,3 +865,62 @@ def test_new_camera_frames_never_push_the_logo_out(mc):
 ])
 def test_logo_type_by_its_first_bytes(mc, head, kind):
     assert mc.bambu._logo_type(head) == kind
+
+
+# -- the empty-plate check (plan 2026-12-04-plate-check) ------------------------------------------
+
+
+def _judged(mc, frame=True):
+    pending = [{**SNAPSHOT["pending"][0], "facts": {"plate_check": {"status": "occupied", "frame": frame}}}]
+    mc.client.snap = {**SNAPSHOT, "status": {"gcode_state": "IDLE"}, "pending": pending}
+
+
+def test_a_judged_start_shows_the_verdict_frame(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc)
+    mc.client.files["/v1/plate-frame/901.jpg"] = (b"\xff\xd8judged", "image/jpeg")
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg"]
+    (frame,) = [f for f in states(mc)[-1]["files"] if f["name"] == "confirm:901"]
+    assert frame["checked"] is True
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg"]  # once per confirmation
+
+
+def test_a_missing_verdict_frame_falls_back_to_a_fresh_one(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc)  # the service says it has one, but answers 404
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg", "/v1/camera.jpg"]
+    (frame,) = [f for f in states(mc)[-1]["files"] if f["name"] == "confirm:901"]
+    assert "checked" not in frame and mc.logs == []
+
+
+def test_no_verdict_frame_asks_only_the_camera(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc, frame=False)
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"]
+
+
+def test_plateref_posts_the_plate_type(mc):
+    mc.client.answers["/v1/plate-reference"] = (200, {"plate_type": "Cool Plate", "taken_at": 1.0, "replaced": True})
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", {"plate_type": "Cool Plate"})
+    assert mc.client.posts[-1] == ("/v1/plate-reference", {"plate_type": "Cool Plate"})
+    assert answer == {"text": "Пустой стол запомнен. Следующая проверка сравнит с ним."}
+
+
+def test_plateref_refused_shows_the_service_error(mc):
+    mc.client.answers["/v1/plate-reference"] = (409, {"error": "Принтер печатает."})
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", {"plate_type": "Cool Plate"})
+    assert answer == {"error": "Принтер печатает."}
+
+
+@pytest.mark.parametrize("values", [{}, {"plate_type": ""}, {"plate_type": 5}, {"plate_type": "x" * 65}])
+def test_plateref_rejects_a_bad_plate_type(mc, values):
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", values)
+    assert answer == {"error": "Не понял, какая пластина."} and mc.client.posts == []
+
+
+def test_plateref_is_owner_only(mc):
+    assert mc.bambu.chat_tab_action(MEMBER, "plateref", {"plate_type": "Cool Plate"}) == {"error": "Только для владельца."}

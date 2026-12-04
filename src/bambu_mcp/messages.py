@@ -13,6 +13,7 @@ from bambu_mcp.evaluation import GOALS, broken_rules
 from bambu_mcp.events import Event, EventKind
 from bambu_mcp.manifest import Manifest, PlateInfo, parse_manifest
 from bambu_mcp.notify import Button
+from bambu_mcp.plate_check import PlateVerdict
 from bambu_mcp.printer.hms import HmsTexts, describe, hms_code
 from bambu_mcp.proposal import (
     EXTERNAL_LABEL,
@@ -941,11 +942,13 @@ def render_start_confirmation(
     cost: CostBreakdown | CurrencyMismatch | None = None,
     symbol: str = DEFAULT_SYMBOL,
     filaments: Sequence[str] = (),
+    plate_verdict: PlateVerdict | None = None,
 ) -> str:
     """The question the start button answers. ``plate`` None for a part (always plate 1).
     ``filaments``: a multi-colour start's «Цвет N → слот» lines (``filament_lines``).
 
     ``cost``: the plate's predicted cost, priced as if the print started now.
+    ``plate_verdict``: the empty-plate check's verdict, None when the check is off.
     """
     where = f", пластина {plate}" if plate is not None else ""
     size = f"{_about(_duration(round(minutes)))}, {_grams(grams)}"
@@ -957,9 +960,42 @@ def render_start_confirmation(
         *(render_cost(cost, symbol, start_now=True) if cost is not None else ()),
         f"На столе должна лежать {md_literal(plate_type)}",
         *(f"⚠️ {w}" for w in warnings),
-        "Проверь, что стол чистый и пустой. Кнопка действует 10 минут.",
+        render_plate_verdict(plate_verdict, plate_type),
     ]
     return "\n".join(lines)
+
+
+CAPTION_MAX = 1024  # Telegram's limit for a photo caption: a question with the bed frame must fit
+_BUTTON_LIFE = "Кнопка действует 10 минут."
+PLATE_EMPTY_TEXT = "Стол пуст ✓ (по снимку)"
+PLATE_OCCUPIED_TEXT = "⚠️ На столе что-то есть"
+PLATE_UNSURE_TEXT = "Проверить стол не удалось"
+_PLATE_WHY = {
+    "dark": "слишком темно",
+    "light_off": "свет в камере выключен",
+    "light": "свет сильно другой, чем на эталоне",
+    "mismatch": "снимок не похож на эталон",
+    "shifted": "стол стоит не так, как на эталоне",
+    "doubt": "результат неуверенный",
+    "error": "ошибка проверки",
+}
+
+
+def render_plate_verdict(verdict: PlateVerdict | None, plate_type: str) -> str:
+    """The start question's last line: the empty-plate check's verdict. Advisory, the press still starts."""
+    if verdict is None:
+        return f"Проверь, что стол чистый и пустой. {_BUTTON_LIFE}"
+    if verdict.status == "empty":
+        return f"{PLATE_EMPTY_TEXT}. {_BUTTON_LIFE}"
+    if verdict.status == "occupied":
+        return f"{PLATE_OCCUPIED_TEXT}, глянь на снимок. Если стол пуст, просто нажми «Печатать». {_BUTTON_LIFE}"
+    if verdict.reason == "camera":
+        return f"{PLATE_UNSURE_TEXT}: камера не ответила. Посмотри на стол сам. {_BUTTON_LIFE}"
+    if verdict.reason == "no_reference":
+        why = f"нет снимка пустого стола для {md_literal(plate_type.removesuffix(_PLATE_SUFFIX))}"
+    else:
+        why = _PLATE_WHY.get(verdict.reason or "error", _PLATE_WHY["error"])
+    return f"{PLATE_UNSURE_TEXT}: {why}. Глянь на снимок. {_BUTTON_LIFE}"
 
 
 def render_print_refused(name: str | None, lines: Sequence[str], *, started: bool) -> str:

@@ -1,9 +1,11 @@
+import pytest
+
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 from bambu_mcp.config import Settings
-from bambu_mcp.cost import full_cost
+from bambu_mcp.cost import CostBreakdown, Money, full_cost
 from bambu_mcp.events import Event, EventKind
 from bambu_mcp.messages import (
     _setting_parts,
@@ -378,3 +380,107 @@ def test_drying_reminder_text():
     assert "№3 SUNLU PA чёрный: когда сушилась, неизвестно" in text
     assert text.endswith("Сушить: попроси ассистента или нажми в Складе.")
     assert "—" not in text and ";" not in text
+
+
+# -- the empty-plate check's line (plan 2026-12-04-plate-check) ------------------------------------
+
+def _verdict(status, reason=None):
+    from bambu_mcp.plate_check import PlateVerdict
+
+    return PlateVerdict(status, reason, None, None, None)
+
+
+def test_plate_verdict_empty():
+    from bambu_mcp.messages import render_plate_verdict
+
+    assert render_plate_verdict(_verdict("empty"), "Textured PEI Plate") == (
+        "Стол пуст ✓ (по снимку). Кнопка действует 10 минут.")
+
+
+def test_plate_verdict_occupied():
+    from bambu_mcp.messages import render_plate_verdict
+
+    assert render_plate_verdict(_verdict("occupied"), "Textured PEI Plate") == (
+        "⚠️ На столе что-то есть, глянь на снимок. Если стол пуст, просто нажми «Печатать». "
+        "Кнопка действует 10 минут.")
+
+
+@pytest.mark.parametrize(
+    ("reason", "why"),
+    [
+        ("no_reference", "нет снимка пустого стола для Textured PEI"),
+        ("dark", "слишком темно"),
+        ("light_off", "свет в камере выключен"),
+        ("light", "свет сильно другой, чем на эталоне"),
+        ("mismatch", "снимок не похож на эталон"),
+        ("shifted", "стол стоит не так, как на эталоне"),
+        ("doubt", "результат неуверенный"),
+        ("error", "ошибка проверки"),
+    ],
+)
+def test_plate_verdict_unsure(reason, why):
+    from bambu_mcp.messages import render_plate_verdict
+
+    assert render_plate_verdict(_verdict("unsure", reason), "Textured PEI Plate") == (
+        f"Проверить стол не удалось: {why}. Глянь на снимок. Кнопка действует 10 минут.")
+
+
+def test_plate_verdict_camera_failed():
+    from bambu_mcp.messages import render_plate_verdict
+
+    assert render_plate_verdict(_verdict("unsure", "camera"), "Cool Plate") == (
+        "Проверить стол не удалось: камера не ответила. Посмотри на стол сам. Кнопка действует 10 минут.")
+
+
+def test_plate_verdict_escapes_the_plate_name():
+    from bambu_mcp.messages import render_plate_verdict
+
+    assert r"Odd\_Plate" in render_plate_verdict(_verdict("unsure", "no_reference"), "Odd_Plate")
+
+
+def test_no_verdict_keeps_old_line():
+    assert _confirmation()[-1] == "Проверь, что стол чистый и пустой. Кнопка действует 10 минут."
+
+
+def test_confirmation_ends_with_the_verdict():
+    from bambu_mcp.messages import render_start_confirmation
+    from bambu_mcp.proposal import SlotChoice
+
+    text = render_start_confirmation(
+        "paw", plate=None, slot_choice=SlotChoice(0, 2, 5, None, color_name="древесный", tray_type="PLA"),
+        minutes=35, grams=10.1, plate_type="Textured PEI Plate", warnings=(), plate_verdict=_verdict("empty"),
+    )
+    assert text.split("\n")[-1] == "Стол пуст ✓ (по снимку). Кнопка действует 10 минут."
+    assert "Проверь, что стол" not in text
+
+
+def test_verdict_texts_have_no_em_dash_or_semicolon():
+    from bambu_mcp.messages import render_plate_verdict
+
+    reasons = ["no_reference", "camera", "dark", "light_off", "light", "mismatch", "shifted", "doubt", "error"]
+    lines = [render_plate_verdict(_verdict("empty"), "Cool Plate"),
+             render_plate_verdict(_verdict("occupied"), "Cool Plate"),
+             *(render_plate_verdict(_verdict("unsure", r), "Cool Plate") for r in reasons)]
+    assert not any("—" in line or ";" in line for line in lines)
+
+
+def test_question_with_verdict_fits_a_photo_caption():
+    """With a frame the question goes as a photo caption: Telegram takes at most 1024 characters."""
+    from bambu_mcp.messages import CAPTION_MAX, render_start_confirmation
+    from bambu_mcp.proposal import SlotChoice
+
+    cost = CostBreakdown(Money(123.45, "UAH"), Money(45.67, "UAH"), Money(12.5, "UAH"), Money(181.62, "UAH"), "UAH",
+                         grams=812.4, price_per_kg=650.0, kwh=4.8, power_rate=4.32, two_zone=True, minutes=1439,
+                         amort_rate=0.5)
+    text = render_start_confirmation(
+        "очень длинное имя задания для проверки длины подписи под снимком стола",
+        plate=12, slot_choice=SlotChoice(0, 2, 5, None, color_name="древесный", tray_type="PLA"),
+        minutes=1439, grams=812.4, plate_type="Textured PEI Plate",
+        warnings=("в катушке может не хватить пластика: нужно 812 г, осталось 790 г",
+                  "сопло 0.4 мм, а файл нарезан под 0.6 мм, проверь перед печатью",
+                  "катушка давно не сушилась, PETG тянет влагу"),
+        cost=cost,
+        filaments=tuple(f"🎨 Цвет {i} (#79{i}B36): слот {i}, PETG Basic тёмно-зелёный, 203 г" for i in range(1, 5)),
+        plate_verdict=_verdict("unsure", "no_reference"),
+    )
+    assert len(text) <= CAPTION_MAX == 1024

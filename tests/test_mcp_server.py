@@ -91,6 +91,8 @@ TOOL_NAMES = {
     "studio_presets_scan",
     "studio_preset_import",
     "export_presets",
+    "remember_empty_plate",
+    "check_plate",
 }
 DESTRUCTIVE_TOOLS = {
     "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
@@ -110,6 +112,7 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "calibrations",
     "calibration_resolve",
     "studio_presets_scan",
+    "check_plate",
 }
 
 
@@ -177,7 +180,24 @@ class FakeService:
         self.calls.append(("prepare_print", job_id, plate))
         if self.control_error is not None:
             raise self.control_error
-        return PrepareResult("a" * 32, "🖨 Печатать «bracket»?", ["Цвет слота другой"])
+        return PrepareResult("a" * 32, "🖨 Печатать «bracket»?", ["Цвет слота другой"], self.plate_result)
+
+    plate_result = {"status": "occupied", "reason": None, "score": 40.0, "floor": 2.0, "shift": [0, 0],
+                    "blocks": [[9, 5]], "reference_at": 1.0}
+    plate_error: Exception | None = None
+    plate_frame: bytes | None = None
+
+    async def remember_empty_plate(self, plate_type=None) -> dict:
+        self.calls.append(("remember_empty_plate", plate_type))
+        if self.plate_error is not None:
+            raise self.plate_error
+        return {"plate_type": plate_type or "Textured PEI Plate", "taken_at": 5.0, "replaced": False}
+
+    async def check_plate(self, plate_type):
+        from bambu_mcp.plate_check import PlateVerdict
+
+        self.calls.append(("check_plate", plate_type))
+        return PlateVerdict("occupied", None, 40.0, 2.0, (0, 0), ((9, 5),)), self.plate_frame
 
     async def pause_print(self) -> dict:
         self.calls.append(("pause_print",))
@@ -351,6 +371,43 @@ def test_prepare_print_returns_the_confirmation_and_starts_nothing(h):
     assert result["warnings"] == ["Цвет слота другой"]
     assert "Telegram" in result["note"] and "press" in result["note"]
     assert h.service.calls == [("prepare_print", 5, 2)]
+
+
+def test_prepare_print_returns_plate_verdict(h):
+    result = h.call("prepare_print", job_id=5)
+    assert result["plate"]["status"] == "occupied" and result["plate"]["blocks"] == [[9, 5]]
+
+
+def test_remember_empty_plate_tool(h):
+    assert h.call("remember_empty_plate")["plate_type"] == "Textured PEI Plate"
+    assert h.call("remember_empty_plate", plate_type="Cool Plate")["plate_type"] == "Cool Plate"
+    assert h.service.calls[-2:] == [("remember_empty_plate", None), ("remember_empty_plate", "Cool Plate")]
+
+
+def test_remember_empty_plate_refused_is_tool_error(h):
+    from bambu_mcp.service import PlateRefRefused
+
+    h.service.plate_error = PlateRefRefused(["принтер печатает"], "printer is RUNNING, not idle")
+    result = h.call_raw("remember_empty_plate")
+    assert result["isError"] is True and "not idle" in result["content"][0]["text"]
+
+
+def test_check_plate_tool_returns_verdict_and_image(h):
+    from plate_frames import plate
+
+    h.service.plate_frame = plate(size=(320, 180))
+    result = h.call_raw("check_plate")
+    assert not result.get("isError")
+    text, image = result["content"]
+    assert json.loads(text["text"])["status"] == "occupied"
+    assert image["type"] == "image" and base64.b64decode(image["data"])[:2] == b"\xff\xd8"
+    assert h.service.calls[-1] == ("check_plate", None)
+
+
+def test_check_plate_tool_without_a_frame_has_no_image(h):
+    h.service.plate_frame = None
+    result = h.call_raw("check_plate")
+    assert [c["type"] for c in result["content"]] == ["text"]
 
 
 def test_upload_to_printer_tool_starts_nothing(h):

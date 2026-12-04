@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from bambu_mcp.plate_check import PlateCheckSettings
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
 
 # A finished print is reported ready to take off once the bed is down to this, °C: Bambu's plates
@@ -138,6 +139,7 @@ class Settings:
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
+    plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
@@ -219,6 +221,7 @@ class Settings:
 
         ca_file = raw.get("ca_file")
         return cls(
+            plate_check=_plate_check(raw.get("plate_check", {})),
             printer=printer,
             data_dir=Path(raw.get("data_dir", defaults.data_dir)),
             listen=listen,
@@ -242,6 +245,43 @@ class Settings:
             **remind,
             **urls,
         )
+
+
+def _plate_check(raw: Any) -> PlateCheckSettings:
+    """The ``[plate_check]`` table. Every key is optional, an unknown or odd one is an error."""
+    if not isinstance(raw, dict):
+        raise ValueError("plate_check must be a table")
+    defaults = PlateCheckSettings()
+    unknown = set(raw) - set(PlateCheckSettings.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"unknown plate_check keys: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    enabled = raw.get("enabled", defaults.enabled)
+    if not isinstance(enabled, bool):
+        raise ValueError("plate_check.enabled must be true or false")
+    values["enabled"] = enabled
+    for key in ("empty_max", "occupied_min", "floor_max", "dark_mean", "gain_min", "gain_max", "timeout_s"):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            raise ValueError(f"plate_check.{key} must be a number above 0")
+        values[key] = float(value)
+    if values["empty_max"] >= values["occupied_min"]:
+        raise ValueError("plate_check.empty_max must be below plate_check.occupied_min")
+    if not values["gain_min"] < 1 < values["gain_max"]:
+        raise ValueError("plate_check.gain_min must be below 1 and plate_check.gain_max above 1")
+    roi = raw.get("roi", defaults.roi)
+    points = []
+    ok = isinstance(roi, list | tuple) and 3 <= len(roi) <= 16
+    for point in roi if ok else ():
+        if (not isinstance(point, list | tuple) or len(point) != 2
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1 for v in point)):
+            ok = False
+            break
+        points.append((float(point[0]), float(point[1])))
+    if not ok:
+        raise ValueError("plate_check.roi must be 3 to 16 [x, y] points, each from 0 to 1")
+    values["roi"] = tuple(points)
+    return PlateCheckSettings(**values)
 
 
 def _url(raw: dict[str, Any], key: str) -> str | None:

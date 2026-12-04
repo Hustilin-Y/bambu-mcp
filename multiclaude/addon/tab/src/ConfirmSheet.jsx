@@ -14,6 +14,7 @@ export function ConfirmSheet() {
   const confirm = confirmOf(state);
   const sheet = useRef(null);
   const [room, setRoom] = useState(0);
+  const [shown, setShown] = useState(null);  // the message id whose closed frame the owner opened
   const open = Boolean(confirm);
 
   useLayoutEffect(() => {
@@ -40,6 +41,7 @@ export function ConfirmSheet() {
   if (!confirm) return null;
   const c = confirm.checklist;
   const thumb = c && state?.thumbs?.[c.thumb];
+  const frameOpen = c && (c.frameOpen || shown === confirm.message_id);
   return (
     <>
       <div class="bt-confirm-room" style={{ height: `${room}px` }} />
@@ -55,11 +57,28 @@ export function ConfirmSheet() {
                 <span class="bt-sub">{c.numbers}</span>
               </div>
             </div>
-            <div class="bt-confirm-frame">
-              {c.frame ? <FrameImage file={c.frame} /> : <span class="bt-stage-note">Снимаю стол…</span>}
-              <span class="bt-chip-over bt-frame-chip">{frameChip(c.frameAge)}</span>
-            </div>
+            {frameOpen ? (
+              <div class="bt-confirm-frame">
+                {c.frame ? <FrameImage file={c.frame} /> : <span class="bt-stage-note">Снимаю стол…</span>}
+                <span class="bt-chip-over bt-frame-chip">{frameChip(c.frameAge, c.verdict)}</span>
+              </div>
+            ) : null}
             <div class="bt-checks">
+              {c.verdict && !frameOpen ? (
+                <div class="bt-check">
+                  <span class="bt-check-icon"><Icon name="camera" /></span>
+                  <span>{frameChip(c.frameAge, c.verdict)}</span>
+                  <button type="button" class="bt-button bt-button-plain" onClick={() => setShown(confirm.message_id)}>
+                    Снимок
+                  </button>
+                </div>
+              ) : null}
+              {c.remember ? (
+                <div class="bt-check">
+                  <span>Если стол на самом деле пуст, запомни этот вид как эталон.</span>
+                  <Act action={c.remember.action} values={c.remember.values}>{c.remember.label}</Act>
+                </div>
+              ) : null}
               <div class={cls("bt-check", c.low && "bt-check-warn")}>
                 <span class="bt-dot-28" style={c.color ? { background: c.color } : null} />
                 <span>{c.slot}</span>
@@ -86,7 +105,7 @@ export function ConfirmSheet() {
   );
 }
 
-/* The bed's frame for the sheet: the picture alone, the chip over it says its age. */
+/* The bed's frame for the sheet: the picture alone, the chip over it says the plate verdict and the frame's age. */
 function FrameImage({ file }) {
   const { pictures } = useContext(Tab);
   const got = pictures.get(file.key);

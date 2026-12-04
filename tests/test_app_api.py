@@ -253,6 +253,18 @@ class EndpointService(StubService):
             raise self.control_error
         return StopRequest("b" * 32, "stop?")
 
+    plate_error = None
+    frames: dict = {}
+
+    async def remember_empty_plate(self, plate_type=None):
+        self.calls.append(("remember", plate_type))
+        if self.plate_error is not None:
+            raise self.plate_error
+        return {"plate_type": plate_type or "Textured PEI Plate", "taken_at": 5.0, "replaced": True}
+
+    def start_frame(self, message_id):
+        return self.frames.get(message_id)
+
     def start_prepare(self, job_id, plate):
         self.calls.append(("prepare", job_id, plate))
         if self.preparing:
@@ -374,6 +386,42 @@ def test_plate_png(app_client):
                                   "/v1/jobs/7/plates/..%2F..%2Fbambu.png"])
 def test_plate_png_bad_values(app_client, path):
     assert app_client.get(path, headers=APP).status_code == 404
+
+
+def test_plate_reference_endpoint_ok(app_client):
+    r = app_client.post("/v1/plate-reference", json={"plate_type": "Cool Plate"}, headers=APP)
+    assert r.status_code == 200 and r.json() == {"plate_type": "Cool Plate", "taken_at": 5.0, "replaced": True}
+    r = app_client.post("/v1/plate-reference", json={}, headers=APP)
+    assert r.status_code == 200 and app_client.service.calls[-1] == ("remember", None)
+
+
+def test_plate_reference_endpoint_refused_409(app_client):
+    from bambu_mcp.service import PlateRefRefused
+
+    app_client.service.plate_error = PlateRefRefused(["принтер печатает", "ещё"], "busy")
+    r = app_client.post("/v1/plate-reference", json={}, headers=APP)
+    assert r.status_code == 409 and r.json()["error"] == "Принтер печатает. Ещё."
+
+
+@pytest.mark.parametrize("body", [{"plate_type": 3}, {"plate_type": ""}, {"plate_type": "x" * 65}, [1]])
+def test_plate_reference_endpoint_bad_body(app_client, body):
+    assert app_client.post("/v1/plate-reference", json=body, headers=APP).status_code == 422
+    assert not any(isinstance(c, tuple) and c[0] == "remember" for c in app_client.service.calls)
+
+
+def test_plate_frame_endpoint(app_client):
+    app_client.service.frames = {"901": b"\xff\xd8judged"}
+    r = app_client.get("/v1/plate-frame/901.jpg", headers=APP)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == b"\xff\xd8judged"
+    missing = app_client.get("/v1/plate-frame/902.jpg", headers=APP)
+    assert missing.status_code == 404 and missing.json()["error"]
+    assert app_client.get("/v1/plate-frame/x1.jpg", headers=APP).status_code == 404
+
+
+def test_plate_routes_need_the_app_token(app_client):
+    mcp_token = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
+    assert app_client.post("/v1/plate-reference", json={}, headers=mcp_token).status_code == 403
+    assert app_client.get("/v1/plate-frame/901.jpg", headers=mcp_token).status_code == 403
 
 
 def test_files_need_the_app_token(app_client):

@@ -114,3 +114,52 @@ test("the sheet's footer and its button order: the service's first button on the
   assert.deepEqual(confirmButtons(["Одна"]), [{ label: "Одна", index: 0, primary: true }]);
   assert.deepEqual(confirmButtons(undefined), []);
 });
+
+// ---- the empty-plate check (plan 2026-12-04-plate-check) ---------------------------------------------------
+
+const judged = (status, extra = {}) => ({ ...FACTS, plate_check: { status, reason: status === "unsure" ? "dark" : null,
+  plate_type: "Textured PEI Plate", checked_at: 990, frame: true, ...extra } });
+
+test("an empty verdict: the chip says so and the frame starts closed", () => {
+  const s = state(startPending(judged("empty")), { files: [{ name: "confirm:901", key: "K".repeat(32), at: 1000, checked: true }] });
+  const c = plainText(confirmOf(s, 1012).checklist);
+  assert.deepEqual(c.verdict, { status: "empty", text: "Стол пуст ✓ (по снимку)", plateType: "Textured PEI Plate" });
+  assert.equal(c.frameOpen, false);
+  assert.equal(c.frameAge, "снимок 22 с назад", "the age of the frame the verdict was made on");
+  assert.equal(plainText({ x: frameChip(c.frameAge, c.verdict) }).x, "Стол пуст ✓ (по снимку) · снимок 22 с назад");
+});
+
+test("an occupied or unsure verdict opens the frame", () => {
+  const occupied = plainText(confirmOf(state(startPending(judged("occupied"))), 1000).checklist);
+  assert.equal(occupied.verdict.text, "⚠️ На столе что-то есть");
+  assert.equal(occupied.frameOpen, true);
+  const unsure = plainText(confirmOf(state(startPending(judged("unsure"))), 1000).checklist);
+  assert.equal(unsure.verdict.text, "Проверить стол не удалось");
+  assert.equal(unsure.frameOpen, true);
+  assert.equal(frameChip(null, unsure.verdict), "Проверить стол не удалось");
+});
+
+test("a fresh router frame instead of the verdict's keeps its own age", () => {
+  const s = state(startPending(judged("occupied")), { files: [{ name: "confirm:901", key: "F".repeat(32), at: 1000 }] });
+  assert.equal(plainText(confirmOf(s, 1012).checklist).frameAge, "снимок 12 с назад");
+});
+
+test("no plate_check keeps the old chip and an open frame", () => {
+  const c = plainText(confirmOf(state(startPending()), 1000).checklist);
+  assert.equal(c.verdict, null);
+  assert.equal(c.frameOpen, true);
+  assert.equal(frameChip(null, c.verdict), "Стол пуст?");
+});
+
+test("a broken plate_check is ignored", () => {
+  const c = confirmOf(state(startPending({ ...FACTS, plate_check: { status: "weird" } })), 1000).checklist;
+  assert.equal(c.verdict, null);
+  assert.equal(confirmOf(state(startPending({ ...FACTS, plate_check: "x" })), 1000).checklist.verdict, null);
+});
+
+test("the remember action is offered only when the plate was not judged empty", () => {
+  assert.equal(confirmOf(state(startPending(judged("empty"))), 1000).checklist.remember, null);
+  assert.deepEqual(confirmOf(state(startPending(judged("occupied"))), 1000).checklist.remember,
+    { action: "plateref", values: { plate_type: "Textured PEI Plate" }, label: "Стол пуст, запомнить" });
+  assert.equal(confirmOf(state(startPending()), 1000).checklist.remember, null);
+});

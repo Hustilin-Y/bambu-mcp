@@ -83,6 +83,8 @@ from bambu_mcp.printer.link import (
     LinkStatus,
 )
 from bambu_mcp.printer.state import PrinterState
+from bambu_mcp.plate_check import annotate
+from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
@@ -220,6 +222,10 @@ class StatusSource(Protocol):
     def request_full_report(self) -> None: ...
 
     async def prepare_print(self, job_id: int, plate: int = 1) -> Any: ...
+
+    async def check_plate(self, plate_type: str | None = None) -> tuple[Any, bytes | None]: ...
+
+    async def remember_empty_plate(self, plate_type: str | None = None) -> dict[str, Any]: ...
 
     async def pause_print(self) -> dict[str, str | None]: ...
 
@@ -1711,8 +1717,33 @@ def build_mcp(
             "confirm_id": result.confirm_id,
             "text": result.text,
             "warnings": list(result.warnings),
+            "plate": getattr(result, "plate", None),
             "note": PREPARE_NOTE,
         }
+
+    @mcp.tool(annotations=WRITE)
+    async def remember_empty_plate(plate_type: str | None = None) -> dict[str, Any]:
+        """Record a fresh camera frame of the empty bed as the reference of `plate_type` (the default plate's
+        when omitted), replacing the previous one, for the empty-plate check before a print start. Only while
+        the printer is idle: clear the bed and turn the chamber light on first. Starts nothing."""
+        try:
+            return await service.remember_empty_plate(plate_type)
+        except PlateRefRefused as exc:
+            raise ToolError(f"{exc}: {' / '.join(exc.lines)}") from None
+
+    @mcp.tool(annotations=READ, structured_output=False)  # text and a picture, as content items
+    async def check_plate(plate_type: str | None = None) -> list[Any]:
+        """Run the empty-plate check now, for tuning `[plate_check]`: the verdict (status, reason, score,
+        floor, shift, differing blocks) and the frame with the ROI outlined and differing blocks boxed.
+        Advisory only, starts and blocks nothing."""
+        verdict, frame = await service.check_plate(plate_type)
+        if verdict is None:
+            return [json.dumps({"status": None, "note": "the plate check is off in config.toml"})]
+        content: list[Any] = [json.dumps(verdict.to_dict(), ensure_ascii=False)]
+        if frame:
+            image = await asyncio.to_thread(annotate, frame, verdict, settings.plate_check)
+            content.append(Image(data=image, format="jpeg"))
+        return content
 
     @mcp.tool(annotations=WRITE)
     async def upload_to_printer(job_id: int, plate: int = 1) -> dict[str, Any]:
