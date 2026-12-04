@@ -30,11 +30,11 @@ def test_migration_20_keeps_spools(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
+        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
         " PRAGMA user_version = 19; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 21
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.net_g, sp.colour_slug) == (sid, "SUNLU", 1000, None)
     assert s.calibrations() == []
@@ -93,3 +93,18 @@ def test_set_active_unknown_id(store: Store):
 def test_scope_check_rejects_unknown(store: Store):
     with pytest.raises(sqlite3.IntegrityError):
         _add(store, scope="foo")
+
+
+def test_migration_22_adds_scans(tmp_path: Path):
+    s = Store(tmp_path / "old.db")
+    s.migrate()
+    pid = s.open_print(("a", "t", "g"), NOW, "external")
+    conn = s._conn()
+    conn.executescript("BEGIN; DROP TABLE scans; PRAGMA user_version = 21; COMMIT;")
+    s.migrate()
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s.scans_for_print(pid) == []
+    scan = s.add_scan(pid, "wall", "png", "ab" * 32, 0.2, '{"index": 1.0}', NOW)
+    assert (scan.file, scan.coupon, scan.layer_height_mm) == (f"{scan.id}.png", "wall", 0.2)
+    assert s.scans_for_print(pid) == [scan]
+    s.close()

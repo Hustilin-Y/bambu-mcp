@@ -88,6 +88,8 @@ TOOL_NAMES = {
     "calibrations",
     "calibration_set_active",
     "calibration_resolve",
+    "attach_scan",
+    "scans",
     "studio_presets_scan",
     "studio_preset_import",
     "export_presets",
@@ -110,6 +112,7 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "catalogue_line",
     "spool_weighings",
     "calibrations",
+    "scans",
     "calibration_resolve",
     "studio_presets_scan",
     "check_plate",
@@ -1193,10 +1196,13 @@ class CountingWaker:
 class JobHarness(Harness):
     """The MCP app on a real ``Service`` (fake slicer and waker, no printer link)."""
 
-    def __init__(self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None) -> None:
+    def __init__(
+        self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None,
+        scans_root: Path | None = None,
+    ) -> None:
         self.settings = Settings(
             data_dir=tmp_path, power_w={"PLA": 200.0, "PETG": 230.0}, jobs_root_allowed=jobs_root,
-            ready_3mf_root=ready_root,
+            ready_3mf_root=ready_root, scans_root=scans_root,
         )
         self.store = Store(tmp_path / "bambu.db")
         self.store.migrate()
@@ -2323,3 +2329,35 @@ def test_update_spool_clear_refusals_save_nothing(h):
     assert "bought_on" in _err(h.call_raw("update_spool", spool_id=spool["id"], bought_on="2999-01-01",
                                           batch="B2"))
     assert h.call("spools")["spools"][0]["batch"] == "B1"
+
+
+def test_attach_scan_and_scans_tools(tmp_path):
+    from banding_images import png, wall
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (root / "wall.png").write_bytes(png(wall(), dpi=25.4 * 25))
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+    print_id = harness.store.open_print(("coupon", "t1", "g1"), datetime(2026, 12, 4), "external")
+    with harness.client:
+        done = harness.call("attach_scan", print_id=print_id, path=str(root / "wall.png"), layer_height_mm=0.2)
+        listed = harness.call("scans", print_id=print_id)
+        no_height = harness.error("attach_scan", print_id=print_id, path=str(root / "wall.png"))
+        missing = harness.error("scans", print_id=999)
+    harness.store.close()
+    assert done["analysed"] is True and done["report"]["kind"] == "clean"
+    assert "чисто" in done["text"] and "DPI" in done["text"]
+    assert [s["scan_id"] for s in listed["scans"]] == [done["scan_id"]]
+    assert listed["scans"][0]["text"] == done["text"]
+    assert "layer_height_mm" in no_height
+    assert "999" in missing
+    assert (tmp_path / "data" / "scans" / f"{done['scan_id']}.png").exists()
+
+
+def test_attach_scan_off_without_root(tmp_path):
+    harness = JobHarness(tmp_path)
+    with harness.client:
+        text = harness.error("attach_scan", print_id=1, path=str(tmp_path / "x.png"))
+    harness.store.close()
+    assert "scans_root" in text

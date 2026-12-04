@@ -201,3 +201,17 @@ class Calibration:
     notes: str | None
     active: bool
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class Scan:
+    """A scan of a printed reference coupon, stored under data/scans/<file>."""
+
+    id: int
+    print_id: int
+    coupon: str  # wall | seam | small | other
+    file: str
+    sha256: str
+    layer_height_mm: float | None
+    report_json: str | None  # banding.BandingReport as JSON, None when the coupon is not analysed
+    created_at: datetime
