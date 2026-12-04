@@ -102,7 +102,7 @@
 }
 
 /* «Склад» (stock/) */
-.bambu-tab .bt-stock { display: flex; flex-direction: column; gap: 10px; }
+.bambu-tab .bt-stock { display: flex; flex-direction: column; gap: 12px; }
 .bambu-tab .bt-stock-loading { margin: 0; color: var(--bt-hint); }
 .bambu-tab .bt-link {
   appearance: none; align-self: flex-start; min-height: 44px; margin: 0; padding: 0; border: 0; background: transparent;
@@ -142,14 +142,7 @@
 .bambu-tab .bt-done p { margin: 0; }
 .bambu-tab .bt-number { font-size: 48px; font-weight: 700; }
 
-/* «Склад», step 3: badges and the card's knowledge base blocks */
-.bambu-tab .bt-badges { display: flex; flex-wrap: wrap; gap: 4px; }
-.bambu-tab .bt-badge {
-  display: inline-block; padding: 1px 8px; border: 1px solid var(--bt-hint); border-radius: 10px;
-  color: var(--bt-hint); font-size: 12px; font-weight: 400; line-height: 16px; white-space: nowrap;
-}
-.bambu-tab .bt-badge-warn { border-color: var(--bt-danger); color: var(--bt-danger); }
-.bambu-tab .bt-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+/* «Склад», step 3: the card's knowledge base blocks */
 .bambu-tab .bt-section { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--bt-line); }
 /* A fieldset disables its controls while a save is in flight. No frame of its own. */
 .bambu-tab .bt-fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -161,7 +154,7 @@
 .bambu-tab .bt-kv-row { display: contents; }
 .bambu-tab .bt-kv dt { color: var(--bt-hint); }
 .bambu-tab .bt-kv dd { margin: 0; overflow-wrap: anywhere; }
-.bambu-tab .bt-calibrated { font-weight: 600; }
+.bambu-tab .bt-calibrated { font-weight: 600; color: var(--bt-accent-ink); }
 .bambu-tab .bt-nowrap { white-space: nowrap; }
 .bambu-tab .bt-tips { margin: 0; padding-left: 20px; }
 .bambu-tab .bt-sources { display: flex; flex-wrap: wrap; gap: 4px 10px; }
@@ -483,3 +476,60 @@
 .bambu-tab .bt-model-skeleton .bt-model-pic { background: var(--bt-track); opacity: 0.6; }
 .bambu-tab .bt-skeleton-bar { display: block; height: 12px; margin: 4px 12px 0; border-radius: 999px; background: var(--bt-track); opacity: 0.6; }
 .bambu-tab .bt-skeleton-short { width: 45%; }
+
+/* «Склад» v3 (step S, plan 2026-12-04-print-tab-stock-v3): rows, the chip row, the sticky bar, the card */
+.bambu-tab .bt-search { position: relative; }
+.bambu-tab .bt-search .bt-icon {
+  position: absolute; left: 14px; top: 50%; width: 18px; height: 18px; margin: 0; transform: translateY(-50%); color: var(--bt-hint);
+}
+.bambu-tab .bt-search .bt-input { min-height: 48px; padding-left: 42px; border-radius: var(--bt-r-sm); }
+.bambu-tab .bt-chip-row { display: flex; align-items: center; gap: 8px; margin: 0 -16px; padding: 2px 16px; overflow-x: auto; scrollbar-width: none; }
+.bambu-tab .bt-chip-row::-webkit-scrollbar { display: none; }
+.bambu-tab .bt-chip-group { display: flex; gap: 6px; }
+.bambu-tab .bt-chip-row .bt-chip { flex: none; min-height: 40px; white-space: nowrap; }
+.bambu-tab .bt-sort-chip { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.bambu-tab .bt-sort-chip .bt-icon { margin: 0; }
+.bambu-tab .bt-chevron { color: var(--bt-hint); font-size: 11px; }
+.bambu-tab .bt-chip-divider { flex: none; width: 1px; height: 24px; background: var(--bt-line); }
+.bambu-tab .bt-stock-rows { display: flex; flex-direction: column; gap: 8px; }
+.bambu-tab .bt-stock-row {
+  appearance: none; box-sizing: border-box; display: flex; gap: 12px; align-items: center; width: 100%; min-height: 44px;
+  margin: 0; padding: 12px 14px; border: 2px solid transparent; border-radius: var(--bt-r-md); background: var(--bt-card);
+  color: var(--bt-text); font: inherit; text-align: left; box-shadow: var(--bt-shadow); cursor: pointer;
+}
+.bambu-tab .bt-stock-row-ams { border-color: var(--bt-accent); }
+.bambu-tab .bt-stock-row-text { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.bambu-tab .bt-stock-row-top { display: flex; align-items: center; gap: 6px; }
+.bambu-tab .bt-stock-row-name { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.bambu-tab .bt-pill-place { flex: none; color: var(--bt-accent-ink); font-weight: 600; }
+.bambu-tab .bt-link-centre { align-self: center; font-weight: 600; }
+.bambu-tab .bt-stock-bar {
+  position: sticky; bottom: 0; z-index: 5; margin: 0 -16px;
+  padding: 12px 16px calc(12px + var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  background: var(--bt-bg); box-shadow: 0 -1px 0 var(--bt-line);
+}
+.bambu-tab .bt-stock-bar .bt-button { width: 100%; }
+.bambu-tab .bt-sort { display: flex; flex-direction: column; }
+.bambu-tab .bt-sort-row {
+  appearance: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; margin: 0; padding: 0 4px;
+  border: 0; border-top: 1px solid var(--bt-line); background: transparent; color: var(--bt-text); font: inherit; font-size: 15px;
+  text-align: left; box-shadow: none; cursor: pointer;
+}
+.bambu-tab .bt-sort-row:first-child { border-top: 0; }
+.bambu-tab .bt-sort-on { color: var(--bt-accent-ink); font-weight: 600; }
+.bambu-tab .bt-sort-row .bt-icon { width: 20px; height: 20px; margin: 0; }
+.bambu-tab .bt-sheet-body { display: flex; flex-direction: column; gap: 12px; }
+.bambu-tab .bt-stock-head { display: flex; flex-direction: column; gap: 14px; }
+.bambu-tab .bt-stock-head-top { display: flex; gap: 14px; align-items: center; }
+.bambu-tab .bt-stock-head-top .bt-pill { align-self: flex-start; margin-top: 4px; }
+.bambu-tab .bt-stock-head-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-stock-title { font-size: 20px; font-weight: 700; }
+.bambu-tab .bt-stock-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 8px; }
+.bambu-tab .bt-stock-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border-radius: 16px; background: var(--bt-tile); }
+.bambu-tab .bt-stock-tile b { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.bambu-tab .bt-stock-block { display: flex; flex-direction: column; gap: 10px; }
+.bambu-tab .bt-block-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+.bambu-tab .bt-stock-left { display: flex; justify-content: space-between; align-items: baseline; }
+.bambu-tab .bt-big { font-size: 24px; font-weight: 700; }
+.bambu-tab .bt-kv-split dd { text-align: right; }
+.bambu-tab .bt-stock-line { padding-top: 12px; border-top: 1px solid var(--bt-line); }

@@ -36,12 +36,105 @@ export function spoolRow(s) {
 /* The rows the list shows: search by number, brand, colour or material, the material chip, retired ones only
  * when asked (a write answers with them all). Slotted first by slot, the rest newest first. */
 /* The rows to show: the active spools, or with retired only the retired ones (their own list). */
-export function filterSpools(spools, query = "", material = "", { retired = false } = {}) {
+export function filterSpools(spools, query = "", material = "", { retired = false, sort = "ams" } = {}) {
   const words = String(query || "").trim().toLowerCase().replace(/^№/, "");
-  return (spools || []).map(spoolRow)
+  return sortSpools((spools || []).map(spoolRow)
     .filter((r) => r.active !== retired && (!material || r.label === material)
-      && (!words || String(r.id) === words || [r.brand, r.colorName, r.label, r.title].some((t) => t.toLowerCase().includes(words))))
-    .sort((a, b) => (a.slotNumber == null) - (b.slotNumber == null) || (a.slotNumber ?? 0) - (b.slotNumber ?? 0) || b.id - a.id);
+      && (!words || String(r.id) === words || [r.brand, r.colorName, r.label, r.title].some((t) => t.toLowerCase().includes(words)))), sort);
+}
+
+/* The list's orders (owner, 2026-12-04): AMS first is today's order and the default. Ties newest first. */
+export const SORTS = [["ams", "Сначала в AMS"], ["number", "По номеру"], ["left", "По остатку"], ["material", "По материалу"]];
+export const SORT_KEY = "bambu-tab.stock.sort";
+const BY = {
+  ams: (a, b) => (place(a) == null) - (place(b) == null) || (place(a) ?? 0) - (place(b) ?? 0),
+  number: (a, b) => a.id - b.id,
+  left: (a, b) => (Number(a.raw.remaining_g) || 0) - (Number(b.raw.remaining_g) || 0),
+  material: (a, b) => a.label.localeCompare(b.label, "ru"),
+};
+
+/* A row's place for «Сначала в AMS»: its first AMS slot, the external holder after every slot, null on the shelf. */
+const EXTERNAL_LAST = 1000;
+function place(row) {
+  const places = placesOf(row.raw || {}).map((n) => (n === 0 ? EXTERNAL_LAST : n));
+  return places.length ? Math.min(...places) : null;
+}
+
+/* Rows (spoolRow) in a sort's order, as a new array. */
+export function sortSpools(rows, sort) {
+  const by = BY[pickSort(sort)];
+  return [...(rows || [])].sort((a, b) => by(a, b) || b.id - a.id);
+}
+
+/* A stored sort's key, "ams" for anything unknown. */
+export function pickSort(stored) {
+  return SORTS.some(([key]) => key === stored) ? stored : "ams";
+}
+
+/* The owner's sort survives a closed tab (as the segment). Missing or broken storage is no error. */
+export function loadSort(storage = globalThis.localStorage) {
+  try {
+    return pickSort(storage?.getItem(SORT_KEY));
+  } catch {
+    return "ams";
+  }
+}
+
+export function saveSort(key, storage = globalThis.localStorage) {
+  try {
+    storage?.setItem(SORT_KEY, pickSort(key));
+  } catch {
+    // a private window or a full storage: the sort lasts for this page only
+  }
+}
+
+/* «Слот 2», «Внешняя»: every place the spool is in, the external one last. */
+export function placePills(s) {
+  return placesOf(s || {}).slice().sort((a, b) => (a === 0) - (b === 0) || a - b).map((n) => (n === 0 ? "Внешняя" : `Слот ${n}`));
+}
+
+/* In the AMS or on the external holder: the list's accent border. */
+export function inAms(s) {
+  return placesOf(s || {}).length > 0;
+}
+
+/* What the slots' spool circle draws (Spool.jsx): the colour, the grams left and the net weight. */
+export function spoolDisc(s) {
+  return { color: HEX.test(s?.color_hex || "") ? s.color_hex : null, remaining: s?.remaining_g ?? null, net: s?.net_g ?? null };
+}
+
+const money = (x) => (Number.isInteger(Number(x)) ? `${Number(x)}` : Number(x).toFixed(2).replace(".", ","));
+
+/* The card's header (owner, 2026-12-04): «Катушка №N», the title and brand, the places, and the tiles
+ * «Осталось, г», «Цена, ₴», «Куплена» that have a value. card: the card's spool once read, else null. */
+export function headOf(spool, card, symbol = "") {
+  const s = card || spool || {};
+  const name = [s.label || s.material, s.color_name].filter(Boolean).join(" ");
+  const tiles = [];
+  if (s.remaining_g != null) tiles.push(["Осталось, г", g(s.remaining_g)]);
+  if (s.price != null) tiles.push([`Цена${symbol ? `, ${symbol}` : ""}`, money(s.price)]);
+  if (s.bought_on) tiles.push(["Куплена", day(s.bought_on)]);
+  return { title: `Катушка №${s.id}`, subtitle: [name, s.brand].filter(Boolean).join(" · "), pills: placePills(s), tiles };
+}
+
+export const CARD_TABS = [["overview", "Обзор"], ["print", "Печать"], ["weighings", "Взвешивания"], ["data", "Данные"]];
+
+/* The line's name for «Данные», as the picker titles it: «без линейки», a line gone from the catalogue. */
+export function lineTitle(card) {
+  const id = card?.spool?.line_id;
+  if (!id) return "без линейки";
+  if (!card.line) return `линейка ${id} не найдена`;
+  return [card.line.brand, card.line.name].filter(Boolean).join(" ") || id;
+}
+
+/* «Данные»: the edit form's labels as a read view. A row without a value is left out, «Линейка» always. */
+export function dataRows(s, line) {
+  const low = s?.low_stock_g != null ? g(s.low_stock_g)
+    : s?.low_stock_default != null ? `по умолчанию ${g(s.low_stock_default)}` : "";
+  return [["Линейка", line], ["Тип катушки", s?.spool_kind], ["Партия", s?.batch], ["Цвет в базе", s?.colour_slug],
+    ["Продавец", s?.seller], ["Куплена", s?.bought_on ? day(s.bought_on) : ""], ["Порог «мало», г", low],
+    ["Вес нетто, г", s?.net_g != null ? g(s.net_g) : ""]]
+    .filter(([label, v]) => label === "Линейка" || (v != null && String(v) !== ""));
 }
 
 /* The material chips: the labels of the active spools. */

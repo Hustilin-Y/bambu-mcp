@@ -4,8 +4,8 @@ import { weighingRows } from "./stock.js";
 export function Weighings({ weighings }) {
   const rows = weighingRows(weighings);
   return (
-    <section class="bt-section" aria-label="Взвешивания">
-      <span class="bt-section-title">Взвешивания</span>
+    <section class="bt-card bt-stock-block" aria-label="Взвешивания">
+      <span class="bt-block-title">Взвешивания</span>
       {rows.length ? (
         <dl class="bt-kv">
           {rows.map((r) => (
