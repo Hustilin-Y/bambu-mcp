@@ -17,9 +17,9 @@ export function LineSummary({ line }) {
   const s = lineSummary(line);
   if (!s) return null;
   return (
-    <section class="bt-section" aria-label="Линейка в базе">
-      <span class="bt-section-title">
-        {s.title}{s.unverified ? <span class="bt-badge">{s.unverified}</span> : null}
+    <section class="bt-card bt-stock-block" aria-label="Линейка в базе">
+      <span class="bt-block-title">
+        {s.title}{s.unverified ? <span class="bt-pill">{s.unverified}</span> : null}
       </span>
       {s.facts.length ? (
         <>

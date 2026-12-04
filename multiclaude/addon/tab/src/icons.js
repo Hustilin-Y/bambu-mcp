@@ -20,6 +20,10 @@ const ICONS = {
   pc: "<rect x='3' y='4' width='18' height='12' rx='1'/><path d='M8 20h8M12 16v4'/>",
   job: "<path d='M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01'/>",
   drop: "<path d='M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z'/>",
+  // «Склад» v3: the search field, the sort chip and the chosen sort
+  search: "<circle cx='11' cy='11' r='6.5'/><path d='M16 16l4.5 4.5'/>",
+  sort: "<path d='M7 4v16M3.5 16.5L7 20l3.5-3.5M17 20V4M13.5 7.5L17 4l3.5 3.5'/>",
+  check: "<path d='M5 12.5l4.5 4.5L19 7.5'/>",
 };
 
 export const ICON_NAMES = Object.keys(ICONS);

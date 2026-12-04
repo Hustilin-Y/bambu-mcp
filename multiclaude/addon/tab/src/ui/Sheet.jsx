@@ -1,15 +1,10 @@
-import { useContext, useEffect } from "preact/hooks";
-import { Tab } from "../tab.js";
+import { useBack } from "./back.js";
 
 /* A bottom sheet over the tab (v3): a handle, the title centred with a close button, the content. A tap on the
- * scrim, the close button or Telegram's back button closes it (onClose). */
+ * scrim, the close button or Telegram's back button closes it (onClose). The back button goes back to whoever
+ * held it before (a spool's card under its sheet). */
 export function Sheet({ open, title, onClose, children }) {
-  const { host } = useContext(Tab) || {};
-  useEffect(() => {
-    if (!open || !host?.back) return undefined;
-    host.back(() => onClose?.());
-    return () => host.back(null);
-  }, [open]);
+  useBack(open, () => onClose?.());
   if (!open) return null;
   return (
     <div class="bt-sheet-back" onClick={() => onClose?.()}>

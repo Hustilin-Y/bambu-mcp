@@ -31,7 +31,9 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 | 4 | Port «Принтер» (status, slots, picker, drying cards, jobs, history, job/model detail with 3D) to the shell | bambu-mcp | done (PR #62, deployed), `plans/2026-12-02-print-tab-v2-step4-printer.md`, check `docs/print-tab-v2-step4-check.md` |
 | V | Visual: the approved v3 look (tokens from Telegram's theme, header with the private logo, status card with a 3D stage of the running job, read-only telemetry tiles, spool circles with a slot sheet, large job card), PRs: data, look, stage, prints started elsewhere, preparation and print head | bambu-mcp | done (#63 to #67, deployed 2026-12-03), owner's live checks open, `plans/2026-12-03-print-tab-visual.md` |
 | 5 | Port the «Модели» grid to the shell, models leave the pushed state | bambu-mcp | implemented, PR pending, `plans/2026-12-03-print-tab-v2-step5-models.md`, check `docs/print-tab-v2-step5-check.md` |
-| S | «Склад» in the v3 look: mockup on the design board first, then plan and code | bambu-mcp | idea, after step 5 (owner, 2026-12-03) |
+| S | «Склад» in the v3 look: one list with sort, spool card with sub-tabs, bottom sheets, dark text on accent buttons | bambu-mcp | implemented, PR pending, `plans/2026-12-04-print-tab-stock-v3.md`, check `docs/print-tab-stock-v3-check.md` |
+| Скан ярлыка | A photo of the spool's label goes to Claude vision: brand, material, colour, weight, batch, date and EAN. The EAN becomes a key to the KB line. Telegram's built-in scanner reads QR only | bambu-mcp | idea |
+| Цены | Shop links per KB line, a daily fetch on workshop reading schema.org `Offer` / `product:price:amount` (per-site adapters only where needed), price history, hints in the card and list, optional Telegram alerts. The purchase price stays the basis of print cost. Shops named by the owner | bambu-mcp | idea |
 | 6 | Stage 5 runs in the tab: run list, pick the winner by button | bambu-mcp | idea, after KB 5B and tab step 3 |
 | 7 | Calibration history per line in the tab (read-only) | bambu-mcp | idea |
 

@@ -38,6 +38,38 @@ export function alpha(hex, a) {
   return `rgba(${rgb(hex).join(",")},${a})`;
 }
 
+/* WCAG 2.x relative luminance of #rgb or #rrggbb. */
+export function luminance(hex) {
+  const [r, g, b] = rgb(hex).map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/* WCAG contrast ratio of two colours, 1 to 21. */
+export function contrast(a, b) {
+  const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+}
+
+const READABLE = 4.5;  // WCAG AA for the buttons' 15/600 text (not large text)
+const full = (hex) => mix(hex, hex, 0);  // #rgb as #rrggbb
+
+/* An accent button's fill and text: the wanted text (light scheme Telegram's button text, dark scheme the
+ * theme's darkest colour), the fill moved away from it 2 % a step (at most 30 %) until 4.5:1, else the fill
+ * as given with black or white, whichever reads better. */
+export function accentPair(accent, preferred, ink, scheme = "light") {
+  const text = full(scheme === "dark" ? ink : preferred);
+  const fill = full(accent);
+  const away = luminance(text) > luminance(fill) ? "#000000" : "#ffffff";
+  for (let step = 0; step <= 15; step++) {
+    const moved = mix(fill, away, step * 0.02);
+    if (contrast(moved, text) >= READABLE) return { accent: moved, text };
+  }
+  return { accent: fill, text: contrast(fill, "#000000") >= contrast(fill, "#ffffff") ? "#000000" : "#ffffff" };
+}
+
 export function themeVars(params, scheme = "light") {
   const dark = scheme === "dark";
   const out = {};
@@ -46,7 +78,11 @@ export function themeVars(params, scheme = "light") {
   }
   const line = params?.section_separator_color;
   const { "--bt-card": card, "--bt-text": text, "--bt-bg": bg, "--bt-danger": danger } = out;
+  const ink = [bg, card, text].sort((a, b) => luminance(a) - luminance(b))[0];
+  const button = accentPair(out["--bt-accent"], out["--bt-accent-text"], ink, scheme);
   Object.assign(out, {
+    "--bt-accent": button.accent,
+    "--bt-accent-text": button.text,
     "--bt-line": rgb(line) ? line : mix(card, text, 0.12),
     "--bt-tile": mix(card, text, 0.05),
     "--bt-track": mix(card, text, 0.1),

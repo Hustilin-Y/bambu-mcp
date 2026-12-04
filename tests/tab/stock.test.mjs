@@ -6,6 +6,7 @@ import {
   PALETTE, addedNumber, badgeLabels, cardSpool, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue,
   kbChanges, kbDraftOf, kindChoices, lineSearch, lineSummary, materialChips, newSpoolDefaults, printAsRows, retireQuestion,
   tareLine, viewParams, weighLine, weighNote, weighedSpool, weighingRows,
+  CARD_TABS, SORTS, SORT_KEY, dataRows, headOf, inAms, lineTitle, loadSort, pickSort, placePills, saveSort, sortSpools, spoolDisc,
 } from "../../multiclaude/addon/tab/src/stock/stock.js";
 
 const spool = (id, extra = {}) => ({ id, brand: "SUNLU", material: "PETG", key: "Generic PETG", label: "PETG",
@@ -329,8 +330,8 @@ test("the card's fields are off while a save is in flight", () => {
     .map((name) => [name, readFileSync(new URL(`../../multiclaude/addon/tab/src/stock/${name}`, import.meta.url), "utf8")]));
   // a save that stays on the card starts the drafts again from its answer: nothing may be typed meanwhile
   assert.match(source["LinePicker.jsx"], /<fieldset[^>]*disabled=\{busy\}/);
-  assert.match(source["Card.jsx"], /<LinePicker[^>]*busy=\{busy\}/);
-  assert.match(source["Card.jsx"], /<fieldset[^>]*disabled=\{busy\}[^>]*>\s*<SpoolFields/);
+  assert.match(source["EditSheet.jsx"], /<LinePicker[^>]*busy=\{busy\}/);
+  assert.match(source["EditSheet.jsx"], /<fieldset[^>]*disabled=\{busy\}[^>]*>\s*<SpoolFields/);
 });
 
 // -- the screen's source: Russian text and colours ------------------------------------------------
@@ -363,4 +364,164 @@ test("the tab's CSS is scoped and takes its colours from the theme", () => {
   }
   assert.ok(!/^\s*\.bambu-tab\s*\{[^}]*\bfont\s*:/m.test(css), "the tab root keeps the host's font for legacy");
   assert.match(css, /background: rgba\(0, 0, 0, 0\.35\);\s*background: var\(--bt-scrim\)/, "the scrim has a fallback before it");
+});
+
+// -- step S: the v3 list and card (plan 2026-12-04-print-tab-stock-v3, Task S2) -------------------------
+
+const sortedIds = (list, sort) => ids(filterSpools(list, "", "", { sort }));
+const shelf = [spool(1, { remaining_g: 300, label: "PLA" }), spool(2, { slot: 3, slots: [3], remaining_g: 900 }),
+  spool(5, { remaining_g: 300, label: "ABS" }), spool(4, { slot: 1, slots: [1], remaining_g: 50, label: "PLA" })];
+
+test("the four sorts: AMS first (today's order, the default), number up, least left first, material", () => {
+  assert.deepEqual(SORTS.map(([, name]) => name), ["Сначала в AMS", "По номеру", "По остатку", "По материалу"]);
+  assert.deepEqual(sortedIds(shelf, "ams"), [4, 2, 5, 1]);
+  assert.deepEqual(sortedIds(shelf, undefined), [4, 2, 5, 1]);
+  assert.deepEqual(sortedIds(shelf, "number"), [1, 2, 4, 5]);
+  assert.deepEqual(sortedIds(shelf, "left"), [4, 5, 1, 2]);  // 300 g twice: newest first
+  assert.deepEqual(sortedIds(shelf, "material"), [5, 2, 4, 1]);  // ABS, PETG, PLA (newest first)
+});
+
+test("sortSpools gives a new array and leaves its input alone", () => {
+  const rows = filterSpools(shelf, "", "");
+  const before = ids(rows);
+  const sorted = sortSpools(rows, "number");
+  assert.notEqual(sorted, rows);
+  assert.deepEqual(ids(rows), before);
+});
+
+test("the sort is kept in storage, unknown or broken storage means AMS first", () => {
+  const store = new Map();
+  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  assert.equal(SORT_KEY, "bambu-tab.stock.sort");
+  assert.equal(loadSort(storage), "ams");
+  saveSort("left", storage);
+  assert.equal(loadSort(storage), "left");
+  assert.equal(pickSort("nonsense"), "ams");
+  assert.equal(pickSort(null), "ams");
+  const broken = { getItem: () => { throw new Error("no"); }, setItem: () => { throw new Error("no"); } };
+  assert.equal(loadSort(broken), "ams");
+  assert.doesNotThrow(() => saveSort("left", broken));
+  assert.equal(loadSort(undefined), "ams");
+});
+
+test("place pills and the AMS mark: every place, the external one last, none on the shelf", () => {
+  assert.deepEqual(placePills(spool(1, { slot: 2, slots: [2] })), ["Слот 2"]);
+  assert.deepEqual(placePills(spool(1, { slot: 0, slots: [3, 0] })), ["Слот 3", "Внешняя"]);
+  assert.deepEqual(placePills(spool(1)), []);
+  assert.deepEqual(placePills(spool(1, { slot: 4 })), ["Слот 4"]);  // an older service sends only slot
+  assert.equal(inAms(spool(1, { slots: [0] })), true);
+  assert.equal(inAms(spool(1)), false);
+});
+
+test("spoolDisc feeds the slots' spool circle", () => {
+  assert.deepEqual(spoolDisc(spool(1)), { color: "#1E4FC8", remaining: 640, net: 1000 });
+  assert.equal(spoolDisc(spool(1, { color_hex: "red" })).color, null);
+});
+
+test("the card's header: title, subtitle, place pills and the tiles with a value", () => {
+  const listed = spool(12, { label: "PLA Matte", color_name: "красный", brand: "Elegoo", slot: 1, slots: [1], price: 520 });
+  const head = headOf(listed, null, "₴");
+  assert.equal(head.title, "Катушка №12");
+  assert.equal(head.subtitle, "PLA Matte красный · Elegoo");
+  assert.deepEqual(head.pills, ["Слот 1"]);
+  assert.deepEqual(head.tiles, [["Осталось, г", "640"], ["Цена, ₴", "520"]]);
+  const card = { ...listed, remaining_g: 628.4, bought_on: "2026-11-12", price: 38.4 };
+  assert.deepEqual(headOf(listed, card, "").tiles, [["Осталось, г", "628"], ["Цена", "38,40"], ["Куплена", "12.11.2026"]]);
+  assert.equal(headOf(spool(3, { brand: "" }), null, "").subtitle, "PETG синий");
+  assert.deepEqual(headOf(spool(3, { price: null, remaining_g: null }), null, "₴").tiles, []);
+});
+
+test("the card's tabs", () => {
+  assert.deepEqual(CARD_TABS.map(([, label]) => label), ["Обзор", "Печать", "Взвешивания", "Данные"]);
+});
+
+test("the «Данные» rows: the form's labels, a row without a value left out, «Линейка» always", () => {
+  const s = spool(12, { spool_kind: "cardboard", batch: "EL2410", colour_slug: "red", seller: "Rozetka",
+    bought_on: "2026-11-12", low_stock_g: 150 });
+  assert.deepEqual(dataRows(s, "Elegoo PLA Matte"), [
+    ["Линейка", "Elegoo PLA Matte"], ["Тип катушки", "cardboard"], ["Партия", "EL2410"], ["Цвет в базе", "red"],
+    ["Продавец", "Rozetka"], ["Куплена", "12.11.2026"], ["Порог «мало», г", "150"], ["Вес нетто, г", "1000"]]);
+  assert.deepEqual(dataRows(spool(3, { low_stock_default: 100 }), "без линейки"),
+    [["Линейка", "без линейки"], ["Порог «мало», г", "по умолчанию 100"], ["Вес нетто, г", "1000"]]);
+});
+
+test("lineTitle: the line's name, «без линейки», a line gone from the catalogue", () => {
+  assert.equal(lineTitle({ spool: { line_id: "elegoo-pla-matte" }, line: { brand: "Elegoo", name: "PLA Matte" } }), "Elegoo PLA Matte");
+  assert.equal(lineTitle({ spool: { line_id: null }, line: null }), "без линейки");
+  assert.equal(lineTitle({ spool: { line_id: "x-1" }, line: null }), "линейка x-1 не найдена");
+  assert.equal(lineTitle(null), "без линейки");
+});
+
+// -- step S: the screens' source (Tasks S3 to S5) ----------------------------------------------------------
+
+const src = (name) => readFileSync(new URL(`../../multiclaude/addon/tab/src/stock/${name}`, import.meta.url), "utf8");
+
+test("the list draws spool circles with the AMS border, the sort chip and pills", () => {
+  const list = src("List.jsx");
+  assert.match(list, /<Spool /);
+  assert.ok(!list.includes("bt-swatch"), "no swatch in the list");
+  assert.match(list, /bt-stock-row-ams/);
+  assert.match(list, /inAms\(/);
+  assert.match(list, /placePills\(/);
+  assert.match(list, /aria-haspopup="dialog"/);
+});
+
+test("search and the material chip live for the page, the sort in storage", () => {
+  const stock = src("Stock.jsx");
+  assert.match(stock, /usePageState\("stock\.query"/);
+  assert.match(stock, /usePageState\("stock\.material"/);
+  assert.match(stock, /loadSort\(/);
+  assert.match(stock, /saveSort\(/);
+  assert.match(stock, /bt-stock-bar/);
+});
+
+test("the sort sheet is a radio group of the four sorts", () => {
+  const sheet = src("SortSheet.jsx");
+  assert.match(sheet, /<Sheet /);
+  assert.match(sheet, /role="radiogroup"/);
+  assert.match(sheet, /role="radio"/);
+  assert.match(sheet, /SORTS/);
+  assert.match(sheet, /"Сортировка"/);
+});
+
+test("badges are the slot sheet's pills, the warn ones orange", () => {
+  const badges = src("Badges.jsx");
+  assert.match(badges, /bt-pill-warn/);
+  assert.ok(!badges.includes("bt-badge-warn"));
+});
+
+test("the card has the header, the four tabs and its two sheets", () => {
+  const card = src("Card.jsx");
+  assert.match(card, /<SubTabs /);
+  assert.match(card, /CARD_TABS/);
+  assert.match(card, /<WeighSheet /);
+  assert.match(card, /<EditSheet /);
+  assert.match(card, /headOf\(/);
+  assert.match(card, /dataRows\(/);
+  assert.match(card, /<Twice [^>]*kind="danger"/);
+});
+
+test("the weigh sheet keeps one reading per press and the tare rule", () => {
+  const weigh = src("WeighSheet.jsx");
+  assert.match(weigh, /<Sheet /);
+  assert.match(weigh, /if \(busy\) return/);
+  assert.match(weigh, /weighLine\(/);
+  assert.match(weigh, /tareLine\(/);
+});
+
+test("a new spool is added in a sheet, one add per press, then its number", () => {
+  const added = src("NewSpool.jsx");
+  assert.match(added, /<Sheet /);
+  assert.match(added, /"Новая катушка"/);
+  assert.match(added, /if \(busy\) return/);
+  assert.match(added, /addedNumber\(/);
+});
+
+test("no «скоро» placeholder ships (owner, 2026-12-04)", () => {
+  for (const [name, source] of sources) assert.ok(!/скоро|Сканировать|Сейчас от/.test(source), name);
+});
+
+test("AMS first puts the external holder after the AMS slots, a spool in two places by its AMS slot", () => {
+  const list = [spool(7, { slot: 0, slots: [0] }), spool(3, { slot: 1, slots: [1] }), spool(9, { slot: 0, slots: [4, 0] }), spool(1)];
+  assert.deepEqual(sortedIds(list, "ams"), [3, 9, 7, 1]);
 });

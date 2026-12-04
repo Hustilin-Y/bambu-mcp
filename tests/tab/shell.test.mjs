@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEGMENTS, SEGMENT_KEY, loadSegment, pickSegment, saveSegment } from "../../multiclaude/addon/tab/src/segment.js";
-import { alpha, applyTheme, colorScheme, mix, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
+import { accentPair, alpha, applyTheme, colorScheme, contrast, mix, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
 import { namedKeys, picturesOf } from "../../multiclaude/addon/tab/src/pictures.js";
 import { createApi } from "../../multiclaude/addon/tab/src/api.js";
 
@@ -38,8 +38,8 @@ test("theme maps a dark themeParams to the tab's variables as the chat page does
   // the chat page (app.css): the page on secondary_bg_color, cards on section_bg_color, else bg_color
   const vars = themeVars({ bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", button_color: "#5288c1",
     button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" });
-  const base = { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499", "--bt-accent": "#5288c1",
-    "--bt-accent-text": "#ffffff", "--bt-card": "#17212b", "--bt-danger": "#ec3942", "--bt-field": "#17212b" };
+  const base = { "--bt-bg": "#232e3c", "--bt-text": "#f5f5f5", "--bt-hint": "#708499",
+    "--bt-card": "#17212b", "--bt-danger": "#ec3942", "--bt-field": "#17212b" };
   for (const [name, value] of Object.entries(base)) assert.equal(vars[name], value, name);
   assert.equal(themeVars({ bg_color: "#17212b", section_bg_color: "#1d2733" })["--bt-card"], "#1d2733");
 });
@@ -195,4 +195,96 @@ test("the shell owns every segment: no legacy loader, «Модели» is its ow
   assert.ok(!/mountLegacy|loadLegacy|bt-legacy/.test(shell), "shell.jsx still mounts legacy");
   assert.match(shell, /<Models \/>/);
   assert.ok(!/state\?\.models|next\?\.models/.test(shell + src("detail/Detail.jsx")), "the catalog is no longer pushed");
+});
+
+// -- accent buttons: text from contrast (plan 2026-12-04-print-tab-stock-v3, Task S1) --------------------
+
+const DARK_TG = { bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", button_color: "#5288c1",
+  button_text_color: "#ffffff", secondary_bg_color: "#232e3c" };
+const LIGHT_TG = { button_color: "#2481cc", button_text_color: "#ffffff", bg_color: "#ffffff",
+  secondary_bg_color: "#efeff3", text_color: "#000000" };
+const pair = (vars) => contrast(vars["--bt-accent"], vars["--bt-accent-text"]);
+const lum = (hex) => contrast(hex, "#000000");  // higher is lighter
+
+test("contrast is WCAG's ratio", () => {
+  assert.equal(contrast("#ffffff", "#000000"), 21);
+  assert.equal(Math.round(contrast("#2481cc", "#ffffff") * 100) / 100, 4.13);
+  assert.equal(contrast("#2481cc", "#ffffff"), contrast("#ffffff", "#2481cc"));
+});
+
+test("accent buttons read at 4.5:1 in both fallback palettes: white text in light, dark text in dark", () => {
+  const light = themeVars({}, "light");
+  const dark = themeVars({}, "dark");
+  assert.ok(pair(light) >= 4.5, String(pair(light)));
+  assert.ok(pair(dark) >= 4.5, String(pair(dark)));
+  assert.equal(light["--bt-accent-text"], "#ffffff");
+  assert.ok(lum(dark["--bt-accent-text"]) < lum(dark["--bt-accent"]), "dark theme: the text is darker than the fill");
+});
+
+test("Telegram-like themes all reach 4.5:1 on accent buttons", () => {
+  const themes = [
+    [LIGHT_TG, "light"], [DARK_TG, "dark"],
+    [{ ...LIGHT_TG, button_color: "#3390ec" }, "light"],
+    [{ ...LIGHT_TG, button_color: "#007aff" }, "light"],
+    [{ ...DARK_TG, button_color: "#2ea6ff", bg_color: "#18222d" }, "dark"],
+    [{ ...DARK_TG, button_color: "#8774e1", bg_color: "#212121", secondary_bg_color: "#0f0f0f" }, "dark"],
+  ];
+  for (const [params, scheme] of themes) {
+    const vars = themeVars(params, scheme);
+    assert.ok(pair(vars) >= 4.5, `${params.button_color} ${scheme}: ${pair(vars)}`);
+    assert.match(vars["--bt-accent"], /^#[0-9a-f]{6}$/);
+    assert.match(vars["--bt-accent-text"], /^#[0-9a-f]{6}$/);
+  }
+});
+
+test("the fill moves only as far as needed", () => {
+  assert.equal(themeVars(LIGHT_TG, "light")["--bt-accent"], "#2279c0");
+  assert.equal(themeVars(LIGHT_TG, "light")["--bt-accent-text"], "#ffffff");
+  assert.equal(themeVars({}, "dark")["--bt-accent"], "#5eb0ef");
+  const dark = themeVars(DARK_TG, "dark");
+  assert.equal(dark["--bt-accent-text"], "#17212b");
+  assert.ok(contrast(dark["--bt-accent"], "#5288c1") < 1.1, dark["--bt-accent"]);
+});
+
+test("a passing pair stays as Telegram gives it, odd values still give #rrggbb", () => {
+  assert.deepEqual(accentPair("#ffd400", "#000000", "#0e141b", "light"), { accent: "#ffd400", text: "#000000" });
+  const vars = themeVars({ button_color: "#28c", text_color: "#000" }, "light");
+  assert.match(vars["--bt-accent"], /^#[0-9a-f]{6}$/);
+  assert.ok(pair(vars) >= 4.5);
+});
+
+test("the accent as text on a card is not moved", () => {
+  assert.equal(themeVars(LIGHT_TG, "light")["--bt-accent-ink"], "#2481cc");
+  assert.equal(themeVars({}, "dark")["--bt-accent-ink"], "#5eb0ef");
+});
+
+// -- Telegram's back button as a stack: a sheet over a card gives the button back to the card ------------
+
+test("the back stack: the newest holder gets the button, a release hands it to the one under it", async () => {
+  const { backStack } = await import("../../multiclaude/addon/tab/src/ui/back.js");
+  const set = [];
+  const host = { back: (fn) => set.push(fn) };
+  const card = () => "card";
+  const sheet = () => "sheet";
+  const releaseCard = backStack(host).hold(card);
+  assert.equal(set.at(-1)(), "card");
+  const releaseSheet = backStack(host).hold(sheet);
+  assert.equal(set.at(-1)(), "sheet");
+  releaseSheet();
+  assert.equal(set.at(-1)(), "card");
+  releaseCard();
+  assert.equal(set.at(-1), null);
+  releaseCard();  // twice is no error and changes nothing
+  assert.equal(set.at(-1), null);
+  assert.equal(backStack(host), backStack(host));
+});
+
+test("the back stack releases out of order without losing the top", async () => {
+  const { backStack } = await import("../../multiclaude/addon/tab/src/ui/back.js");
+  const set = [];
+  const host = { back: (fn) => set.push(fn) };
+  const a = backStack(host).hold(() => "a");
+  backStack(host).hold(() => "b");
+  a();
+  assert.equal(set.at(-1)(), "b");
 });
