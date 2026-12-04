@@ -190,6 +190,8 @@
     };
     let logoOn = true;
     let confirmOn = false;
+    const PLATE_MODES = [null, "empty", "occupied", "unsure"];  // the plate check's verdict on the start
+    let plateMode = 0;
     let printerState = "running";
     let state = {
       snapshot: {
@@ -239,8 +241,10 @@
         pending.push({ kind: "start", message_id: 502, labels: ["Печатать", "Отмена"],
           text: "Печать bracket, стол 1?\nПроверь стол и нажми «Печатать».",
           facts: { name: "bracket", job_id: 7, plate: 1, slot: 2, material: "PETG", color: "синий", color_hex: "#1E4FC8",
-            grams: 64, spool_grams: 210, minutes: 125, cost: 38.4, on_server: true, plate_type: "Textured PEI" } });
-        files.push({ name: "confirm:502", key: "bed", at: at - 12 });
+            grams: 64, spool_grams: 210, minutes: 125, cost: 38.4, on_server: true, plate_type: "Textured PEI",
+            ...(PLATE_MODES[plateMode] ? { plate_check: { status: PLATE_MODES[plateMode], plate_type: "Textured PEI Plate",
+              reason: PLATE_MODES[plateMode] === "unsure" ? "dark" : null, checked_at: at - 20, frame: true } } : {}) } });
+        files.push({ name: "confirm:502", key: "bed", at: at - 12, ...(PLATE_MODES[plateMode] ? { checked: true } : {}) });
       }
       if (asked.has("tp")) files.push({ name: "toolpath:7", key: "tp7", at });
       if (asked.has("model")) files.push({ name: "model:s-0000000000000007", key: "mdl7", at });
@@ -336,7 +340,14 @@
     const logoButton = document.getElementById("logo");
     logoButton.onclick = () => { logoOn = !logoOn; logoButton.textContent = `Логотип: ${logoOn ? "есть" : "нет"}`; push(build()); };
     const confirmButton = document.getElementById("confirm");
-    confirmButton.onclick = () => { confirmOn = !confirmOn; confirmButton.textContent = `Подтверждение: ${confirmOn ? "старт" : "нет"}`; push(build()); };
+    confirmButton.onclick = () => {
+      // нет → старт без проверки стола → пуст → что-то есть → не удалось → нет
+      if (!confirmOn) [confirmOn, plateMode] = [true, 0];
+      else if (plateMode < PLATE_MODES.length - 1) plateMode += 1;
+      else [confirmOn, plateMode] = [false, 0];
+      confirmButton.textContent = `Подтверждение: ${confirmOn ? `старт${PLATE_MODES[plateMode] ? `, стол ${PLATE_MODES[plateMode]}` : ""}` : "нет"}`;
+      push(build());
+    };
     document.getElementById("back").onclick = () => backs.at(-1)?.();
     let down = false;
     const downButton = document.getElementById("down");

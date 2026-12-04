@@ -17,13 +17,16 @@ export function confirmOf(state, now = Date.now() / 1000) {
   };
 }
 
-/* A start as a checklist: the bed's frame, the slot and what it needs, time, cost. null without the service's
+/* A start as a checklist: the plate verdict and the bed's frame, the slot and what it needs, time, cost. null without the service's
  * facts: the sheet then shows the service's own text. */
 export function checklistOf(sheet, files, symbol, now) {
   const f = sheet.facts;
   if (!f || typeof f !== "object") return null;
   const frameFile = (files || []).find((x) => x.name === `confirm:${sheet.message_id}`);
-  const age = frameFile ? Math.max(0, Math.round(now - frameFile.at)) : null;
+  const verdict = verdictOf(f.plate_check);
+  // The frame the verdict was made on is as old as the check, a fresh router frame as old as its fetch.
+  const at = frameFile?.checked && Number.isFinite(f.plate_check?.checked_at) ? f.plate_check.checked_at : frameFile?.at;
+  const age = frameFile ? Math.max(0, Math.round(now - at)) : null;
   const need = [`нужно ${grams(f.grams)}`, f.spool_grams != null ? `из ${grams(f.spool_grams)}` : ""].filter(Boolean).join(" ");
   return {
     title: `Печать ${f.name}, стол ${f.plate}`,
@@ -36,14 +39,30 @@ export function checklistOf(sheet, files, symbol, now) {
     plate: f.plate_type ? `На столе: ${f.plate_type}` : null,
     frame: frameFile ? { key: frameFile.key, at: frameFile.at } : null,
     frameAge: age == null ? null : age < 60 ? `снимок ${age}${NB}с назад` : `снимок ${Math.round(age / 60)}${NB}мин назад`,
+    verdict,
+    frameOpen: verdict?.status !== "empty",  // an empty verdict keeps the frame a tap away
+    remember: verdict && verdict.status !== "empty" && verdict.plateType
+      ? { action: "plateref", values: { plate_type: verdict.plateType }, label: REMEMBER_LABEL } : null,
   };
+}
+
+/* The empty-plate check's verdict (plan 2026-12-04-plate-check), the same words as the Telegram question.
+ * Advisory: the start is still only the press on the service's button. */
+const VERDICT_TEXT = { empty: "Стол пуст ✓ (по снимку)", occupied: "⚠️ На столе что-то есть", unsure: "Проверить стол не удалось" };
+export const REMEMBER_LABEL = "Стол пуст, запомнить";
+
+function verdictOf(check) {
+  if (!check || typeof check !== "object" || !VERDICT_TEXT[check.status]) return null;
+  return { status: check.status, text: VERDICT_TEXT[check.status],
+    plateType: typeof check.plate_type === "string" && check.plate_type ? check.plate_type : null };
 }
 
 /* The v3 sheet: the line under its buttons, the chip over the bed frame, and the buttons with the service's first
  * one (the start or the stop itself) last, on the right, primary. Each keeps its own index for the press. */
 export const CONFIRM_FOOTER = "Кнопки те же, что в Telegram. Старт только по нажатию.";
 
-export function frameChip(age) {
+export function frameChip(age, verdict = null) {
+  if (verdict) return age ? `${verdict.text} · ${age}` : verdict.text;
   return age ? `Стол пуст? ${age.charAt(0).toUpperCase()}${age.slice(1)}` : "Стол пуст?";
 }
 
