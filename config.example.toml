@@ -74,5 +74,5 @@ timezone = "Europe/Kyiv"
 # gain_min = 0.5        # light differences beyond these factors cannot be judged
 # gain_max = 2.0
 # timeout_s = 8.0       # how long a start question waits for the camera
-# roi = [[0.03, 0.44], [0.15, 0.33], [0.30, 0.29], [0.70, 0.28], [0.88, 0.31],
-#        [0.97, 0.42], [0.97, 0.78], [0.50, 0.64], [0.10, 0.50]]  # the bed, x and y from 0 to 1
+# roi = [[0.07, 0.72], [0.22, 0.55], [0.32, 0.46], [0.62, 0.44], [0.78, 0.53],
+#        [0.79, 0.86], [0.62, 0.96], [0.20, 0.96], [0.07, 0.86]]  # the bed, x and y from 0 to 1

@@ -38,7 +38,7 @@ Status = Literal["empty", "occupied", "unsure"]
 Reason = Literal["no_reference", "camera", "dark", "light_off", "light", "mismatch", "shifted", "doubt", "error"]
 
 WORK_SIZE = (160, 90)
-BLOCK = 8  # a 20x11 grid at 160x90: the ROI holds about 66 blocks
+BLOCK = 8  # a 20x11 grid at 160x90: the ROI holds about 70 blocks
 BLOCK_COVER = 0.6
 MIN_BLOCKS = 30
 SHIFT_X = 4
@@ -46,11 +46,14 @@ SHIFT_Y = 8
 GLARE = 235
 ANNOTATE_WIDTH = 960
 
-# The bed of the P2S as its camera sees it (a live frame of 2026-12-04), normalised (x, y), clockwise.
-# It leaves out the toolhead parked top left, the back wall, the front rim and the QR label.
+# The bed of the P2S as its camera sees it (checked on a live 16:9 frame of 2026-12-04, the empty
+# Textured PEI Plate), normalised (x, y), clockwise. The bed fills the lower half of the frame: its
+# back edge is at about y 0.45, its front edge runs out of the frame at the bottom. The ROI leaves out
+# the back wall, the toolhead parked top left, the right side frame, the QR label bottom right and the
+# lowest strip of the frame.
 DEFAULT_ROI: tuple[tuple[float, float], ...] = (
-    (0.03, 0.44), (0.15, 0.33), (0.30, 0.29), (0.70, 0.28), (0.88, 0.31),
-    (0.97, 0.42), (0.97, 0.78), (0.50, 0.64), (0.10, 0.50),
+    (0.07, 0.72), (0.22, 0.55), (0.32, 0.46), (0.62, 0.44), (0.78, 0.53),
+    (0.79, 0.86), (0.62, 0.96), (0.20, 0.96), (0.07, 0.86),
 )
 
 

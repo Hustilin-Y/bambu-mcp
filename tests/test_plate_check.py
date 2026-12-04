@@ -14,7 +14,7 @@ from bambu_mcp.plate_check import (
 )
 
 CFG = PlateCheckSettings()
-PART = (0.45, 0.40, 0.08, 0.10, 200)
+PART = (0.42, 0.62, 0.08, 0.10, 200)
 
 
 def test_prepare_is_small_grayscale():
@@ -24,7 +24,17 @@ def test_prepare_is_small_grayscale():
 
 def test_roi_mask_marks_the_inside():
     mask = roi_mask(CFG.roi)
-    assert mask.getpixel((80, 40)) == 255 and mask.getpixel((80, 5)) == 0
+    assert mask.getpixel((80, 60)) == 255 and mask.getpixel((80, 5)) == 0
+
+
+def test_default_roi_covers_the_bed_not_the_back_wall():
+    # On the P2S frame the bed is the lower half: its centre and front must be inside the ROI,
+    # the back wall (upper third) and the right side frame outside.
+    mask = roi_mask(CFG.roi)
+    for x, y in ((0.5, 0.6), (0.3, 0.85), (0.65, 0.8), (0.4, 0.5)):
+        assert mask.getpixel((int(x * 160), int(y * 90))) == 255, (x, y)
+    for x, y in ((0.5, 0.3), (0.9, 0.6), (0.05, 0.4)):
+        assert mask.getpixel((int(x * 160), int(y * 90))) == 0, (x, y)
 
 
 def test_same_empty_plate_is_empty():
@@ -38,7 +48,7 @@ def test_part_on_plate_is_occupied():
 
 
 def test_dark_part_on_dark_plate_is_occupied():
-    v = judge(plate(seed=1, part=(0.45, 0.40, 0.08, 0.10, 30)), plate(seed=2), CFG)
+    v = judge(plate(seed=1, part=(0.42, 0.62, 0.08, 0.10, 30)), plate(seed=2), CFG)
     assert v.status == "occupied"
 
 
