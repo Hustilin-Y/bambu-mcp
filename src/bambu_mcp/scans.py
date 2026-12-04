@@ -30,7 +30,7 @@ from bambu_mcp.store.models import Scan
 SCANS_DIR = "scans"
 COUPONS = ("wall", "seam", "small", "other")
 ANALYSED = ("wall", "small")
-MAX_BYTES = 60 * 1024 * 1024
+MAX_BYTES = 16 * 1024 * 1024
 EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "TIFF": "tif"}
 SCALE_WORDS = {"dpi": "по DPI файла", "ticks": "по рискам купона", "given": "задан вручную"}
 
@@ -48,25 +48,26 @@ def scans_dir(settings: Settings) -> Path:
     return jobs_root(settings).parent / SCANS_DIR
 
 
-def kind_text(report: BandingReport) -> str:
-    if report.kind == "clean":
+def kind_text(kind: str, period_layers: float | None) -> str:
+    if kind == "clean":
         return "чисто"
-    if report.kind == "periodic":
-        return f"полосы каждые {report.period_layers:.1f} слоёв: механика"
+    if kind == "periodic":
+        return f"полосы каждые {period_layers:.1f} слоёв: механика"
     return "неровные полосы: экструзия"
 
 
-def report_text(report: BandingReport) -> str:
+def report_text(report: BandingReport | dict) -> str:
+    """The owner's answer. A stored report is a dict: only the fields used here are read, so a later
+    change of ``BandingReport`` never breaks the listing of old rows."""
+    r = asdict(report) if isinstance(report, BandingReport) else report
     return (
-        f"Индекс полос {report.index:.2f} %: {kind_text(report)}. "
-        f"Масштаб {report.px_per_mm:.1f} px/мм, {SCALE_WORDS[report.scale_source]}."
+        f"Индекс полос {r['index']:.2f} %: {kind_text(r['kind'], r.get('period_layers'))}. "
+        f"Масштаб {r['px_per_mm']:.1f} px/мм, {SCALE_WORDS.get(r.get('scale_source'), 'источник неизвестен')}."
     )
 
 
 def _layer_height(store: Store, print_id: int, given: float | None) -> float:
     if given is not None:
-        if not math.isfinite(given) or given <= 0:
-            raise ScanError("layer_height_mm должна быть положительным числом.")
         return given
     row = store.print_by_id(print_id)
     job = store.job(row.job_id) if row and row.job_id is not None else None
@@ -91,7 +92,7 @@ def _read(path: Path, root: Path) -> bytes:
         if not resolved.is_file():
             raise ScanError("Путь скана не указывает на файл.")
         if resolved.stat().st_size > MAX_BYTES:
-            raise ScanError("Файл скана больше 60 МБ.")
+            raise ScanError("Файл скана больше 16 МБ. Сохраните скан как JPEG или уменьшите разрешение.")
         return resolved.read_bytes()
     except OSError:
         raise ScanError("Файл скана не читается.") from None
@@ -126,6 +127,8 @@ def attach_scan(
         raise ScanError("Путь к скану должен быть абсолютным.")
     if store.print_by_id(print_id) is None:
         raise ScanError(f"Печать {print_id} не найдена.")
+    if layer_height_mm is not None and (not math.isfinite(layer_height_mm) or layer_height_mm <= 0):
+        raise ScanError("layer_height_mm должна быть положительным числом.")
     if px_per_mm is not None and (not math.isfinite(px_per_mm) or px_per_mm <= 0):
         raise ScanError("px_per_mm должна быть положительным числом.")
     data = _read(path, root)
@@ -151,7 +154,9 @@ def attach_scan(
         try:
             part.write_bytes(data)
             os.replace(part, target_dir / scan.file)
-        except OSError:
+        except BaseException as exc:
             part.unlink(missing_ok=True)
-            raise ScanError("Не удалось сохранить копию скана.") from None
+            if isinstance(exc, OSError):
+                raise ScanError("Не удалось сохранить копию скана.") from None
+            raise
     return scan, report

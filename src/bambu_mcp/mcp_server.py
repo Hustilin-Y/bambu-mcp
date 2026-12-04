@@ -45,7 +45,6 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
-from bambu_mcp.banding import BandingReport
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for, local_line
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
@@ -1937,7 +1936,7 @@ def build_mcp(
         answer has the index, the kind (clean, periodic = mechanics, noise = extrusion) and the scale
         source, and `text` is the Russian answer for the owner. The other coupons are stored only.
         `layer_height_mm` defaults to the print's sliced layer height. `px_per_mm` is the scan scale,
-        read from the file's DPI or the coupon's ticks when left out. JPEG, PNG or TIFF, up to 60 MB.
+        read from the file's DPI or the coupon's ticks when left out. JPEG, PNG or TIFF, up to 16 MB.
         """
         try:
             # Off the event loop: decoding and the analysis are CPU-bound for a few seconds.
@@ -1957,7 +1956,7 @@ def build_mcp(
         out = []
         for scan in store.scans_for_print(print_id):
             item = _scan(scan)
-            item["text"] = report_text(BandingReport(**item["report"])) if item["report"] else None
+            item["text"] = report_text(item["report"]) if item["report"] else None
             out.append(item)
         return {"scans": out}
 

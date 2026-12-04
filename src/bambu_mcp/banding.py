@@ -30,7 +30,7 @@ from typing import Literal
 
 from PIL import Image
 
-MAX_PIXELS = 40_000_000
+MAX_PIXELS = 20_000_000
 MIN_PX_PER_LAYER = 4.0
 
 TICK_SPACING_MM = 5.0
