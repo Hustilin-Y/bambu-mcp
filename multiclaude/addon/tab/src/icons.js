@@ -15,6 +15,10 @@ const ICONS = {
   nozzle: "<path d='M7 3h10v6H7zM9 9h6l-2 6h-2zM12 15v3'/><path d='M8 21h8'/>",
   bed: "<rect x='3' y='12' width='18' height='4' rx='1'/><path d='M7 8c0-2 2-2 2-4M12 8c0-2 2-2 2-4M17 8c0-2 2-2 2-4'/>",
   cube: "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M4 7.5l8 4.5 8-4.5M12 12v9'/>",
+  // a model's source in «Модели» (from legacy-print.js)
+  server: "<rect x='4' y='4' width='16' height='6' rx='1'/><rect x='4' y='14' width='16' height='6' rx='1'/><path d='M8 7h.01M8 17h.01'/>",
+  pc: "<rect x='3' y='4' width='18' height='12' rx='1'/><path d='M8 20h8M12 16v4'/>",
+  job: "<path d='M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01'/>",
   drop: "<path d='M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z'/>",
 };
 

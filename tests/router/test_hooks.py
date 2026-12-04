@@ -50,15 +50,12 @@ class FakeClient:
             raise bambu_client.ServiceDown("ConnectionRefusedError")
         return self.snap
 
-    def models(self):
-        if self.down:
-            raise bambu_client.ServiceDown("x")
-        return {"models": self.model_list}
-
     def get_json(self, path):
         self.reads.append(path)
         if self.down:
             raise bambu_client.ServiceDown("x")
+        if path == "/v1/models" and path not in self.json_answers:
+            return {"models": list(self.model_list), "total": len(self.model_list)}
         return self.json_answers.get(path, {})
 
     def capabilities(self):
@@ -151,6 +148,11 @@ def tick_and_wait(mc, now=None, users=(OWNER, MEMBER)):
     deadline = time.time() + 3
     while mc.bambu.reading() and time.time() < deadline:
         time.sleep(0.01)
+
+
+def catalog(mc):
+    """The tab's catalog read (print tab v2 step 5): a view, never pushed."""
+    return mc.bambu.chat_tab_action(OWNER, "view", {"name": "models"})
 
 
 def states(mc, name="alice"):
@@ -360,11 +362,18 @@ def test_files_kept_newest_first_and_bounded(mc):
 # -- 3D models (phase 3) ------------------------------------------------------------------
 
 
-def test_models_lists_into_the_state(mc):
+def test_models_view_answers_the_catalog_and_pushes_nothing(mc):
     mc.chat.open = {"alice"}
-    assert mc.bambu.chat_tab_action(OWNER, "models", {})["text"]
-    models = states(mc)[-1]["models"]
-    assert len(models) == 80 and models[0]["id"] == "s-0000000000000000"
+    answer = catalog(mc)
+    assert answer["text"] == "ok" and answer["data"]["total"] == 100
+    assert answer["data"]["models"][0]["id"] == "s-0000000000000000"
+    assert mc.client.reads == ["/v1/models"]
+    assert states(mc) == []
+
+
+def test_models_action_is_gone(mc):
+    assert mc.bambu.chat_tab_action(OWNER, "models", {}) == {"error": "Вкладка попросила 'models', такого действия нет."}
+    assert mc.client.reads == []
 
 
 def test_model_puts_its_preview(mc):
@@ -387,19 +396,18 @@ def test_model_refusals(mc):
 
 
 
-def test_state_with_many_long_models_stays_under_the_limit(mc):
-    """Review fix: models and files count in the 64 KB budget, models are cut first."""
-    import json as _json
+def test_state_has_no_models_and_keeps_jobs(mc):
+    """The catalog no longer shares the 64 KB state: the snapshot's jobs are not cut for it."""
     mc.chat.open = {"alice"}
     mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
     mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
                              "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
-    tick_and_wait(mc)
-    mc.bambu.chat_tab_action(OWNER, "models", {})
-    state = states(mc)[-1]
-    assert state["snapshot"] is not None
-    assert len(_json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
-    assert len(state["models"]) >= 20 and state["models"][0]["id"] == "s-0000000000000000"
+    tick_and_wait(mc, now=0)
+    before = len(states(mc)[-1]["snapshot"]["jobs"])
+    catalog(mc)
+    tick_and_wait(mc, now=10**10)
+    assert all("models" not in state for state in states(mc))
+    assert len(states(mc)[-1]["snapshot"]["jobs"]) == before
 
 
 # -- from a model to a print (design 14.7) ------------------------------------------------------
@@ -522,10 +530,7 @@ def test_thumbs_survive_the_state_cut(mc):
     import json as _json
     mc.chat.open = {"alice"}
     mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
-    mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
-                             "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
     tick_and_wait(mc)
-    mc.bambu.chat_tab_action(OWNER, "models", {})
     names = [f"plate:{i}:1" for i in range(1, 13)]
     _png(mc, *names)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": ",".join(names)})
@@ -696,14 +701,14 @@ def test_a_rebuilt_model_loses_its_picture(mc, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
     mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 900, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
     _thumbs_done(mc)
     assert f"model:{M1}" in states(mc)[-1]["thumbs"]
-    mc.bambu.chat_tab_action(OWNER, "models", {})  # same build: kept
+    catalog(mc)  # same build: kept
     assert f"model:{M1}" in states(mc)[-1]["thumbs"]
     mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 1500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
 
 
@@ -712,22 +717,22 @@ def test_a_rebuild_is_seen_whatever_the_pc_clock_says(mc, monkeypatch):
     clock = [10_000.0]  # the server's clock, ahead of the PC's
     monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
     mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
     _thumbs_done(mc)
     mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 600, "has_png": True}]  # still before "at"
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
 
 
 def test_a_missing_model_picture_is_asked_again_after_a_rebuild(mc):
     mc.chat.open = {"alice"}
     mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})  # no PNG yet: failed
     _thumbs_done(mc)
     mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 600, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGb", "image/png")
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})
     _thumbs_done(mc)

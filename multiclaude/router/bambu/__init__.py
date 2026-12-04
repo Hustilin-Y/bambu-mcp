@@ -31,8 +31,6 @@ FILES = {  # action -> (what the tab shows when the picture is there)
     "modelpng": "Картинка модели готова.",
     "toolpath": "Траектории готовы.",  # a sliced job's toolpaths (spec 18.4)
 }
-MODELS_KEPT = 80  # catalog entries the tab's state carries, newest first
-MODELS_MIN = 20  # kept before the snapshot's lists are cut
 MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
 FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
@@ -75,7 +73,7 @@ class _Person:
         self.dirty = False     # an action came during a read: read again as soon as it ends
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
-        self.models = None     # the 3D catalog as the tab last asked for it
+        self.built = {}        # model id -> built_at from the tab's last catalog read: never pushed
         self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
         self.framing = False   # a camera frame is being fetched
         self.framed = {}       # message id of a start confirmation -> when its frame was last asked
@@ -143,10 +141,8 @@ def chat_tab_action(user, action, values):
             answer = _post(action, values)
         elif action in FILES:
             answer = _file(user, action, values)
-        elif action == "models":
-            answer = _models(user)
         elif action == "view":
-            return _view(values)  # a read: nothing about the printer changed, no quick reads after it
+            return _view(user, values)  # a read: nothing about the printer changed, no quick reads after it
         elif action == "spools":
             return _spool_action(user, action, values)  # a read as well
         elif action in SPOOL_ACTIONS:
@@ -362,12 +358,12 @@ def _thumb_path(name):
 
 
 def _built_at(person, model_id):
-    return next((m.get("built_at") for m in person.models or () if isinstance(m, dict) and m.get("id") == model_id), None)
+    return person.built.get(model_id)
 
 
-def _drop_rebuilt_thumbs(person, models):
-    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes."""
-    built = {m.get("id"): m.get("built_at") for m in models if isinstance(m, dict)}
+def _drop_rebuilt_thumbs(person, built):
+    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes.
+    built: model id -> built_at, as the catalog read just listed them."""
     stale = [name for name, kept in person.thumbs.items() if name.startswith("model:") and name[6:] in built
              and kept.get("built") != built[name[6:]]]
     if stale:
@@ -435,14 +431,19 @@ def _choice(user, values):
     return body
 
 
-def _models(user):
-    """The 3D catalog into the tab's state (newest first, cut to MODELS_KEPT)."""
-    listed = _service().models().get("models")
+def _remember_builds(user, data):
+    """After the tab read the catalog: keep each model's build time (for its thumbnail, never pushed) and drop
+    the pictures of models built again since. The page sees a dropped picture by the next push, put now."""
+    listed = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(listed, list):
+        return
     person = _people.setdefault(user.name, _Person())
-    person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
-    _drop_rebuilt_thumbs(person, person.models)
-    _put_state(user, person)
-    return {"text": f"Моделей: {len(person.models)}."}
+    built = {m.get("id"): m.get("built_at") for m in listed if isinstance(m, dict)}
+    before = person.thumbs
+    person.built = built
+    _drop_rebuilt_thumbs(person, built)
+    if person.thumbs is not before:
+        _put_state(user, person)
 
 
 def _put_state(user, person):
@@ -464,17 +465,9 @@ def _state(person):
     fresh = time.time() - THUMB_STALE_S
     thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
     state["thumbs"] = thumbs
-    if person.models is not None:
-        # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
-        models = list(person.models)
-        state["models"] = models
-        while len(models) > MODELS_MIN and _size(state) > client.STATE_MAX:
-            models.pop()
-        if _size(state) > client.STATE_MAX and state.get("snapshot"):
-            state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
-                         files=state["files"], models=models, thumbs=thumbs)
-        while models and _size(state) > client.STATE_MAX:
-            models.pop()
+    if _size(state) > client.STATE_MAX and state.get("snapshot"):  # the chat takes a state up to 64 KB
+        state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
+                     files=state["files"], thumbs=thumbs)
     while thumbs and _size(state) > client.STATE_MAX:  # the thumbnails give way last
         thumbs.pop(next(iter(thumbs)))
     return state
@@ -486,6 +479,7 @@ VIEWS = {  # name -> (the service's path, {value: type}): what the page may read
     "spool": ("/v1/spools/{id}", {"id": "int"}),
     "lines": ("/v1/catalogue/lines", {}),
     "line": ("/v1/catalogue/lines/{id}", {"id": "slug"}),
+    "models": ("/v1/models", {}),  # the 3D catalog, newest first, capped by the service (print tab v2 step 5)
 }
 SLUG_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 INT_RE = re.compile(r"[0-9]{1,10}")
@@ -507,7 +501,7 @@ def _view_value(kind, value):
     return value if SLUG_RE.fullmatch(value) else None
 
 
-def _view(values):
+def _view(user, values):
     """A read for the page: the answer of one of the VIEWS' paths. Checked before any call:
     an unknown name, a value the view doesn't declare or one of the wrong type is refused."""
     name = values.get("name")
@@ -531,7 +525,10 @@ def _view(values):
             query = f"?{key}=1" if value else ""
         else:
             path = path.replace("{" + key + "}", value)
-    return {"text": "ok", "data": _service().get_json(path + query)}
+    data = _service().get_json(path + query)
+    if name == "models":
+        _remember_builds(user, data)
+    return {"text": "ok", "data": data}
 
 
 def _dry(action, values):
@@ -703,8 +700,8 @@ def _size(state):
 
 
 def _trimmed(snapshot, state):
-    """The snapshot cut so that it fits beside the state's files and models."""
-    extra = _size({"files": state["files"], "models": state.get("models", []), "thumbs": state.get("thumbs", {})})
+    """The snapshot cut so that it fits beside the state's files and thumbnails."""
+    extra = _size({"files": state["files"], "thumbs": state.get("thumbs", {}), "logo": state.get("logo")})
     cut = dict(snapshot)
     for key in ("history", "jobs"):
         items = list(cut.get(key) or [])

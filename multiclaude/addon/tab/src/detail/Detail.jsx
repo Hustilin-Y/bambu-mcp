@@ -13,7 +13,7 @@ import { Viewer } from "./Viewer.jsx";
  * 15.5): Telegram's back button closes it (from full screen it leaves full screen first), «‹ Назад» without one.
  * detail: {kind: "job" | "model", id}. */
 export function Detail({ detail, onClose }) {
-  const { api, host, state } = useContext(Tab);
+  const { api, host, state, catalog } = useContext(Tab);
   const [, setTick] = useState(0);
   const top = useRef(null);
   const viewer = useMemo(() => createViewer({
@@ -25,7 +25,7 @@ export function Detail({ detail, onClose }) {
     },
   }), []);
   const v = printerView(state);
-  const models = modelsOf(state?.models, v.tasks);
+  const models = modelsOf(catalog.get().list, v.tasks);  // the catalog as «Модели» last read it
   const job = detailJob(v.jobs, detail);
   const model = detail.kind === "model" ? (models || []).find((m) => m.id === detail.id) || null : null;
 
@@ -49,12 +49,12 @@ export function Detail({ detail, onClose }) {
   }, [state]);
 
   const opened = viewer.get();
-  const catalog = opened?.mode === "model" ? (models || []).find((m) => m.id === opened.id) || null : null;
+  const listed = opened?.mode === "model" ? (models || []).find((m) => m.id === opened.id) || null : null;
   return (
     <div class="bt-detail" ref={top}>
       {!host.back ? <button type="button" class="bt-link" onClick={onClose}>‹ Назад</button> : null}
       <Viewer viewer={viewer} job={job} model={model} v={v}>
-        {catalog ? <ModelActions m={catalog} v={v} /> : null}
+        {listed ? <ModelActions m={listed} v={v} /> : null}
       </Viewer>
       {job ? <JobCard j={job} v={v} shownPlate={opened?.plate} /> : detail.kind === "job" ? <p class="bt-note">Задания больше нет в списке.</p> : null}
     </div>

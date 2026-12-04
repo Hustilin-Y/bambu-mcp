@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from bambu_mcp.app_api import SNAPSHOT_MAX, build_capabilities, build_snapshot
+from bambu_mcp.app_api import MODELS_BYTES, MODELS_SHOWN, SNAPSHOT_MAX, build_capabilities, build_snapshot, models_page
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.mcp_server import build_mcp
 from bambu_mcp.printer.link import LinkStatus
@@ -416,6 +416,28 @@ def test_models_endpoints(app_client):
     assert preview.headers["content-type"] == "application/octet-stream"
     assert app_client.get(f"/v1/models/{entry['id']}/png", headers=APP).status_code == 404
     assert app_client.get("/v1/models/p-..%2F..%2Fx/preview.bin", headers=APP).status_code == 404
+    assert listed.json()["total"] == 1
+
+
+def _entries(count, name="m"):
+    return [{"id": f"s-{i:016x}", "name": name, "built_at": 10_000 - i} for i in range(count)]
+
+
+def test_models_list_has_total():
+    assert models_page(_entries(3)) == {"models": _entries(3), "total": 3}
+
+
+def test_models_list_caps_count():
+    page = models_page(_entries(350))
+    assert MODELS_SHOWN == 300 and len(page["models"]) == 300 and page["total"] == 350
+    assert page["models"][0]["id"] == "s-0000000000000000"  # the newest first, the oldest cut
+
+
+def test_models_list_caps_bytes():
+    page = models_page(_entries(300, name="модель" * 90))  # about 1.2 KB each
+    size = len(json.dumps(page["models"], ensure_ascii=False).encode())
+    assert MODELS_BYTES == 192 * 1024 and size <= MODELS_BYTES and page["total"] == 300
+    assert 100 < len(page["models"]) < 300 and page["models"][0]["id"] == "s-0000000000000000"
 
 
 def test_snapshot_names_a_job_model(app_client):

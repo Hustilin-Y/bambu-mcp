@@ -44,6 +44,8 @@ HISTORY_SHOWN = 12
 HISTORY_CUT = 5
 NOTES_SHOWN = 5
 PLATES_MAX = 50
+MODELS_SHOWN = 300  # catalog entries the tab reads at once, newest first (print tab v2 step 5)
+MODELS_BYTES = 192 * 1024  # and their JSON at most: under the chat's 256 KB data answer
 
 
 def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -> dict[str, Any]:
@@ -435,6 +437,16 @@ def _cut(snapshot: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
+def models_page(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The catalog as the tab reads it: the newest ``MODELS_SHOWN`` entries, cut further from the oldest
+    until their JSON fits ``MODELS_BYTES``. ``total`` counts them all, so the tab can say what it left out."""
+    shown = list(entries[:MODELS_SHOWN])
+    size = len(json.dumps(shown, ensure_ascii=False).encode())
+    while shown and size > MODELS_BYTES:
+        size -= len(json.dumps(shown.pop(), ensure_ascii=False).encode()) + 2  # the entry and its ", "
+    return {"models": shown, "total": len(entries)}
+
+
 def _loads(text: str | None) -> dict[str, Any]:
     try:
         value = json.loads(text) if text else None
@@ -561,7 +573,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         return found if found is not None else Catalog(settings, store)
 
     async def models_list(_request: Request) -> Response:
-        return JSONResponse({"models": catalog().entries()})
+        return JSONResponse(models_page(catalog().entries()))
 
     async def model_file(request: Request) -> Response:
         kind = request.path_params["kind"]

@@ -24,6 +24,8 @@
     <button id="logo" type="button">Логотип: есть</button>
     <button id="confirm" type="button">Подтверждение: нет</button>
     <button id="back" type="button">Назад (Telegram)</button>
+    <select id="catalog"><option value="some">каталог: обычный</option><option value="cut">каталог: обрезан</option>
+      <option value="empty">каталог: пустой</option></select>
     <select id="stage"><option value="paths">сцена: траектории</option><option value="model">сцена: модель</option>
       <option value="big">сцена: большие траектории</option><option value="none">сцена: нет 3D</option></select>
     <select id="step"><option value="0">шаг: печать</option><option value="11">шаг: определение пластины</option>
@@ -217,7 +219,7 @@
         pending: [], notes: [], goals: [{ key: "balanced", label: "Обычно" }, { key: "speed", label: "Быстро" }],
         currency: { code: "UAH", symbol: "грн" }, tasks: {},
       },
-      files: [], thumbs: {}, models: null, down: null, updated: now,
+      files: [], thumbs: {}, down: null, updated: now,
     };
     /* The state the router would push for the dev bar's choices. */
     function build() {
@@ -243,15 +245,30 @@
       if (asked.has("tp")) files.push({ name: "toolpath:7", key: "tp7", at });
       if (asked.has("model")) files.push({ name: "model:s-0000000000000007", key: "mdl7", at });
       return { ...state, snapshot: { ...state.snapshot, status, pending, jobs }, files,
-        thumbs: { "plate:7:1": { key: "thumb7", at }, "plate:8:1": { key: "thumb9", at } },
+        thumbs: { "plate:7:1": { key: "thumb7", at }, "plate:8:1": { key: "thumb9", at },
+          ...Object.fromEntries([...modelThumbs].map((name) => [name, { key: `pic:${name}`, at }])) },
         logo: logoOn ? { key: "logo", at } : null,
         down: printerState === "down" ? "Нет связи с сервисом принтера (12:04)" : null };
     }
     const backs = [];
+    // The catalog as GET /v1/models answers it (print tab v2 step 5): newest first, capped, with the total.
     const MODELS = [
-      { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
+      { id: "s-0000000000000007", name: "bracket", folder: "parts/bracket", source: "server", built_at: now - 3600, has_png: true, synced_at: null, printable: true },
+      { id: "p-00000000000000bb", name: "Держатель джойстика на подлокотник, версия 2", folder: "remix/joystick", source: "pc", built_at: now - 5400, has_png: true, synced_at: now - 600, printable: false },
       { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: now - 7200, has_png: false, synced_at: now - 600, printable: false },
+      { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
+      { id: "j-7", name: "bracket", folder: null, source: "job", built_at: now - 90000, has_png: false, synced_at: null, printable: false },
+      { id: "s-0000000000000002", name: "calibration cube", folder: "calibration", source: "server", built_at: now - 99000, has_png: true, synced_at: null, printable: true },
     ];
+    let catalogMode = "some";
+    const modelThumbs = new Set();
+    const catalogAnswer = () => (catalogMode === "empty" ? { models: [], total: 0 }
+      : catalogMode === "cut" ? { models: MODELS, total: 412 } : { models: MODELS, total: MODELS.length });
+    const modelPicture = (name) => {
+      const hue = [...name].reduce((h, c) => h + c.charCodeAt(0), 0) % 360;
+      return svg(`<rect width='160' height='160' fill='none'/><path d='M80 28l44 24v52l-44 24-44-24V52z' fill='hsl(${hue},60%,55%)'/>`
+        + "<path d='M36 52l44 24 44-24M80 76v52' stroke='#0003' stroke-width='3' fill='none'/>", 160, 160);
+    };
     /* The stock as GET /v1/spools?all=1 answers it; a write answers with the fresh list (retired ones too). */
     const MATERIALS = [{ key: "Generic PLA", label: "PLA", type: "PLA" }, { key: "Generic PETG", label: "PETG", type: "PETG" }];
     const STOCK = [
@@ -302,6 +319,7 @@
       return { spool: { ...spool, low_stock_default: 150, filament_preset: hand }, print_as, line: line ? lineFull(line) : null,
         weighings: WEIGHINGS[spool.id] || [] };
     }
+    document.getElementById("catalog").onchange = (event) => { catalogMode = event.target.value; };
     document.getElementById("printer").onchange = (event) => { printerState = event.target.value; push(build()); };
     document.getElementById("stage").onchange = (event) => { stageMode = event.target.value; push(build()); };
     document.getElementById("step").onchange = (event) => {
@@ -323,6 +341,7 @@
         if (values.name === "spools") return { text: "ok", data: inventory(values.all === true || values.all === "1") };
         if (values.name === "spool") return { text: "ok", data: cardOf(STOCK.find((x) => x.id === Number(values.id))) };
         if (values.name === "lines") return { text: "ok", data: { lines: LINES } };
+        if (values.name === "models") return { text: "ok", data: catalogAnswer() };
         const line = LINES.find((l) => l.id === values.id);
         if (values.name === "line" && line) return { text: "ok", data: lineFull(line) };
         return { error: "Не понял, что показать." };
@@ -354,7 +373,11 @@
     }
 
     function answer(action, values) {
-      if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
+      if (action === "thumbs") {
+        const names = String(values.names).split(",").filter((n) => n.startsWith("model:"));
+        if (names.length) setTimeout(() => { names.forEach((n) => modelThumbs.add(n)); push(build()); }, 300);
+        return { text: "ok" };
+      }
       if (action === "toolpath") { asked.add("tp"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
       if (action === "model") { asked.add("model"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
       if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
@@ -378,7 +401,10 @@
         return Object.fromEntries(Object.entries({ text, error, data }).filter(([, v]) => v !== undefined));
       },
       toast(text) { console.log("toast", text); },
-      file: async (key) => { await new Promise((r) => setTimeout(r, 150)); return PICTURES[key] || BLOBS[key]; },
+      file: async (key) => {
+        await new Promise((r) => setTimeout(r, 150));
+        return PICTURES[key] || BLOBS[key] || (key.startsWith("pic:model:") ? modelPicture(key) : undefined);
+      },
       back(fn) { backs.length = 0; if (fn) backs.push(fn); },
     };
     mount(document.getElementById("root"), api);

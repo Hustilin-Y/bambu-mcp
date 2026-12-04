@@ -1,20 +1,9 @@
 /* The detail of a job (from «Принтер») or a model (from «Модели») without the DOM (ported from legacy-print.js,
  * design 2026-11-28 sections 14.6, 14.7 and 15.5). The tests check this. */
-import { clock, grams, minutes, money } from "../format.js";
+import { grams, minutes, money } from "../format.js";
 
-const SOURCES = { server: "сервер", pc: "с ПК", job: "задание" };
-
-/* The 3D catalog as the router last listed it (pushed until «Модели» is ported), each with where it comes from and
- * what it takes to print it: a job at once, a build on the PC first, or the assistant. null: not asked yet. */
-export function modelsOf(models, tasks = {}) {
-  if (!Array.isArray(models)) return null;
-  return models.map((m) => ({
-    ...m,
-    badge: m.source === "pc" && m.synced_at ? `с ПК, синхронизировано ${clock(m.synced_at)}` : SOURCES[m.source] || m.source,
-    next: m.source === "job" ? null : m.printable ? "job" : m.source === "pc" ? "build" : "assistant",
-    task: tasks[m.id] || null,
-  }));
-}
+/* The catalog's helpers live with «Модели» (print tab v2 step 5), re-exported for the detail and its tests. */
+export { buildsDone, modelsOf } from "../models/models.js";
 
 /* The job a detail shows: the job itself, or for a model its newest job, so a model opened from «Модели» looks the
  * same as its job opened from «Принтер». detail: {kind: "job" | "model", id}. jobs: printerView's. */
@@ -59,16 +48,4 @@ export function variantLine(x, symbol) {
 export function plateChoices(plates, paths) {
   if (plates.length <= 1) return [];
   return paths ? plates : [0, ...plates];
-}
-
-/* A finished build makes its model printable: the catalog is asked again once per build (key: model and start). */
-export function buildsDone(tasks, seen) {
-  const fresh = [];
-  for (const [id, task] of Object.entries(tasks || {})) {
-    const key = `${id}:${task.started_at}`;
-    if (task.kind !== "build" || task.state !== "done" || seen.has(key)) continue;
-    seen.add(key);
-    fresh.push(id);
-  }
-  return fresh;
 }
