@@ -13,9 +13,9 @@ import random
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 # The bed as the camera sees it, normalised (x, y), a little larger than plate_check.DEFAULT_ROI.
-BED = ((0.0, 0.42), (0.12, 0.29), (0.30, 0.26), (0.72, 0.25), (0.92, 0.29), (1.0, 0.40), (1.0, 0.84),
-       (0.5, 0.68), (0.0, 0.47))
-GLARE = (0.80, 0.62, 0.97, 0.80)
+BED = ((0.03, 0.72), (0.20, 0.51), (0.30, 0.42), (0.64, 0.40), (0.81, 0.50), (0.83, 1.0), (0.0, 1.0),
+       (0.0, 0.80))
+GLARE = (0.62, 0.72, 0.76, 0.88)
 
 
 def _px(points, size):
@@ -47,7 +47,7 @@ def plate(
     w, h = size
     img = Image.new("L", size, 15)  # the front rim and below
     draw = ImageDraw.Draw(img)
-    draw.rectangle([0, 0, w, int(0.27 * h)], fill=150)  # the back wall
+    draw.rectangle([0, 0, w, int(0.40 * h)], fill=150)  # the back wall
     bed = Image.new("L", size, 0)
     ImageDraw.Draw(bed).polygon(_px(BED, size), fill=255)
     surface = ImageChops.add(Image.new("L", size, bed_gray), _noise(size, 1000 + texture, 12), 1.0, -12)
