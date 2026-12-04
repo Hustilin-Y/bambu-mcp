@@ -288,3 +288,42 @@ def test_low_stock_setting(tmp_path):
         toml.write_text(bad + "\n")
         with pytest.raises(ValueError):
             Settings.load(toml)
+
+
+def test_plate_check_defaults(tmp_path):
+    from bambu_mcp.plate_check import DEFAULT_ROI, PlateCheckSettings
+
+    settings = Settings.load(tmp_path / "missing.toml")
+    assert settings.plate_check == PlateCheckSettings()
+    assert settings.plate_check.roi == DEFAULT_ROI
+    assert (settings.plate_check.empty_max, settings.plate_check.occupied_min) == (12.0, 25.0)
+
+
+def test_plate_check_overrides(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[plate_check]\nenabled = false\nempty_max = 8\noccupied_min = 30.5\ntimeout_s = 5\n"
+        "roi = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]\n"
+    )
+    pc = Settings.load(path).plate_check
+    assert pc.enabled is False and pc.empty_max == 8.0 and pc.occupied_min == 30.5 and pc.timeout_s == 5.0
+    assert pc.roi == ((0.1, 0.1), (0.9, 0.1), (0.9, 0.9))
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ("empty_max = 30\noccupied_min = 20", "empty_max"),
+        ("gain_min = 1.2", "gain_min"),
+        ("dark_mean = -1", "dark_mean"),
+        ("roi = [[0.1, 0.1], [1.5, 0.1], [0.9, 0.9]]", "roi"),
+        ("roi = [[0.1, 0.1], [0.9, 0.1]]", "roi"),
+        ("enabled = 1", "enabled"),
+        ("colour = 3", "colour"),
+    ],
+)
+def test_plate_check_rejects_bad_values(tmp_path, body, key):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[plate_check]\n{body}\n")
+    with pytest.raises(ValueError, match=key):
+        Settings.load(path)

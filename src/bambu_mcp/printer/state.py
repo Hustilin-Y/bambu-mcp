@@ -97,6 +97,7 @@ class PrinterState:
     # stg_cur: what the printer is doing within a print. 0 printing, -1 / 255 idle, else a preparation step
     # (heating, levelling, plate check, ...) or a mid-print stop (filament change, pause). None until said.
     stage: int | None = None
+    chamber_light: bool | None = None  # lights_report's chamber_light: on, off, None until a report says
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -105,6 +106,15 @@ class PrinterState:
 
 def identity(state: PrinterState) -> tuple[str | None, str | None, str | None]:
     return (state.subtask_name, state.task_id, state.gcode_start_time)
+
+
+def _chamber_light(lights: Any) -> bool | None:
+    """True or False from ``lights_report``'s chamber_light node, None when it is not there."""
+    for light in lights if isinstance(lights, list) else ():
+        if isinstance(light, dict) and light.get("node") == "chamber_light":
+            mode = light.get("mode")
+            return True if mode == "on" else False if mode == "off" else None
+    return None
 
 
 def _int(value: Any) -> int | None:
@@ -389,6 +399,8 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         changes["plate"] = _parse_plate(p)
     elif any(key in changes and changes[key] != getattr(state, key) for key in _IDENTITY_KEYS):
         changes["plate"] = None  # another job without its plate: never keep the last one's
+    if "lights_report" in p:
+        changes["chamber_light"] = _chamber_light(p["lights_report"])
     if "sdcard" in p:
         changes["sdcard"] = p["sdcard"] if isinstance(p["sdcard"], bool) else None
     if "print_error" in p:

@@ -366,3 +366,23 @@ def test_a_delta_without_stg_cur_keeps_the_stage():
     assert s.stage == 11
     assert apply(s, {"print": {"stg_cur": 0}}).stage == 0
     assert apply(s, {"print": {"stg_cur": "x"}}).stage is None
+
+
+def test_chamber_light_on_from_pushall():
+    assert apply(PrinterState.empty(), load("pushall_idle")).chamber_light is True
+
+
+def test_chamber_light_off():
+    report = {"print": {"lights_report": [{"node": "chamber_light", "mode": "off"}]}}
+    assert apply(PrinterState.empty(), report).chamber_light is False
+
+
+def test_chamber_light_missing_keeps_previous():
+    on = apply(PrinterState.empty(), load("pushall_idle"))
+    assert apply(on, {"print": {"mc_percent": 5}}).chamber_light is True
+    assert PrinterState.empty().chamber_light is None
+
+
+def test_chamber_light_odd_report_is_unknown():
+    report = {"print": {"lights_report": [{"node": "work_light", "mode": "on"}]}}
+    assert apply(PrinterState.empty(), report).chamber_light is None
