@@ -48,6 +48,9 @@ MIN_LAYERS = 20  # fewer layers on the wall than this and the spectrum says noth
 TRIM_SMOOTH_LAYERS = 3  # the profile is smoothed over this many layers to find the wall edges
 TRIM_REL = 0.2  # an outer run that departs from the median by more than this share is margin
 TRIM_MAD = 6.0  # ... or by more than this many MADs
+FLAT_TOL_REL = 0.01  # an end run is flat while it stays within this share of its own level (min 1 grey level)
+STEP_REL = 0.02  # a flat end run is a margin if its level differs from the wall's by this share ...
+STEP_MAD = 3.0  # ... and by this many MADs of the wall
 
 CLEAN_INDEX = 0.5  # percent
 # First guess was 6, but the max of ~200 independent exponential bins over their median is already
@@ -193,6 +196,11 @@ def _open(data: bytes) -> tuple[Image.Image, float, tuple[float, float] | None]:
             shrink = width / img.size[0]
         if img.size[0] * img.size[1] * _bytes_per_pixel(img) > MAX_PIXELS:
             raise BandingError(too_big.format(w=width, h=height))
+        if img.mode in ("I", "F"):
+            raise BandingError(
+                "Формат изображения (32 бита на канал) не поддерживается. "
+                "Сохраните скан как JPEG или PNG на 8 или 16 бит."
+            )
         if img.mode.startswith("I;16"):
             img = img.point(lambda v: v * (1 / 256))
         gray = img if img.mode == "L" else img.convert("L")
@@ -205,7 +213,61 @@ def _open(data: bytes) -> tuple[Image.Image, float, tuple[float, float] | None]:
     return gray, shrink, dpi
 
 
+def _smoothed(profile: Sequence[float], width: int) -> list[float]:
+    n = len(profile)
+    w = max(1, min(width, n))
+    csum = [0.0]
+    for v in profile:
+        csum.append(csum[-1] + v)
+    return [(csum[min(n, i + w)] - csum[i]) / min(w, n - i) for i in range(n)]
+
+
+def _median(values: Sequence[float]) -> float:
+    return sorted(values)[len(values) // 2]
+
+
 def _trim_margins(profile: list[float], smooth_px: int) -> list[float]:
+    """Cut the margins around the wall, a pale one included (white paper against a white filament)."""
+    return _trim_outliers(_trim_flat_steps(profile, smooth_px), smooth_px)
+
+
+def _trim_flat_steps(profile: list[float], smooth_px: int) -> list[float]:
+    """Cut a flat run at either end that sits at another level than the wall (a step edge).
+
+    Even a few percent of level shift between margin and wall leaks into the whole spectrum as a 1/f
+    ramp and shows as banding. A flat run (smoothed profile within a tight tolerance of its first value)
+    is told from real banding by its flatness: a ripple or a slow wave does not hold still for layers.
+    """
+    n = len(profile)
+    w = max(1, min(smooth_px, n))
+    smooth = _smoothed(profile, w)
+
+    def run(values: Sequence[float]) -> int:
+        tol = max(1.0, FLAT_TOL_REL * abs(values[0]))
+        k = 0
+        while k < len(values) and abs(values[k] - values[0]) <= tol:
+            k += 1
+        return k
+
+    min_run = max(2, w // 2)
+    lo_run, hi_run = run(smooth), run(smooth[::-1])
+    if lo_run + hi_run >= n:
+        return profile
+    inner = smooth[lo_run : n - hi_run]
+    inner_median = _median(inner)
+    inner_mad = _median([abs(v - inner_median) for v in inner])
+    limit = max(STEP_REL * abs(inner_median), STEP_MAD * inner_mad)
+    lo = hi = 0
+    if lo_run >= min_run and abs(smooth[0] - inner_median) > limit:
+        lo = lo_run + w
+    if hi_run >= min_run and abs(smooth[-1] - inner_median) > limit:
+        hi = hi_run + w
+    if lo + hi >= n:
+        return profile
+    return profile[lo : n - hi]
+
+
+def _trim_outliers(profile: list[float], smooth_px: int) -> list[float]:
     """Cut the outer runs that are not the wall (paper, the base margin): they dominate the spectrum.
 
     The profile is smoothed over a few layers so the stripes do not count, and runs at either end that
@@ -214,13 +276,9 @@ def _trim_margins(profile: list[float], smooth_px: int) -> list[float]:
     """
     n = len(profile)
     w = max(1, min(smooth_px, n))
-    csum = [0.0]
-    for v in profile:
-        csum.append(csum[-1] + v)
-    smooth = [(csum[min(n, i + w)] - csum[i]) / min(w, n - i) for i in range(n)]
-    ordered = sorted(smooth)
-    median = ordered[n // 2]
-    mad = sorted(abs(v - median) for v in smooth)[n // 2]
+    smooth = _smoothed(profile, w)
+    median = _median(smooth)
+    mad = _median([abs(v - median) for v in smooth])
     limit = max(TRIM_MAD * mad, TRIM_REL * abs(median))
     lo, hi = 0, n
     while lo < hi and abs(smooth[lo] - median) > limit:
@@ -243,7 +301,7 @@ def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float) -> float 
         return None
     best: tuple[float, float] | None = None
     for cross in ((0.0, TICK_STRIP), (1.0 - TICK_STRIP, 1.0)):
-        profile = _profile(gray, axis, *cross)
+        profile = _trim_margins(_profile(gray, axis, *cross), round(TRIM_SMOOTH_LAYERS * MIN_PX_PER_LAYER))
         if len(profile) < 2 * lo_period:
             continue
         amps, size = (sp := _amplitudes(profile)).amps, sp.size

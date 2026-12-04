@@ -1,4 +1,5 @@
 import cmath
+import io
 import math
 import random
 import subprocess
@@ -147,6 +148,43 @@ def test_margins_do_not_change_the_result(wave, bottom_value):
     assert margined.index == pytest.approx(cropped.index, abs=0.05, rel=0.1)
     if wave:
         assert margined.period_layers == pytest.approx(cropped.period_layers, abs=0.5)
+
+
+@pytest.mark.parametrize(
+    ("base", "margin"), [(215, 255), (128, 150), (230, 255)], ids=["215_on_255", "128_on_150", "230_on_255"]
+)
+def test_pale_margins_do_not_change_the_result(base, margin):
+    # A margin that contrasts by only 10 to 20 % still must not read as banding.
+    face = wall(base=base)
+    cropped = analyze_wall(png(face), layer_height_mm=LH, px_per_mm=25)
+    margined = analyze_wall(
+        png(with_margins(face, top=30, bottom=30, top_value=margin, bottom_value=margin)),
+        layer_height_mm=LH, px_per_mm=25,
+    )
+    assert cropped.kind == "clean"
+    assert margined.kind == "clean"
+    assert margined.index == pytest.approx(cropped.index, abs=0.05)
+
+
+def test_strong_slow_wave_is_not_trimmed_as_a_margin():
+    r = analyze_wall(png(wall(wave_period=50, wave_amp=30)), layer_height_mm=LH, px_per_mm=25)
+    assert r.kind == "periodic"
+    assert r.period_layers == pytest.approx(10, abs=0.5)
+
+
+def test_ticks_are_found_with_margins_around_the_face():
+    face = with_margins(add_ticks(wall()), top=30, bottom=30)
+    r = analyze_wall(png(face), layer_height_mm=LH)
+    assert r.scale_source == "ticks"
+    assert r.px_per_mm == pytest.approx(25, abs=0.5)
+
+
+def test_32_bit_image_is_refused():
+    buf = io.BytesIO()
+    Image.new("I", (100, 100), 1000).save(buf, "TIFF")
+    with pytest.raises(BandingError) as e:
+        analyze_wall(buf.getvalue(), layer_height_mm=LH, px_per_mm=25)
+    assert "32 бита" in e.value.text
 
 
 @pytest.mark.parametrize("size", [(600, 1), (600, 2), (1, 600), (10, 10)])
