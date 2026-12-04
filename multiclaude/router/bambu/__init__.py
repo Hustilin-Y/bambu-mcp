@@ -56,7 +56,10 @@ POSTS = {  # action -> (path, what the tab shows when the service took it)
     "stop": ("/v1/request-stop", "Подтверди остановку: кнопки появятся здесь и в Telegram."),
     "snapshot": ("/v1/snapshot-to-telegram", "Снимок придёт в Telegram."),
     "prepare": ("/v1/prepare", "Готовлю печать. Подтверждение появится здесь и в Telegram."),
+    # the empty-plate check's reference (plan 2026-12-04-plate-check): a fresh frame of the empty bed
+    "plateref": ("/v1/plate-reference", "Пустой стол запомнен. Следующая проверка сравнит с ним."),
 }
+PLATE_TYPE_MAX = 64
 
 _people = {}  # person -> _Person, the owner's only in practice
 _lock = threading.Lock()
@@ -170,6 +173,11 @@ def _post(action, values):
         if job_id is None or plate is None:
             return {"error": "Не понял, какое задание и какой стол."}
         body = {"job_id": job_id, "plate": plate}
+    elif action == "plateref":
+        plate_type = values.get("plate_type")
+        if not isinstance(plate_type, str) or not 1 <= len(plate_type) <= PLATE_TYPE_MAX:
+            return {"error": "Не понял, какая пластина."}
+        body = {"plate_type": plate_type}
     status, answer = _service().post(path, body)
     if status in (200, 202):
         return {"text": done}
@@ -224,9 +232,9 @@ def _file(user, action, values):
     return {"text": FILES[action]}
 
 
-def _keep_files(person, names, key):
+def _keep_files(person, names, key, **extra):
     now = time.time()
-    person.files = [*({"name": name, "key": key, "at": now} for name in names),
+    person.files = [*({"name": name, "key": key, "at": now, **extra} for name in names),
                     *[f for f in person.files if f["name"] not in names]][:FILES_KEPT]
 
 
@@ -259,13 +267,39 @@ def _frames_due(person, snapshot, now):
     return names
 
 
-def _fetch_frame(user, person, names):
-    """One camera frame put once, its key under every wanted name. A busy camera is skipped quietly."""
+def _judged(snapshot):
+    """Message ids of start questions whose plate verdict has a frame the service kept (the tab shows that one)."""
+    out = set()
+    for p in (snapshot or {}).get("pending") or [] if isinstance(snapshot, dict) else []:
+        check = ((p.get("facts") or {}).get("plate_check") or {}) if isinstance(p, dict) else {}
+        if isinstance(check, dict) and check.get("frame") is True:
+            out.add(str(p.get("message_id")))
+    return out
+
+
+def _fetch_frame(user, person, names, judged=frozenset()):
+    """The frame each start question's plate verdict was made on, else one camera frame put once, its key
+    under every other wanted name. A busy camera or a missing verdict frame is skipped quietly."""
+    try:
+        taken = []
+        for name in names:
+            message = name.split(":", 1)[1] if name.startswith("confirm:") else None
+            if message in judged and _put_frame(user, person, f"/v1/plate-frame/{message}.jpg", [name], checked=True):
+                taken.append(name)
+        names = [n for n in names if n not in taken]
+        if names:
+            _put_frame(user, person, "/v1/camera.jpg", names)
+    finally:
+        person.framing = False
+
+
+def _put_frame(user, person, path, names, **extra):
+    """One picture from the service put for the page under ``names``: whether it was put."""
     fd, temp = tempfile.mkstemp(prefix="bambu-frame-")
     os.close(fd)
     try:
         try:
-            content_type = _service().get_file("/v1/camera.jpg", temp)
+            content_type = _service().get_file(path, temp)
             key = _chat_module().put_file(user, ADDON, temp, content_type)
         except client.FileRefused:
             key = None
@@ -274,14 +308,14 @@ def _fetch_frame(user, person, names):
             _log(f"bambu: a camera frame failed: {e!r}")
         if key:
             with person.lock:
-                _keep_files(person, names, key)
+                _keep_files(person, names, key, **extra)
                 _put_state(user, person)
+        return bool(key)
     finally:
         try:
             os.unlink(temp)
         except OSError:
             pass
-        person.framing = False
 
 
 _thumbing = [0]  # thumbs fetches started and not finished
@@ -762,8 +796,8 @@ def _read(chat, user, person):
             names = _frames_due(person, person.snapshot, now)
             if names:
                 person.framing = True
-                threading.Thread(target=_fetch_frame, args=(user, person, names), name="bambu-tab-frame",
-                                 daemon=True).start()
+                threading.Thread(target=_fetch_frame, args=(user, person, names, _judged(person.snapshot)),
+                                 name="bambu-tab-frame", daemon=True).start()
     finally:
         person.reading = False
 
