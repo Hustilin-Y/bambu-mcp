@@ -54,6 +54,15 @@ def add_ticks(img: Image.Image, *, side: str = "left", spacing: int = 125, thick
     return out
 
 
+def with_margins(img: Image.Image, *, top: int = 0, bottom: int = 0, top_value: int = 255, bottom_value: int = 255) -> Image.Image:
+    """The face with a flat band above and below: white paper, or a dark base margin."""
+    width, height = img.size
+    out = Image.new("L", (width, height + top + bottom), top_value)
+    out.paste(img, (0, top))
+    out.paste(Image.new("L", (width, bottom), bottom_value), (0, top + height))
+    return out
+
+
 def png(img: Image.Image, *, dpi: float | None = None) -> bytes:
     buf = io.BytesIO()
     img.save(buf, "PNG", dpi=(dpi, dpi) if dpi else None)

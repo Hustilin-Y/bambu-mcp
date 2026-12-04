@@ -44,11 +44,16 @@ CENTRAL_BAND = (0.2, 0.8)
 LAYER_WINDOW = 0.10  # the layer peak is searched within +-10 % of the layer frequency
 LOW_PASS = 0.8  # of the layer frequency
 CHUNK = 256
+MIN_LAYERS = 20  # fewer layers on the wall than this and the spectrum says nothing
+TRIM_SMOOTH_LAYERS = 3  # the profile is smoothed over this many layers to find the wall edges
+TRIM_REL = 0.2  # an outer run that departs from the median by more than this share is margin
+TRIM_MAD = 6.0  # ... or by more than this many MADs
 
 CLEAN_INDEX = 0.5  # percent
 # First guess was 6, but the max of ~200 independent exponential bins over their median is already
 # about 7.6 for plain white noise, so 6 called noise "periodic". 15 leaves ~0.6 % of false positives.
 PERIODIC_PEAK_RATIO = 15.0
+PERIODIC_MIN_PERCENT = 0.3  # and the peak amplitude is at least this share of the profile mean
 
 Kind = Literal["clean", "periodic", "noise"]
 Axis = Literal["rows", "columns"]
@@ -112,13 +117,21 @@ def _padded_fft(samples: Sequence[float]) -> tuple[list[complex], int]:
     return fft([complex(v) for v in samples] + [0j] * (size - len(samples))), size
 
 
-def _amplitudes(profile: Sequence[float]) -> tuple[list[float], int]:
-    """One-sided amplitude spectrum (grey levels) of the detrended, Hann-windowed profile."""
+@dataclass(frozen=True)
+class _Spectrum:
+    amps: list[float]  # one-sided amplitude (grey levels) per bin
+    size: int  # padded FFT length
+    window_power: float  # sum of squared window, to turn bin power into variance
+
+
+def _amplitudes(profile: Sequence[float]) -> _Spectrum:
+    """Spectrum of the detrended, Hann-windowed profile. The window keeps the strong layer peak's
+    sidelobes out of the low band."""
     n = len(profile)
     window = [0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)) for i in range(n)] if n > 1 else [1.0]
     spectrum, size = _padded_fft([v * w for v, w in zip(_detrend(profile), window, strict=True)])
     norm = 2 / sum(window)
-    return [abs(spectrum[k]) * norm for k in range(size // 2 + 1)], size
+    return _Spectrum([abs(spectrum[k]) * norm for k in range(size // 2 + 1)], size, sum(w * w for w in window))
 
 
 def _peak(amps: Sequence[float], lo: int, hi: int) -> tuple[float, float]:
@@ -155,23 +168,34 @@ def _profile(gray: Image.Image, axis: Axis, cross_lo: float, cross_hi: float) ->
     return values
 
 
+def _bytes_per_pixel(img: Image.Image) -> int:
+    return len(img.getbands()) * (2 if img.mode.startswith("I;16") else 4 if img.mode in ("I", "F") else 1)
+
+
 def _open(data: bytes) -> tuple[Image.Image, float, tuple[float, float] | None]:
-    """Grayscale image, the factor by which JPEG draft shrank it (1.0 if it did not) and the file DPI."""
+    """Grayscale image, the factor by which JPEG draft shrank it (1.0 if it did not) and the file DPI.
+
+    A JPEG always goes through ``draft("L", ...)`` so libjpeg emits grayscale directly: a full RGB decode
+    plus an L copy would not fit the service's memory limit. Other formats are capped on decoded bytes.
+    """
+    too_big = (
+        "Снимок слишком большой ({w} x {h} пикселей). "
+        "Сканируйте только купон, без полей и соседних предметов, или уменьшите разрешение."
+    )
     try:
         img = Image.open(io.BytesIO(data))
         width, height = img.size
+        dpi = img.info.get("dpi")
         shrink = 1.0
-        if width * height > MAX_PIXELS and img.format == "JPEG":
-            factor = math.ceil(math.sqrt(width * height / MAX_PIXELS))
+        if img.format == "JPEG":
+            factor = max(1, math.ceil(math.sqrt(width * height / MAX_PIXELS)))
             img.draft("L", (width // factor, height // factor))
             shrink = width / img.size[0]
-        if img.size[0] * img.size[1] > MAX_PIXELS:
-            raise BandingError(
-                f"Снимок слишком большой ({width} x {height} пикселей). "
-                "Сканируйте только купон, без полей и соседних предметов, или уменьшите разрешение."
-            )
-        dpi = img.info.get("dpi")
-        gray = img.convert("L")
+        if img.size[0] * img.size[1] * _bytes_per_pixel(img) > MAX_PIXELS:
+            raise BandingError(too_big.format(w=width, h=height))
+        if img.mode.startswith("I;16"):
+            img = img.point(lambda v: v * (1 / 256))
+        gray = img if img.mode == "L" else img.convert("L")
     except BandingError:
         raise
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
@@ -179,6 +203,35 @@ def _open(data: bytes) -> tuple[Image.Image, float, tuple[float, float] | None]:
             "Не удалось открыть изображение. Пришлите скан или фото купона в формате JPEG или PNG."
         ) from None
     return gray, shrink, dpi
+
+
+def _trim_margins(profile: list[float], smooth_px: int) -> list[float]:
+    """Cut the outer runs that are not the wall (paper, the base margin): they dominate the spectrum.
+
+    The profile is smoothed over a few layers so the stripes do not count, and runs at either end that
+    depart from the median by more than TRIM_REL of it (or TRIM_MAD MADs) are dropped, plus the smoothing
+    width as a safety edge.
+    """
+    n = len(profile)
+    w = max(1, min(smooth_px, n))
+    csum = [0.0]
+    for v in profile:
+        csum.append(csum[-1] + v)
+    smooth = [(csum[min(n, i + w)] - csum[i]) / min(w, n - i) for i in range(n)]
+    ordered = sorted(smooth)
+    median = ordered[n // 2]
+    mad = sorted(abs(v - median) for v in smooth)[n // 2]
+    limit = max(TRIM_MAD * mad, TRIM_REL * abs(median))
+    lo, hi = 0, n
+    while lo < hi and abs(smooth[lo] - median) > limit:
+        lo += 1
+    while hi > lo and abs(smooth[hi - 1] - median) > limit:
+        hi -= 1
+    if lo > 0:
+        lo = min(hi, lo + w)
+    if hi < n:
+        hi = max(lo, hi - w)
+    return profile[lo:hi]
 
 
 def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float) -> float | None:
@@ -193,7 +246,7 @@ def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float) -> float 
         profile = _profile(gray, axis, *cross)
         if len(profile) < 2 * lo_period:
             continue
-        amps, size = _amplitudes(profile)
+        amps, size = (sp := _amplitudes(profile)).amps, sp.size
         lo, hi = math.ceil(size / TICK_PERIOD_MAX_PX), math.floor(size / lo_period)
         if hi <= lo + 1:
             continue
@@ -226,30 +279,42 @@ def analyze_wall(data: bytes, *, layer_height_mm: float, px_per_mm: float | None
             "или снимите купон так, чтобы в кадре была полоса с рисками через 5 мм."
         )
     if any(layer_height_mm * s < MIN_PX_PER_LAYER for _, s in candidates):
+        dpi_needed = math.ceil(MIN_PX_PER_LAYER * 25.4 / layer_height_mm / 50) * 50
         raise BandingError(
             f"Слишком низкое разрешение: на один слой приходится меньше {MIN_PX_PER_LAYER:g} пикселей. "
-            "Сканируйте купон с разрешением 600 dpi."
+            f"Для слоя {layer_height_mm:g} мм сканируйте купон с разрешением не ниже {dpi_needed} dpi."
         )
 
     best = None
     for axis, axis_scale in candidates:
-        profile = _profile(gray, axis, *CENTRAL_BAND)
-        amps, size = _amplitudes(profile)
-        f_layer = 1 / (layer_height_mm * axis_scale)
-        amplitude, bin_ = _peak(amps, math.ceil((1 - LAYER_WINDOW) * f_layer * size),
-                                math.floor((1 + LAYER_WINDOW) * f_layer * size))
+        layer_px = layer_height_mm * axis_scale
+        profile = _trim_margins(_profile(gray, axis, *CENTRAL_BAND), round(TRIM_SMOOTH_LAYERS * layer_px))
+        if len(profile) < MIN_LAYERS * layer_px:
+            continue
+        spec = _amplitudes(profile)
+        f_layer = 1 / layer_px
+        amplitude, bin_ = _peak(spec.amps, math.ceil((1 - LAYER_WINDOW) * f_layer * spec.size),
+                                math.floor((1 + LAYER_WINDOW) * f_layer * spec.size))
         if best is None or amplitude > best[0]:
-            best = (amplitude, bin_, axis, axis_scale, profile, amps, size, f_layer)
-    _, layer_bin, axis, axis_scale, profile, amps, size, f_layer = best
+            best = (amplitude, bin_, axis, axis_scale, profile, spec, f_layer)
+    if best is None:
+        raise BandingError(
+            f"На снимке слишком мало слоёв для анализа: нужно не меньше {MIN_LAYERS}. "
+            "Сканируйте купон целиком, без обрезки."
+        )
+    _, layer_bin, axis, axis_scale, profile, spec, f_layer = best
+    amps, size = spec.amps, spec.size
 
     n = len(profile)
     mean = sum(profile) / n
     if mean <= 0:
         raise BandingError("Изображение слишком тёмное, анализ невозможен. Пересканируйте купон.")
+    # Variance below the cutoff from the windowed spectrum: (amp * sum(w) / 2)^2 is the bin power, and a
+    # bin of a signal of variance v holds v * sum(w^2) on average.
     k_max = math.floor(LOW_PASS * f_layer * size)
-    spectrum, _ = _padded_fft(_detrend(profile))
-    energy = 2 / size * sum(abs(spectrum[k]) ** 2 for k in range(1, k_max + 1))
-    index = 100 * math.sqrt(energy / n) / mean
+    window_sum = n / 2
+    variance = 2 / size * sum((amps[k] * window_sum / 2) ** 2 for k in range(1, k_max + 1)) / spec.window_power
+    index = 100 * math.sqrt(variance) / mean
 
     kind: Kind = "noise"
     period_layers: float | None = None
@@ -261,7 +326,7 @@ def analyze_wall(data: bytes, *, layer_height_mm: float, px_per_mm: float | None
         if len(low) >= 8:
             median = sorted(low)[len(low) // 2]
             peak_amp, peak_bin = _peak(amps, k_min, k_max)
-            if peak_amp**2 > PERIODIC_PEAK_RATIO * median:
+            if peak_amp**2 > PERIODIC_PEAK_RATIO * median and 100 * peak_amp / mean >= PERIODIC_MIN_PERCENT:
                 kind = "periodic"
                 period_layers = (size / peak_bin) / (layer_height_mm * axis_scale)
     return BandingReport(

@@ -1,13 +1,16 @@
 import cmath
 import math
 import random
+import subprocess
+import sys
 import time
 import tracemalloc
 
 import pytest
+from PIL import Image
 
 from bambu_mcp.banding import BandingError, analyze_wall, fft
-from banding_images import add_ticks, jpeg, png, png_header_only, wall
+from banding_images import add_ticks, jpeg, png, png_header_only, wall, with_margins
 
 LH = 0.2
 
@@ -119,6 +122,62 @@ def test_error_texts_follow_the_house_style():
         assert ";" not in e.value.text
 
 
+def test_clean_wall_stays_clean_for_strong_stripes_and_odd_period():
+    # Leakage of the layer stripes must not count as banding.
+    for amp, period in ((40, 5.0), (60, 5.0), (40, 5.3)):
+        r = analyze_wall(png(wall(amp=amp, period=period)), layer_height_mm=LH, px_per_mm=25)
+        assert r.kind == "clean", (amp, period, r.index)
+        assert r.index < 0.2
+
+
+def test_periodic_index_is_the_brightness_variation():
+    # A 6-level sine on a mean of 128: RMS 4.24 / 128 = 3.3 %.
+    r = analyze_wall(periodic_png(), layer_height_mm=LH, px_per_mm=25)
+    assert r.index == pytest.approx(3.3, rel=0.05)
+
+
+@pytest.mark.parametrize("wave", [None, 50])
+@pytest.mark.parametrize("bottom_value", [255, 40], ids=["paper", "base_margin"])
+def test_margins_do_not_change_the_result(wave, bottom_value):
+    face = wall(wave_period=wave)
+    cropped = analyze_wall(png(face), layer_height_mm=LH, px_per_mm=25)
+    margined = analyze_wall(png(with_margins(face, top=30, bottom=30, bottom_value=bottom_value)),
+                            layer_height_mm=LH, px_per_mm=25)
+    assert margined.kind == cropped.kind
+    assert margined.index == pytest.approx(cropped.index, abs=0.05, rel=0.1)
+    if wave:
+        assert margined.period_layers == pytest.approx(cropped.period_layers, abs=0.5)
+
+
+@pytest.mark.parametrize("size", [(600, 1), (600, 2), (1, 600), (10, 10)])
+def test_tiny_images_end_as_banding_error_or_a_report(size):
+    try:
+        analyze_wall(png(Image.new("L", size, 128)), layer_height_mm=LH, px_per_mm=25)
+    except BandingError as e:
+        assert e.text
+
+
+def test_too_few_layers_is_refused():
+    with pytest.raises(BandingError) as e:
+        analyze_wall(png(Image.new("L", (10, 60), 128)), layer_height_mm=LH, px_per_mm=25)
+    assert "слоёв" in e.value.text
+
+
+def test_sixteen_bit_png_is_scaled_not_clipped():
+    img = wall(wave_period=50).convert("I;16")
+    img = img.point(lambda v: v * 256)
+    r16 = analyze_wall(png(img), layer_height_mm=LH, px_per_mm=25)
+    r8 = analyze_wall(periodic_png(), layer_height_mm=LH, px_per_mm=25)
+    assert r16.kind == "periodic"
+    assert r16.index == pytest.approx(r8.index, rel=0.05)
+
+
+def test_low_resolution_text_names_the_dpi_for_the_layer_height():
+    with pytest.raises(BandingError) as e:
+        analyze_wall(png(wall()), layer_height_mm=0.12, px_per_mm=600 / 25.4)
+    assert "850 dpi" in e.value.text
+
+
 @pytest.mark.slow
 def test_big_jpeg_is_fast_and_light():
     data = jpeg(wall(4000, 6000, wave_period=250, period=25))  # 600 dpi would be 23.6 px/mm: layer 0.2 mm
@@ -131,3 +190,25 @@ def test_big_jpeg_is_fast_and_light():
     assert r.kind == "periodic"
     assert elapsed < 10
     assert peak < 60 * 1024 * 1024  # advisory: Python objects only, not the Pillow buffers
+
+
+_RSS_SCRIPT = """
+import resource, sys
+from bambu_mcp.banding import analyze_wall
+data = open(sys.argv[1], "rb").read()
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+r = analyze_wall(data, layer_height_mm=0.2, px_per_mm=125)
+after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+print(r.kind, (after - before) / 1024)
+"""
+
+
+def test_rgb_a4_600dpi_jpeg_stays_under_the_service_memory_limit(tmp_path):
+    # A4 at 600 dpi in colour: a full RGB decode plus a grayscale copy would be ~170 MB on top.
+    pytest.importorskip("resource", reason="process peak memory is measured with resource (Linux)")
+    path = tmp_path / "a4.jpg"
+    path.write_bytes(jpeg(wall(4960, 7016, wave_period=250, period=25).convert("RGB")))
+    out = subprocess.run([sys.executable, "-c", _RSS_SCRIPT, str(path)], capture_output=True, text=True, check=True)
+    kind, growth_mb = out.stdout.split()
+    assert kind == "periodic"
+    assert float(growth_mb) < 80
