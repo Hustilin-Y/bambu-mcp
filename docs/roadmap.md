@@ -37,6 +37,13 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 | 6 | Stage 5 runs in the tab: run list, pick the winner by button | bambu-mcp | idea, after KB 5B and tab step 3 |
 | 7 | Calibration history per line in the tab (read-only) | bambu-mcp | idea |
 
+## Print safety
+
+| Step | What | Repo | Status |
+|---|---|---|---|
+| P | Empty-plate check before a start: a reference frame per plate type, the verdict in the Telegram question, the tab's sheet and `prepare_print` (advisory, the press still starts) | bambu-mcp | implemented, PR pending, `plans/2026-12-04-plate-check.md`, check `docs/plate-check-check.md` |
+| P2 | A local vision model for the plate check, only if the frame compare gives too many false alarms | bambu-mcp | idea (owner, 2026-12-04) |
+
 ## Order
 
 1. KB stage 5A, then 5B (from 2026-12-05).
