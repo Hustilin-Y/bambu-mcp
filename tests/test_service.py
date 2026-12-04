@@ -36,6 +36,7 @@ from bambu_mcp.service import (
     sliced_on_server,
     ControlRefused,
     JobBusy,
+    PlateRefRefused,
     PrepareResult,
     PrintRefused,
     Service,
@@ -147,6 +148,8 @@ class Harness:
         self.waker = None
         self.link_class = FakeLink
         self.service_kwargs: dict = {}
+        self.camera_image: bytes | None = JPEG  # what the fake camera returns
+        self.camera_delay = 0.0
 
     def _factory(self, on_report, on_status) -> FakeLink:
         link = self.link_class(on_report, on_status)
@@ -155,7 +158,9 @@ class Harness:
 
     async def start(self) -> Service:
         async def camera() -> bytes | None:
-            return JPEG
+            if self.camera_delay:
+                await asyncio.sleep(self.camera_delay)
+            return self.camera_image
 
         self.service = Service(
             SECRETS,
@@ -2875,7 +2880,7 @@ async def test_print_confirmation_shows_breakdown(harness):
         "🛠 амортизация: не задана",
         "💰 итого 9.57 грн",
     ]
-    assert lines[-1].startswith("Проверь, что стол чистый")
+    assert lines[-1].startswith("Проверить стол не удалось: нет снимка пустого стола")  # no reference here
 
 
 async def test_prepare_refused_lists_reasons_and_sends_nothing(harness):
@@ -4262,6 +4267,7 @@ async def test_prepare_keeps_the_checklist_facts_with_the_confirmation(harness):
     service, job, _printer = await print_harness(harness)
     cid = (await service.prepare_print(job.id)).confirm_id
     facts = json.loads(harness.store.confirmation(cid).payload_json)["facts"]
+    assert facts.pop("plate_check")["reason"] == "no_reference"  # the empty-plate check's verdict
     assert facts == {
         "job_id": job.id, "name": job.name, "plate": 1, "slot": 1, "material": facts["material"],
         "color": "белый", "color_hex": "#FFFFFF", "grams": 14.0, "spool_grams": 1000,
@@ -5806,3 +5812,237 @@ async def test_proposal_goes_out_without_tips_when_the_catalogue_fails(tmp_path,
     text, rows = service._proposal(job, plan)
     assert "Совет" not in text and rows
     assert "tips failed" in caplog.text
+
+
+# -- the empty-plate check (plan 2026-12-04-plate-check) -------------------------------------------
+
+from plate_frames import plate as plate_frame  # noqa: E402
+
+from bambu_mcp.plate_check import PlateCheckSettings  # noqa: E402
+from bambu_mcp.plate_refs import PlateRefs  # noqa: E402
+
+PART_ON_BED = (0.45, 0.40, 0.08, 0.10, 200)
+
+
+def with_reference(harness, plate_type="Textured PEI Plate", **kw):
+    PlateRefs.for_settings(harness.settings).save(plate_type, plate_frame(seed=1, **kw), T0.timestamp() - 3600)
+
+
+async def sent_question(harness, service, job):
+    result = await service.prepare_print(job.id)
+    await until(lambda: harness.store.outbox_count() == 0)
+    (message,) = [m for m in harness.notifier.sent if "Печатать" in m["text"]]
+    return result, message
+
+
+async def test_prepare_empty_plate_says_empty_without_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1] == "Стол пуст ✓ (по снимку). Кнопка действует 10 минут."
+    assert message["files"] == []
+    assert result.plate["status"] == "empty" and result.plate["reason"] is None
+
+
+async def test_prepare_part_on_plate_warns_with_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    frame = plate_frame(seed=2, part=PART_ON_BED)
+    harness.camera_image = frame
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1].startswith("⚠️ На столе что-то есть")
+    assert message["files"] == [("plate.jpg", frame)]
+    assert plain(message["buttons"])[0][0] == (f"start:{result.confirm_id}:go", GO_TEXT)
+    assert result.plate["status"] == "occupied" and result.plate["blocks"]
+
+
+async def test_prepare_without_reference_is_unsure_with_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    frame = plate_frame(seed=2)
+    harness.camera_image = frame
+    result, message = await sent_question(harness, service, job)
+    assert "нет снимка пустого стола для Textured PEI" in result.text
+    assert message["files"] == [("plate.jpg", frame)]
+    assert result.plate["reason"] == "no_reference"
+
+
+async def test_prepare_camera_none_is_unsure_without_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = None
+    result, message = await sent_question(harness, service, job)
+    assert "камера не ответила. Посмотри на стол сам" in result.text
+    assert message["files"] == [] and result.plate["reason"] == "camera"
+
+
+async def test_prepare_camera_slow_times_out(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.settings.plate_check = PlateCheckSettings(timeout_s=0.05)
+    harness.camera_delay = 1.0
+    result, _message = await sent_question(harness, service, job)
+    assert result.plate["reason"] == "camera" and "камера не ответила" in result.text
+
+
+async def test_prepare_check_exception_never_blocks(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("bug in the check")
+
+    monkeypatch.setattr(service_module, "judge", boom)
+    result, message = await sent_question(harness, service, job)
+    assert result.plate["status"] == "unsure" and result.plate["reason"] == "error"
+    assert plain(message["buttons"])[0][0][1] == GO_TEXT
+
+
+async def test_prepare_light_off_is_unsure(harness):
+    service, job, printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+    printer["print"]["lights_report"] = [{"node": "chamber_light", "mode": "off"}]
+    result, _message = await sent_question(harness, service, job)
+    assert result.plate["reason"] == "light_off" and "свет в камере выключен" in result.text
+
+
+async def test_prepare_check_disabled_keeps_old_line(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.settings.plate_check = PlateCheckSettings(enabled=False)
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1] == "Проверь, что стол чистый и пустой. Кнопка действует 10 минут."
+    assert result.plate is None and message["files"] == []
+
+
+async def test_occupied_warning_does_not_change_the_press(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2, part=PART_ON_BED)
+    result, message = await sent_question(harness, service, job)
+    assert message["files"]  # the question went out as a message with the bed frame
+
+    await press(harness, f"start:{result.confirm_id}:go")
+    assert await pressed_to_the_end(harness, result.confirm_id) == "started"
+    assert harness.events == ["upload", "project_file"]
+    assert len(harness.links[-1].projects) == 1
+    # The photo question is edited by its message id like a text one (service-notify keeps its picture),
+    # then «▶️ Печать началась» follows as its own message with the print's buttons and no picture.
+    assert harness.notifier.edits == [("m1", UPLOADING)]
+    started = [m for m in harness.notifier.sent if m["text"].startswith("▶️ Печать началась")]
+    assert len(started) == 1 and started[0]["files"] == []
+
+
+async def test_refused_prepare_takes_no_frame(harness):
+    service, job, printer = await print_harness(harness)
+    calls = []
+
+    async def counting_camera():
+        calls.append(1)
+        return JPEG
+
+    service._camera = counting_camera
+    printer["print"].update(gcode_state="RUNNING")
+    with pytest.raises(PrintRefused):
+        await service.prepare_print(job.id)
+    assert calls == []
+
+
+async def test_plate_frame_removed_with_the_row(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=2)
+    await sent_question(harness, service, job)
+    root = harness.settings.data_dir / service_module.ATTACHMENTS_DIR
+    assert not root.exists() or not any(root.iterdir())
+
+
+async def test_facts_carry_the_verdict_and_the_frame_is_kept_for_the_tab(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    frame = plate_frame(seed=2)
+    harness.camera_image = frame
+    result, _message = await sent_question(harness, service, job)
+    payload = json.loads(harness.store.confirmation(result.confirm_id).payload_json)
+    check = payload["facts"]["plate_check"]
+    assert check["status"] == "empty" and check["plate_type"] == "Textured PEI Plate"
+    assert check["frame"] is True and check["checked_at"] == harness.clock().timestamp()
+    assert service.start_frame("m1") == frame
+    assert service.start_frame("m999") is None
+
+
+async def test_start_frame_gone_after_the_confirmation_ends(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=2)
+    result, _message = await sent_question(harness, service, job)
+    await press(harness, f"start:{result.confirm_id}:cancel")
+    await until(lambda: harness.store.confirmation(result.confirm_id).state != "pending")
+    assert service.start_frame("m1") is None
+
+
+async def test_old_start_frames_are_swept(harness):
+    service, job, _printer = await print_harness(harness)
+    frames = harness.settings.data_dir / service_module.PLATE_FRAMES_DIR
+    frames.mkdir(parents=True, exist_ok=True)
+    old = frames / ("0" * 32 + ".jpg")
+    old.write_bytes(b"x")
+    os.utime(old, (T0.timestamp() - 7200, T0.timestamp() - 7200))
+    harness.camera_image = plate_frame(seed=2)
+    await sent_question(harness, service, job)
+    assert not old.exists()
+
+
+async def test_remember_saves_and_replaces(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=3)
+    first = await service.remember_empty_plate()
+    assert first == {"plate_type": "Textured PEI Plate", "taken_at": harness.clock().timestamp(), "replaced": False}
+    assert PlateRefs.for_settings(harness.settings).load("Textured PEI Plate")[0] == plate_frame(seed=3)
+    second = await service.remember_empty_plate("Textured PEI Plate")
+    assert second["replaced"] is True
+
+
+async def test_remember_refuses_while_printing(harness):
+    service, _job, printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=3)
+    printer["print"].update(gcode_state="RUNNING")
+    await harness.feed_report(printer)
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "печатает" in " ".join(info.value.lines)
+    assert PlateRefs.for_settings(harness.settings).load("Textured PEI Plate") is None
+
+
+async def test_remember_refuses_dark_frame(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(light=0.2)
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "темно" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_without_a_frame(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = None
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "камера" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_unknown_plate_type(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame()
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate("Glass Plate")
+    assert "Glass Plate" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_during_a_start_press(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame()
+    await service._start_lock.acquire()
+    try:
+        with pytest.raises(PlateRefRefused):
+            await service.remember_empty_plate()
+    finally:
+        service._start_lock.release()

@@ -33,6 +33,7 @@ from bambu_mcp.proposal import slot_number
 from bambu_mcp.evaluation import GOALS
 from bambu_mcp.jobs import JobBusy, JobError
 from bambu_mcp.proposal import SlotUnusable
+from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.service import sliced_on_server
 from bambu_mcp.spool_card import BadgeReader
 from bambu_mcp.store.db import Store
@@ -458,6 +459,9 @@ def _loads(text: str | None) -> dict[str, Any]:
 # -- endpoints -------------------------------------------------------------------------
 
 
+PLATE_TYPE_MAX = 64
+
+
 def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera: Any = None) -> list[Route]:
     """The ``/v1/`` routes. The bearer middleware lets only app tokens reach them. ``camera`` is the
     MCP server's one-frame source (busy: ``CameraBusy``, failed: None)."""
@@ -563,6 +567,30 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return _job_refusal(exc)
         return JSONResponse({"pending": True}, status_code=202)
 
+    async def plate_reference(request: Request) -> Response:
+        """Record a fresh frame of the empty bed as the plate type's reference (the tab's «Стол пуст, запомнить»)."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        plate_type = body.get("plate_type") if isinstance(body, dict) else 0
+        if plate_type is not None and not (isinstance(plate_type, str) and 1 <= len(plate_type) <= PLATE_TYPE_MAX):
+            return JSONResponse({"error": "plate_type must be a plate type name or null"}, status_code=422)
+        try:
+            answer = await service.remember_empty_plate(plate_type)
+        except PlateRefRefused as exc:
+            return JSONResponse({"error": " ".join(f"{line[:1].upper()}{line[1:]}." for line in exc.lines)},
+                                status_code=409)
+        return JSONResponse(answer)
+
+    async def plate_frame(request: Request) -> Response:
+        """The frame a pending start question's plate verdict was made on, by the question's message id."""
+        message_id = request.path_params["message_id"]
+        frame = service.start_frame(message_id) if message_id.isdigit() else None
+        if not frame:
+            return JSONResponse({"error": "снимка проверки стола нет"}, status_code=404)
+        return Response(frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     async def snapshot_to_telegram(_request: Request) -> Response:
         if not service.send_snapshot():
             return JSONResponse({"error": "снимок уже в очереди"}, status_code=409)
@@ -627,6 +655,8 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
+        Route("/v1/plate-frame/{message_id}.jpg", plate_frame, methods=["GET"]),
+        Route("/v1/plate-reference", plate_reference, methods=["POST"]),
         Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/toolpath.bin", toolpath, methods=["GET"]),
         Route("/v1/prints/{print_id:int}/toolpath.bin", foreign_toolpath, methods=["GET"]),

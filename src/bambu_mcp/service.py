@@ -131,6 +131,8 @@ from bambu_mcp.printer.link import (
     PrinterLink,
     PrinterNotConnected,
 )
+from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
+from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
 from bambu_mcp.printgate import (
     ControlRefused,
@@ -233,6 +235,10 @@ _WAKE_TEXTS = {
     "not_configured": "ПК выключен, а шлюз для пробуждения не настроен",
 }
 ATTACHMENTS_DIR = "outbox-files"  # data_dir/<this>/<sha256 of the dedupe key>/<file>
+ATTACHMENT_KINDS = frozenset({"job_sliced", "print_confirm"})  # outbox kinds that may carry stored files
+PLATE_FRAME_NAME = "plate.jpg"  # the bed frame under a start question the check did not judge empty
+PLATE_FRAMES_DIR = "plate_frames"  # data_dir/<this>/<confirmation id>.jpg: the frame each verdict was made on
+PLATE_FRAMES_KEEP_S = 3600.0  # older ones are swept at the next start question (a question lives 10 minutes)
 # Printing (phase 3).
 PRINT_CACHE_DIR = "print-cache"  # data_dir/<this>/<sliced file>, fetched from the PC
 BUILD_POLL_S = 3.0  # a PC build's status is read this often
@@ -442,6 +448,7 @@ class PrepareResult:
     confirm_id: str
     text: str
     warnings: list[str]
+    plate: dict[str, Any] | None = None  # the empty-plate check's verdict, None when the check is off
 
 
 @dataclass(frozen=True)
@@ -1081,7 +1088,7 @@ class Service:
         if row.snapshot:
             image = await self._snapshot_for(row.id)
             files = [(SNAPSHOT_NAME, image)] if image else None
-        if row.kind == SLICED_KIND:
+        if row.kind in ATTACHMENT_KINDS:
             files = [*(files or []), *self._attachments(row.dedupe)] or None
         text, buttons, expires_in = row.text, _rows_buttons(row.buttons), None
         if row.expires_at is not None:
@@ -1421,7 +1428,7 @@ class Service:
     def _drop(self, row: OutboxRow) -> None:
         self._store.outbox_delete(row.id)
         self._head_image = None
-        if row.kind == SLICED_KIND:
+        if row.kind in ATTACHMENT_KINDS:
             shutil.rmtree(self._attachments_dir(row.dedupe), ignore_errors=True)
 
     def _attachments_dir(self, dedupe: str) -> Path:
@@ -3183,6 +3190,9 @@ class Service:
         """
         checked = await self._fetch_and_check(job_id, plate)
         target, info, file_sha = checked.target, checked.info, checked.sha256
+        # After the pre-flight (a refused start never touches the camera). Advisory: never raises.
+        verdict, frame = await self.check_plate(target.plate_type)
+        checked_at = self._clock().timestamp()
         try:
             cost = self._predict(info.grams, info.minutes, target.spool, self._print_material(target, info))
         except Exception:
@@ -3199,12 +3209,18 @@ class Service:
             cost=cost,
             symbol=self._store.currency()[1],
             filaments=self._filament_lines(target),
+            plate_verdict=verdict,
         )
         try:
             facts = self._start_facts(target, info, cost, plate)
         except Exception:
             log.exception("job %d: the tab's checklist failed, sent without it", target.job.id)
             facts = None
+        if facts is not None and verdict is not None:
+            facts["plate_check"] = {
+                **verdict.to_dict(), "plate_type": target.plate_type, "checked_at": checked_at,
+                "frame": frame is not None,
+            }
         with self._store.transaction():
             confirmation = self._store.add_confirmation(
                 None,
@@ -3218,6 +3234,9 @@ class Service:
                 ),
                 now=self._clock().timestamp(),
             )
+            if frame is not None:
+                self._keep_plate_frame(confirmation.id, f"start|{_id_tag(confirmation.id)}", frame,
+                                       telegram=verdict is not None and verdict.status != "empty")
             self._enqueue(
                 "print_confirm",
                 text,
@@ -3227,7 +3246,103 @@ class Service:
                 ref=f"confirm:{confirmation.id}",
             )
         log.info("job %d plate %d: start confirmation sent", target.job.id, plate)
-        return PrepareResult(confirmation.id, text, list(checked.warnings))
+        return PrepareResult(confirmation.id, text, list(checked.warnings), verdict.to_dict() if verdict else None)
+
+    # -- the empty-plate check (plan 2026-12-04-plate-check) -----------------------------------------
+
+    async def check_plate(self, plate_type: str | None = None) -> tuple[PlateVerdict | None, bytes | None]:
+        """A fresh bed frame against the reference of ``plate_type``'s empty plate (default: the default plate's).
+
+        ``(None, None)`` when the check is off. Advisory: never raises, any failure is ``unsure``. It
+        never starts or blocks a print, only the owner's press on the question does.
+        """
+        cfg = self._settings.plate_check
+        if not cfg.enabled:
+            return None, None
+        plate_type = plate_type or self._default_plate_type()
+        try:
+            frame = await asyncio.wait_for(self._snapshot(), cfg.timeout_s)
+        except TimeoutError:
+            log.warning("plate check: no camera frame within %.1f s", cfg.timeout_s)
+            frame = None
+        try:
+            ref = PlateRefs.for_settings(self._settings).load(plate_type)
+            verdict = await asyncio.to_thread(
+                judge, frame, ref[0] if ref else None, cfg,
+                reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
+            )
+        except Exception:
+            log.exception("plate check failed, the question says so")
+            verdict = PlateVerdict("unsure", "error", None, None, None)
+        log.info(
+            "plate check %s: %s%s score %s floor %s shift %s", plate_type, verdict.status,
+            f" ({verdict.reason})" if verdict.reason else "", verdict.score, verdict.floor, verdict.shift,
+        )
+        return verdict, frame
+
+    def _keep_plate_frame(self, confirm_id: str, dedupe: str, frame: bytes, *, telegram: bool) -> None:
+        """Keep the verdict's frame for the tab and, unless the plate was judged empty, under the question.
+        A failure loses only the picture: the question goes out anyway."""
+        folder = Path(self._settings.data_dir) / PLATE_FRAMES_DIR
+        now = self._clock().timestamp()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("*.jpg"):
+                if now - old.stat().st_mtime > PLATE_FRAMES_KEEP_S:
+                    old.unlink(missing_ok=True)
+            (folder / f"{confirm_id}.jpg").write_bytes(frame)
+            if telegram:
+                attachments = self._attachments_dir(notify_dedupe(dedupe))
+                attachments.mkdir(parents=True, exist_ok=True)
+                (attachments / PLATE_FRAME_NAME).write_bytes(frame)
+        except OSError:
+            log.exception("keeping the plate frame failed, the question goes without it")
+
+    def start_frame(self, message_id: str) -> bytes | None:
+        """The frame the verdict of a pending start question was made on, by the question's message id."""
+        now = self._clock().timestamp()
+        for confirmation in self._store.pending_confirmations(now):
+            if confirmation.kind != "start":
+                continue
+            sent = self._store.sent_message(f"confirm:{confirmation.id}")
+            if sent is None or sent.message_id != message_id:
+                continue
+            path = Path(self._settings.data_dir) / PLATE_FRAMES_DIR / f"{confirmation.id}.jpg"
+            try:
+                return path.read_bytes()
+            except OSError:
+                return None
+        return None
+
+    async def remember_empty_plate(self, plate_type: str | None = None) -> dict[str, Any]:
+        """Record a fresh camera frame as the reference of the empty ``plate_type`` (default: the default
+        plate's), replacing the previous one. Only while the printer is idle. Starts nothing."""
+        profile = self._settings.profile
+        plate_type = plate_type or self._default_plate_type()
+        if plate_type not in profile.plate_types:
+            raise PlateRefRefused(
+                [f"нет такой пластины: {md_literal(plate_type)}"], f"unknown plate type {plate_type!r}")
+        if self._start_lock.locked():
+            raise PlateRefRefused([STARTING_TEXT], "a print start is running")
+        if not self.state_fresh:
+            raise PlateRefRefused(["нет свежих данных от принтера"], "no fresh printer report")
+        if self._state.gcode_state not in profile.idle_states:
+            raise PlateRefRefused(
+                ["принтер печатает или занят, эталон пишется только на свободном принтере"],
+                f"printer is {self._state.gcode_state}, not idle")
+        frame = await self._snapshot()
+        if not frame:
+            raise PlateRefRefused(["камера не ответила, попробуй ещё раз"], "no camera frame")
+        try:
+            dark = await asyncio.to_thread(too_dark, frame, self._settings.plate_check)
+        except Exception:  # noqa: BLE001 - an unreadable frame
+            raise PlateRefRefused(["снимок не читается, попробуй ещё раз"], "unreadable camera frame") from None
+        if dark:
+            raise PlateRefRefused(["на снимке слишком темно, включи свет в камере"], "the frame is too dark")
+        now = self._clock().timestamp()
+        replaced = await asyncio.to_thread(PlateRefs.for_settings(self._settings).save, plate_type, frame, now)
+        log.info("empty-plate reference for %s %s", plate_type, "replaced" if replaced else "recorded")
+        return {"plate_type": plate_type, "taken_at": now, "replaced": replaced}
 
     async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]:
         """Copy a sliced plate to the printer's storage after a start's own checks. Starts nothing.
