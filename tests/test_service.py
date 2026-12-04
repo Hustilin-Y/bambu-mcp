@@ -3153,6 +3153,19 @@ async def test_kit_print_button_asks_for_plate(harness):
     assert (project["plate"], project["md5"]) == (2, MD5_2.lower())
 
 
+async def test_one_plate_kit_print_button_asks_nothing(harness):
+    _service, job, _printer = await print_harness(harness, kit=True, plates=PART_PLATES)
+    result = json.loads(job.result_json)
+    result["plates"] = result["plates"][:1]
+    harness.store._conn().execute("UPDATE jobs SET result_json = ? WHERE id = ?", (json.dumps(result), job.id))
+    harness.store._conn().commit()
+    await press(harness, f"job:{job.id}:print", "m5")
+    await until(lambda: any(b.id.startswith("start:") for m in harness.notifier.sent for row in m["buttons"] for b in row))
+    (confirmation,) = harness.notifier.sent  # straight to the confirmation, no plate question
+    cid = confirmation["buttons"][0][0].id.split(":")[1]
+    assert harness.store.confirmation(cid).plate == 1
+
+
 @pytest.mark.parametrize(
     ("result", "text"),
     [(False, "не проснулся"), (WakeError("unreachable", "the gateway did not answer"), "шлюз не ответил")],

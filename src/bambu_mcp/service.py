@@ -3540,7 +3540,8 @@ class Service:
             self._report_waiters.discard(waiter)
 
     async def _on_print_press(self, press: Press) -> None:
-        """``job:<id>:print`` prepares plate 1 of a part, or asks a kit's plate first.
+        """``job:<id>:print`` prepares plate 1 of a part or of a one-plate kit, or asks which plate first
+        when a kit has more than one.
 
         ``job:<id>:print:<n>`` prepares plate ``n``. The sliced summary is never edited: the
         confirmation, or the reason there is none, comes as a new message.
@@ -3560,12 +3561,14 @@ class Service:
                 )
             except (ValueError, RecursionError, AttributeError, TypeError):
                 plates = []
-            if plates:
+            if len(plates) > 1:
                 self._enqueue(
                     "print_plate", plate_question(job.name), _job_key(job.id, "print-plate"),
                     buttons=plate_buttons(job.id, plates),
                 )
                 return
+            if plates:
+                plate = plates[0]  # one plate: nothing to choose
         if job.id in self._preparing:
             log.info("job %d: a print is being prepared already, press ignored", job.id)
             return
