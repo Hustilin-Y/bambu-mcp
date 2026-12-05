@@ -4,8 +4,11 @@ Subcommands: `flatten` (write the flattened presets) and `serve` (HTTP API on cf
 
 API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - POST /slice: multipart with a `file` part (3MF, max 50 MB) and a `job` part (JSON, max 64 KB).
-  200: {file, plates, slicer_version, sha256, toolpath}, sha256 of the sliced file (lower-case hex),
-  toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null. Each plate:
+  200: {file, plates, slicer_version, sha256, toolpath, lint}, sha256 of the sliced file (lower-case hex),
+  toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null, lint the G-code linter's
+  findings (slice_agent.lint) as {"<plate>": {layers, outer_wall_mm_s, slowed_layers, slowed_ranges_mm,
+  flow_limit_mm3_s, max_flow_mm3_s, over_flow_moves}} for each requested plate it could read, or null
+  when none (a linter failure never fails the slice). Each plate:
   {index, minutes, grams, features?, layer_height?}, features = extruded mm³ per role (output.FEATURES),
   left out when the gcode could not be measured, layer_height in mm, left out when unknown.
   `filament`/`filaments` name a configured preset or any filament preset ending with the printer's
@@ -63,6 +66,7 @@ from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
 from slice_agent.models import ModelFile, read_manifest, scan_models
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
+from slice_agent.lint import lint_plate
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
 from slice_agent.profiles import UnknownFilament, filament_bases, filament_tray_info, flatten_all
 from slice_agent import studio_presets
@@ -614,6 +618,15 @@ class SliceAgent:
                 dest.unlink(missing_ok=True)
             return None
 
+    def _lint(self, sliced: Path, plates: tuple[int, ...]) -> dict | None:
+        """Linter findings per requested plate, None when there are none. Never raises."""
+        try:
+            found = {str(p): r for p in plates if (r := lint_plate(sliced, p)) is not None}
+        except Exception as e:  # noqa: BLE001 - a lint is advice, never a reason to fail the slice
+            log.warning("lint %s failed: %s", sliced.name, type(e).__name__)
+            return None
+        return found or None
+
     def _slice_sync(self, job: Job, upload: Path) -> tuple[int, dict]:
         stale = self.cfg.sliced_dir / f"{job.out_name}{TOOLPATH_SUFFIX}"
         with contextlib.suppress(OSError):  # held open on Windows: the newer sliced file rebuilds it anyway
@@ -657,6 +670,7 @@ class SliceAgent:
         except OSError as e:
             final.unlink(missing_ok=True)
             return 500, self._failed(f"cannot hash the sliced file: {type(e).__name__}", run.log_tail)
+        body["lint"] = self._lint(final, job.plates)
         body["toolpath"] = stale.name  # built when bambu-service asks: a slice or a variant never waits for it
         return 200, body
 
