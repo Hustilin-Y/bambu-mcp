@@ -87,7 +87,7 @@ from bambu_mcp.plate_check import annotate
 from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
-from bambu_mcp.scans import IMAGE_WORK_LOCK, ScanError, attach_scan as attach_scan_file, report_text
+from bambu_mcp.scans import ScanError, locked, attach_scan as attach_scan_file, report_text
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
 from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
@@ -1943,10 +1943,9 @@ def build_mcp(
         try:
             # Off the event loop: decoding and the analysis are CPU-bound for a few seconds.
             # One analysis at a time: two decoded images at once would not fit MemoryMax.
-            async with IMAGE_WORK_LOCK:
-                scan, report = await asyncio.to_thread(
-                    attach_scan_file, store, settings, print_id, Path(path), coupon, layer_height_mm, px_per_mm
-                )
+            scan, report = await asyncio.to_thread(
+                locked, attach_scan_file, store, settings, print_id, Path(path), coupon, layer_height_mm, px_per_mm
+            )
         except ScanError as exc:
             raise ToolError(exc.text) from None
         text = report_text(report) if report else f"Скан купона {coupon} сохранён, анализ не нужен."
@@ -1969,7 +1968,9 @@ def build_mcp(
         """What a print was made from: the print, its model (manifest commit and file hashes), the slicer
         settings, each filament's generated preset, the flags sent at start (null for a print started from
         Studio or whose start was not confirmed) and the printer firmware (null only until the printer has
-        reported its version), the G-code linter's findings,
+        reported its version), the G-code linter's findings
+        for the printed plate (`lint`), `slice_source` ("print": the slice snapshot taken at the start, or the
+        job's current result for older prints, which a re-slice may have changed),
         its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
         with null model and slicer."""
         try:

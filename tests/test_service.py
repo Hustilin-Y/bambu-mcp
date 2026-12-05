@@ -3261,6 +3261,33 @@ async def test_kit_print_snapshot_holds_only_its_plates_lint(harness):
     assert passport(harness.store, row.id)["lint"] == {"layers": 5}
 
 
+async def test_kit_print_started_on_plate_two_snapshots_plate_two(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    cid = (await service.prepare_print(job.id, plate=2)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
+async def test_kit_print_with_an_unknown_plate_has_no_lint_until_the_journal_learns_it(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    harness.store.set_print_fields(row.id, plate=None)  # the printer never said which plate
+    snap = service._slice_snapshot(row.id)  # no plate from the printer, none sent known
+    harness.store.set_print_fields(row.id, slice_json=json.dumps(snap))
+    row = harness.store.print_by_id(row.id)
+    assert snap["plate"] is None and snap["lint"] is None and snap["nozzle"] == "0.4"
+    assert passport(harness.store, row.id)["lint"] is None
+    service._journal._fill_snapshot_plate(row, harness.store.job(job.id), 2)  # learnt at the end
+    snap = json.loads(harness.store.print_by_id(row.id).slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
 async def test_start_survives_a_failing_snapshot_and_keeps_the_flags(harness, monkeypatch):
     service, job, _printer = await print_harness(harness)
     real = harness.store.set_print_fields

@@ -10,12 +10,13 @@ Blocking (image decoding, a few seconds of CPU on a big scan): call it off the e
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import io
 import json
 import math
 import os
+import threading
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,8 +30,16 @@ from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Scan
 
 # Decoded images are large next to the service's MemoryMax: one image analysis at a time, scans and the
-# plate check alike. Held around the ``to_thread`` call by the async caller.
-IMAGE_WORK_LOCK = asyncio.Lock()
+# plate check alike. A thread lock taken inside the worker thread (``locked``): a cancelled caller cannot
+# release it while the decode still runs.
+IMAGE_WORK_LOCK = threading.Lock()
+
+
+def locked[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
+    """``fn(*args)`` holding the image-work lock. Run it in a worker thread: ``asyncio.to_thread(locked, fn, ...)``."""
+    with IMAGE_WORK_LOCK:
+        return fn(*args, **kwargs)
+
 SCANS_DIR = "scans"
 COUPONS = ("wall", "seam", "small", "other")
 ANALYSED = ("wall", "small")

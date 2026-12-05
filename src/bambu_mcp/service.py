@@ -134,7 +134,7 @@ from bambu_mcp.printer.link import (
 )
 from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
 from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
-from bambu_mcp.scans import IMAGE_WORK_LOCK
+from bambu_mcp.scans import locked
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
 from bambu_mcp.printgate import (
     ControlRefused,
@@ -524,6 +524,7 @@ class _StartWatch:
     event: asyncio.Event
     announced: bool = False  # the STARTED event message (with the stop button) was queued
     flags: str | None = None  # JSON of the print_flags sent, for the print's passport
+    plate: int | None = None  # the kit plate we sent, None for a part
 
 
 LinkFactory = Callable[[Callable[[dict], None], Callable[[LinkStatus], None]], Link]
@@ -1764,11 +1765,11 @@ class Service:
     def _record_passport(self, print_id: int, event: Event) -> None:
         """The print passport's start data: the printer's firmware, and the flags sent when this print is ours.
         Advisory: a failure is logged and the print goes on."""
+        watch = self._watch
         try:
             fields: dict[str, Any] = {}
             if self._state.firmware is not None:
                 fields["firmware"] = self._state.firmware
-            watch = self._watch
             if watch is not None and watch.flags is not None and watch.task_id == event.state.task_id:
                 fields["start_flags"] = watch.flags
             if fields:
@@ -1776,13 +1777,14 @@ class Service:
         except Exception:
             log.exception("print %d: recording the passport start data failed", print_id)
         try:
-            snapshot = self._slice_snapshot(print_id)
+            sent = watch.plate if watch is not None and watch.task_id == event.state.task_id else None
+            snapshot = self._slice_snapshot(print_id, sent)
             if snapshot is not None:
                 self._store.set_print_fields(print_id, slice_json=json.dumps(snapshot, ensure_ascii=False))
         except Exception:
             log.exception("print %d: recording the passport slice snapshot failed", print_id)
 
-    def _slice_snapshot(self, print_id: int) -> dict[str, Any] | None:
+    def _slice_snapshot(self, print_id: int, sent_plate: int | None = None) -> dict[str, Any] | None:
         """The printed slice as the job's result holds it now (the print starts from that very slice), for the
         printed plate only. None for a print without a job or without a readable result."""
         row = self._store.print_by_id(print_id)
@@ -1802,7 +1804,8 @@ class Service:
             except ValueError:
                 return None
 
-        plate = row.plate or 1
+        # A kit print whose plate the printer did not report has no known plate: the journal fills it at the end.
+        plate = (row.plate or sent_plate) if job.kind == "kit" else 1
         lint = result.get("lint")
         return {
             "slicer_version": result.get("slicer_version"),
@@ -1813,7 +1816,7 @@ class Service:
             "settings": stored(job.settings_json),
             "explicit": stored(job.explicit_json),
             "filament_presets": result.get("filament_presets"),
-            "lint": lint.get(str(plate)) if isinstance(lint, dict) else None,
+            "lint": lint.get(str(plate)) if plate is not None and isinstance(lint, dict) else None,
             "file_sha256": job.file_sha256,
             "plate": plate,
         }
@@ -3332,11 +3335,10 @@ class Service:
             frame = None
         try:
             ref = PlateRefs.for_settings(self._settings).load(plate_type)
-            async with IMAGE_WORK_LOCK:
-                verdict = await asyncio.to_thread(
-                    judge, frame, ref[0] if ref else None, cfg,
-                    reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
-                )
+            verdict = await asyncio.to_thread(
+                locked, judge, frame, ref[0] if ref else None, cfg,
+                reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
+            )
         except Exception:
             log.exception("plate check failed, the question says so")
             verdict = PlateVerdict("unsure", "error", None, None, None)
@@ -3947,7 +3949,7 @@ class Service:
             raise _StartRefused("not_connected", [NOT_CONNECTED_TEXT])
         assert target.choice.ams is not None and target.choice.slot is not None  # pre-flight passed
         task_id = self._new_task_id()
-        watch = _StartWatch(task_id, asyncio.Event(), flags=self._start_flags_json())
+        watch = _StartWatch(task_id, asyncio.Event(), flags=self._start_flags_json(), plate=target.plate if target.job.kind == "kit" else None)
         self._watch = watch
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.

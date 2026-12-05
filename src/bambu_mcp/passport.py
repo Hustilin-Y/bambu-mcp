@@ -35,6 +35,11 @@ def _json_or_none(text: str | None) -> Any:
         return None
 
 
+def _plate_lint(lint: Any, plate: int | None) -> Any:
+    """One plate's entry of a job's plate-keyed lint, null when the plate is unknown."""
+    return lint.get(str(plate)) if plate is not None and isinstance(lint, dict) else None
+
+
 def passport(store: Store, print_id: int) -> dict[str, Any]:
     """The passport of print ``print_id``. Raises ``UnknownPrint``."""
     row = store.print_by_id(print_id)
@@ -57,7 +62,7 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
         if snap:
             slice_source = SOURCE_PRINT
         else:
-            snap = result
+            snap = {**result, "lint": _plate_lint(result.get("lint"), row.plate)}
             slice_source = SOURCE_JOB
         slicer = {
             "version": snap.get("slicer_version"),

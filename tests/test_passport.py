@@ -54,7 +54,7 @@ def test_passport_full(store):
     assert got["filaments"] == RESULT["filament_presets"]
     assert got["start_flags"] == {"bed_leveling": True} and got["firmware"] == "01.02.03"
     assert got["k"] == "не отслеживается до KB stage 3"
-    assert got["lint"] == RESULT["lint"]
+    assert got["lint"] is None  # no plate known: no entry to pick
     assert got["scans"] == [{"scan_id": scan.id, "coupon": "wall", "index": 1.5, "kind": "clean", "period_layers": None}]
 
 
@@ -123,10 +123,13 @@ def test_passport_prefers_the_start_snapshot_over_the_jobs_current_result(store)
 def test_passport_of_an_old_row_falls_back_to_the_job_and_says_so(store):
     job_id = _job(store)
     print_id = store.open_print(("quality-wall", "t1", "g1"), NOW, "job")
-    store.set_print_fields(print_id, job_id=job_id)
+    store.set_print_fields(print_id, job_id=job_id, plate=1)
     got = passport(store, print_id)
     assert got["slice_source"] == "job (may differ from the printed slice)"
-    assert got["slicer"]["version"] == "02.08.02.61" and got["lint"] == RESULT["lint"]
+    assert got["slicer"]["version"] == "02.08.02.61" and got["lint"] == RESULT["lint"]["1"]
+    store.set_print_fields(print_id, plate=2)
+    assert passport(store, print_id)["lint"] is None  # not that plate's
+    assert passport(store, store.open_print(("q", "t", "g"), NOW, "job"))["lint"] is None
 
 
 def test_passport_without_a_job_has_no_slice_source(store):
