@@ -6,6 +6,7 @@ import {
   PALETTE, addedNumber, badgeLabels, cardSpool, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue,
   kbChanges, kbDraftOf, kindChoices, lineSearch, lineSummary, materialChips, newSpoolDefaults, printAsRows, retireQuestion,
   tareLine, viewParams, weighLine, weighNote, weighedSpool, weighingRows,
+  calibrationCovers, calibrationHistory, NO_CALIBRATIONS,
   CARD_TABS, SORTS, SORT_KEY, dataRows, headOf, inAms, lineTitle, loadSort, pickSort, placePills, saveSort, sortSpools, spoolDisc,
 } from "../../multiclaude/addon/tab/src/stock/stock.js";
 
@@ -549,4 +550,52 @@ test("«Убранные» holds the back button: back returns to the list, a ca
   set.at(-1)();
   assert.deepEqual([all, open], [false, null]);
   assert.equal(set.at(-1), null, "back on the main list is the host's again");
+});
+
+// -- «История калибровок» (tab step 7) ---------------------------------------------------------------------
+
+const cal = (id, extra = {}) => ({ id, scope: "line", scope_key: "", scope_label: "вся линейка", nozzle: "0.4 мм, обычное",
+  test: "flow rate", measured_on: "2026-12-03", notes: null, active: true, replaced_on: null,
+  rows: [{ key: "filament_flow_ratio", label: "поток", value: 0.98 }, { key: "nozzle_temperature", label: "сопло", value: 245 }],
+  ...extra });
+
+test("a calibration covers the spool by its scope", () => {
+  const s = { id: 7, colour_slug: "jet-black", batch: "B12" };
+  assert.ok(calibrationCovers(cal(1), s));
+  assert.ok(calibrationCovers(cal(1, { scope: "colour", scope_key: "jet-black" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "colour", scope_key: "white" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "colour", scope_key: "jet-black" }), { id: 7 }));
+  assert.ok(calibrationCovers(cal(1, { scope: "batch", scope_key: "B12" }), s));
+  assert.ok(calibrationCovers(cal(1, { scope: "spool", scope_key: "7" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "spool", scope_key: "8" }), s));
+});
+
+test("the history: state per spool, values with units, dates as the tab writes them", () => {
+  const s = { id: 7, colour_slug: "jet-black" };
+  const got = calibrationHistory({ calibrations: [
+    cal(3),
+    cal(2, { scope: "colour", scope_key: "white", scope_label: "цвет white" }),
+    cal(1, { active: false, replaced_on: "2026-12-03", measured_on: "2026-12-01" }),
+    cal(0, { active: false, scope: "spool", scope_key: "7" }),
+  ] }, s);
+  assert.deepEqual(got.map((c) => c.state.label), ["действует", "другой цвет", "заменена 03.12.2026", "выключена"]);
+  assert.deepEqual(got.map((c) => c.current), [true, false, false, false]);
+  assert.equal(got[0].day, "03.12.2026");
+  assert.deepEqual(got[0].rows, [["поток", "0.98"], ["сопло", "245 °C"]]);
+  assert.equal(got[2].state.tone, "old");
+});
+
+test("the history of nothing, or of a broken answer, is empty", () => {
+  assert.deepEqual(calibrationHistory({ calibrations: [] }, {}), []);
+  assert.deepEqual(calibrationHistory(null, {}), []);
+  assert.deepEqual(calibrationHistory({ calibrations: [null, "x"] }, {}), []);
+  assert.match(NO_CALIBRATIONS, /пока нет/);
+});
+
+test("the print sub-tab reads the history only for a linked spool", () => {
+  const card = readFileSync(new URL("../../multiclaude/addon/tab/src/stock/Card.jsx", import.meta.url), "utf8");
+  assert.match(card, /card\.spool\.line_id \? <Calibrations spool=\{card\.spool\} view=\{view\} \/> : null/);
+  const comp = readFileSync(new URL("../../multiclaude/addon/tab/src/stock/Calibrations.jsx", import.meta.url), "utf8");
+  assert.match(comp, /view\("calibrations", \{ id: spool\.line_id \}\)/);
+  assert.ok(!/run\(/.test(comp), "read-only: no actions");
 });

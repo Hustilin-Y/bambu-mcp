@@ -560,3 +560,8 @@
 .bambu-tab .bt-offer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 44px; padding: 6px 0; box-sizing: border-box; color: var(--bt-text); text-decoration: none; }
 .bambu-tab .bt-offer-shop { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .bambu-tab .bt-offer-ship { flex-basis: 100%; }
+/* «История калибровок» (tab step 7) */
+.bambu-tab .bt-cal-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.bambu-tab .bt-cal { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; }
+.bambu-tab .bt-cal + .bt-cal { border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-cal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

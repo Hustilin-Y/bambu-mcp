@@ -322,3 +322,41 @@ def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
         "cheaper_pct": cheaper_pct,
     }
 
+
+# -- calibration history of a line (print tab v2 step 7, read-only) -----------------------------------------------
+
+SCOPE_LABELS = {"line": "вся линейка", "colour": "цвет", "batch": "партия", "spool": "катушка"}
+NOZZLE_TYPE_LABELS = {"standard": "обычное", "high-flow": "высокопоточное"}
+ROW_LABELS = dict(ROWS)
+
+
+def calibration_entry(c: Calibration, replaced_on: str | None) -> dict[str, Any]:
+    """One calibration for the tab: what it covers, the nozzle, the values with Russian labels (ROWS order
+    first), whether it is in force. replaced_on: the ISO date of the newer calibration of the same key."""
+    order = [k for k, _ in ROWS]
+    keys = sorted(c.values, key=lambda k: (order.index(k) if k in order else len(order), k))
+    scope = SCOPE_LABELS.get(c.scope, c.scope)
+    if c.scope == "spool":
+        scope = f"катушка #{c.scope_key}"
+    elif c.scope_key:
+        scope = f"{scope} {c.scope_key}"
+    return {
+        "id": c.id, "scope": c.scope, "scope_key": c.scope_key, "scope_label": scope,
+        "nozzle": f"{c.nozzle_diameter} мм, {NOZZLE_TYPE_LABELS.get(c.nozzle_type, c.nozzle_type)}",
+        "nozzle_diameter": c.nozzle_diameter, "nozzle_type": c.nozzle_type,
+        "printer_profile": c.printer_profile, "test": c.test, "measured_on": c.measured_on.isoformat(),
+        "notes": c.notes, "active": c.active, "replaced_on": replaced_on,
+        "rows": [{"key": k, "label": ROW_LABELS.get(k) or row_label(k), "value": c.values[k]} for k in keys],
+    }
+
+
+def calibration_history(calibrations: Sequence[Calibration]) -> list[dict[str, Any]]:
+    """A line's calibrations, newest first as given, each inactive one with the date of the calibration that
+    replaced it (same scope, key, printer and nozzle, newer), None when it was switched off by hand."""
+    def key(c: Calibration) -> tuple:
+        return (c.scope, c.scope_key, c.printer_profile, c.nozzle_diameter, c.nozzle_type)
+    out = []
+    for i, c in enumerate(calibrations):
+        newer = next((n for n in reversed(calibrations[:i]) if key(n) == key(c)), None) if not c.active else None
+        out.append(calibration_entry(c, newer.measured_on.isoformat() if newer else None))
+    return out

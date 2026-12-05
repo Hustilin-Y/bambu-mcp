@@ -594,6 +594,7 @@ VIEWS = {  # name -> (the service's path, {value: type}): what the page may read
     "spool": ("/v1/spools/{id}", {"id": "int"}),
     "lines": ("/v1/catalogue/lines", {}),
     "line": ("/v1/catalogue/lines/{id}", {"id": "slug"}),
+    "calibrations": ("/v1/catalogue/lines/{id}/calibrations", {"id": "slug"}),  # a line's history (tab step 7)
     "models": ("/v1/models", {}),  # the 3D catalog, newest first, capped by the service (print tab v2 step 5)
     "prices": ("/v1/prices", {"line_id": "slug", "colour_slug": "slug", "spool_id": "int"}),  # a line's shop links (plan 2026-12-05-prices)
 }
