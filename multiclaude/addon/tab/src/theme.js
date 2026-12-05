@@ -99,6 +99,13 @@ export function themeVars(params, scheme = "light") {
   // the «!» badge: the orange fill with the theme's darkest colour, the fill lightened only if needed
   // (white on the orange reads at about 2.9:1)
   const alert = accentPair(WARN, ink, ink, scheme);
+  // the orange and the green as text, on their own tint (the pills), the card and the page: the orange
+  // «мало» pill on its tint in the light scheme read at about 2.6:1
+  const warnBg = mix(card, WARN, 0.14);
+  const warnText = [warnBg, card, bg].reduce((c, under) => readableOn(c, under), WARN);
+  const good = GOOD[dark ? "dark" : "light"];
+  const goodBg = mix(card, good, 0.14);
+  const goodText = [goodBg, card, bg].reduce((c, under) => readableOn(c, under), good);
   Object.assign(out, {
     "--bt-accent": button.accent,
     "--bt-accent-text": button.text,
@@ -113,12 +120,13 @@ export function themeVars(params, scheme = "light") {
     "--bt-danger-bg": dangerBg,
     "--bt-danger-text": dangerText,
     "--bt-warn": WARN,
-    "--bt-warn-bg": mix(card, WARN, 0.14),
-    "--bt-warn-text": readableOn(WARN, card),  // orange as text (the price rows), 4.5:1 on the card
+    "--bt-warn-bg": warnBg,
+    "--bt-warn-text": warnText,
     "--bt-warn-fill": alert.accent,
     "--bt-warn-on": alert.text,
-    "--bt-good": GOOD[dark ? "dark" : "light"],
-    "--bt-good-bg": mix(card, GOOD[dark ? "dark" : "light"], 0.14),
+    "--bt-good": good,
+    "--bt-good-bg": goodBg,
+    "--bt-good-text": goodText,
     "--bt-shadow": SHADOW[dark ? "dark" : "light"],
     "--bt-sheet-shadow": "0 -8px 30px rgba(14,20,27,.18)",
     "--bt-scrim": SCRIM[dark ? "dark" : "light"],
