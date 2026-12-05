@@ -525,3 +525,28 @@ test("AMS first puts the external holder after the AMS slots, a spool in two pla
   const list = [spool(7, { slot: 0, slots: [0] }), spool(3, { slot: 1, slots: [1] }), spool(9, { slot: 0, slots: [4, 0] }), spool(1)];
   assert.deepEqual(sortedIds(list, "ams"), [3, 9, 7, 1]);
 });
+
+// -- «Убранные» and Telegram's back button (fix/tab-polish-head) ------------------------------------------
+
+test("«Убранные» holds the back button: back returns to the list, a card opened from it closes first", async () => {
+  const stock = src("Stock.jsx");
+  assert.match(stock, /useBack\(all, \(\) => setAll\(false\)\)/);
+  assert.match(stock, /useBack\(opened, close\)/);
+  assert.ok(stock.indexOf("useBack(all,") < stock.indexOf("useBack(opened,"), "the retired view is held under the card");
+  // the stack the two hooks build: list → «Убранные» → a card, then back, back
+  const { backStack } = await import("../../multiclaude/addon/tab/src/ui/back.js");
+  const set = [];
+  const host = { back: (fn) => set.push(fn) };
+  let all = false;
+  let open = null;
+  assert.equal(set.length, 0, "the main list holds nothing: back behaves as before");
+  all = true;
+  const releaseAll = backStack(host).hold(() => { all = false; releaseAll(); });
+  open = 7;
+  const releaseCard = backStack(host).hold(() => { open = null; releaseCard(); });
+  set.at(-1)();
+  assert.deepEqual([all, open], [true, null]);
+  set.at(-1)();
+  assert.deepEqual([all, open], [false, null]);
+  assert.equal(set.at(-1), null, "back on the main list is the host's again");
+});

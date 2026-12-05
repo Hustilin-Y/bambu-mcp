@@ -70,7 +70,9 @@ export function Stock({ api, host, toast, symbol }) {
     setSheet(null);
   }
 
-  // The card takes Telegram's back button while it is open; a sheet over it takes it from the card and gives it back.
+  // «Убранные» holds Telegram's back button while shown: back returns to the list. The card takes it while it is
+  // open (over «Убранные» too); a sheet over it takes it from the card and gives it back.
+  useBack(all, () => setAll(false));
   useBack(opened, close);
   useEffect(() => {
     if (opened) top.current?.scrollIntoView?.({ block: "start" });
