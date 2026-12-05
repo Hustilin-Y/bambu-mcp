@@ -3202,6 +3202,48 @@ async def test_started_print_matched_by_journal(harness):
     assert harness.store.spools()[0].remaining_g == pytest.approx(986.0)
 
 
+VERSION_REPORT = {"info": {"command": "get_version", "module": [{"name": "ota", "sw_ver": "01.03.00.00"}]}}
+
+
+async def start_print(harness, service, job) -> None:
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+
+
+async def test_start_records_flags_and_firmware(harness):
+    service, job, _printer = await print_harness(harness)
+    await harness.feed_report(VERSION_REPORT)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware == "01.03.00.00"
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_without_firmware_records_null(harness):
+    service, job, _printer = await print_harness(harness)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware is None
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_survives_a_failing_passport_write(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "start_flags" in fields or "firmware" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert (row.source, row.job_id) == ("job", job.id)
+    assert (row.firmware, row.start_flags) == (None, None)
+
+
 async def test_print_cache_keeps_twenty_files_and_a_pending_ones(harness):
     service, job, _printer = await print_harness(harness)
     cache = harness.settings.data_dir / "print-cache"
@@ -5100,6 +5142,42 @@ async def test_linked_spool_slices_with_its_generated_preset(tmp_path):
     assert body["filament_overrides"] == {"filament_flow_ratio": 0.97}
     assert body["filament_names"] == "BMCP SUNLU PETG black @P2S 0.4"
     assert json.loads(store.job(job.id).result_json)["filament"] == SUNLU
+    store.close()
+
+
+async def test_sliced_result_records_presets(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    (entry,) = json.loads(job.result_json)["filament_presets"]
+    assert entry["index"] == 1 and entry["name"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["values_sha256"])
+    (res,) = service._plan(job, None, "standard").resolutions
+    canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+    assert entry["values_sha256"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    store.close()
+
+
+async def test_sliced_result_records_unlinked_presets_as_null(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["filament_presets"] == [{"index": 1, "name": None, "values_sha256": None}]
+    store.close()
+
+
+async def test_multi_sliced_result_records_a_preset_per_filament(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    link_spool(store, add_blue_spool(store), "blue")
+    job = await service.slice_job(add_multi_job(store, service._settings).id)
+    presets = json.loads(job.result_json)["filament_presets"]
+    assert [p["index"] for p in presets] == [1, 2, 3, 4]
+    assert [p["name"] for p in presets] == [None, None, "BMCP SUNLU PETG blue @P2S 0.4", None]
+    assert presets[2]["values_sha256"] and presets[0]["values_sha256"] is None
     store.close()
 
 

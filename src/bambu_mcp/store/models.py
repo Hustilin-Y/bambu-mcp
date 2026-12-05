@@ -111,6 +111,8 @@ class PrintRow:
     plan_g: float | None = None  # a print started elsewhere: its plate's grams from the file on the printer
     plan_note: str | None = None  # why plan_g is unknown (foreign.NOTES), None when known or not looked up
     end_percent: float | None = None  # percent the print ended at, to book the share printed
+    start_flags: str | None = None  # JSON of the print_flags sent with project_file (a print we started)
+    firmware: str | None = None  # the printer's firmware (ota sw_ver) at the start, None when not reported
 
 
 @dataclass(frozen=True)

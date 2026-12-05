@@ -21,7 +21,7 @@ def test_migration_21_keeps_spools(tmp_path: Path):
     conn = s._conn()
     conn.executescript(
         "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g;"
-        " ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; PRAGMA user_version = 20; COMMIT;"
+        " ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; PRAGMA user_version = 20; COMMIT;"
     )
     s.migrate()
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 22

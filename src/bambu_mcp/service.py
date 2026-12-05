@@ -130,6 +130,7 @@ from bambu_mcp.printer.link import (
     LinkStatus,
     PrinterLink,
     PrinterNotConnected,
+    print_flags_sent,
 )
 from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
 from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
@@ -521,6 +522,7 @@ class _StartWatch:
     task_id: str
     event: asyncio.Event
     announced: bool = False  # the STARTED event message (with the stop button) was queued
+    flags: str | None = None  # JSON of the print_flags sent, for the print's passport
 
 
 LinkFactory = Callable[[Callable[[dict], None], Callable[[LinkStatus], None]], Link]
@@ -1707,6 +1709,8 @@ class Service:
                     first_seen = self._job_seen[1]
                 slot = None if event.lost else self._slot
                 print_id = self._journal.on_event(event, slot=slot, first_seen=first_seen)
+                if print_id is not None and event.kind is EventKind.STARTED:
+                    self._record_passport(print_id, event)
                 # A print started elsewhere: its file's grams, read at the start, or at the end
                 # when the start was missed (a restart mid-print).
                 if print_id is not None and not event.lost and (
@@ -1755,6 +1759,21 @@ class Service:
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
         self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
+
+    def _record_passport(self, print_id: int, event: Event) -> None:
+        """The print passport's start data: the printer's firmware, and the flags sent when this print is ours.
+        Advisory: a failure is logged and the print goes on."""
+        try:
+            fields: dict[str, Any] = {}
+            if self._state.firmware is not None:
+                fields["firmware"] = self._state.firmware
+            watch = self._watch
+            if watch is not None and watch.flags is not None and watch.task_id == event.state.task_id:
+                fields["start_flags"] = watch.flags
+            if fields:
+                self._store.set_print_fields(print_id, **fields)
+        except Exception:
+            log.exception("print %d: recording the passport start data failed", print_id)
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
@@ -2457,6 +2476,7 @@ class Service:
             "process_set": PROCESS_SET,
             "named_set": plan.named_set,
             "filament": plan.filament,
+            "filament_presets": _presets_record(plan),
             "slicer_version": outcome.slicer_version,
             "file_sha256": outcome.sha256,  # None from an older agent: the print asks for a re-slice
             "sliced_at": now.astimezone(UTC).isoformat(),
@@ -3881,7 +3901,7 @@ class Service:
             raise _StartRefused("not_connected", [NOT_CONNECTED_TEXT])
         assert target.choice.ams is not None and target.choice.slot is not None  # pre-flight passed
         task_id = self._new_task_id()
-        watch = _StartWatch(task_id, asyncio.Event())
+        watch = _StartWatch(task_id, asyncio.Event(), flags=self._start_flags_json())
         self._watch = watch
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.
@@ -3912,6 +3932,14 @@ class Service:
         except Exception:
             log.exception("watching the print start failed")
             raise _StartSent() from None
+
+    def _start_flags_json(self) -> str | None:
+        """The print_flags ``project_file`` carries, as JSON. None when they cannot be read: never stops a start."""
+        try:
+            return json.dumps(print_flags_sent(self._settings.profile), sort_keys=True)
+        except Exception:
+            log.exception("reading the print flags for the passport failed")
+            return None
 
     def _preflight_or_refuse(self, target: _PrintTarget, info: PrintFileInfo, file_sha: str) -> None:
         check = preflight(
@@ -4585,6 +4613,21 @@ def _slots_record(plan: SlicePlan) -> dict[str, Any]:
         },
         "declared": len(plan.presets),
     }
+
+
+def _presets_record(plan: SlicePlan) -> list[dict[str, Any]]:
+    """The slice result's ``filament_presets``: per filament the generated preset's name and the sha256 of
+    its base and overrides, both None for a filament without a linked spool (it slices on its own preset)."""
+    count = len(plan.presets) if plan.choices else 1
+    out: list[dict[str, Any]] = []
+    for index in range(1, count + 1):
+        res = plan.resolutions[index - 1] if index <= len(plan.resolutions) else None
+        if res is None:
+            out.append({"index": index, "name": None, "values_sha256": None})
+            continue
+        canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+        out.append({"index": index, "name": res.preset_name, "values_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()})
+    return out
 
 
 def _target_slots(target: _PrintTarget) -> dict[int, int] | None:

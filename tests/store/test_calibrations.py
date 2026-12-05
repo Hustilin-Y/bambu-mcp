@@ -30,7 +30,7 @@ def test_migration_20_keeps_spools(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
+        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
         " PRAGMA user_version = 19; COMMIT;"
     )
     s.migrate()
@@ -100,11 +100,17 @@ def test_migration_22_adds_scans(tmp_path: Path):
     s.migrate()
     pid = s.open_print(("a", "t", "g"), NOW, "external")
     conn = s._conn()
-    conn.executescript("BEGIN; DROP TABLE scans; PRAGMA user_version = 21; COMMIT;")
+    conn.executescript(
+        "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags;"
+        " ALTER TABLE prints DROP COLUMN firmware; PRAGMA user_version = 21; COMMIT;"
+    )
     s.migrate()
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
     assert s.scans_for_print(pid) == []
     scan = s.add_scan(pid, "wall", "png", "ab" * 32, 0.2, '{"index": 1.0}', NOW)
     assert (scan.file, scan.coupon, scan.layer_height_mm) == (f"{scan.id}.png", "wall", 0.2)
     assert s.scans_for_print(pid) == [scan]
+    s.set_print_fields(pid, start_flags='{"timelapse": false}', firmware="01.03.00.00")
+    row = s.print_by_id(pid)
+    assert (row.start_flags, row.firmware) == ('{"timelapse": false}', "01.03.00.00")
     s.close()

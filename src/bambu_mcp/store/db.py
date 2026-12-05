@@ -219,7 +219,10 @@ _MIGRATIONS = {
     "    report_json TEXT,\n"
     "    created_at TEXT NOT NULL\n"
     ");\n"
-    "CREATE INDEX scans_print ON scans (print_id);",
+    "CREATE INDEX scans_print ON scans (print_id);\n"
+    # The print passport: the print_flags sent with project_file (JSON) and the printer firmware at the start.
+    "ALTER TABLE prints ADD COLUMN start_flags TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN firmware TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -269,6 +272,8 @@ _PRINT_FIELDS = frozenset(
         "plan_g",
         "plan_note",
         "end_percent",
+        "start_flags",
+        "firmware",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -397,6 +402,8 @@ def _print(row: sqlite3.Row) -> PrintRow:
         plan_g=row["plan_g"],
         plan_note=row["plan_note"],
         end_percent=row["end_percent"],
+        start_flags=row["start_flags"],
+        firmware=row["firmware"],
     )
 
 
