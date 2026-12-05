@@ -140,7 +140,7 @@ class Harness:
     def __init__(self, store: Store, clock: Clock, notifier: RecordingNotifier, tmp: Path) -> None:
         self.store, self.clock, self.notifier = store, clock, notifier
         self.links: list[FakeLink] = []
-        self.settings = Settings(data_dir=tmp)
+        self.settings = Settings(data_dir=tmp, ask_fit=True)  # most tests count the fit question
         self.service: Service | None = None
         self.task: asyncio.Task | None = None
         self.sleep = asyncio.sleep
@@ -823,7 +823,7 @@ async def test_cost_failure_still_sends_finished_and_questions(tmp_path):
     assert "✅ Печать завершена" in heads
     finished = next(m for m in h.notifier.sent if m["text"].startswith("✅"))
     assert "Длительность" in finished["text"] and "итого" not in finished["text"]
-    assert any(m["text"].startswith("Как села деталь") for m in h.notifier.sent)
+    assert not any(m["text"].startswith("Как села деталь") for m in h.notifier.sent)  # ask_fit is off
     await h.stop()
     store.close()
 
@@ -986,6 +986,7 @@ async def test_times_follow_the_configured_timezone(harness):
 
 
 async def test_job_name_is_escaped_in_questions(harness):
+    harness.settings = Settings(data_dir=harness.settings.data_dir, ask_fit=True)
     await harness.start()
     for name in ("running_layer0", "running_layer2", "finish"):
         payload = report(name)
