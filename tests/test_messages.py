@@ -484,3 +484,18 @@ def test_question_with_verdict_fits_a_photo_caption():
         plate_verdict=_verdict("unsure", "no_reference"),
     )
     assert len(text) <= CAPTION_MAX == 1024
+
+
+def test_price_drop_notice():
+    from bambu_mcp.messages import price_drop_notice
+
+    text = price_drop_notice("PLA+ ELEGOO", "чёрный", "hotline.ua", 784.0, 784.0, 850.0,
+                             "https://hotline.ua/ua/x/", symbol="грн")
+    assert text == ("📉 PLA+ ELEGOO, чёрный: 784 грн в hotline.ua (784 грн/кг), за 30 дней было от 850 грн.\n"
+                    "[Открыть](https://hotline.ua/ua/x/)")
+    paid = price_drop_notice("PETG SUNLU", None, "shop.example.ua", 650.5, None, None,
+                             "https://shop.example.ua/p(1)", symbol="грн", paid_per_kg=800.0)
+    assert paid.startswith("📉 PETG SUNLU: 650.5 грн в shop.example.ua, ты платил 800 грн/кг.")
+    assert paid.endswith("[Открыть](https://shop.example.ua/p%281%29)")
+    for t in (text, paid):
+        assert "—" not in t and ";" not in t

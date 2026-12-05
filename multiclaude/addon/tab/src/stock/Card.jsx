@@ -7,14 +7,13 @@ import { Badges } from "./Badges.jsx";
 import { EditSheet } from "./EditSheet.jsx";
 import { LineSummary } from "./LineSummary.jsx";
 import { PrintAs } from "./PrintAs.jsx";
+import { Prices } from "./Prices.jsx";
 import { WeighSheet } from "./WeighSheet.jsx";
 import { Weighings } from "./Weighings.jsx";
 import {
-  CARD_TABS, cardSpool, changedValues, dataRows, draftOf, headOf, kbChanges, kbDraftOf, lineTitle, retireQuestion,
-  spoolDisc, spoolRow, tareLine,
+  PRICES_HINT, cardSpool, cardTabs, changedValues, dataRows, draftOf, headOf, kbChanges, kbDraftOf, lineTitle,
+  retireQuestion, spoolDisc, spoolRow, tareLine,
 } from "./stock.js";
-
-const TABS = CARD_TABS.map(([id, label]) => ({ id, label }));
 
 /* What a tab that needs the card shows until it is read: the loading line, or the error with «Повторить». */
 function Pending({ error, retry }) {
@@ -27,8 +26,9 @@ function Pending({ error, retry }) {
 }
 
 /* An existing spool's card (v3, owner 2026-12-04): a header (circle, title, places, tiles), the sub-tabs «Обзор»
- * (remaining, badges, «Взвесить», «Изменить»), «Печать» («Печатать будет так», the line), «Взвешивания» (the tare,
- * history) and «Данные» (the knowledge base fields, retire or restore). Weighing and editing open sheets. The card's
+ * (remaining, badges, «Взвесить», «Изменить»), «Печать» («Печатать будет так», the line), «Цены» (shop prices of
+ * the line, only for a linked spool), «Взвешивания» (the tare, history) and «Данные» (the knowledge base fields,
+ * retire or restore). Weighing and editing open sheets. The card's
  * blocks come from `view spool` after the list's fields: a failed read keeps the rest working.
  * run(action, values) sends and answers the router's answer, view(name, params) reads. onDone closes the card. */
 export function Card({ spool, inv, symbol, run, view, onDone }) {
@@ -113,11 +113,13 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
   const shown = cardSpool(card) || base;
   const head = headOf(base, cardSpool(card), symbol);
   const row = spoolRow(shown);
+  const tabs = cardTabs(shown).map(([id, label]) => ({ id, label }));
+  const current = tabs.some((t) => t.id === tab) ? tab : "overview";  // the prices tab goes with an unlinked spool
   const weighButton = active ? <Button onClick={() => setSheet("weigh")}>Взвесить</Button> : null;
   const editButton = <Button kind="plain" onClick={edit}>Изменить</Button>;
 
   let body;
-  if (tab === "overview") {
+  if (current === "overview") {
     body = (
       <>
         <section class="bt-card bt-stock-block" aria-label="Обзор">
@@ -131,14 +133,17 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
         <div class="bt-sheet-actions">{weighButton}{editButton}</div>
       </>
     );
-  } else if (tab === "print") {
+  } else if (current === "print") {
     body = card ? (
       <>
         <PrintAs card={card} />
         <LineSummary line={card.line} />
       </>
     ) : <Pending error={cardError} retry={loadCard} />;
-  } else if (tab === "weighings") {
+  } else if (current === "prices") {
+    body = card ? <Prices key={`${card.spool.line_id}/${card.spool.colour_slug || ""}`} spool={card.spool} card={card} run={run} view={view} />
+      : <Pending error={cardError} retry={loadCard} />;
+  } else if (current === "weighings") {
     body = (
       <>
         {weighButton}
@@ -154,6 +159,7 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
             <dl class="bt-kv bt-kv-split">
               {dataRows(card.spool, lineTitle(card)).map(([k, v]) => <div key={k} class="bt-kv-row"><dt>{k}</dt><dd>{v}</dd></div>)}
             </dl>
+            {card.spool.line_id ? null : <p class="bt-note">{PRICES_HINT}</p>}
           </section>
         ) : <Pending error={cardError} retry={loadCard} />}
         <div class="bt-sheet-actions">
@@ -184,7 +190,7 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
           </div>
         ) : null}
       </section>
-      <SubTabs items={TABS} value={tab} onChange={setTab} label="Катушка" />
+      <SubTabs items={tabs} value={current} onChange={setTab} label="Катушка" />
       {body}
       <WeighSheet open={sheet === "weigh"} spool={shown} run={run} onClose={() => setSheet(null)}
         onWeighed={(fresh, answer) => {  // the grams follow the scale, and are no edit to send

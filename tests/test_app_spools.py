@@ -449,7 +449,7 @@ def test_spool_card_route(api):
     r = api.get(f"/v1/spools/{spool_id}", headers=APP)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body) == {"spool", "print_as", "line", "weighings"}
+    assert set(body) == {"spool", "print_as", "line", "weighings", "prices"}
     assert body["spool"]["id"] == spool_id and body["spool"]["colour_slug"] == "jet-black"
     assert body["line"]["id"] == "sunlu-petg" and body["weighings"] == []
     assert body["print_as"]["manual"] is False and body["print_as"]["nozzle"] == "0.4"

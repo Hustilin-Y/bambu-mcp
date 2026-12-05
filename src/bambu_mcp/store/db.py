@@ -12,8 +12,10 @@ from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from bambu_mcp.store.models import (
+    PRICE_STATUSES,
     Calibration,
     CONFIRMATION_TTL_S,
     JOB_STATUSES,
@@ -22,6 +24,9 @@ from bambu_mcp.store.models import (
     Job,
     OutboxRow,
     Plate,
+    PriceCheck,
+    PriceLink,
+    PriceOffer,
     PrintRow,
     PrintSpool,
     SentRef,
@@ -32,7 +37,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 21
+_SCHEMA_VERSION = 22
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -206,6 +211,40 @@ _MIGRATIONS = {
     21: "ALTER TABLE spools ADD COLUMN last_dried_on TEXT;\n"
     "ALTER TABLE spools ADD COLUMN low_stock_g REAL;\n"
     "ALTER TABLE spools ADD COLUMN low_notified_at TEXT;",
+    # Shop prices: the owner's links per catalogue line (and colour), each check's result in minor
+    # units, and the per-shop offers of the latest hotline check of a link.
+    22: "CREATE TABLE price_links (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    line_id TEXT NOT NULL,\n"
+    "    colour_slug TEXT,\n"
+    "    url TEXT NOT NULL UNIQUE,\n"
+    "    host TEXT NOT NULL,\n"
+    "    net_g INTEGER,\n"
+    "    manual INTEGER NOT NULL DEFAULT 0,\n"
+    "    added_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TABLE price_checks (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    link_id INTEGER NOT NULL REFERENCES price_links(id) ON DELETE CASCADE,\n"
+    "    checked_at TEXT NOT NULL,\n"
+    "    status TEXT NOT NULL,\n"
+    "    price_minor INTEGER,\n"
+    "    high_minor INTEGER,\n"
+    "    currency TEXT,\n"
+    "    offers INTEGER,\n"
+    "    in_stock INTEGER,\n"
+    "    reason TEXT\n"
+    ");\n"
+    "CREATE INDEX price_checks_link ON price_checks(link_id, checked_at);\n"
+    "CREATE TABLE price_offers (\n"
+    "    check_id INTEGER REFERENCES price_checks(id) ON DELETE CASCADE,\n"
+    "    shop TEXT,\n"
+    "    website TEXT,\n"
+    "    price_minor INTEGER,\n"
+    "    url TEXT,\n"
+    "    shipping TEXT\n"
+    ");\n"
+    "CREATE INDEX price_offers_check ON price_offers(check_id);",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -238,6 +277,9 @@ _SPOOL_FIELDS = frozenset(
         "low_stock_g",
         "low_notified_at",
     }
+)
+_PRICE_CHECK_FIELDS = frozenset(
+    {"price_minor", "high_minor", "currency", "offers", "in_stock", "reason"}
 )
 _PRINT_FIELDS = frozenset(
     {
@@ -327,6 +369,50 @@ def _weighing(row: sqlite3.Row) -> Weighing:
         book_g=row["book_g"],
         drift_g=row["drift_g"],
     )
+
+
+def _price_link(row: sqlite3.Row) -> PriceLink:
+    return PriceLink(
+        id=row["id"],
+        line_id=row["line_id"],
+        colour_slug=row["colour_slug"],
+        url=row["url"],
+        host=row["host"],
+        net_g=row["net_g"],
+        manual=bool(row["manual"]),
+        added_at=datetime.fromisoformat(row["added_at"]),
+    )
+
+
+def _price_check(row: sqlite3.Row) -> PriceCheck:
+    in_stock = row["in_stock"]
+    return PriceCheck(
+        id=row["id"],
+        link_id=row["link_id"],
+        checked_at=datetime.fromisoformat(row["checked_at"]),
+        status=row["status"],
+        price_minor=row["price_minor"],
+        high_minor=row["high_minor"],
+        currency=row["currency"],
+        offers=row["offers"],
+        in_stock=None if in_stock is None else bool(in_stock),
+        reason=row["reason"],
+    )
+
+
+def _utc_iso(at: datetime) -> str:
+    """A timestamp as UTC ISO text, so text order is time order. Naive datetimes are refused."""
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError(f"naive datetime {at!r}: pass an aware one")
+    return at.astimezone(timezone.utc).isoformat()
+
+
+def _price_host(url: str) -> str:
+    """The shop label of a link: the URL's host name, lower case, without a leading ``www.``."""
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        raise ValueError(f"no host in {url!r}")
+    return host.removeprefix("www.")
 
 
 def _tariff(row: sqlite3.Row) -> Tariff:
@@ -746,6 +832,133 @@ class Store:
                 " updated_at = excluded.updated_at",
                 (line_id, json.dumps(data, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
             )
+
+    # -- shop prices -------------------------------------------------------
+
+    def add_price_link(
+        self,
+        line_id: str,
+        url: str,
+        *,
+        colour_slug: str | None = None,
+        net_g: int | None = None,
+        manual: bool = False,
+        now: datetime | None = None,
+    ) -> PriceLink:
+        """Add a shop link to a catalogue line (any colour when ``colour_slug`` is None).
+
+        The URL is stored as given and must be unique (``sqlite3.IntegrityError`` otherwise).
+        The caller validates it (``prices.fetch.check_url``) before it gets here.
+        """
+        host = _price_host(url)
+        added = _utc_iso(now or datetime.now(timezone.utc))
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO price_links (line_id, colour_slug, url, host, net_g, manual, added_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (line_id, colour_slug, url, host, net_g, int(manual), added),
+            )
+            row = conn.execute("SELECT * FROM price_links WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _price_link(row)
+
+    def price_link(self, id: int) -> PriceLink | None:
+        row = self._conn().execute("SELECT * FROM price_links WHERE id = ?", (id,)).fetchone()
+        return _price_link(row) if row else None
+
+    def price_links(self, line_id: str | None = None) -> list[PriceLink]:
+        """Price links, oldest first, optionally of one line."""
+        if line_id is None:
+            rows = self._conn().execute("SELECT * FROM price_links ORDER BY id")
+        else:
+            rows = self._conn().execute("SELECT * FROM price_links WHERE line_id = ? ORDER BY id", (line_id,))
+        return [_price_link(r) for r in rows]
+
+    def delete_price_link(self, id: int) -> bool:
+        """Remove a link with its checks and offers. False when there was no such link."""
+        with self._tx() as conn:
+            check_ids = "SELECT id FROM price_checks WHERE link_id = ?"
+            conn.execute(f"DELETE FROM price_offers WHERE check_id IN ({check_ids})", (id,))
+            conn.execute("DELETE FROM price_checks WHERE link_id = ?", (id,))
+            return conn.execute("DELETE FROM price_links WHERE id = ?", (id,)).rowcount > 0
+
+    def add_price_check(
+        self, link_id: int, *, status: str, checked_at: datetime | None = None, **fields: Any
+    ) -> PriceCheck:
+        """Record one check of a link. ``fields``: price_minor, high_minor, currency, offers,
+        in_stock, reason. Prices are integers in minor units (kopecks)."""
+        if status not in PRICE_STATUSES:
+            raise ValueError(f"unknown price status {status!r}")
+        bad = set(fields) - _PRICE_CHECK_FIELDS
+        if bad:
+            raise ValueError(f"unknown price check fields: {sorted(bad)}")
+        for key in ("price_minor", "high_minor", "offers"):
+            value = fields.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise TypeError(f"{key} must be an int, got {value!r}")
+        if fields.get("in_stock") is not None:
+            fields["in_stock"] = int(bool(fields["in_stock"]))
+        at = _utc_iso(checked_at or datetime.now(timezone.utc))
+        cols = ["link_id", "checked_at", "status", *fields]
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM price_links WHERE id = ?", (link_id,)).fetchone() is None:
+                raise KeyError(f"no price link {link_id}")
+            cur = conn.execute(
+                f"INSERT INTO price_checks ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                (link_id, at, status, *fields.values()),
+            )
+            row = conn.execute("SELECT * FROM price_checks WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _price_check(row)
+
+    def price_checks(self, link_id: int, since: datetime | None = None) -> list[PriceCheck]:
+        """A link's checks, oldest first, optionally only those at or after ``since``."""
+        sql = "SELECT * FROM price_checks WHERE link_id = ?"
+        args: list[Any] = [link_id]
+        if since is not None:
+            sql += " AND checked_at >= ?"
+            args.append(_utc_iso(since))
+        rows = self._conn().execute(sql + " ORDER BY checked_at, id", args)
+        return [_price_check(r) for r in rows]
+
+    def last_price_check(self, link_id: int) -> PriceCheck | None:
+        row = self._conn().execute(
+            "SELECT * FROM price_checks WHERE link_id = ? ORDER BY checked_at DESC, id DESC LIMIT 1",
+            (link_id,),
+        ).fetchone()
+        return _price_check(row) if row else None
+
+    def prune_price_checks(self, before: datetime) -> int:
+        """Delete checks older than ``before`` (and their offers). Returns how many checks went."""
+        with self._tx() as conn:
+            cutoff = _utc_iso(before)
+            old = "SELECT id FROM price_checks WHERE checked_at < ?"
+            conn.execute(f"DELETE FROM price_offers WHERE check_id IN ({old})", (cutoff,))
+            return conn.execute("DELETE FROM price_checks WHERE checked_at < ?", (cutoff,)).rowcount
+
+    def replace_price_offers(self, check_id: int, offers: Iterable[PriceOffer]) -> list[PriceOffer]:
+        """Store the per-shop offers of a check. Offers of the link's earlier checks are deleted:
+        only the latest list is kept, the history stays in ``price_checks``."""
+        offers = list(offers)
+        with self._tx() as conn:
+            row = conn.execute("SELECT link_id FROM price_checks WHERE id = ?", (check_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no price check {check_id}")
+            conn.execute(
+                "DELETE FROM price_offers WHERE check_id IN (SELECT id FROM price_checks WHERE link_id = ?)",
+                (row["link_id"],),
+            )
+            conn.executemany(
+                "INSERT INTO price_offers (check_id, shop, website, price_minor, url, shipping)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [(check_id, o.shop, o.website, o.price_minor, o.url, o.shipping) for o in offers],
+            )
+        return self.price_offers(check_id)
+
+    def price_offers(self, check_id: int) -> list[PriceOffer]:
+        """A check's per-shop offers, cheapest first."""
+        rows = self._conn().execute(
+            "SELECT * FROM price_offers WHERE check_id = ? ORDER BY price_minor, rowid", (check_id,)
+        )
+        return [PriceOffer(r["shop"], r["website"], r["price_minor"], r["url"], r["shipping"]) for r in rows]
 
     # -- AMS slots -------------------------------------------------------
 

@@ -646,11 +646,13 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
     from bambu_mcp.app_catalogue import catalogue_routes
+    from bambu_mcp.app_prices import price_routes
     from bambu_mcp.app_spools import spool_routes
 
     return [
         *spool_routes(service, store, settings),
         *catalogue_routes(store),
+        *price_routes(service, store),
         *drying_routes(service, settings),
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),

@@ -93,9 +93,16 @@ TOOL_NAMES = {
     "export_presets",
     "remember_empty_plate",
     "check_plate",
+    "price_links",
+    "add_price_link",
+    "remove_price_link",
+    "check_prices",
+    "record_price",
+    "price_history",
 }
 DESTRUCTIVE_TOOLS = {
     "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+    "remove_price_link",
 }
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
@@ -113,6 +120,8 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "calibration_resolve",
     "studio_presets_scan",
     "check_plate",
+    "price_links",
+    "price_history",
 }
 
 
@@ -335,6 +344,8 @@ IDEMPOTENT_WRITES = {
     "remove_catalogue_line", "calibration_set_active", "export_presets",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+# Tools that reach beyond the owner's printer, PC, database and chat: they fetch public shop pages.
+OPEN_WORLD = {"add_price_link", "check_prices"}
 
 
 def test_every_tool_declares_all_four_hints(h):
@@ -342,8 +353,8 @@ def test_every_tool_declares_all_four_hints(h):
         name, hints = tool["name"], tool["annotations"]
         for key in HINT_KEYS:
             assert isinstance(hints.get(key), bool), f"{name}: {key}"
-        # Only the owner's printer, PC, database and Telegram chat: a closed domain.
-        assert hints["openWorldHint"] is False, name
+        # The owner's printer, PC, database and Telegram chat are a closed domain, shop pages are not.
+        assert hints["openWorldHint"] is (name in OPEN_WORLD), name
         if hints["readOnlyHint"]:
             assert hints["destructiveHint"] is False, name
             assert hints["idempotentHint"] is True, name

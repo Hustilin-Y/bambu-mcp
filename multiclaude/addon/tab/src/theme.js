@@ -16,6 +16,7 @@ const BASE = [
   ["--bt-field", ["bg_color"], "#ffffff", "#16202a"],  // inputs: white in the light theme, never grey inside a white card
 ];
 const WARN = "#d9822b";  // the «!» and «мало» orange, the same in both themes
+const GOOD = { light: "#18793a", dark: "#5cc97b" };  // the cheaper price green, 4.5:1 on the card in each scheme
 const SHADOW = { light: "0 1px 3px rgba(16,24,40,.07)", dark: "0 0 0 1px rgba(255,255,255,.05)" };
 const SCRIM = { light: "rgba(14,20,27,.36)", dark: "rgba(0,0,0,.5)" };
 const HEX = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
@@ -70,6 +71,17 @@ export function accentPair(accent, preferred, ink, scheme = "light") {
   return { accent: fill, text: contrast(fill, "#000000") >= contrast(fill, "#ffffff") ? "#000000" : "#ffffff" };
 }
 
+/* A text colour readable on bg (4.5:1): color moved toward black or white, whichever bg is further from, 4 % a
+ * step. The «блокирует проверку» orange on a white card, as is, reads at about 2.9:1. */
+export function readableOn(color, bg, min = READABLE) {
+  const away = luminance(full(bg)) > 0.18 ? "#000000" : "#ffffff";
+  for (let step = 0; step <= 25; step++) {
+    const moved = mix(full(color), away, step * 0.04);
+    if (contrast(moved, full(bg)) >= min) return moved;
+  }
+  return away;
+}
+
 export function themeVars(params, scheme = "light") {
   const dark = scheme === "dark";
   const out = {};
@@ -94,6 +106,9 @@ export function themeVars(params, scheme = "light") {
     "--bt-danger-bg": mix(card, danger, 0.12),
     "--bt-warn": WARN,
     "--bt-warn-bg": mix(card, WARN, 0.14),
+    "--bt-warn-text": readableOn(WARN, card),  // orange as text (the price rows), 4.5:1 on the card
+    "--bt-good": GOOD[dark ? "dark" : "light"],
+    "--bt-good-bg": mix(card, GOOD[dark ? "dark" : "light"], 0.14),
     "--bt-shadow": SHADOW[dark ? "dark" : "light"],
     "--bt-sheet-shadow": "0 -8px 30px rgba(14,20,27,.18)",
     "--bt-scrim": SCRIM[dark ? "dark" : "light"],
