@@ -838,13 +838,15 @@ def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
         if found.get("slowed_layers"):
             ranges = ", ".join(f"{_number(a)}–{_number(b)}" for a, b in found.get("slowed_ranges_mm", ()))
             where = f" ({ranges} мм)" if ranges else ""
+            layers = found["layers"]
             lines.append(
-                f"⚠️ {prefix}{found['slowed_layers']} из {found['layers']} слоёв печатаются медленнее ради "
+                f"⚠️ {prefix}{found['slowed_layers']} из {layers} {_plural(layers, 'слоя', 'слоёв', 'слоёв')} печатаются медленнее ради "
                 f"охлаждения{where}: на стенке может проступить полоса"
             )
         if found.get("over_flow_moves"):
+            moves = found["over_flow_moves"]
             lines.append(
-                f"⚠️ {prefix}{found['over_flow_moves']} движений быстрее предела расхода "
+                f"⚠️ {prefix}{moves} {_plural(moves, 'движение', 'движения', 'движений')} быстрее предела расхода "
                 f"{_number(found['flow_limit_mm3_s'])} мм³/с: подача может не успевать"
             )
     return lines

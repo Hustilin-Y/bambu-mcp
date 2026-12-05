@@ -270,8 +270,11 @@ def _cap(text: str) -> str:
 def _grams(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    value = float(value)
-    return value if math.isfinite(value) and value >= 0 else None
+    try:
+        value = float(value)  # a huge JSON int does not fit a float
+    except OverflowError:
+        return None
+    return value if value >= 0 and math.isfinite(value) else None
 
 
 def _features(raw: object) -> dict[str, float] | None:
@@ -305,7 +308,7 @@ def _lint_plate(raw: object) -> dict | None:
         out[key] = v
     for key in _LINT_SPEEDS:
         v = raw.get(key)
-        if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or not 0 <= v <= 1e6:
+        if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= v <= 1e6 or not math.isfinite(v):
             return None
         out[key] = v
     ranges = raw.get("slowed_ranges_mm")
@@ -313,14 +316,14 @@ def _lint_plate(raw: object) -> dict | None:
         return None
     for r in ranges:
         if (not isinstance(r, list) or len(r) != 2
-                or any(isinstance(x, bool) or not isinstance(x, int | float) or not math.isfinite(x)
-                       or abs(x) > 1e6 for x in r)):
+                or any(isinstance(x, bool) or not isinstance(x, int | float) or abs(x) > 1e6
+                       or not math.isfinite(x) for x in r)) or not 0 <= r[0] <= r[1]:
             return None
     out["slowed_ranges_mm"] = [list(r) for r in ranges]
     return out
 
 
-def _lint(raw: object) -> dict[str, dict] | None:
+def _lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
     """The agent's linter findings by plate, or None when absent or unusable. A plate whose entry is
     malformed is dropped on its own. Lint only informs the summary: it never fails a slice."""
     if raw is None:
@@ -332,7 +335,10 @@ def _lint(raw: object) -> dict[str, dict] | None:
     for key, value in raw.items():
         if value is None:  # the agent could not read this plate's G-code
             continue
-        checked = _lint_plate(value) if isinstance(key, str) and key.isdecimal() else None
+        if key not in {str(p) for p in wanted}:
+            log.warning("slice-agent answered 200 with lint for a plate that was not asked for")
+            continue
+        checked = _lint_plate(value)
         if checked is None:
             log.warning("slice-agent answered 200 with an unusable lint entry")
             continue
@@ -340,6 +346,14 @@ def _lint(raw: object) -> dict[str, dict] | None:
     if raw and not plates and not all(v is None for v in raw.values()):
         return None
     return plates
+
+
+def _safe_lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
+    try:
+        return _lint(raw, wanted)
+    except (TypeError, ValueError, OverflowError):
+        log.warning("slice-agent answered 200 with unusable lint")
+        return None
 
 
 def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
@@ -548,7 +562,7 @@ class SliceClient:
             slicer_version=version if isinstance(version, str) else None,
             sha256=sha256,
             toolpath=expected if toolpath == expected else None,
-            lint=_lint(body.get("lint")),
+            lint=_safe_lint(body.get("lint"), job.plates),
         )
 
     async def fetch_png(self, name: str, plate: int) -> bytes | None:

@@ -77,3 +77,32 @@ def test_passport_unanalysed_scan_has_no_index(store):
 def test_passport_unknown_print_error(store):
     with pytest.raises(UnknownPrint, match="999"):
         passport(store, 999)
+
+
+def test_passport_job_row_missing(store):
+    print_id = store.open_print(("gone", "t", "g"), NOW, "job")
+    job_id = _job(store)
+    store.set_print_fields(print_id, job_id=job_id)
+    conn = store._conn()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    conn.commit()
+    got = passport(store, print_id)
+    assert got["model"] is None and got["slicer"] is None
+
+
+def test_passport_unparsable_start_flags(store):
+    print_id = store.open_print(("x", "t", "g"), NOW, "external")
+    store.set_print_fields(print_id, start_flags="{not json")
+    assert passport(store, print_id)["start_flags"] is None
+
+
+@pytest.mark.parametrize("result", ["{broken", "[1, 2]", "null"])
+def test_passport_garbage_result_json(store, result):
+    job_id = store.add_job("quality-wall", "part", json.dumps(MANIFEST), "c" * 64, NOW)
+    store.update_job(job_id, result_json=result)
+    print_id = store.open_print(("x", "t", "g"), NOW, "job")
+    store.set_print_fields(print_id, job_id=job_id)
+    got = passport(store, print_id)
+    assert got["model"]["git_commit"] == "abc1234"
+    assert got["slicer"]["version"] is None and got["filaments"] is None and got["lint"] is None

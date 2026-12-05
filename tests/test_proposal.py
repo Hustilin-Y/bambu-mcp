@@ -972,3 +972,14 @@ def test_summary_kit_names_the_plate():
     text = _sliced(lint, plates, _job("kit", _raw("kit")))
     assert text.split("\n")[-1] == ("⚠️ Пластина 2: 5 движений быстрее предела расхода 12 мм³/с: "
                                     "подача может не успевать")
+
+
+@pytest.mark.parametrize("n, layers_word, moves_word", [
+    (1, "слоя", "движение"), (3, "слоёв", "движения"), (5, "слоёв", "движений"), (21, "слоя", "движение"),
+    (11, "слоёв", "движений"),
+])
+def test_summary_lint_words_agree_with_the_numbers(n, layers_word, moves_word):
+    lint = {"1": {**_LINT, "layers": n, "slowed_layers": 1, "slowed_ranges_mm": [[1, 2]], "over_flow_moves": n}}
+    text = _sliced(lint)
+    assert f"1 из {n} {layers_word} печатаются" in text
+    assert f"{n} {moves_word} быстрее предела" in text
