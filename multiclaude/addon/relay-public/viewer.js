@@ -168,39 +168,165 @@ const MODEL_GHOST_ALPHA = 0.3;  // the model above the clip: faint, so the shape
 const MODEL_GHOST_TINT = 0.5;  // half its own colour, so it shows on a light bed and a dark one
 const OPEN = [-1e4, 1e4];  // no clip (mediump holds 2^14)
 
-/* A generic print head with its nozzle tip at the origin, in mm: a cone nozzle (nozzle mm tall, radius r at its top)
- * under a box carriage (size x size x height). {tri, normals: triangles, lines: the outline as line pairs}, built
- * once per mount and moved by the place uniform. No maker's shape: a box on a cone. */
-export function headMesh(size = 20, height = 14, nozzle = 12, r = 4, sides = 8) {
+/* The print head's colours (0..1): neutral greys, brass for the nozzle. TINT marks the status strip, drawn in setHead's rgb. */
+const HEAD_COLOURS = {
+  cover: [0.68, 0.7, 0.73],  // the front cover
+  back: [0.27, 0.29, 0.32],  // the heatsink section behind it
+  fin: [0.2, 0.21, 0.23],  // its fins on top
+  slat: [0.52, 0.54, 0.57],  // the side vents' slats
+  grille: [0.14, 0.15, 0.17],  // the fan opening and the duct
+  ring: [0.5, 0.52, 0.55],  // the fan grille's rings
+  collar: [0.18, 0.19, 0.2],  // the recess around the nozzle
+  throat: [0.6, 0.61, 0.63],
+  sock: [0.34, 0.33, 0.33],  // the silicone sock
+  brass: [0.82, 0.63, 0.3],
+};
+const TINT = null;
+const HEAD_LINE = [0.1, 0.11, 0.12];  // the outline: dark, so the light cover reads on a light stage
+
+/* A rounded rectangle x0..x1, y0..y1 as a counter-clockwise outline: the front corners (y0) of radius rf, the back
+ * ones of rb, seg segments each (a zero radius repeats its corner point, so every outline has the same count). */
+function roundRect(x0, x1, y0, y1, rf, rb, seg = 4) {
+  const out = [];
+  const corners = [[x1 - rf, y0 + rf, rf, -0.5], [x1 - rb, y1 - rb, rb, 0], [x0 + rb, y1 - rb, rb, 0.5], [x0 + rf, y0 + rf, rf, 1]];
+  for (const [cx, cy, r, start] of corners) {
+    for (let i = 0; i <= seg; i++) {
+      const a = Math.PI * (start + i / (2 * seg));
+      out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+    }
+  }
+  return out;
+}
+
+/* A regular polygon of n sides, radius r, around (cx, cy). */
+const polygon = (n, r, cx = 0, cy = 0, turn = 0) =>
+  Array.from({ length: n }, (_, i) => [cx + r * Math.cos(turn + (2 * Math.PI * i) / n), cy + r * Math.sin(turn + (2 * Math.PI * i) / n)]);
+
+/* A modern enclosed CoreXY print head (no maker's shape or mark), nozzle tip at the origin, in mm, front to -y: a light
+ * front cover with a fan grille and a status strip, a darker finned heatsink section behind it with side vents, a
+ * duct and a dark recess under it, then the throat, a silicone sock and a hexagonal brass nozzle. 20 mm wide, 26 tall.
+ * {tri, normals, colours, tinted (vertex indices of the strip), lines: the outline as pairs}, built once per mount and
+ * moved by the place uniform. Flat faces: each triangle's normal is its own (the shader lights both sides alike). */
+export function headMesh() {
   const tri = [];
   const normals = [];
+  const colours = [];
+  const tinted = [];
   const lines = [];
-  const h = size / 2;
-  const [z0, z1] = [nozzle, nozzle + height];
-  const corner = (i) => [[-h, -h], [h, -h], [h, h], [-h, h]][i % 4];
-  const quad = (a, b, c, d, nv) => { tri.push(...a, ...b, ...c, ...a, ...c, ...d); for (let k = 0; k < 6; k++) normals.push(...nv); };
-  quad([-h, -h, z1], [h, -h, z1], [h, h, z1], [-h, h, z1], [0, 0, 1]);
-  quad([-h, -h, z0], [-h, h, z0], [h, h, z0], [h, -h, z0], [0, 0, -1]);
-  for (let i = 0; i < 4; i++) {
-    const [ax, ay] = corner(i);
-    const [bx, by] = corner(i + 1);
-    const nv = norm([ax + bx, ay + by, 0]);
-    quad([ax, ay, z0], [bx, by, z0], [bx, by, z1], [ax, ay, z1], nv);
-    lines.push(ax, ay, z0, bx, by, z0, ax, ay, z1, bx, by, z1, ax, ay, z0, ax, ay, z1);
+  const face = (a, b, c, colour) => {
+    const n = cross(sub(b, a), sub(c, a));
+    if (Math.hypot(...n) < 1e-9) return;  // a repeated corner point
+    if (colour === TINT) for (let k = 0; k < 3; k++) tinted.push(tri.length / 3 + k);
+    tri.push(...a, ...b, ...c);
+    const nv = norm(n);
+    for (let k = 0; k < 3; k++) { normals.push(...nv); colours.push(...(colour || [0, 0, 0])); }
+  };
+  const quad = (a, b, c, d, colour) => { face(a, b, c, colour); face(a, c, d, colour); };
+  const at = (outline, z) => outline.map(([x, y]) => [x, y, z]);
+  /* The side between two outlines of one count (a prism, a frustum, a chamfer). */
+  const band = (lo, zlo, hi, zhi, colour) => {
+    const [a, b] = [at(lo, zlo), at(hi, zhi)];
+    for (let i = 0; i < a.length; i++) {
+      const j = (i + 1) % a.length;
+      quad(a[i], a[j], b[j], b[i], colour);
+    }
+  };
+  /* A convex outline's cap at z: a fan. */
+  const cap = (outline, z, colour) => {
+    const p = at(outline, z);
+    for (let i = 1; i < p.length - 1; i++) face(p[0], p[i], p[i + 1], colour);
+  };
+  const loop = (outline, z) => {
+    const p = at(outline, z);
+    for (let i = 0; i < p.length; i++) lines.push(...p[i], ...p[(i + 1) % p.length]);
+  };
+  /* An axis-aligned box from [x0, y0, z0] to [x1, y1, z1]: its five faces but the one at skip ("-z", "+x" and so on). */
+  const box = ([x0, y0, z0], [x1, y1, z1], colour, skip) => {
+    const v = (x, y, z) => [[x0, x1][x], [y0, y1][y], [z0, z1][z]];
+    const sides = {
+      "-z": [v(0, 0, 0), v(1, 0, 0), v(1, 1, 0), v(0, 1, 0)], "+z": [v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1)],
+      "-y": [v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1)], "+y": [v(0, 1, 0), v(1, 1, 0), v(1, 1, 1), v(0, 1, 1)],
+      "-x": [v(0, 0, 0), v(0, 1, 0), v(0, 1, 1), v(0, 0, 1)], "+x": [v(1, 0, 0), v(1, 1, 0), v(1, 1, 1), v(1, 0, 1)],
+    };
+    for (const [name, q] of Object.entries(sides)) if (name !== skip) quad(...q, colour);
+  };
+  /* A flat disc or ring on the front face (normal -y) at depth y, around (0, z): radius r0 (0: a disc) to r1. */
+  const frontRing = (r0, r1, y, z, colour, n = 20) => {
+    for (let i = 0; i < n; i++) {
+      const [a, b] = [(2 * Math.PI * i) / n, (2 * Math.PI * (i + 1)) / n];
+      const p = (r, t) => [r * Math.cos(t), y, z + r * Math.sin(t)];
+      if (r0 > 0) quad(p(r0, a), p(r1, a), p(r1, b), p(r0, b), colour);
+      else face([0, y, z], p(r1, a), p(r1, b), colour);
+    }
+  };
+  const C = HEAD_COLOURS;
+  // y: the cover's front, its joint with the heatsink, the back. z: the body's bottom, the cover's top. The nozzle
+  // sits near the front, as on such printers, so it shows under the cover from the stage's camera (34° above).
+  const [F, J, B] = [-6.5, 0.5, 11.5];
+  const [Z0, Z1] = [10.2, 26];
+
+  // the nozzle: a hexagonal brass cone with its tip on the point, the hex flats, then the sock and the throat
+  const hexTip = polygon(6, 0.5, 0, 0, Math.PI / 6);
+  const hexFlat = polygon(6, 2.2, 0, 0, Math.PI / 6);
+  cap(hexTip, 0, C.brass);
+  band(hexTip, 0, hexFlat, 2.8, C.brass);
+  band(hexFlat, 2.8, hexFlat, 4.4, C.brass);
+  const sockLow = polygon(12, 3.3);
+  const sock = polygon(12, 4.2);
+  const hexRim = hexFlat.flatMap((p, i) => { const q = hexFlat[(i + 1) % 6]; return [p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]]; });
+  band(hexRim, 4.4, sockLow, 4.4, C.sock);  // the hex as 12 points (its edges' midpoints added), to meet the sock
+  band(sockLow, 4.4, sock, 5.1, C.sock);
+  band(sock, 5.1, sock, 7.6, C.sock);
+  const throat = polygon(12, 1.3);
+  band(sock, 7.6, throat, 7.6, C.sock);
+  band(throat, 7.6, throat, 8.8, C.throat);
+  // the dark recess the nozzle comes out of, under the body
+  const collar = polygon(12, 3.6);
+  cap(collar, 8.8, C.collar);
+  band(collar, 8.8, collar, Z0, C.collar);
+  // the part-cooling duct on the right side, sloping down toward the nozzle
+  const ductTop = roundRect(5, 10, -4.5, 2.5, 0.8, 0.8, 2);
+  const ductLow = roundRect(4.2, 7.2, -2.6, 0.6, 0.5, 0.5, 2);
+  band(ductLow, 7, ductTop, Z0, C.grille);
+  cap(ductLow, 7, C.grille);
+
+  // the heatsink section: a darker block behind the cover, fins on top, a vent of slats on each side
+  const back = roundRect(-9.3, 9.3, J, B, 0, 2.5);
+  band(back, Z0 + 1, back, Z1 - 1.4, C.back);
+  cap(back, Z0 + 1, C.back);
+  cap(back, Z1 - 1.4, C.back);
+  for (const y of [J + 2.6, J + 4.8, J + 7, J + 9.2]) box([-8, y - 0.45, Z1 - 1.4], [8, y + 0.45, Z1 - 0.2], C.fin, "-z");
+  for (const side of [-1, 1]) {
+    const x = side * 9.3;
+    for (const z of [14, 16.5, 19, 21.5]) box([Math.min(x, x + side * 0.6), J + 1.5, z], [Math.max(x, x + side * 0.6), B - 2.5, z + 1], C.slat, side > 0 ? "-x" : "+x");
   }
-  for (let i = 0; i < sides; i++) {
-    const [a0, a1] = [(2 * Math.PI * i) / sides, (2 * Math.PI * (i + 1)) / sides];
-    const [p0, p1] = [[r * Math.cos(a0), r * Math.sin(a0), z0], [r * Math.cos(a1), r * Math.sin(a1), z0]];
-    tri.push(0, 0, 0, ...p1, ...p0);
-    const mid = (a0 + a1) / 2;
-    const nv = norm([Math.cos(mid) * nozzle, Math.sin(mid) * nozzle, r]);
-    for (let k = 0; k < 3; k++) normals.push(...nv);
-    lines.push(...p0, ...p1);
-    if (i % 2 === 0) lines.push(0, 0, 0, ...p0);
+  loop(back, Z1 - 1.4);
+
+  // the front cover: rounded at the front, its top chamfered, a fan grille and the status strip on its face
+  const cover = roundRect(-10, 10, F, J, 3, 0);
+  const coverTop = roundRect(-9, 9, F + 1, J, 2, 0);
+  const [gz, gy] = [Z0 + 7.2, F - 0.5];  // the grille: its centre height, the face (y) its rings stand on
+  band(cover, Z0, cover, Z1 - 1, C.cover);
+  band(cover, Z1 - 1, coverTop, Z1, C.cover);
+  cap(cover, Z0, C.cover);
+  cap(coverTop, Z1, C.cover);
+  frontRing(0, 5, gy, gz, C.grille);
+  frontRing(3.3, 4, gy - 0.5, gz, C.ring);
+  frontRing(1.4, 2.1, gy - 0.5, gz, C.ring);
+  frontRing(0, 0.8, gy - 0.5, gz, C.ring, 8);
+  box([-4.2, gy - 0.4, gz - 0.3], [4.2, gy, gz + 0.3], C.ring, "+y");  // the grille's cross bars
+  box([-0.3, gy - 0.4, gz - 4.2], [0.3, gy, gz + 4.2], C.ring, "+y");
+  box([-5.5, F - 0.6, Z1 - 3.4], [5.5, F + 0.1, Z1 - 2.3], TINT, "+y");  // the status strip
+  loop(cover, Z0);
+  loop(coverTop, Z1);
+  for (const [x, y] of [cover[0], cover.at(-1)]) lines.push(x, y, Z0, x, y, Z1 - 1);
+  for (let i = 0; i < 24; i++) {
+    const [a, b] = [(2 * Math.PI * i) / 24, (2 * Math.PI * (i + 1)) / 24];
+    lines.push(5 * Math.cos(a), gy, gz + 5 * Math.sin(a), 5 * Math.cos(b), gy, gz + 5 * Math.sin(b));
   }
-  return { tri: new Float32Array(tri), normals: new Float32Array(normals), lines: new Float32Array(lines) };
+  return { tri: new Float32Array(tri), normals: new Float32Array(normals), colours: new Float32Array(colours),
+    tinted: Uint32Array.from(tinted), lines: new Float32Array(lines) };
 }
-const HEAD_OUTLINE = 0.45;  // the outline's share of the head's colour: darker, so the head reads on both themes
 
 /* Draw model on canvas: {setPlate(n), setLines(lines), setHead(point, rgb, scale), setClip(z, rgb), destroy()}. bed: [x, y]
  * mm, drawn as an outline under the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn
@@ -373,7 +499,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
         gl.disableVertexAttribArray(loc.n);
         gl.vertexAttrib3f(loc.n, 0, 0, 1);
       }
-      gl.depthFunc(gl.LEQUAL);  // the outline on the box's own edges
+      gl.depthFunc(gl.LEQUAL);  // the outline on the head's own edges
       attribute(loc.p, head.lp);
       attribute(loc.c, head.lc);
       gl.drawArrays(gl.LINES, 0, head.lines);
@@ -510,8 +636,8 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       if (!model.groups.length && extra && extra.bounds.join() !== before) { spinning = null; upload(shownPlate); }
       else redraw();
     },
-    /* The print head with its nozzle tip at point [x, y, z] mm, in rgb (0..1) with a darker outline, scale times
-     * headMesh's size. null: hidden. The mesh is uploaded once, a new point only moves it, a new colour recolours it. */
+    /* The print head with its nozzle tip at point [x, y, z] mm, its status strip in rgb (0..1), scale times headMesh's
+     * size. null: hidden. The mesh is uploaded once, a new point only moves it, a new colour recolours the strip. */
     setHead(point, rgb = [0.2, 0.5, 0.8], scale = 1) {
       if (!point) {
         if (head) head.at = null;
@@ -521,15 +647,16 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       if (!head) {
         const mesh = headMesh();
         const upload = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
-        head = { p: upload(mesh.tri), n: upload(mesh.normals), lp: upload(mesh.lines), c: gl.createBuffer(), lc: gl.createBuffer(),
-          count: mesh.tri.length / 3, lines: mesh.lines.length / 3, rgb: null };
+        const lineColours = new Float32Array(mesh.lines.length);
+        for (let i = 0; i < lineColours.length; i++) lineColours[i] = HEAD_LINE[i % 3];
+        head = { p: upload(mesh.tri), n: upload(mesh.normals), lp: upload(mesh.lines), c: gl.createBuffer(), lc: upload(lineColours),
+          count: mesh.tri.length / 3, lines: mesh.lines.length / 3, colours: mesh.colours, tinted: mesh.tinted, rgb: null };
       }
-      if (head.rgb?.join() !== rgb.join()) {
-        const fill = (n, c) => new Float32Array(Array.from({ length: n }, () => c).flat());
+      if (head.rgb?.join() !== rgb.join()) {  // the strip in rgb, the rest as built
+        const colours = head.colours.slice();
+        for (const v of head.tinted) colours.set(rgb, v * 3);
         gl.bindBuffer(gl.ARRAY_BUFFER, head.c);
-        gl.bufferData(gl.ARRAY_BUFFER, fill(head.count, rgb), gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ARRAY_BUFFER, head.lc);
-        gl.bufferData(gl.ARRAY_BUFFER, fill(head.lines, rgb.map((v) => v * HEAD_OUTLINE)), gl.STATIC_DRAW);
+        gl.bufferData(gl.ARRAY_BUFFER, colours, gl.STATIC_DRAW);
         head.rgb = [...rgb];
       }
       head.at = [point[0], point[1], point[2]];

@@ -92,6 +92,13 @@ export function themeVars(params, scheme = "light") {
   const { "--bt-card": card, "--bt-text": text, "--bt-bg": bg, "--bt-danger": danger } = out;
   const ink = [bg, card, text].sort((a, b) => luminance(a) - luminance(b))[0];
   const button = accentPair(out["--bt-accent"], out["--bt-accent-text"], ink, scheme);
+  const dangerBg = mix(card, danger, 0.12);
+  // the red as text on everything it sits on (its own tint, the card, the page): Telegram's dark
+  // destructive_text_color #ec3942 on its tint reads at about 3.7:1
+  const dangerText = [dangerBg, card, bg].reduce((c, under) => readableOn(c, under), danger);
+  // the «!» badge: the orange fill with the theme's darkest colour, the fill lightened only if needed
+  // (white on the orange reads at about 2.9:1)
+  const alert = accentPair(WARN, ink, ink, scheme);
   Object.assign(out, {
     "--bt-accent": button.accent,
     "--bt-accent-text": button.text,
@@ -103,10 +110,13 @@ export function themeVars(params, scheme = "light") {
     "--bt-stage-in": mix(card, bg, 0.2),
     "--bt-stage-out": mix(bg, text, 0.06),
     "--bt-chip": alpha(card, dark ? 0.8 : 0.9),
-    "--bt-danger-bg": mix(card, danger, 0.12),
+    "--bt-danger-bg": dangerBg,
+    "--bt-danger-text": dangerText,
     "--bt-warn": WARN,
     "--bt-warn-bg": mix(card, WARN, 0.14),
     "--bt-warn-text": readableOn(WARN, card),  // orange as text (the price rows), 4.5:1 on the card
+    "--bt-warn-fill": alert.accent,
+    "--bt-warn-on": alert.text,
     "--bt-good": GOOD[dark ? "dark" : "light"],
     "--bt-good-bg": mix(card, GOOD[dark ? "dark" : "light"], 0.14),
     "--bt-shadow": SHADOW[dark ? "dark" : "light"],
