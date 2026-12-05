@@ -130,9 +130,11 @@ from bambu_mcp.printer.link import (
     LinkStatus,
     PrinterLink,
     PrinterNotConnected,
+    print_flags_sent,
 )
 from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
 from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
+from bambu_mcp.scans import locked
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
 from bambu_mcp.printgate import (
     ControlRefused,
@@ -521,6 +523,8 @@ class _StartWatch:
     task_id: str
     event: asyncio.Event
     announced: bool = False  # the STARTED event message (with the stop button) was queued
+    flags: str | None = None  # JSON of the print_flags sent, for the print's passport
+    plate: int | None = None  # the kit plate we sent, None for a part
 
 
 LinkFactory = Callable[[Callable[[dict], None], Callable[[LinkStatus], None]], Link]
@@ -1585,7 +1589,7 @@ class Service:
         prev = self._state
         new = apply(prev, report)
         self._log_tray(report, new.gcode_state)  # before the no-change return: an ams delta may change nothing else
-        if new is prev:  # gcode_line, version and other non-state messages
+        if new is prev:  # gcode_line and other non-state messages (the version reply passes once the firmware changes)
             return
         at = self._clock()
         self._state = new
@@ -1707,6 +1711,8 @@ class Service:
                     first_seen = self._job_seen[1]
                 slot = None if event.lost else self._slot
                 print_id = self._journal.on_event(event, slot=slot, first_seen=first_seen)
+                if print_id is not None and event.kind is EventKind.STARTED:
+                    self._record_passport(print_id, event)
                 # A print started elsewhere: its file's grams, read at the start, or at the end
                 # when the start was missed (a restart mid-print).
                 if print_id is not None and not event.lost and (
@@ -1755,6 +1761,65 @@ class Service:
         if event.kind in TERMINAL_KINDS and print_id is not None and not event.lost:
             self._ask_post_print(event, print_id)
         self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
+
+    def _record_passport(self, print_id: int, event: Event) -> None:
+        """The print passport's start data: the printer's firmware, and the flags sent when this print is ours.
+        Advisory: a failure is logged and the print goes on."""
+        watch = self._watch
+        try:
+            fields: dict[str, Any] = {}
+            if self._state.firmware is not None:
+                fields["firmware"] = self._state.firmware
+            if watch is not None and watch.flags is not None and watch.task_id == event.state.task_id:
+                fields["start_flags"] = watch.flags
+            if fields:
+                self._store.set_print_fields(print_id, **fields)
+        except Exception:
+            log.exception("print %d: recording the passport start data failed", print_id)
+        try:
+            sent = watch.plate if watch is not None and watch.task_id == event.state.task_id else None
+            snapshot = self._slice_snapshot(print_id, sent)
+            if snapshot is not None:
+                self._store.set_print_fields(print_id, slice_json=json.dumps(snapshot, ensure_ascii=False))
+        except Exception:
+            log.exception("print %d: recording the passport slice snapshot failed", print_id)
+
+    def _slice_snapshot(self, print_id: int, sent_plate: int | None = None) -> dict[str, Any] | None:
+        """The printed slice as the job's result holds it now (the print starts from that very slice), for the
+        printed plate only. None for a print without a job or without a readable result."""
+        row = self._store.print_by_id(print_id)
+        job = self._store.job(row.job_id) if row is not None and row.job_id is not None else None
+        if row is None or job is None:
+            return None
+        try:
+            result = json.loads(job.result_json) if job.result_json else None
+        except ValueError:
+            return None
+        if not isinstance(result, dict):
+            return None
+
+        def stored(text: str | None) -> Any:
+            try:
+                return json.loads(text) if text else None
+            except ValueError:
+                return None
+
+        # A kit print whose plate the printer did not report has no known plate: the journal fills it at the end.
+        plate = (row.plate or sent_plate) if job.kind == "kit" else 1
+        lint = result.get("lint")
+        return {
+            "slicer_version": result.get("slicer_version"),
+            "process_set": result.get("process_set"),
+            "named_set": result.get("named_set"),
+            "nozzle": result.get("nozzle"),
+            "plate_type": result.get("plate_type"),
+            "settings": stored(job.settings_json),
+            "explicit": stored(job.explicit_json),
+            "filament_presets": result.get("filament_presets"),
+            "lint": lint.get(str(plate)) if plate is not None and isinstance(lint, dict) else None,
+            "file_sha256": job.file_sha256,
+            "plate": plate,
+        }
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
@@ -2434,6 +2499,7 @@ class Service:
             slot_choice=plan.choice,
             plate_type=plan.plate_type,
             symbol=self._store.currency()[1],
+            lint=outcome.lint,
         )
         broken = goal_warning(plan.goal[0], plan.settings)
         if broken:
@@ -2457,6 +2523,8 @@ class Service:
             "process_set": PROCESS_SET,
             "named_set": plan.named_set,
             "filament": plan.filament,
+            "filament_presets": _presets_record(plan),
+            "lint": outcome.lint,  # None: an older agent or nothing usable
             "slicer_version": outcome.slicer_version,
             "file_sha256": outcome.sha256,  # None from an older agent: the print asks for a re-slice
             "sliced_at": now.astimezone(UTC).isoformat(),
@@ -3268,7 +3336,7 @@ class Service:
         try:
             ref = PlateRefs.for_settings(self._settings).load(plate_type)
             verdict = await asyncio.to_thread(
-                judge, frame, ref[0] if ref else None, cfg,
+                locked, judge, frame, ref[0] if ref else None, cfg,
                 reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
             )
         except Exception:
@@ -3881,7 +3949,7 @@ class Service:
             raise _StartRefused("not_connected", [NOT_CONNECTED_TEXT])
         assert target.choice.ams is not None and target.choice.slot is not None  # pre-flight passed
         task_id = self._new_task_id()
-        watch = _StartWatch(task_id, asyncio.Event())
+        watch = _StartWatch(task_id, asyncio.Event(), flags=self._start_flags_json(), plate=target.plate if target.job.kind == "kit" else None)
         self._watch = watch
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.
@@ -3912,6 +3980,14 @@ class Service:
         except Exception:
             log.exception("watching the print start failed")
             raise _StartSent() from None
+
+    def _start_flags_json(self) -> str | None:
+        """The print_flags ``project_file`` carries, as JSON. None when they cannot be read: never stops a start."""
+        try:
+            return json.dumps(print_flags_sent(self._settings.profile), sort_keys=True)
+        except Exception:
+            log.exception("reading the print flags for the passport failed")
+            return None
 
     def _preflight_or_refuse(self, target: _PrintTarget, info: PrintFileInfo, file_sha: str) -> None:
         check = preflight(
@@ -4585,6 +4661,21 @@ def _slots_record(plan: SlicePlan) -> dict[str, Any]:
         },
         "declared": len(plan.presets),
     }
+
+
+def _presets_record(plan: SlicePlan) -> list[dict[str, Any]]:
+    """The slice result's ``filament_presets``: per filament the generated preset's name and the sha256 of
+    its base and overrides, both None for a filament without a linked spool (it slices on its own preset)."""
+    count = len(plan.presets) if plan.choices else 1
+    out: list[dict[str, Any]] = []
+    for index in range(1, count + 1):
+        res = plan.resolutions[index - 1] if index <= len(plan.resolutions) else None
+        if res is None:
+            out.append({"index": index, "name": None, "values_sha256": None})
+            continue
+        canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+        out.append({"index": index, "name": res.preset_name, "values_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()})
+    return out
 
 
 def _target_slots(target: _PrintTarget) -> dict[int, int] | None:

@@ -88,6 +88,9 @@ TOOL_NAMES = {
     "calibrations",
     "calibration_set_active",
     "calibration_resolve",
+    "attach_scan",
+    "scans",
+    "print_passport",
     "studio_presets_scan",
     "studio_preset_import",
     "export_presets",
@@ -110,6 +113,8 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "catalogue_line",
     "spool_weighings",
     "calibrations",
+    "scans",
+    "print_passport",
     "calibration_resolve",
     "studio_presets_scan",
     "check_plate",
@@ -1193,10 +1198,13 @@ class CountingWaker:
 class JobHarness(Harness):
     """The MCP app on a real ``Service`` (fake slicer and waker, no printer link)."""
 
-    def __init__(self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None) -> None:
+    def __init__(
+        self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None,
+        scans_root: Path | None = None,
+    ) -> None:
         self.settings = Settings(
             data_dir=tmp_path, power_w={"PLA": 200.0, "PETG": 230.0}, jobs_root_allowed=jobs_root,
-            ready_3mf_root=ready_root,
+            ready_3mf_root=ready_root, scans_root=scans_root,
         )
         self.store = Store(tmp_path / "bambu.db")
         self.store.migrate()
@@ -1492,6 +1500,16 @@ def test_job_status_without_a_mismatch_has_no_warning(jh):
     assert jh.call("slice_job", job_id=job_id)["warning"] is None
     jh.wait_status(job_id, "sliced")
     assert jh.call("job_status", job_id=job_id)["warning"] is None
+
+
+def test_job_status_shows_the_lint_or_null(jh):
+    job_id = jh.add_job()
+    jh.call("slice_job", job_id=job_id)
+    jh.wait_status(job_id, "sliced")
+    assert jh.call("job_status", job_id=job_id)["lint"] is None
+    result = json.loads(jh.store.job(job_id).result_json)
+    jh.store.update_job(job_id, result_json=json.dumps({**result, "lint": {"1": {"layers": 4}}}))
+    assert jh.call("job_status", job_id=job_id)["lint"] == {"1": {"layers": 4}}
 
 
 # -- the owner's slot choice (Task 12) --------------------------------------------------
@@ -2323,3 +2341,79 @@ def test_update_spool_clear_refusals_save_nothing(h):
     assert "bought_on" in _err(h.call_raw("update_spool", spool_id=spool["id"], bought_on="2999-01-01",
                                           batch="B2"))
     assert h.call("spools")["spools"][0]["batch"] == "B1"
+
+
+def test_attach_scan_and_scans_tools(tmp_path):
+    from banding_images import png, wall
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (root / "wall.png").write_bytes(png(wall(), dpi=25.4 * 25))
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+    print_id = harness.store.open_print(("coupon", "t1", "g1"), datetime(2026, 12, 4), "external")
+    with harness.client:
+        done = harness.call("attach_scan", print_id=print_id, path=str(root / "wall.png"), layer_height_mm=0.2)
+        listed = harness.call("scans", print_id=print_id)
+        no_height = harness.error("attach_scan", print_id=print_id, path=str(root / "wall.png"))
+        missing = harness.error("scans", print_id=999)
+    harness.store.close()
+    assert done["analysed"] is True and done["report"]["kind"] == "clean"
+    assert "чисто" in done["text"] and "DPI" in done["text"]
+    assert [s["scan_id"] for s in listed["scans"]] == [done["scan_id"]]
+    assert listed["scans"][0]["text"] == done["text"]
+    assert "layer_height_mm" in no_height
+    assert "999" in missing
+    assert (tmp_path / "data" / "scans" / f"{done['scan_id']}.png").exists()
+
+
+def test_attach_scans_analyse_one_at_a_time(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from bambu_mcp import mcp_server
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (tmp_path / "data").mkdir()
+    state = {"running": 0, "peak": 0}
+    guard = threading.Lock()
+
+    def slow_attach(*args, **kwargs):
+        with guard:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+        time.sleep(0.15)
+        with guard:
+            state["running"] -= 1
+        raise mcp_server.ScanError("stub")
+
+    monkeypatch.setattr(mcp_server, "attach_scan_file", slow_attach)
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+
+    with harness.client:
+        first = threading.Thread(target=harness.call_raw, args=("attach_scan",), kwargs={"print_id": 1, "path": "x"})
+        first.start()
+        harness.call_raw("attach_scan", print_id=1, path="x")
+        first.join()
+    harness.store.close()
+    assert state["peak"] == 1
+
+
+def test_attach_scan_off_without_root(tmp_path):
+    harness = JobHarness(tmp_path)
+    with harness.client:
+        text = harness.error("attach_scan", print_id=1, path=str(tmp_path / "x.png"))
+    harness.store.close()
+    assert "scans_root" in text
+
+
+def test_print_passport_tool(tmp_path):
+    harness = JobHarness(tmp_path)
+    print_id = harness.store.open_print(("studio-thing", "t1", "g1"), datetime(2026, 12, 5), "external")
+    with harness.client:
+        got = harness.call("print_passport", print_id=print_id)
+        missing = harness.error("print_passport", print_id=999)
+    harness.store.close()
+    assert got["print"]["id"] == print_id and got["model"] is None and got["k"] == "не отслеживается до KB stage 3"
+    assert "999" in missing

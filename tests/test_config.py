@@ -259,6 +259,17 @@ def test_ready_3mf_root(tmp_path):
         Settings.load(toml)
 
 
+def test_scans_root(tmp_path):
+    toml = tmp_path / "config.toml"
+    assert Settings.load(_empty(tmp_path)).scans_root is None
+    root = (tmp_path / "scans").as_posix()
+    toml.write_text(f'scans_root = "{root}"\n')
+    assert Settings.load(toml).scans_root == Path(root)
+    toml.write_text('scans_root = "scans"\n')
+    with pytest.raises(ValueError, match="scans_root must be an absolute path"):
+        Settings.load(toml)
+
+
 def _empty(tmp_path):
     path = tmp_path / "empty.toml"
     path.write_text("")

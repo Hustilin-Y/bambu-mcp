@@ -317,10 +317,15 @@ def project_file(
             "profile_id": "0",
             "task_id": task_id,
             "subtask_id": "0",
-            **{key: profile.print_flags[key] for key in _FLAG_ORDER},
+            **print_flags_sent(profile),
             **feed,
         }
     }
+
+
+def print_flags_sent(profile: PrinterProfile) -> dict[str, Any]:
+    """The profile's ``print_flags`` as ``project_file`` carries them."""
+    return {key: profile.print_flags[key] for key in _FLAG_ORDER}
 
 
 MAX_FEEDS = 16

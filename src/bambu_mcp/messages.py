@@ -823,6 +823,35 @@ def _result_text(minutes: float, grams: float) -> str:
     return f"{_about(_duration(round(minutes)))}, {_grams(grams)}"
 
 
+def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
+    """The G-code linter's findings as ⚠️ lines, plate by plate. ``lint`` is the job result's ``lint``
+    (plate key as a string). Nothing for a missing plate, an older agent or a clean plate.
+    ``named``: a kit, each line says which plate it is about."""
+    lines: list[str] = []
+    if not isinstance(lint, Mapping):
+        return lines
+    for key in sorted(lint, key=lambda k: int(k) if str(k).isdecimal() else 0):
+        found = lint[key]
+        if not isinstance(found, Mapping):
+            continue
+        prefix = f"Пластина {key}: " if named else ""
+        if (found.get("slowed_layers") or 0) > 0:
+            ranges = ", ".join(f"{_number(a)}–{_number(b)}" for a, b in found.get("slowed_ranges_mm", ()))
+            where = f" ({ranges} мм)" if ranges else ""
+            layers = found["layers"]
+            lines.append(
+                f"⚠️ {prefix}{found['slowed_layers']} из {layers} {_plural(layers, 'слоя', 'слоёв', 'слоёв')} печатаются медленнее ради "
+                f"охлаждения{where}: на стенке может проступить полоса"
+            )
+        if (found.get("over_flow_moves") or 0) > 0 and found.get("flow_limit_mm3_s") is not None:
+            moves = found["over_flow_moves"]
+            lines.append(
+                f"⚠️ {prefix}{moves} {_plural(moves, 'движение', 'движения', 'движений')} быстрее предела расхода "
+                f"{_number(found['flow_limit_mm3_s'])} мм³/с: подача может не успевать"
+            )
+    return lines
+
+
 def render_sliced(
     job: Job,
     plate_results: Sequence[Mapping],
@@ -832,6 +861,7 @@ def render_sliced(
     slot_choice: SlotChoice,
     plate_type: str,
     symbol: str = DEFAULT_SYMBOL,
+    lint: Mapping | None = None,
 ) -> str:
     """The slice summary, plain text.
 
@@ -839,7 +869,8 @@ def render_sliced(
     {filament: g}}``), ``costs`` one per plate in the same order, priced as if the print
     started now. A kit lists each plate with its total, then the cost lines of the sum.
     The slot's warning (a material mismatch) ends the text, as in the proposal: a job
-    sliced without a proposal shows it only here.
+    sliced without a proposal shows it only here. The linter's ⚠️ lines (``lint``, see ``lint_lines``)
+    follow it.
     """
     if not plate_results or len(plate_results) != len(costs):
         raise ValueError("render_sliced needs one cost per plate result")
@@ -850,6 +881,7 @@ def render_sliced(
         for p, c in zip(plate_results, costs, strict=True)
     ]
     warning = [slot_choice.warning] if slot_choice.warning else []
+    warning += lint_lines(lint, named=manifest.kind == "kit")
     if manifest.kind != "kit":
         _index, minutes, grams, cost = rows[0]
         cost_lines = render_cost(cost, symbol, start_now=True)

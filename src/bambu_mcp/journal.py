@@ -186,6 +186,20 @@ class Journal:
             return None
         return next((s for s in self._store.spools(active_only=False) if s.id == spool_id), None)
 
+    def _fill_snapshot_plate(self, row: PrintRow, job: Job, plate: int) -> None:
+        """A snapshot written before the plate was known (``"plate": null``) learns it and its lint. Advisory."""
+        try:
+            snap = json.loads(row.slice_json) if row.slice_json else None
+            if not isinstance(snap, dict) or snap.get("plate") is not None:
+                return
+            result = json.loads(job.result_json or "null")
+            lint = result.get("lint") if isinstance(result, dict) else None
+            snap["plate"] = plate
+            snap["lint"] = lint.get(str(plate)) if isinstance(lint, dict) else None
+            self._store.set_print_fields(row.id, slice_json=json.dumps(snap, ensure_ascii=False))
+        except Exception:
+            log.exception("print %d: filling the passport snapshot's plate failed", row.id)
+
     def _settle_job(self, row: PrintRow, event: Event) -> bool:
         """Fix a matched row's booking at its end. True when it was refunded (ask the owner).
 
@@ -206,6 +220,7 @@ class Journal:
             if found is not None:
                 self._store.set_print_fields(row.id, plate=plate)
                 grams = found[0]
+                self._fill_snapshot_plate(row, job, plate)
         if event.kind is not EventKind.FINISHED and grams is not None:
             percent = event.state.percent
             if percent is None or not 0 <= percent <= 100:

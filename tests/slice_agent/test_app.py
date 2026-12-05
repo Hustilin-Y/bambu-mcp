@@ -152,6 +152,8 @@ def test_slice_happy_path_names_output(tmp_path):
         "slicer_version": "02.08.02.61",
         "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),  # recorded at slicing, checked at print
         "toolpath": "example-bracket-7-p1.toolpath.bin",  # built when the server asks for it
+        "lint": {"1": {"layers": 0, "outer_wall_mm_s": None, "slowed_layers": 0, "slowed_ranges_mm": [],
+                       "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "over_flow_moves": 0}},
     }
     (call,) = slicer.calls
     assert call["out_name"] == "example-bracket-7-p1"
@@ -163,6 +165,22 @@ def test_slice_happy_path_names_output(tmp_path):
     assert upload.parent != cfg.sliced_dir and cfg.sliced_dir in upload.parents
     assert not upload.exists()  # deleted after the slice
     assert sorted(p.name for p in cfg.sliced_dir.iterdir() if p.is_file()) == ["example-bracket-7-p1.gcode.3mf"]
+
+
+def test_lint_stops_at_its_deadline_and_skips_the_rest(tmp_path, monkeypatch):
+    slicer = FakeSlicer(plates=(1, 2, 3))
+    cfg, slicer, pc, client = harness(tmp_path, slicer=slicer)
+    seen = []
+
+    def slow_lint(path, plate):
+        seen.append(plate)
+        monkeypatch.setattr(app_mod, "LINT_DEADLINE_S", -1)  # the budget is spent after the first plate
+        return {"layers": 1}
+
+    monkeypatch.setattr(app_mod, "lint_plate", slow_lint)
+    r = client.post("/slice", files=files(job(kit=True, plates=[1, 2, 3], name="Kit2")), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert seen == [1] and r.json()["lint"] == {"1": {"layers": 1}}
 
 
 def test_slice_kit_names_output_and_reports_requested_plates(tmp_path):

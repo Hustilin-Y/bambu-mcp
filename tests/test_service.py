@@ -27,6 +27,7 @@ from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotif
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
 from bambu_mcp.printer.state import PrinterState, Tray
+from bambu_mcp.passport import passport
 from bambu_mcp.printgate import gate_hash
 from bambu_mcp.proposal import SlotChoice, SlotUnusable, predict_cost
 from bambu_mcp.service import (
@@ -3202,6 +3203,122 @@ async def test_started_print_matched_by_journal(harness):
     assert harness.store.spools()[0].remaining_g == pytest.approx(986.0)
 
 
+VERSION_REPORT = {"info": {"command": "get_version", "module": [{"name": "ota", "sw_ver": "01.03.00.00"}]}}
+
+
+async def start_print(harness, service, job) -> None:
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+
+
+async def test_start_records_flags_and_firmware(harness):
+    service, job, _printer = await print_harness(harness)
+    await harness.feed_report(VERSION_REPORT)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware == "01.03.00.00"
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_without_firmware_records_null(harness):
+    service, job, _printer = await print_harness(harness)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware is None
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+def _set_result(harness, job, **extra):
+    result = json.loads(harness.store.job(job.id).result_json)
+    harness.store.update_job(job.id, result_json=json.dumps({**result, **extra}))
+
+
+async def test_start_records_the_printed_slice_and_a_reslice_does_not_change_the_passport(harness):
+    service, job, _printer = await print_harness(harness)
+    _set_result(harness, job, slicer_version="02.08.02.61", process_set="bmcp-process",
+                filament_presets=[{"index": 1, "name": "BMCP PETG"}], lint={"1": {"layers": 5}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 1 and snap["lint"] == {"layers": 5} and snap["slicer_version"] == "02.08.02.61"
+    assert snap["file_sha256"] == job.file_sha256 and snap["nozzle"] == "0.4"
+    assert {"settings", "explicit", "named_set", "plate_type"} <= set(snap)
+    before = passport(harness.store, row.id)
+    _set_result(harness, job, slicer_version="99.0", filament_presets=[{"index": 1, "name": "NEW"}],
+                lint={"1": {"layers": 99}})
+    after = passport(harness.store, row.id)
+    assert after == before and after["slice_source"] == "print"
+    assert after["slicer"]["version"] == "02.08.02.61" and after["lint"] == {"layers": 5}
+
+
+async def test_kit_print_snapshot_holds_only_its_plates_lint(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert json.loads(row.slice_json)["lint"] == {"layers": 5}
+    assert passport(harness.store, row.id)["lint"] == {"layers": 5}
+
+
+async def test_kit_print_started_on_plate_two_snapshots_plate_two(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    cid = (await service.prepare_print(job.id, plate=2)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
+async def test_kit_print_with_an_unknown_plate_has_no_lint_until_the_journal_learns_it(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    harness.store.set_print_fields(row.id, plate=None)  # the printer never said which plate
+    snap = service._slice_snapshot(row.id)  # no plate from the printer, none sent known
+    harness.store.set_print_fields(row.id, slice_json=json.dumps(snap))
+    row = harness.store.print_by_id(row.id)
+    assert snap["plate"] is None and snap["lint"] is None and snap["nozzle"] == "0.4"
+    assert passport(harness.store, row.id)["lint"] is None
+    service._journal._fill_snapshot_plate(row, harness.store.job(job.id), 2)  # learnt at the end
+    snap = json.loads(harness.store.print_by_id(row.id).slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
+async def test_start_survives_a_failing_snapshot_and_keeps_the_flags(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "slice_json" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.slice_json is None and json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_survives_a_failing_passport_write(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "start_flags" in fields or "firmware" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert (row.source, row.job_id) == ("job", job.id)
+    assert (row.firmware, row.start_flags) == (None, None)
+
+
 async def test_print_cache_keeps_twenty_files_and_a_pending_ones(harness):
     service, job, _printer = await print_harness(harness)
     cache = harness.settings.data_dir / "print-cache"
@@ -5103,6 +5220,42 @@ async def test_linked_spool_slices_with_its_generated_preset(tmp_path):
     store.close()
 
 
+async def test_sliced_result_records_presets(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    (entry,) = json.loads(job.result_json)["filament_presets"]
+    assert entry["index"] == 1 and entry["name"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["values_sha256"])
+    (res,) = service._plan(job, None, "standard").resolutions
+    canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+    assert entry["values_sha256"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    store.close()
+
+
+async def test_sliced_result_records_unlinked_presets_as_null(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["filament_presets"] == [{"index": 1, "name": None, "values_sha256": None}]
+    store.close()
+
+
+async def test_multi_sliced_result_records_a_preset_per_filament(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    link_spool(store, add_blue_spool(store), "blue")
+    job = await service.slice_job(add_multi_job(store, service._settings).id)
+    presets = json.loads(job.result_json)["filament_presets"]
+    assert [p["index"] for p in presets] == [1, 2, 3, 4]
+    assert [p["name"] for p in presets] == [None, None, "BMCP SUNLU PETG blue @P2S 0.4", None]
+    assert presets[2]["values_sha256"] and presets[0]["values_sha256"] is None
+    store.close()
+
+
 async def test_linked_plan_carries_its_resolution(tmp_path):
     service, store, _notifier = job_service(tmp_path)
     link_spool(store, add_spool(store))
@@ -6046,3 +6199,24 @@ async def test_remember_refuses_during_a_start_press(harness):
             await service.remember_empty_plate()
     finally:
         service._start_lock.release()
+
+
+async def test_sliced_result_records_lint_and_the_summary_warns(tmp_path):
+    lint = {"1": {"layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 3, "slowed_ranges_mm": [[8.0, 15.0]],
+                  "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0}}
+    outcome = replace(ok(), lint=lint)
+    service, store, notifier = job_service(tmp_path, slicer=FakeSlicer(outcome))
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] == lint
+    await drain(service)
+    assert any("3 из 40 слоёв" in m["text"] for m in notifier.sent), notifier.sent
+    store.close()
+
+
+async def test_sliced_result_lint_is_null_from_an_older_agent(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] is None
+    store.close()
