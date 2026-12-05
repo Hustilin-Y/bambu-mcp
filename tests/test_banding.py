@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from bambu_mcp.banding import BandingError, analyze_wall, fft
-from banding_images import add_ticks, jpeg, png, png_header_only, wall, with_margins
+from banding_images import add_ticks, jpeg, png, png_header_only, wall, with_background, with_margins
 
 LH = 0.2
 
@@ -177,6 +177,29 @@ def test_ticks_are_found_with_margins_around_the_face():
     r = analyze_wall(png(face), layer_height_mm=LH)
     assert r.scale_source == "ticks"
     assert r.px_per_mm == pytest.approx(25, abs=0.5)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("rotate", [False, True])
+def test_ticks_are_found_on_a_photo_where_the_face_does_not_fill_the_frame(side, rotate):
+    # A phone photo: the face ends 5-8 % before the frame edges, the rest is a blurred scene.
+    img = with_background(add_ticks(wall(wave_period=50), side=side), left=36, right=52, seed=3)
+    if rotate:
+        img = img.rotate(90, expand=True)
+    r = analyze_wall(png(img), layer_height_mm=LH)
+    assert r.scale_source == "ticks"
+    assert r.px_per_mm == pytest.approx(25, rel=0.02)
+    assert r.axis == ("columns" if rotate else "rows")
+    assert r.kind == "periodic"
+    assert r.period_layers == pytest.approx(10, abs=0.5)
+
+
+def test_background_beside_the_face_does_not_change_the_result():
+    face = wall(wave_period=50, noise_amp=4, seed=5)
+    plain = analyze_wall(png(face), layer_height_mm=LH, px_per_mm=25)
+    framed = analyze_wall(png(with_background(face, left=220, right=40, seed=7)), layer_height_mm=LH, px_per_mm=25)
+    assert framed.index == pytest.approx(plain.index, rel=0.05)
+    assert framed.kind == plain.kind
 
 
 def test_32_bit_image_is_refused():

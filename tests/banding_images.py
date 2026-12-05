@@ -63,6 +63,31 @@ def with_margins(img: Image.Image, *, top: int = 0, bottom: int = 0, top_value: 
     return out
 
 
+def with_background(img: Image.Image, *, left: int, right: int, seed: int = 0) -> Image.Image:
+    """The face with an out-of-focus scene at either side, as a phone photo has it.
+
+    Each side band is blurred (no layer texture), a few grey levels off the face on average and wavy
+    along the layers: slow sinusoids with periods in the tick search range, so a tick strip that takes
+    in the background loses the ticks.
+    """
+    rng = random.Random(seed)
+    width, height = img.size
+    out = Image.new("L", (width + left + right, height))
+    out.paste(img, (left, 0))
+    for x0, band in ((0, left), (left + width, right)):
+        if band <= 0:
+            continue
+        level = rng.uniform(100, 115)
+        waves = [(rng.uniform(80, 400), rng.uniform(0, 2 * math.pi), rng.uniform(15, 30)) for _ in range(6)]
+        column = Image.new("L", (1, height))
+        column.putdata([
+            max(0, min(255, round(level + sum(a * math.sin(2 * math.pi * y / p + f) for p, f, a in waves))))
+            for y in range(height)
+        ])
+        out.paste(column.resize((band, height), Image.NEAREST), (x0, 0))
+    return out
+
+
 def png(img: Image.Image, *, dpi: float | None = None) -> bytes:
     buf = io.BytesIO()
     img.save(buf, "PNG", dpi=(dpi, dpi) if dpi else None)

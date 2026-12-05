@@ -10,12 +10,15 @@ as floats at once. Only the 1-D profiles (a few thousand values) go through the 
 
 1. Open, refuse over ``MAX_PIXELS`` before decoding (a JPEG may be brought under the cap by ``draft``),
    grayscale.
-2. Scale in px per mm: the given value, else the DPI of the file, else the tick strip of the coupon
+2. For each axis, the face's extent across the layers: on a phone photo it does not fill the frame. The
+   face is where the lines along the axis differ from their neighbours (the layer texture), the blurred
+   scene beside it is not. Without such an edge (a scan of the face alone) the extent is the whole image.
+3. Scale in px per mm: the given value, else the DPI of the file, else the tick strip of the coupon
    (grooves every 5 mm), looked for in both end strips of the face.
-3. For each axis a profile = the mean over the central 60 % band, detrended by a linear fit. The layers
+4. For each axis a profile = the mean over the central 60 % band of the face, detrended by a linear fit. The layers
    lie along the axis whose spectrum has the larger peak within +-10 % of the layer frequency.
-4. ``index`` = 100 x RMS of the profile below 0.8 x the layer frequency, divided by the profile mean.
-5. ``kind`` from the index and from the strongest peak in that low band against its median power.
+5. ``index`` = 100 x RMS of the profile below 0.8 x the layer frequency, divided by the profile mean.
+6. ``kind`` from the index and from the strongest peak in that low band against its median power.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 MAX_PIXELS = 20_000_000
 MIN_PX_PER_LAYER = 4.0
@@ -40,7 +43,11 @@ TICK_MIN_AMPLITUDE = 1.0  # grey levels of the tick fundamental
 TICK_MIN_RATIO = 10.0  # tick peak over the median amplitude of the searched band
 MIN_TRUSTED_DPI = 100.0  # JPEGs of phones carry 72 or 1 and mean nothing
 
-CENTRAL_BAND = (0.2, 0.8)
+CENTRAL_BAND = (0.2, 0.8)  # of the face
+FACE_REL = 0.4  # a cross position belongs to the face while its layer texture is this share of the face's
+FACE_SMOOTH = 0.01  # the texture profile is smoothed over this share of its length
+FACE_MIN_TEXTURE = 1.0  # grey levels: weaker texture in the middle and there is no face to find
+FACE_MIN_SHARE = 0.3  # a face found narrower than this share of the image is not trusted
 LAYER_WINDOW = 0.10  # the layer peak is searched within +-10 % of the layer frequency
 LOW_PASS = 0.8  # of the layer frequency
 CHUNK = 256
@@ -171,6 +178,73 @@ def _profile(gray: Image.Image, axis: Axis, cross_lo: float, cross_hi: float) ->
     return values
 
 
+def _texture(gray: Image.Image, axis: Axis) -> list[float]:
+    """Mean absolute difference between neighbouring lines along the axis, per cross position.
+
+    For ``rows`` (layers as rows) that is, per column, how much each row differs from the next one.
+    """
+    width, height = gray.size
+    if axis == "rows":
+        if height < 2:
+            return [0.0] * width
+        sums = [0.0] * width
+        for y in range(0, height - 1, CHUNK):
+            y1 = min(height - 1, y + CHUNK)
+            diff = ImageChops.difference(gray.crop((0, y, width, y1)), gray.crop((0, y + 1, width, y1 + 1)))
+            means = array.array("f", diff.convert("F").resize((width, 1), Image.BOX).tobytes())
+            for x, v in enumerate(means):
+                sums[x] += v * (y1 - y)
+        return [v / (height - 1) for v in sums]
+    if width < 2:
+        return [0.0] * height
+    sums = [0.0] * height
+    for x in range(0, width - 1, CHUNK):
+        x1 = min(width - 1, x + CHUNK)
+        diff = ImageChops.difference(gray.crop((x, 0, x1, height)), gray.crop((x + 1, 0, x1 + 1, height)))
+        means = array.array("f", diff.convert("F").resize((1, height), Image.BOX).tobytes())
+        for y, v in enumerate(means):
+            sums[y] += v * (x1 - x)
+    return [v / (width - 1) for v in sums]
+
+
+def _face_extent(gray: Image.Image, axis: Axis) -> tuple[float, float]:
+    """The face's extent across the layers, as shares of the image: (0.0, 1.0) when it fills the frame.
+
+    From the middle outwards while the smoothed layer texture stays above FACE_REL of its median over
+    the middle half: the background of a photo is out of focus and has hardly any. Grown from the middle
+    rather than trimmed from the ends, so a sharp object at the frame edge does not stop the trim.
+    """
+    texture = _texture(gray, axis)
+    n = len(texture)
+    if n < 8:
+        return 0.0, 1.0
+    w = max(1, round(FACE_SMOOTH * n))
+    smooth = _smoothed(texture, w)
+    middle = _median(smooth[n // 4 : n - n // 4])
+    if middle < FACE_MIN_TEXTURE:
+        return 0.0, 1.0
+    limit = FACE_REL * middle
+    lo = hi = n // 2
+    while lo > 0 and smooth[lo - 1] >= limit:
+        lo -= 1
+    while hi < n and smooth[hi] >= limit:
+        hi += 1
+    # The smoothing smears the edge by up to its width: keep that much off the background, as a safety edge.
+    if lo > 0:
+        lo += w
+    if hi < n:
+        hi -= w
+    if hi - lo < FACE_MIN_SHARE * n:
+        return 0.0, 1.0
+    return lo / n, hi / n
+
+
+def _within(extent: tuple[float, float], lo: float, hi: float) -> tuple[float, float]:
+    """The band lo..hi (shares of the face) as shares of the image."""
+    start, span = extent[0], extent[1] - extent[0]
+    return start + lo * span, start + hi * span
+
+
 def _bytes_per_pixel(img: Image.Image) -> int:
     return len(img.getbands()) * (2 if img.mode.startswith("I;16") else 4 if img.mode in ("I", "F") else 1)
 
@@ -292,7 +366,7 @@ def _trim_outliers(profile: list[float], smooth_px: int) -> list[float]:
     return profile[lo:hi]
 
 
-def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float) -> float | None:
+def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float, face: tuple[float, float]) -> float | None:
     """px per mm from the tick strip: the stronger of the two end strips, period / 5 mm."""
     # A tick period is at least 5 mm / layer height times the minimum px per layer, which also keeps
     # the layer stripes of the wall itself out of the search.
@@ -300,7 +374,7 @@ def _tick_scale(gray: Image.Image, axis: Axis, layer_height_mm: float) -> float 
     if lo_period >= TICK_PERIOD_MAX_PX:
         return None
     best: tuple[float, float] | None = None
-    for cross in ((0.0, TICK_STRIP), (1.0 - TICK_STRIP, 1.0)):
+    for cross in (_within(face, 0.0, TICK_STRIP), _within(face, 1.0 - TICK_STRIP, 1.0)):
         profile = _trim_margins(_profile(gray, axis, *cross), round(TRIM_SMOOTH_LAYERS * MIN_PX_PER_LAYER))
         if len(profile) < 2 * lo_period:
             continue
@@ -326,17 +400,18 @@ def analyze_wall(data: bytes, *, layer_height_mm: float, px_per_mm: float | None
     elif dpi and min(dpi) >= MIN_TRUSTED_DPI:
         scale, source = min(dpi) / 25.4 / shrink, "dpi"
 
-    candidates: list[tuple[Axis, float]] = []
+    candidates: list[tuple[Axis, float, tuple[float, float]]] = []
     for axis in ("rows", "columns"):
-        axis_scale = scale if scale is not None else _tick_scale(gray, axis, layer_height_mm)
+        face = _face_extent(gray, axis)
+        axis_scale = scale if scale is not None else _tick_scale(gray, axis, layer_height_mm, face)
         if axis_scale is not None:
-            candidates.append((axis, axis_scale))
+            candidates.append((axis, axis_scale, face))
     if not candidates:
         raise BandingError(
             "Не удалось определить масштаб изображения. Укажите разрешение сканера (600 dpi) "
             "или снимите купон так, чтобы в кадре была полоса с рисками через 5 мм."
         )
-    if any(layer_height_mm * s < MIN_PX_PER_LAYER for _, s in candidates):
+    if any(layer_height_mm * s < MIN_PX_PER_LAYER for _, s, _ in candidates):
         dpi_needed = math.ceil(MIN_PX_PER_LAYER * 25.4 / layer_height_mm / 50) * 50
         raise BandingError(
             f"Слишком низкое разрешение: на один слой приходится меньше {MIN_PX_PER_LAYER:g} пикселей. "
@@ -344,9 +419,10 @@ def analyze_wall(data: bytes, *, layer_height_mm: float, px_per_mm: float | None
         )
 
     best = None
-    for axis, axis_scale in candidates:
+    for axis, axis_scale, face in candidates:
         layer_px = layer_height_mm * axis_scale
-        profile = _trim_margins(_profile(gray, axis, *CENTRAL_BAND), round(TRIM_SMOOTH_LAYERS * layer_px))
+        band = _within(face, *CENTRAL_BAND)
+        profile = _trim_margins(_profile(gray, axis, *band), round(TRIM_SMOOTH_LAYERS * layer_px))
         if len(profile) < MIN_LAYERS * layer_px:
             continue
         spec = _amplitudes(profile)
