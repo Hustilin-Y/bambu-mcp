@@ -209,7 +209,7 @@
 .bambu-tab .bt-checks { display: flex; flex-direction: column; }
 .bambu-tab .bt-check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 0; font-size: 15px; overflow-wrap: anywhere; }
 .bambu-tab .bt-check + .bt-check { border-top: 1px solid var(--bt-line); }
-.bambu-tab .bt-check-warn { color: var(--bt-warn); }
+.bambu-tab .bt-check-warn { color: var(--bt-warn-text); }
 .bambu-tab .bt-dot-28 { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--bt-tile); box-shadow: inset 0 0 0 1px var(--bt-line); }
 .bambu-tab .bt-check-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: var(--bt-hint); }
 .bambu-tab .bt-check-icon .bt-icon { margin: 0; }
@@ -286,7 +286,7 @@
 .bambu-tab .bt-tone-error .bt-word,
 .bambu-tab .bt-tone-down .bt-word { color: var(--bt-danger-text); }
 .bambu-tab .bt-tone-pause .bt-word,
-.bambu-tab .bt-tone-pause .bt-word-small { color: var(--bt-warn); }
+.bambu-tab .bt-tone-pause .bt-word-small { color: var(--bt-warn-text); }
 .bambu-tab .bt-status .bt-actions { display: grid; gap: 8px; padding: 0 16px 16px; }
 .bambu-tab .bt-status .bt-actions .bt-button { min-width: 0; padding: 0 10px; }
 .bambu-tab .bt-stop { width: auto; }
@@ -309,7 +309,7 @@
 .bambu-tab .bt-strip-right { flex: none; color: var(--bt-accent-ink); font-size: 13px; font-weight: 600; }
 .bambu-tab .bt-tone-error .bt-strip-title,
 .bambu-tab .bt-tone-down .bt-strip-title { color: var(--bt-danger-text); }
-.bambu-tab .bt-tone-pause .bt-strip-title { color: var(--bt-warn); }
+.bambu-tab .bt-tone-pause .bt-strip-title { color: var(--bt-warn-text); }
 
 /* Quiet sub-tabs: an underline, not a second segment control */
 .bambu-tab .bt-subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bt-line); }
@@ -365,7 +365,7 @@
 .bambu-tab .bt-spool-name { font-size: 17px; font-weight: 600; }
 .bambu-tab .bt-pills { display: flex; flex-wrap: wrap; gap: 4px; }
 .bambu-tab .bt-pill { padding: 2px 8px; border-radius: 999px; background: var(--bt-tile); color: var(--bt-hint); font-size: 12px; }
-.bambu-tab .bt-pill-warn { background: var(--bt-warn-bg); color: var(--bt-warn); font-weight: 600; }
+.bambu-tab .bt-pill-warn { background: var(--bt-warn-bg); color: var(--bt-warn-text); font-weight: 600; }
 .bambu-tab .bt-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .bambu-tab .bt-info-box { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 16px; background: var(--bt-tile); }
 .bambu-tab .bt-info-box b { font-size: 15px; font-weight: 600; }
@@ -393,7 +393,7 @@
 .bambu-tab .bt-job-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .bambu-tab .bt-job-body { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
 .bambu-tab .bt-job-name { font-size: 16px; }
-.bambu-tab .bt-reason { color: var(--bt-warn); font-size: 12px; }
+.bambu-tab .bt-reason { color: var(--bt-warn-text); font-size: 12px; }
 .bambu-tab .bt-job { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: var(--bt-r-lg); cursor: pointer; }
 .bambu-tab .bt-job .bt-row-title { font-size: 15px; }
 .bambu-tab .bt-job-act { flex: none; }
@@ -540,7 +540,7 @@
 .bambu-tab .bt-kv-split dd { text-align: right; }
 .bambu-tab .bt-stock-line { padding-top: 12px; border-top: 1px solid var(--bt-line); }
 /* «Цены» in the card and the list's cheaper badge (plan 2026-12-05-prices, Task 7) */
-.bambu-tab .bt-pill-good { flex: none; background: var(--bt-good-bg); color: var(--bt-good); font-weight: 600; white-space: nowrap; }
+.bambu-tab .bt-pill-good { flex: none; background: var(--bt-good-bg); color: var(--bt-good-text); font-weight: 600; white-space: nowrap; }
 .bambu-tab .bt-prices { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .bambu-tab .bt-price { display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-top: 1px solid var(--bt-line); }
 .bambu-tab .bt-price:first-child { border-top: 0; padding-top: 0; }
@@ -549,7 +549,7 @@
 .bambu-tab .bt-price-host { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .bambu-tab .bt-price-value { flex: none; font-size: 16px; white-space: nowrap; }
 .bambu-tab .bt-price-status { flex: 1; min-width: 0; font-size: 0.875em; overflow-wrap: anywhere; }
-.bambu-tab .bt-price-ok { color: var(--bt-good); font-weight: 600; }
+.bambu-tab .bt-price-ok { color: var(--bt-good-text); font-weight: 600; }
 .bambu-tab .bt-price-muted { color: var(--bt-hint); }
 .bambu-tab .bt-price-warn { color: var(--bt-warn-text); font-weight: 600; }
 .bambu-tab .bt-price-bad { color: var(--bt-danger-text); }

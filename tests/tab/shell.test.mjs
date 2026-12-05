@@ -326,3 +326,24 @@ test("the «!» badge reads at 4.5:1 in every theme, the orange kept where it pa
   assert.match(css, /\.bt-badge-alert \{[^}]*background: var\(--bt-warn-fill\); color: var\(--bt-warn-on\)/);
   assert.ok(!/color: var\(--bt-danger\)/.test(css), "red text uses --bt-danger-text");
 });
+
+// -- orange and green text: derived for 4.5:1 on their pills, the card and the page (fix/pill-warn-contrast) --
+
+test("the orange and the green text read at 4.5:1 on their tint, the card and the page in every theme", () => {
+  for (const [params, scheme] of THEMES) {
+    const v = themeVars(params, scheme);
+    for (const [text, tint] of [["--bt-warn-text", "--bt-warn-bg"], ["--bt-good-text", "--bt-good-bg"]]) {
+      for (const under of [tint, "--bt-card", "--bt-bg"]) {
+        const ratio = contrast(v[text], v[under]);
+        assert.ok(ratio >= 4.5, `${scheme} ${text} on ${under}: ${ratio}`);
+      }
+    }
+  }
+  // the «мало» pill was the raw orange on its tint, about 2.6:1 in the light scheme
+  const light = themeVars({}, "light");
+  assert.ok(contrast("#d9822b", light["--bt-warn-bg"]) < 3);
+  const css = readFileSync(new URL("../../multiclaude/addon/tab/src/styles.css", import.meta.url), "utf8");
+  assert.ok(!/(^|[;{]\s*)color: var\(--bt-warn\);[^\n]*$/m.test(css.replace(/\.bt-dry-icon \{[^}]*\}/, "")),
+    "orange text uses --bt-warn-text");
+  assert.ok(!/color: var\(--bt-good\)/.test(css), "green text uses --bt-good-text");
+});
