@@ -90,6 +90,7 @@ TOOL_NAMES = {
     "calibration_resolve",
     "attach_scan",
     "scans",
+    "print_passport",
     "studio_presets_scan",
     "studio_preset_import",
     "export_presets",
@@ -113,6 +114,7 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "spool_weighings",
     "calibrations",
     "scans",
+    "print_passport",
     "calibration_resolve",
     "studio_presets_scan",
     "check_plate",
@@ -2361,3 +2363,14 @@ def test_attach_scan_off_without_root(tmp_path):
         text = harness.error("attach_scan", print_id=1, path=str(tmp_path / "x.png"))
     harness.store.close()
     assert "scans_root" in text
+
+
+def test_print_passport_tool(tmp_path):
+    harness = JobHarness(tmp_path)
+    print_id = harness.store.open_print(("studio-thing", "t1", "g1"), datetime(2026, 12, 5), "external")
+    with harness.client:
+        got = harness.call("print_passport", print_id=print_id)
+        missing = harness.error("print_passport", print_id=999)
+    harness.store.close()
+    assert got["print"]["id"] == print_id and got["model"] is None and got["k"] == "не отслеживается до KB stage 3"
+    assert "999" in missing

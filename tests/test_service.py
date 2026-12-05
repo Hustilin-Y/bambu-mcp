@@ -6124,3 +6124,24 @@ async def test_remember_refuses_during_a_start_press(harness):
             await service.remember_empty_plate()
     finally:
         service._start_lock.release()
+
+
+async def test_sliced_result_records_lint_and_the_summary_warns(tmp_path):
+    lint = {"1": {"layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 3, "slowed_ranges_mm": [[8.0, 15.0]],
+                  "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0}}
+    outcome = replace(ok(), lint=lint)
+    service, store, notifier = job_service(tmp_path, slicer=FakeSlicer(outcome))
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] == lint
+    await drain(service)
+    assert any("3 из 40 слоёв" in m["text"] for m in notifier.sent), notifier.sent
+    store.close()
+
+
+async def test_sliced_result_lint_is_null_from_an_older_agent(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] is None
+    store.close()

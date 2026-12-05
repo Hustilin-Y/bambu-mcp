@@ -2453,6 +2453,7 @@ class Service:
             slot_choice=plan.choice,
             plate_type=plan.plate_type,
             symbol=self._store.currency()[1],
+            lint=outcome.lint,
         )
         broken = goal_warning(plan.goal[0], plan.settings)
         if broken:
@@ -2477,6 +2478,7 @@ class Service:
             "named_set": plan.named_set,
             "filament": plan.filament,
             "filament_presets": _presets_record(plan),
+            "lint": outcome.lint,  # None: an older agent or nothing usable
             "slicer_version": outcome.slicer_version,
             "file_sha256": outcome.sha256,  # None from an older agent: the print asks for a re-slice
             "sliced_at": now.astimezone(UTC).isoformat(),

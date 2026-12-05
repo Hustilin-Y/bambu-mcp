@@ -1007,3 +1007,47 @@ async def test_export_preset_refusal_names_the_reason():
     assert "AppData" not in str(e.value)
     with pytest.raises(FetchError, match="update slice-agent"):
         await Bases(httpx.Response(404)).client().export_preset("BMCP X", "B", {})
+
+
+# -- lint (G-code linter answer) -------------------------------------------------------
+
+LINT_PLATE = {
+    "layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 8, "slowed_ranges_mm": [[8.0, 15.0]],
+    "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 13.5, "over_flow_moves": 3,
+}
+
+
+async def test_outcome_keeps_lint():
+    body = {**OK_BODY, "lint": {"1": LINT_PLATE}}
+    outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint == {"1": LINT_PLATE}
+
+
+async def test_outcome_without_lint_is_none():
+    outcome = await Agent(httpx.Response(200, json=OK_BODY)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": None})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+@pytest.mark.parametrize(
+    "lint",
+    [
+        [], "x", 7, {"1": "x"}, {"x": LINT_PLATE}, {"1": {**LINT_PLATE, "outer_wall_mm_s": 1e9}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, 2]] * 11}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, "a"]]}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, 2, 3]]}},
+        {"1": {**LINT_PLATE, "over_flow_moves": True}},
+        {"1": {**LINT_PLATE, "slowed_layers": -1}},
+        {"1": {k: v for k, v in LINT_PLATE.items() if k != "layers"}},
+    ],
+)
+async def test_outcome_bad_lint_ignored(lint):
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+async def test_outcome_drops_only_the_bad_plate():
+    lint = {"1": LINT_PLATE, "2": {**LINT_PLATE, "layers": "many"}, "3": None}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": LINT_PLATE}

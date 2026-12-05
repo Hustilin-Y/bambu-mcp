@@ -916,3 +916,59 @@ def test_proposal_says_the_layer_is_kept_or_warns():
     (other,) = _layer_lock_lines(SimpleNamespace(manifest=m, settings={"layer_height": 0.12}))
     assert other.startswith("⚠️") and "0.12" in other
     assert _layer_lock_lines(SimpleNamespace(manifest=_locked_manifest(locked=()), settings={})) == []
+
+
+# -- lint lines in the slice summary --------------------------------------------------
+
+_LINT = {
+    "layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 0, "slowed_ranges_mm": [],
+    "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0,
+}
+_ONE_PLATE = [{"index": 1, "minutes": 100.2, "grams": {"PETG": 14.04}}]
+
+
+def _sliced(lint, plates=_ONE_PLATE, job=None, costs=None):
+    costs = costs or [_cost(14.0, 100.2, 0.39) for _ in plates]
+    return _unescape(render_sliced(job or _job("part"), plates, costs, settings=SETTINGS, slot_choice=CHOICE,
+                                   plate_type="Textured PEI Plate", lint=lint))
+
+
+def test_summary_slowed_line():
+    lint = {"1": {**_LINT, "slowed_layers": 12, "slowed_ranges_mm": [[8.0, 15.0], [20.5, 22.25]]}}
+    lines = _sliced(lint).split("\n")
+    assert lines[-1] == ("⚠️ 12 из 40 слоёв печатаются медленнее ради охлаждения (8–15, 20.5–22.25 мм): "
+                         "на стенке может проступить полоса")
+
+
+def test_summary_flow_line():
+    lint = {"1": {**_LINT, "over_flow_moves": 5}}
+    assert _sliced(lint).split("\n")[-1] == "⚠️ 5 движений быстрее предела расхода 12 мм³/с: подача может не успевать"
+
+
+def test_summary_both_lines_and_no_forbidden_chars():
+    lint = {"1": {**_LINT, "slowed_layers": 2, "slowed_ranges_mm": [[1, 2]], "over_flow_moves": 1}}
+    text = _sliced(lint)
+    assert text.count("⚠️") == 2 and "—" not in text and ";" not in text
+
+
+def test_summary_silent_without_lint():
+    plain = _sliced(None)
+    assert "⚠️" not in plain
+    assert _sliced({"1": _LINT}) == plain  # clean
+    assert _sliced({}) == plain  # the plate could not be read
+
+
+def test_summary_lint_lines_follow_the_slot_warning():
+    choice = SlotChoice(0, 2, 1, "в слоте PLA", tray_type="PETG", color_name="чёрный", remaining_g=310.0)
+    lint = {"1": {**_LINT, "over_flow_moves": 5}}
+    text = _unescape(render_sliced(_job("part"), _ONE_PLATE, [_cost(14.0, 100.2, 0.39)], settings=SETTINGS,
+                                   slot_choice=choice, plate_type="Textured PEI Plate", lint=lint))
+    assert text.split("\n")[-1].startswith("⚠️ 5 движений")
+
+
+def test_summary_kit_names_the_plate():
+    plates = [{"index": 1, "minutes": 40, "grams": {"PETG": 14.0}}, {"index": 2, "minutes": 40, "grams": {"PETG": 14.0}}]
+    lint = {"2": {**_LINT, "over_flow_moves": 5}}
+    text = _sliced(lint, plates, _job("kit", _raw("kit")))
+    assert text.split("\n")[-1] == ("⚠️ Пластина 2: 5 движений быстрее предела расхода 12 мм³/с: "
+                                    "подача может не успевать")

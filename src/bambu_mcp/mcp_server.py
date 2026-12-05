@@ -86,6 +86,7 @@ from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.plate_check import annotate
 from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.printgate import ControlRefused, PrintRefused
+from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
 from bambu_mcp.scans import ScanError, attach_scan as attach_scan_file, report_text
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
@@ -1959,6 +1960,18 @@ def build_mcp(
             item["text"] = report_text(item["report"]) if item["report"] else None
             out.append(item)
         return {"scans": out}
+
+    @mcp.tool(annotations=READ)
+    async def print_passport(print_id: int) -> dict[str, Any]:
+        """What a print was made from: the print, its model (manifest commit and file hashes), the slicer
+        settings, each filament's generated preset, the flags sent at start and the printer firmware (null
+        for a print started from Studio or whose start was not confirmed), the G-code linter's findings,
+        its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
+        with null model and slicer."""
+        try:
+            return print_passport_of(store, print_id)
+        except UnknownPrint as exc:
+            raise ToolError(str(exc)) from None
 
     @mcp.tool(annotations=READ)
     async def calibrations(line_id: str | None = None, include_inactive: bool = False) -> dict[str, Any]:
