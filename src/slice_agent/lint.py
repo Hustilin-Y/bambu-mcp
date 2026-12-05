@@ -1,5 +1,11 @@
 """G-code linter v1: outer wall slowdowns and over-limit flow of one plate in a sliced file.
 
+Slowdowns: the first layer (initial_layer_speed) and the first `slow_down_layers` layers are left out of
+the plate median and of the slowed count. Flow: measured over a running window of at least 1 mm of
+extruding path of one role (a role change, travel, retract or layer change starts a new window), because a
+single short move is rounding noise in X/Y/E. `over_flow_moves` counts those windows over 1.05 x the limit
+and `max_flow_mm3_s` is the highest window.
+
 `lint_plate` streams `Metadata/plate_<n>.gcode` once, with the same bounds as the feature scan in
 slice_agent.output (MAX_GCODE_BYTES, MAX_GCODE_LINE, over-long lines skipped) and layers found as in
 slice_agent.toolpath (layer markers, Z from `; Z_HEIGHT:` or the first Z move after the marker).
@@ -34,6 +40,7 @@ from slice_agent.toolpath import _LAYER_MARKERS, _Z_RE
 SLOW_BELOW = 0.9  # a layer is slowed when its outer wall speed is under this share of the plate median
 FLOW_OVER = 1.05  # a move is over when its flow is above this multiple of the limit
 MAX_RANGES = 10
+FLOW_WINDOW_MM = 1.0  # flow is measured over this much path of one role: single moves are rounding noise
 MAX_DISTINCT_F = 1000  # per layer: further new F values are not counted (a median of the rest is close enough)
 _OUTER_WALL = b"outer wall"  # not "overhang wall": the slicer slows those on purpose
 
@@ -85,6 +92,8 @@ class _Linter:
         self.layer_speeds: list[float | None] = []
         self.over = 0
         self.max_flow: float | None = None
+        self.role = b""
+        self.w_len = self.w_vol = self.w_time = 0.0  # the running flow window
 
     def end_layer(self) -> None:
         if self.in_layer:
@@ -95,12 +104,15 @@ class _Linter:
         stripped = text.strip()
         if stripped in _LAYER_MARKERS:
             self.end_layer()
+            self.w_len = self.w_vol = self.w_time = 0.0
             self.in_layer = self.pending_z = True
             self.layer_z_list.append(self.z)
             return
         match = _ROLE_RE.match(text)
         if match:
-            self.outer = match.group(1).lower() == _OUTER_WALL
+            self.role = match.group(1).lower()
+            self.outer = self.role == _OUTER_WALL
+            self.w_len = self.w_vol = self.w_time = 0.0
             return
         match = _Z_RE.match(text)
         if match and self.pending_z:
@@ -134,6 +146,7 @@ class _Linter:
         px, py = self.x, self.y
         self.x, self.y = x, y
         if not (self.in_layer and self.has_f and delta > 0 and (b"X" in vals or b"Y" in vals)):
+            self.w_len = self.w_vol = self.w_time = 0.0  # a travel, a retract or an unretract ends the window
             return
         if cmd in (b"G2", b"G3") and (b"I" in vals or b"J" in vals):
             length = _arc_length(px, py, x, y, vals.get(b"I", 0.0), vals.get(b"J", 0.0), cmd == b"G2")
@@ -145,11 +158,16 @@ class _Linter:
             if len(self.counts) < MAX_DISTINCT_F or self.f in self.counts:
                 self.counts[self.f] = self.counts.get(self.f, 0) + 1
         if self.area is not None and self.limit is not None:
-            flow = delta * self.area * self.f / 60 / length  # mm³ per mm of path x mm/s
-            if math.isfinite(flow):
-                self.max_flow = flow if self.max_flow is None else max(self.max_flow, flow)
-                if flow > FLOW_OVER * self.limit:
-                    self.over += 1
+            self.w_len += length
+            self.w_vol += delta * self.area
+            self.w_time += length / (self.f / 60)
+            if self.w_len >= FLOW_WINDOW_MM:
+                flow = self.w_vol / self.w_time
+                self.w_len = self.w_vol = self.w_time = 0.0
+                if math.isfinite(flow):
+                    self.max_flow = flow if self.max_flow is None else max(self.max_flow, flow)
+                    if flow > FLOW_OVER * self.limit:
+                        self.over += 1
 
     def line(self, line: bytes) -> None:
         code, _, comment = line.partition(b";")
@@ -223,23 +241,30 @@ def _setting(settings: dict, key: str, index: int, upper: float) -> float | None
     return _positive(value, upper)
 
 
-def _flow_inputs(z: zipfile.ZipFile, plate: int) -> tuple[float | None, float | None]:
-    """(filament cross-section in mm², volumetric limit in mm³/s), each None when the settings lack it."""
+def _flow_inputs(z: zipfile.ZipFile, plate: int) -> tuple[float | None, float | None, int]:
+    """(filament cross-section in mm2, volumetric limit in mm3/s, layers printed slower on purpose).
+
+    The first two are None when the settings lack them. The last is at least 1 (the first layer runs at
+    initial_layer_speed) and `slow_down_layers` when the settings give more."""
     try:
         raw = _read(z, PROJECT_SETTINGS, MAX_XML_BYTES)
         settings = json.loads(raw) if raw else None
     except (OutputError, ValueError, RecursionError):
-        return None, None
+        return None, None, 1
     if not isinstance(settings, dict):
-        return None, None
+        return None, None, 1
     index = _filament_index(z, plate)
     diameter = _setting(settings, "filament_diameter", index, 5.0)
     limit = _setting(settings, "filament_max_volumetric_speed", index, 1000.0)
     area = math.pi * (diameter / 2) ** 2 if diameter is not None else None
-    return area, limit
+    ramp = _setting(settings, "slow_down_layers", 0, 1000.0)
+    return area, limit, max(1, int(ramp)) if ramp is not None else 1
 
 
-def _slowed(speeds: list[float | None], zs: list[float]) -> tuple[float | None, int, list[list[float]]]:
+def _slowed(speeds: list[float | None], zs: list[float],
+            skip: int = 1) -> tuple[float | None, int, list[list[float]]]:
+    """Plate median, slowed layer count and Z ranges. The first `skip` layers are left out of both."""
+    speeds, zs = speeds[skip:], zs[skip:]
     known = [s for s in speeds if s is not None]
     if not known:
         return None, 0, []
@@ -274,14 +299,14 @@ def lint_plate(sliced: Path, plate: int) -> dict | None:
                 return None
             if info.file_size > MAX_GCODE_BYTES:
                 return None
-            area, limit = _flow_inputs(z, plate)
+            area, limit, skip = _flow_inputs(z, plate)
             linter = _Linter(area, limit)
             with z.open(info) as f:
                 if not linter.read(f):
                     return None
     except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error):
         return None
-    median, slowed, ranges = _slowed(linter.layer_speeds, linter.layer_z_list)
+    median, slowed, ranges = _slowed(linter.layer_speeds, linter.layer_z_list, skip)
     return {
         "layers": len(linter.layer_speeds),
         "outer_wall_mm_s": None if median is None else round(median, 2),

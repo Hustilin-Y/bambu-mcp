@@ -620,11 +620,15 @@ class SliceAgent:
 
     def _lint(self, sliced: Path, plates: tuple[int, ...]) -> dict | None:
         """Linter findings per requested plate, None when there are none. Never raises."""
-        try:
-            found = {str(p): r for p in plates if (r := lint_plate(sliced, p)) is not None}
-        except Exception as e:  # noqa: BLE001 - a lint is advice, never a reason to fail the slice
-            log.warning("lint %s failed: %s", sliced.name, type(e).__name__)
-            return None
+        found = {}
+        for plate in plates:
+            try:
+                result = lint_plate(sliced, plate)
+            except Exception as e:  # noqa: BLE001 - a lint is advice, never a reason to fail the slice
+                log.warning("lint %s plate %s failed: %s", sliced.name, plate, type(e).__name__)
+                continue
+            if result is not None:
+                found[str(plate)] = result
         return found or None
 
     def _slice_sync(self, job: Job, upload: Path) -> tuple[int, dict]:
