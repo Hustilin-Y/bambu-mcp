@@ -1502,6 +1502,16 @@ def test_job_status_without_a_mismatch_has_no_warning(jh):
     assert jh.call("job_status", job_id=job_id)["warning"] is None
 
 
+def test_job_status_shows_the_lint_or_null(jh):
+    job_id = jh.add_job()
+    jh.call("slice_job", job_id=job_id)
+    jh.wait_status(job_id, "sliced")
+    assert jh.call("job_status", job_id=job_id)["lint"] is None
+    result = json.loads(jh.store.job(job_id).result_json)
+    jh.store.update_job(job_id, result_json=json.dumps({**result, "lint": {"1": {"layers": 4}}}))
+    assert jh.call("job_status", job_id=job_id)["lint"] == {"1": {"layers": 4}}
+
+
 # -- the owner's slot choice (Task 12) --------------------------------------------------
 
 
@@ -2355,6 +2365,39 @@ def test_attach_scan_and_scans_tools(tmp_path):
     assert "layer_height_mm" in no_height
     assert "999" in missing
     assert (tmp_path / "data" / "scans" / f"{done['scan_id']}.png").exists()
+
+
+def test_attach_scans_analyse_one_at_a_time(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from bambu_mcp import mcp_server
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (tmp_path / "data").mkdir()
+    state = {"running": 0, "peak": 0}
+    guard = threading.Lock()
+
+    def slow_attach(*args, **kwargs):
+        with guard:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+        time.sleep(0.15)
+        with guard:
+            state["running"] -= 1
+        raise mcp_server.ScanError("stub")
+
+    monkeypatch.setattr(mcp_server, "attach_scan_file", slow_attach)
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+
+    with harness.client:
+        first = threading.Thread(target=harness.call_raw, args=("attach_scan",), kwargs={"print_id": 1, "path": "x"})
+        first.start()
+        harness.call_raw("attach_scan", print_id=1, path="x")
+        first.join()
+    harness.store.close()
+    assert state["peak"] == 1
 
 
 def test_attach_scan_off_without_root(tmp_path):

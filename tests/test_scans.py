@@ -121,6 +121,15 @@ def test_layer_height_from_job(store, settings, print_id, root):
     assert report is not None
 
 
+def test_layer_height_is_found_by_the_plate_index_not_the_position(store, settings, print_id, root):
+    job_id = store.add_job("lamp", "part", "{}", "00", NOW)
+    store.update_job(job_id, status="sliced", result_json=json.dumps(
+        {"plates": [{"index": 3, "layer_height": 0.12}, {"index": 2, "layer_height": 0.28}]}))
+    store.set_print_fields(print_id, job_id=job_id, plate=2)
+    scan, _report = attach(store, settings, print_id, put(root), layer=None)
+    assert scan.layer_height_mm == 0.28
+
+
 def test_no_layer_height_asks_for_it(store, settings, print_id, root):
     assert "layer_height_mm" in refused(store, settings, print_id, put(root), layer=None)
     assert store.scans_for_print(print_id) == []

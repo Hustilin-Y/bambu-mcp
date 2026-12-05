@@ -208,7 +208,8 @@ _MIGRATIONS = {
     "ALTER TABLE spools ADD COLUMN low_stock_g REAL;\n"
     "ALTER TABLE spools ADD COLUMN low_notified_at TEXT;",
     # Print quality program: scans of reference coupons (the file is `<id>.<ext>` under data/scans) and
-    # their analysis. Later quality columns join this same entry until it is released.
+    # their analysis, and the print passport's columns on prints: the start flags, the firmware and a snapshot
+    # of the printed slice.
     22: "CREATE TABLE scans (\n"
     "    id INTEGER PRIMARY KEY,\n"
     "    print_id INTEGER NOT NULL REFERENCES prints(id),\n"
@@ -220,9 +221,11 @@ _MIGRATIONS = {
     "    created_at TEXT NOT NULL\n"
     ");\n"
     "CREATE INDEX scans_print ON scans (print_id);\n"
-    # The print passport: the print_flags sent with project_file (JSON) and the printer firmware at the start.
+    # The print passport: the print_flags sent with project_file (JSON), the printer firmware at the start
+    # and a JSON snapshot of the printed slice.
     "ALTER TABLE prints ADD COLUMN start_flags TEXT;\n"
-    "ALTER TABLE prints ADD COLUMN firmware TEXT;",
+    "ALTER TABLE prints ADD COLUMN firmware TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN slice_json TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -274,6 +277,7 @@ _PRINT_FIELDS = frozenset(
         "end_percent",
         "start_flags",
         "firmware",
+        "slice_json",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -404,6 +408,7 @@ def _print(row: sqlite3.Row) -> PrintRow:
         end_percent=row["end_percent"],
         start_flags=row["start_flags"],
         firmware=row["firmware"],
+        slice_json=row["slice_json"],
     )
 
 

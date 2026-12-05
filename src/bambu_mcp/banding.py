@@ -391,8 +391,8 @@ def analyze_wall(data: bytes, *, layer_height_mm: float, px_per_mm: float | None
         index=index,
         kind=kind,
         period_layers=period_layers,
-        px_per_mm=axis_scale,
+        px_per_mm=axis_scale * shrink,  # source pixels, as the scan file has them
         scale_source=source,
         axis=axis,
-        layer_peak_px=size / layer_bin,
+        layer_peak_px=size * shrink / layer_bin,
     )

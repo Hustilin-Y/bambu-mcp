@@ -134,6 +134,7 @@ from bambu_mcp.printer.link import (
 )
 from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
 from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
+from bambu_mcp.scans import IMAGE_WORK_LOCK
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
 from bambu_mcp.printgate import (
     ControlRefused,
@@ -1587,7 +1588,7 @@ class Service:
         prev = self._state
         new = apply(prev, report)
         self._log_tray(report, new.gcode_state)  # before the no-change return: an ams delta may change nothing else
-        if new is prev:  # gcode_line, version and other non-state messages
+        if new is prev:  # gcode_line and other non-state messages (the version reply passes once the firmware changes)
             return
         at = self._clock()
         self._state = new
@@ -1774,6 +1775,48 @@ class Service:
                 self._store.set_print_fields(print_id, **fields)
         except Exception:
             log.exception("print %d: recording the passport start data failed", print_id)
+        try:
+            snapshot = self._slice_snapshot(print_id)
+            if snapshot is not None:
+                self._store.set_print_fields(print_id, slice_json=json.dumps(snapshot, ensure_ascii=False))
+        except Exception:
+            log.exception("print %d: recording the passport slice snapshot failed", print_id)
+
+    def _slice_snapshot(self, print_id: int) -> dict[str, Any] | None:
+        """The printed slice as the job's result holds it now (the print starts from that very slice), for the
+        printed plate only. None for a print without a job or without a readable result."""
+        row = self._store.print_by_id(print_id)
+        job = self._store.job(row.job_id) if row is not None and row.job_id is not None else None
+        if row is None or job is None:
+            return None
+        try:
+            result = json.loads(job.result_json) if job.result_json else None
+        except ValueError:
+            return None
+        if not isinstance(result, dict):
+            return None
+
+        def stored(text: str | None) -> Any:
+            try:
+                return json.loads(text) if text else None
+            except ValueError:
+                return None
+
+        plate = row.plate or 1
+        lint = result.get("lint")
+        return {
+            "slicer_version": result.get("slicer_version"),
+            "process_set": result.get("process_set"),
+            "named_set": result.get("named_set"),
+            "nozzle": result.get("nozzle"),
+            "plate_type": result.get("plate_type"),
+            "settings": stored(job.settings_json),
+            "explicit": stored(job.explicit_json),
+            "filament_presets": result.get("filament_presets"),
+            "lint": lint.get(str(plate)) if isinstance(lint, dict) else None,
+            "file_sha256": job.file_sha256,
+            "plate": plate,
+        }
 
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
@@ -3289,10 +3332,11 @@ class Service:
             frame = None
         try:
             ref = PlateRefs.for_settings(self._settings).load(plate_type)
-            verdict = await asyncio.to_thread(
-                judge, frame, ref[0] if ref else None, cfg,
-                reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
-            )
+            async with IMAGE_WORK_LOCK:
+                verdict = await asyncio.to_thread(
+                    judge, frame, ref[0] if ref else None, cfg,
+                    reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
+                )
         except Exception:
             log.exception("plate check failed, the question says so")
             verdict = PlateVerdict("unsure", "error", None, None, None)

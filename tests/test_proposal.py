@@ -966,6 +966,14 @@ def test_summary_lint_lines_follow_the_slot_warning():
     assert text.split("\n")[-1].startswith("⚠️ 5 движений")
 
 
+def test_summary_lint_nulls_do_not_crash_and_print_the_right_lines():
+    nulls = {**_LINT, "outer_wall_mm_s": None, "flow_limit_mm3_s": None, "max_flow_mm3_s": None}
+    assert "⚠️" not in _sliced({"1": {**nulls, "over_flow_moves": 4}})  # moves without a known limit: no line
+    text = _sliced({"1": {**nulls, "slowed_layers": 2, "slowed_ranges_mm": [[1, 2]]}})
+    assert "2 из" in text and "быстрее предела" not in text
+    assert "быстрее предела" not in _sliced({"1": {**_LINT, "over_flow_moves": 0}})
+
+
 def test_summary_kit_names_the_plate():
     plates = [{"index": 1, "minutes": 40, "grams": {"PETG": 14.0}}, {"index": 2, "minutes": 40, "grams": {"PETG": 14.0}}]
     lint = {"2": {**_LINT, "over_flow_moves": 5}}

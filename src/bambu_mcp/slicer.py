@@ -308,6 +308,9 @@ def _lint_plate(raw: object) -> dict | None:
         out[key] = v
     for key in _LINT_SPEEDS:
         v = raw.get(key)
+        if v is None:  # the agent sends null on purpose: no outer wall, no limit, no closed flow window
+            out[key] = None
+            continue
         if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= v <= 1e6 or not math.isfinite(v):
             return None
         out[key] = v

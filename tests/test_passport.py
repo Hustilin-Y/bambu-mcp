@@ -55,7 +55,7 @@ def test_passport_full(store):
     assert got["start_flags"] == {"bed_leveling": True} and got["firmware"] == "01.02.03"
     assert got["k"] == "не отслеживается до KB stage 3"
     assert got["lint"] == RESULT["lint"]
-    assert got["scans"] == [{"id": scan.id, "coupon": "wall", "index": 1.5, "kind": "clean"}]
+    assert got["scans"] == [{"scan_id": scan.id, "coupon": "wall", "index": 1.5, "kind": "clean", "period_layers": None}]
 
 
 def test_passport_foreign_print(store):
@@ -71,7 +71,7 @@ def test_passport_foreign_print(store):
 def test_passport_unanalysed_scan_has_no_index(store):
     print_id = store.open_print(("x", "t", "g"), NOW, "external")
     scan = store.add_scan(print_id, "seam", "png", "d" * 64, None, None, NOW)
-    assert passport(store, print_id)["scans"] == [{"id": scan.id, "coupon": "seam", "index": None, "kind": None}]
+    assert passport(store, print_id)["scans"] == [{"scan_id": scan.id, "coupon": "seam", "index": None, "kind": None, "period_layers": None}]
 
 
 def test_passport_unknown_print_error(store):
@@ -106,3 +106,29 @@ def test_passport_garbage_result_json(store, result):
     got = passport(store, print_id)
     assert got["model"]["git_commit"] == "abc1234"
     assert got["slicer"]["version"] is None and got["filaments"] is None and got["lint"] is None
+
+
+def test_passport_prefers_the_start_snapshot_over_the_jobs_current_result(store):
+    job_id = _job(store)
+    print_id = store.open_print(("quality-wall", "t1", "g1"), NOW, "job")
+    snap = {"slicer_version": "01.00.00.00", "process_set": "old-process", "named_set": None, "nozzle": "0.6",
+            "plate_type": "Cool Plate", "filament_presets": [{"index": 1, "name": "OLD"}], "lint": {"layers": 3}}
+    store.set_print_fields(print_id, job_id=job_id, slice_json=json.dumps(snap))
+    got = passport(store, print_id)
+    assert got["slice_source"] == "print"
+    assert got["slicer"]["version"] == "01.00.00.00" and got["slicer"]["nozzle"] == "0.6"
+    assert got["filaments"] == [{"index": 1, "name": "OLD"}] and got["lint"] == {"layers": 3}
+
+
+def test_passport_of_an_old_row_falls_back_to_the_job_and_says_so(store):
+    job_id = _job(store)
+    print_id = store.open_print(("quality-wall", "t1", "g1"), NOW, "job")
+    store.set_print_fields(print_id, job_id=job_id)
+    got = passport(store, print_id)
+    assert got["slice_source"] == "job (may differ from the printed slice)"
+    assert got["slicer"]["version"] == "02.08.02.61" and got["lint"] == RESULT["lint"]
+
+
+def test_passport_without_a_job_has_no_slice_source(store):
+    print_id = store.open_print(("studio", "t", "g"), NOW, "external")
+    assert passport(store, print_id)["slice_source"] is None

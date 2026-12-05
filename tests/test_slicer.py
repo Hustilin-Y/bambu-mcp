@@ -230,6 +230,8 @@ async def test_slice_client_against_the_agent(tmp_path):
             slicer_version="02.08.02.61",
             sha256=hashlib.sha256(sliced).hexdigest(),
             toolpath="lamp-arm-7-p1.toolpath.bin",  # named always, built when fetched
+            lint={"1": {"layers": 0, "slowed_layers": 0, "over_flow_moves": 0, "outer_wall_mm_s": None,
+                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": []}},  # the nulls stay
         )
         assert await client.fetch_png(outcome.file, 1) == PNG + b"\x01"
         assert await client.fetch_png(outcome.file, 2) is None
@@ -1021,6 +1023,13 @@ async def test_outcome_keeps_lint():
     body = {**OK_BODY, "lint": {"1": LINT_PLATE}}
     outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
     assert outcome.status == "ok" and outcome.lint == {"1": LINT_PLATE}
+
+
+async def test_outcome_keeps_the_nulls_the_agent_sends():
+    plate = {**LINT_PLATE, "outer_wall_mm_s": None, "flow_limit_mm3_s": None, "max_flow_mm3_s": None,
+             "slowed_layers": 0, "slowed_ranges_mm": [], "over_flow_moves": 0}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint == {"1": plate}
 
 
 async def test_outcome_without_lint_is_none():

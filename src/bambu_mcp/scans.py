@@ -10,6 +10,7 @@ Blocking (image decoding, a few seconds of CPU on a big scan): call it off the e
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -27,6 +28,9 @@ from bambu_mcp.jobs import JobError, _inside, jobs_root
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Scan
 
+# Decoded images are large next to the service's MemoryMax: one image analysis at a time, scans and the
+# plate check alike. Held around the ``to_thread`` call by the async caller.
+IMAGE_WORK_LOCK = asyncio.Lock()
 SCANS_DIR = "scans"
 COUPONS = ("wall", "seam", "small", "other")
 ANALYSED = ("wall", "small")
@@ -74,10 +78,11 @@ def _layer_height(store: Store, print_id: int, given: float | None) -> float:
     if job and job.result_json:
         try:
             plates = json.loads(job.result_json)["plates"]
-            value = plates[(row.plate or 1) - 1]["layer_height"]
+            wanted = row.plate or 1
+            value = next(p["layer_height"] for p in plates if p.get("index") == wanted)
             if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
                 return float(value)
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, KeyError, StopIteration, AttributeError, TypeError):
             pass
     raise ScanError("Высота слоя этой печати неизвестна, передайте layer_height_mm.")
 

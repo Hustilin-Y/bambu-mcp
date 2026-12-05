@@ -11,6 +11,8 @@ from typing import Any
 
 from bambu_mcp.store.db import Store
 
+SOURCE_PRINT = "print"
+SOURCE_JOB = "job (may differ from the printed slice)"
 K_NOTE = "не отслеживается до KB stage 3"
 
 
@@ -39,7 +41,7 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
     if row is None:
         raise UnknownPrint(f"print {print_id} not found")
     job = store.job(row.job_id) if row.job_id is not None else None
-    model = slicer = filaments = lint = None
+    model = slicer = filaments = lint = slice_source = None
     if job is not None:
         manifest, result = _object(job.manifest_json), _object(job.result_json)
         source = manifest.get("source") if isinstance(manifest.get("source"), dict) else {}
@@ -49,19 +51,33 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
             "model_sha256": source.get("model_sha256"),
             "file_sha256": job.file_sha256,
         }
+        # The snapshot taken at the start describes the printed slice. Older prints have none: the job's
+        # current result stands in, and a later re-slice may have changed it.
+        snap = _object(row.slice_json)
+        if snap:
+            slice_source = SOURCE_PRINT
+        else:
+            snap = result
+            slice_source = SOURCE_JOB
         slicer = {
-            "version": result.get("slicer_version"),
-            "process_set": result.get("process_set"),
-            "named_set": result.get("named_set"),
-            "nozzle": result.get("nozzle"),
-            "plate_type": result.get("plate_type"),
+            "version": snap.get("slicer_version"),
+            "process_set": snap.get("process_set"),
+            "named_set": snap.get("named_set"),
+            "nozzle": snap.get("nozzle"),
+            "plate_type": snap.get("plate_type"),
         }
-        filaments = result.get("filament_presets")
-        lint = result.get("lint")
+        filaments = snap.get("filament_presets")
+        lint = snap.get("lint")
     scans = []
     for scan in store.scans_for_print(print_id):
         report = _object(scan.report_json)
-        scans.append({"id": scan.id, "coupon": scan.coupon, "index": report.get("index"), "kind": report.get("kind")})
+        scans.append({
+            "scan_id": scan.id,
+            "coupon": scan.coupon,
+            "index": report.get("index"),
+            "kind": report.get("kind"),
+            "period_layers": report.get("period_layers"),
+        })
     return {
         "print": {
             "id": row.id,
@@ -73,6 +89,7 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
         },
         "model": model,
         "slicer": slicer,
+        "slice_source": slice_source,
         "filaments": filaments,
         "start_flags": _json_or_none(row.start_flags),
         "firmware": row.firmware,

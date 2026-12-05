@@ -167,6 +167,22 @@ def test_slice_happy_path_names_output(tmp_path):
     assert sorted(p.name for p in cfg.sliced_dir.iterdir() if p.is_file()) == ["example-bracket-7-p1.gcode.3mf"]
 
 
+def test_lint_stops_at_its_deadline_and_skips_the_rest(tmp_path, monkeypatch):
+    slicer = FakeSlicer(plates=(1, 2, 3))
+    cfg, slicer, pc, client = harness(tmp_path, slicer=slicer)
+    seen = []
+
+    def slow_lint(path, plate):
+        seen.append(plate)
+        monkeypatch.setattr(app_mod, "LINT_DEADLINE_S", -1)  # the budget is spent after the first plate
+        return {"layers": 1}
+
+    monkeypatch.setattr(app_mod, "lint_plate", slow_lint)
+    r = client.post("/slice", files=files(job(kit=True, plates=[1, 2, 3], name="Kit2")), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert seen == [1] and r.json()["lint"] == {"1": {"layers": 1}}
+
+
 def test_slice_kit_names_output_and_reports_requested_plates(tmp_path):
     slicer = FakeSlicer(plates=(1, 2, 3))
     cfg, slicer, pc, client = harness(tmp_path, slicer=slicer)

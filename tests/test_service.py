@@ -27,6 +27,7 @@ from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotif
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
 from bambu_mcp.printer.state import PrinterState, Tray
+from bambu_mcp.passport import passport
 from bambu_mcp.printgate import gate_hash
 from bambu_mcp.proposal import SlotChoice, SlotUnusable, predict_cost
 from bambu_mcp.service import (
@@ -3226,6 +3227,53 @@ async def test_start_without_firmware_records_null(harness):
     (row,) = harness.store.history(None, 10)
     assert row.firmware is None
     assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+def _set_result(harness, job, **extra):
+    result = json.loads(harness.store.job(job.id).result_json)
+    harness.store.update_job(job.id, result_json=json.dumps({**result, **extra}))
+
+
+async def test_start_records_the_printed_slice_and_a_reslice_does_not_change_the_passport(harness):
+    service, job, _printer = await print_harness(harness)
+    _set_result(harness, job, slicer_version="02.08.02.61", process_set="bmcp-process",
+                filament_presets=[{"index": 1, "name": "BMCP PETG"}], lint={"1": {"layers": 5}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 1 and snap["lint"] == {"layers": 5} and snap["slicer_version"] == "02.08.02.61"
+    assert snap["file_sha256"] == job.file_sha256 and snap["nozzle"] == "0.4"
+    assert {"settings", "explicit", "named_set", "plate_type"} <= set(snap)
+    before = passport(harness.store, row.id)
+    _set_result(harness, job, slicer_version="99.0", filament_presets=[{"index": 1, "name": "NEW"}],
+                lint={"1": {"layers": 99}})
+    after = passport(harness.store, row.id)
+    assert after == before and after["slice_source"] == "print"
+    assert after["slicer"]["version"] == "02.08.02.61" and after["lint"] == {"layers": 5}
+
+
+async def test_kit_print_snapshot_holds_only_its_plates_lint(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert json.loads(row.slice_json)["lint"] == {"layers": 5}
+    assert passport(harness.store, row.id)["lint"] == {"layers": 5}
+
+
+async def test_start_survives_a_failing_snapshot_and_keeps_the_flags(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "slice_json" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.slice_json is None and json.loads(row.start_flags) == harness.settings.profile.print_flags
 
 
 async def test_start_survives_a_failing_passport_write(harness, monkeypatch):

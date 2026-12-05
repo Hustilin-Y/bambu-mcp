@@ -30,7 +30,7 @@ def test_migration_20_keeps_spools(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
+        "BEGIN; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
         " PRAGMA user_version = 19; COMMIT;"
     )
     s.migrate()
@@ -102,7 +102,7 @@ def test_migration_22_adds_scans(tmp_path: Path):
     conn = s._conn()
     conn.executescript(
         "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags;"
-        " ALTER TABLE prints DROP COLUMN firmware; PRAGMA user_version = 21; COMMIT;"
+        " ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; PRAGMA user_version = 21; COMMIT;"
     )
     s.migrate()
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 22

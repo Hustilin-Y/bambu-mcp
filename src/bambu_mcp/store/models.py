@@ -113,6 +113,7 @@ class PrintRow:
     end_percent: float | None = None  # percent the print ended at, to book the share printed
     start_flags: str | None = None  # JSON of the print_flags sent with project_file (a print we started)
     firmware: str | None = None  # the printer's firmware (ota sw_ver) at the start, None when not reported
+    slice_json: str | None = None  # JSON snapshot of the printed slice (settings, presets, lint of the plate)
 
 
 @dataclass(frozen=True)

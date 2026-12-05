@@ -226,6 +226,7 @@ def test_big_jpeg_is_fast_and_light():
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert r.kind == "periodic"
+    assert r.px_per_mm == pytest.approx(125)  # as given, in source pixels, however much draft shrank the decode
     assert elapsed < 10
     assert peak < 60 * 1024 * 1024  # advisory: Python objects only, not the Pillow buffers
 
@@ -249,4 +250,4 @@ def test_rgb_a4_600dpi_jpeg_stays_under_the_service_memory_limit(tmp_path):
     out = subprocess.run([sys.executable, "-c", _RSS_SCRIPT, str(path)], capture_output=True, text=True, check=True)
     kind, growth_mb = out.stdout.split()
     assert kind == "periodic"
-    assert float(growth_mb) < 80
+    assert float(growth_mb) < 50

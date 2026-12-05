@@ -99,6 +99,7 @@ SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
 TOOLPATH_SUFFIX = ".toolpath.bin"
 TOOLPATH_RE = re.compile(_OUT_RE + re.escape(TOOLPATH_SUFFIX))
 TOOLPATH_DEADLINE_S = 150  # bambu-service waits 200 s for the answer (slicer.TOOLPATH_TIMEOUT)
+LINT_DEADLINE_S = 60  # all plates of one /slice answer: past it the rest are skipped, the service reads them as unknown
 
 log = logging.getLogger(__name__)
 
@@ -621,7 +622,11 @@ class SliceAgent:
     def _lint(self, sliced: Path, plates: tuple[int, ...]) -> dict | None:
         """Linter findings per requested plate, None when there are none. Never raises."""
         found = {}
-        for plate in plates:
+        started = time.monotonic()
+        for done, plate in enumerate(plates):
+            if time.monotonic() - started > LINT_DEADLINE_S:
+                log.warning("lint %s: over %d s, %d plate(s) skipped", sliced.name, LINT_DEADLINE_S, len(plates) - done)
+                break
             try:
                 result = lint_plate(sliced, plate)
             except Exception as e:  # noqa: BLE001 - a lint is advice, never a reason to fail the slice

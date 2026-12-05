@@ -835,7 +835,7 @@ def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
         if not isinstance(found, Mapping):
             continue
         prefix = f"Пластина {key}: " if named else ""
-        if found.get("slowed_layers"):
+        if (found.get("slowed_layers") or 0) > 0:
             ranges = ", ".join(f"{_number(a)}–{_number(b)}" for a, b in found.get("slowed_ranges_mm", ()))
             where = f" ({ranges} мм)" if ranges else ""
             layers = found["layers"]
@@ -843,7 +843,7 @@ def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
                 f"⚠️ {prefix}{found['slowed_layers']} из {layers} {_plural(layers, 'слоя', 'слоёв', 'слоёв')} печатаются медленнее ради "
                 f"охлаждения{where}: на стенке может проступить полоса"
             )
-        if found.get("over_flow_moves"):
+        if (found.get("over_flow_moves") or 0) > 0 and found.get("flow_limit_mm3_s") is not None:
             moves = found["over_flow_moves"]
             lines.append(
                 f"⚠️ {prefix}{moves} {_plural(moves, 'движение', 'движения', 'движений')} быстрее предела расхода "
