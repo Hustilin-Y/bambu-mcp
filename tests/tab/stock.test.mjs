@@ -432,7 +432,7 @@ test("the card's header: title, subtitle, place pills and the tiles with a value
 });
 
 test("the card's tabs", () => {
-  assert.deepEqual(CARD_TABS.map(([, label]) => label), ["Обзор", "Печать", "Взвешивания", "Данные"]);
+  assert.deepEqual(CARD_TABS.map(([, label]) => label), ["Обзор", "Печать", "Цены", "Взвешивания", "Данные"]);
 });
 
 test("the «Данные» rows: the form's labels, a row without a value left out, «Линейка» always", () => {
@@ -490,10 +490,10 @@ test("badges are the slot sheet's pills, the warn ones orange", () => {
   assert.ok(!badges.includes("bt-badge-warn"));
 });
 
-test("the card has the header, the four tabs and its two sheets", () => {
+test("the card has the header, its tabs and its two sheets", () => {
   const card = src("Card.jsx");
   assert.match(card, /<SubTabs /);
-  assert.match(card, /CARD_TABS/);
+  assert.match(card, /cardTabs\(/);
   assert.match(card, /<WeighSheet /);
   assert.match(card, /<EditSheet /);
   assert.match(card, /headOf\(/);
@@ -518,7 +518,7 @@ test("a new spool is added in a sheet, one add per press, then its number", () =
 });
 
 test("no «скоро» placeholder ships (owner, 2026-12-04)", () => {
-  for (const [name, source] of sources) assert.ok(!/скоро|Сканировать|Сейчас от/.test(source), name);
+  for (const [name, source] of sources) assert.ok(!/скоро|Сканировать/.test(source), name);
 });
 
 test("AMS first puts the external holder after the AMS slots, a spool in two places by its AMS slot", () => {

@@ -327,3 +327,58 @@ def test_plate_check_rejects_bad_values(tmp_path, body, key):
     path.write_text(f"[plate_check]\n{body}\n")
     with pytest.raises(ValueError, match=key):
         Settings.load(path)
+
+
+def test_prices_defaults(tmp_path):
+    from bambu_mcp.prices.settings import DEFAULT_USER_AGENT, PricesSettings
+
+    prices = Settings.load(tmp_path / "missing.toml").prices
+    assert prices == PricesSettings()
+    assert (prices.enabled, prices.hour, prices.spacing_s, prices.timeout_s) == (True, 9, 5.0, 20.0)
+    assert (prices.max_bytes, prices.drop_alert_pct, prices.user_agent) == (3_000_000, 0, DEFAULT_USER_AGENT)
+
+
+def test_prices_overrides(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[prices]\nenabled = false\nhour = 7\nspacing_s = 2\ntimeout_s = 30.5\nmax_bytes = 1000000\n'
+        'drop_alert_pct = 10\nuser_agent = "probe/1.0"\n'
+    )
+    p = Settings.load(path).prices
+    assert (p.enabled, p.hour, p.spacing_s, p.timeout_s, p.max_bytes, p.drop_alert_pct, p.user_agent) == (
+        False, 7, 2.0, 30.5, 1_000_000, 10, "probe/1.0")
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ("hour = 24", "hour"),
+        ("hour = -1", "hour"),
+        ("hour = 9.5", "hour"),
+        ("enabled = 1", "enabled"),
+        ("spacing_s = -1", "spacing_s"),
+        ("spacing_s = 0", "spacing_s"),
+        ('user_agent = "цены/1.0"', "user_agent"),
+        ("timeout_s = 0", "timeout_s"),
+        ("timeout_s = true", "timeout_s"),
+        ("max_bytes = 10", "max_bytes"),
+        ("max_bytes = 10000001", "max_bytes"),  # the 200 MB service budget
+        ("drop_alert_pct = 95", "drop_alert_pct"),
+        ("drop_alert_pct = -5", "drop_alert_pct"),
+        ('user_agent = ""', "user_agent"),
+        ('user_agent = "a\\tb"', "user_agent"),
+        ("cookie = 1", "cookie"),
+    ],
+)
+def test_prices_rejects_bad_values(tmp_path, body, key):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[prices]\n{body}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=key):
+        Settings.load(path)
+
+
+def test_prices_must_be_a_table(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("prices = 1\n")
+    with pytest.raises(ValueError, match="prices"):
+        Settings.load(path)

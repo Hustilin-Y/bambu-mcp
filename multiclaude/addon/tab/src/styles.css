@@ -318,6 +318,12 @@
   min-height: 44px; margin: 0 0 -1px; padding: 0 8px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; color: var(--bt-hint); font: inherit; font-size: 15px; font-weight: 500; box-shadow: none; cursor: pointer;
 }
+/* A spool's card has five tabs with «Цены»: a little smaller, and the row scrolls sideways (no bar) when it still
+ * does not fit. The row line is an inset shadow there, so the scroll box does not clip the tab's underline. */
+.bambu-tab .bt-stock .bt-subtabs { gap: 2px; border-bottom: 0; box-shadow: inset 0 -1px 0 var(--bt-line); overflow-x: auto; scrollbar-width: none; }
+.bambu-tab .bt-stock .bt-subtabs::-webkit-scrollbar { display: none; }
+.bambu-tab .bt-stock .bt-subtab { flex: 1 0 auto; margin: 0; padding: 0 6px; font-size: 14px; white-space: nowrap; }
+.bambu-tab .bt-stock .bt-subtab:focus-visible { outline-offset: -2px; }
 .bambu-tab .bt-subtab-on { border-bottom-color: var(--bt-accent); color: var(--bt-text); font-weight: 600; }
 .bambu-tab .bt-subtab-count { color: var(--bt-hint); font-size: 12px; font-weight: 400; }
 .bambu-tab .bt-subtab-mark { color: var(--bt-warn); font-weight: 700; }
@@ -533,3 +539,24 @@
 .bambu-tab .bt-big { font-size: 24px; font-weight: 700; }
 .bambu-tab .bt-kv-split dd { text-align: right; }
 .bambu-tab .bt-stock-line { padding-top: 12px; border-top: 1px solid var(--bt-line); }
+/* «Цены» in the card and the list's cheaper badge (plan 2026-12-05-prices, Task 7) */
+.bambu-tab .bt-pill-good { flex: none; background: var(--bt-good-bg); color: var(--bt-good); font-weight: 600; white-space: nowrap; }
+.bambu-tab .bt-prices { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.bambu-tab .bt-price { display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-price:first-child { border-top: 0; padding-top: 0; }
+.bambu-tab .bt-price-head { display: flex; flex-direction: column; gap: 3px; color: var(--bt-text); text-decoration: none; }
+.bambu-tab .bt-price-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.bambu-tab .bt-price-host { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.bambu-tab .bt-price-value { flex: none; font-size: 16px; white-space: nowrap; }
+.bambu-tab .bt-price-status { flex: 1; min-width: 0; font-size: 0.875em; overflow-wrap: anywhere; }
+.bambu-tab .bt-price-ok { color: var(--bt-good); font-weight: 600; }
+.bambu-tab .bt-price-muted { color: var(--bt-hint); }
+.bambu-tab .bt-price-warn { color: var(--bt-warn-text); font-weight: 600; }
+.bambu-tab .bt-price-bad { color: var(--bt-danger); }
+.bambu-tab .bt-price-stale { color: var(--bt-warn-text); }
+.bambu-tab .bt-price-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bambu-tab .bt-price-actions .bt-button { min-height: 44px; padding: 0 10px; font-size: 13px; }
+.bambu-tab .bt-offers { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 0 0 10px; list-style: none; border-left: 2px solid var(--bt-line); }
+.bambu-tab .bt-offer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 44px; padding: 6px 0; box-sizing: border-box; color: var(--bt-text); text-decoration: none; }
+.bambu-tab .bt-offer-shop { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-offer-ship { flex-basis: 100%; }

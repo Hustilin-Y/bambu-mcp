@@ -25,7 +25,7 @@ import signal
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -39,6 +39,8 @@ from bambu_mcp import mcp_server
 from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.config import Secrets, Settings, with_country
+from bambu_mcp.prices import track as price_track
+from bambu_mcp.prices.fetch import new_client as new_prices_client
 from bambu_mcp.cost import (
     CostBreakdown,
     CurrencyMismatch,
@@ -82,7 +84,9 @@ from bambu_mcp.messages import (
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
     drying_reminder,
+    currency_label,
     low_stock_notice,
+    price_drop_notice,
     unload_buttons,
     eval_buttons,
     fit_question,
@@ -197,6 +201,8 @@ TARIFF_CHECK_INTERVAL_S = 24 * 3600
 DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
 LOW_STOCK_BASELINE_META_KEY = "low_stock_baseline"  # set once the spools already low were stamped silently
 LOW_STOCK_CHECK_INTERVAL_S = 10 * 60  # the safety net: the hooks after a booking or a weighing do the work
+PRICES_META_KEY = "prices_run_on"  # ISO date (owner's time) of the last daily price run
+PRICES_TICK_S = 3600  # the price loop wakes at least this often, so clock and timezone changes count
 DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
@@ -603,6 +609,8 @@ class Service:
         report_wait_s: float = REPORT_WAIT_S,
         upload_timeout_s: float = UPLOAD_TIMEOUT_S,
         restore_wait_s: float = RESTORE_WAIT_S,
+        prices_client: httpx.AsyncClient | None = None,
+        prices_resolver: Any = None,
     ) -> None:
         self._secrets = secrets
         self._settings = settings
@@ -674,6 +682,11 @@ class Service:
         # in meta so its buttons keep working after a restart. (identity, key) or None.
         self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
+        # Shop prices: the one client comes from _amain (prices.fetch.new_client), None: nothing is fetched.
+        self.prices = price_track.PriceTracker(
+            store, settings.prices, prices_client, clock=clock,
+            **({"resolver": prices_resolver} if prices_resolver is not None else {}),
+        )
 
     # -- public ----------------------------------------------------------------
 
@@ -948,6 +961,8 @@ class Service:
             asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
+        if self.prices.available:
+            tasks.append(asyncio.create_task(self._prices_loop(), name="bambu-prices"))
         link.start()
         self._link = link
         try:
@@ -960,6 +975,7 @@ class Service:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self.prices.aclose()
             self._loop = None
             self._outbox_wake = None
 
@@ -1369,6 +1385,65 @@ class Service:
             except Exception:
                 log.exception("tariff reminder check failed")
             await asyncio.sleep(TARIFF_CHECK_INTERVAL_S)
+
+    # -- shop prices -------------------------------------------------------------
+
+    def prices_due(self, now: datetime) -> bool:
+        """The daily price run is due: at or after ``[prices] hour`` (owner's time), not yet run today.
+        A service that was down at that hour runs it when it is back the same day."""
+        local = now.astimezone(self._tz)
+        return (local.hour >= self._settings.prices.hour
+                and self._store.get_meta(PRICES_META_KEY) != local.date().isoformat())
+
+    def prices_wait_s(self, now: datetime) -> float:
+        """Seconds until the next daily run's hour, at most PRICES_TICK_S, at least 1."""
+        local = now.astimezone(self._tz)
+        at = local.replace(hour=self._settings.prices.hour, minute=0, second=0, microsecond=0)
+        if at <= local:
+            at = (local + timedelta(days=1)).replace(hour=self._settings.prices.hour, minute=0, second=0,
+                                                     microsecond=0)
+        return min(max((at - local).total_seconds(), 1.0), PRICES_TICK_S)
+
+    async def run_prices(self) -> list[price_track.Drop]:
+        """The daily run: check the due links, then queue a note per drop when ``drop_alert_pct`` is
+        above 0. The day is marked first: a run that fails is not repeated in a loop."""
+        today = self._clock().astimezone(self._tz).date().isoformat()
+        self._store.set_meta(PRICES_META_KEY, today)
+        checks = await self.prices.run_once()
+        found = price_track.drops(self._store, checks, self._settings.prices)
+        if not found:
+            return []
+        code, symbol = self._store.currency()
+        label = currency_label(price_track.UAH, symbol, code)
+        for drop in found:
+            text = price_drop_notice(
+                drop.line_title, drop.colour, drop.link.host, price_track.major(drop.check.price_minor) or 0.0,
+                price_track.major(drop.per_kg), price_track.major(drop.was), drop.link.url, symbol=label,
+                paid_per_kg=price_track.major(drop.paid_per_kg),
+            )
+            with self._store.transaction():
+                self._enqueue("price-drop", text, drop.dedupe)
+                price_track.mark_noted(self._store, drop)
+        return found
+
+    async def _prices_loop(self) -> None:
+        while True:
+            try:
+                if self.prices_due(self._clock()):
+                    await self.run_prices()
+            except Exception:
+                log.exception("daily price check failed")
+            try:
+                wait = self.prices_wait_s(self._clock())
+            except Exception:
+                log.exception("daily price check: next run time failed")
+                wait = PRICES_TICK_S
+            await self._sleep(wait)
+
+    async def check_prices_now(self, link_id: int | None = None) -> list[Any]:
+        """The owner's «Проверить сейчас»: one link, or every fetched link the limit allows. At most
+        once per link per 10 minutes: ``PriceRefused`` (Russian text) for one link that can't run now."""
+        return await self.prices.check_now(link_id)
 
     async def _drying_reminder_loop(self) -> None:
         while True:
@@ -4960,6 +5035,8 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
     settings = with_country(settings, store.country())  # its timezone, unless config.toml has one
     notifier = build_notifier(secrets, settings)
     http = httpx.AsyncClient(trust_env=False)  # LAN only: no proxies from the environment
+    # Shop pages: a client of their own, never the LAN one (no keep-alive, no proxies, no redirects).
+    prices_http = new_prices_client(settings.prices) if settings.prices.enabled else None
     slicer, waker = build_slicer(secrets, settings, http)
     service = Service(
         secrets,
@@ -4970,6 +5047,7 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
         functools.partial(camera_module.snapshot, secrets, settings),
         slicer=slicer,
         waker=waker,
+        prices_client=prices_http,
     )
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -4985,6 +5063,8 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
         if isinstance(notifier, ServiceNotifyClient):
             await notifier.aclose()
         await http.aclose()
+        if prices_http is not None:
+            await prices_http.aclose()
         store.close()
 
 

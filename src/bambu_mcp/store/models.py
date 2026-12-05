@@ -5,6 +5,7 @@ from datetime import date, datetime
 
 JOB_STATUSES = ("new", "slicing", "sliced", "slice_failed")
 CONFIRMATION_TTL_S = 600.0  # a print start or stop confirmation is valid 10 minutes
+PRICE_STATUSES = ("ok", "no_price", "blocked", "error", "manual")
 
 
 @dataclass(frozen=True)
@@ -201,3 +202,44 @@ class Calibration:
     notes: str | None
     active: bool
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class PriceLink:
+    """An owner's shop link for a catalogue line (and colour) whose price is tracked."""
+
+    id: int
+    line_id: str
+    colour_slug: str | None  # None: any colour of the line
+    url: str
+    host: str  # shop label, from the URL
+    net_g: int | None  # override when the listing is not the line's default spool
+    manual: bool  # never fetched, prices are entered by the owner
+    added_at: datetime
+
+
+@dataclass(frozen=True)
+class PriceCheck:
+    """One check of a link. Prices are integers in minor units (kopecks) of ``currency``."""
+
+    id: int
+    link_id: int
+    checked_at: datetime
+    status: str  # ok | no_price | blocked | error | manual
+    price_minor: int | None  # the price (hotline: the lowest offer, else lowPrice)
+    high_minor: int | None  # hotline highPrice, else None
+    currency: str | None
+    offers: int | None  # hotline offerCount, else None
+    in_stock: bool | None  # None when unknown
+    reason: str | None  # short English reason for a non-ok status
+
+
+@dataclass(frozen=True)
+class PriceOffer:
+    """One shop's offer on a hotline page, kept for the latest check of a link only."""
+
+    shop: str
+    website: str | None
+    price_minor: int
+    url: str
+    shipping: str | None
