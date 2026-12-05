@@ -35,7 +35,7 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 | Скан ярлыка | A photo of the spool's label goes to Claude vision: brand, material, colour, weight, batch, date and EAN. The EAN becomes a key to the KB line. Telegram's built-in scanner reads QR only | bambu-mcp | idea |
 | Цены | Shop and hotline.ua product links per KB line and colour, a daily fetch on workshop reading schema.org `Offer` / `AggregateOffer`, `product:price:*` meta or microdata (hotline's per-shop list), price history, «Цены» in the spool card and a «−N %» badge in the list, optional Telegram drop notes (off). Bot protection is never bypassed: a manual price. The purchase price stays the basis of print cost | bambu-mcp | implemented, PR pending, `plans/2026-12-05-prices.md`, check `docs/prices-check.md` |
 | 6 | Stage 5 runs in the tab: run list, pick the winner by button | bambu-mcp | idea, after KB 5B and tab step 3 |
-| 7 | Calibration history per line in the tab (read-only) | bambu-mcp | idea |
+| 7 | Calibration history per line in the tab (read-only) | bambu-mcp | implemented, PR pending (spool card «Печать», view `calibrations`) |
 
 ## Print safety
 

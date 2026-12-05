@@ -605,3 +605,33 @@ export function openShop(href, webApp = globalThis.Telegram?.WebApp) {
   webApp.openLink(url);
   return true;
 }
+
+/* «История калибровок» (tab step 7, read-only): a line's calibrations from `view calibrations`, newest first, each
+ * with what it covers, the nozzle, the values and its state for this spool: «действует» (in force and covers it),
+ * «другой цвет / партия / катушка» (in force for another one), «заменена <date>» or «выключена» (history). */
+const OTHER_SCOPE = { colour: "другой цвет", batch: "другая партия", spool: "другая катушка" };
+export const NO_CALIBRATIONS = "Калибровок этой линейки пока нет.";
+export const CALIBRATIONS_SHOWN = 5;
+
+export function calibrationCovers(c, spool) {
+  if (c.scope === "line") return true;
+  if (c.scope === "colour") return Boolean(spool?.colour_slug) && c.scope_key === spool.colour_slug;
+  if (c.scope === "batch") return Boolean(spool?.batch) && c.scope_key === spool.batch;
+  if (c.scope === "spool") return spool?.id != null && c.scope_key === String(spool.id);
+  return false;
+}
+
+export function calibrationHistory(data, spool) {
+  const list = Array.isArray(data?.calibrations) ? data.calibrations : [];
+  return list.filter((c) => c && typeof c === "object").map((c) => {
+    const covers = calibrationCovers(c, spool);
+    let state;
+    if (c.active) state = covers ? { label: "действует", tone: "good" } : { label: OTHER_SCOPE[c.scope] || "не для этой катушки", tone: "" };
+    else state = { label: c.replaced_on ? `заменена ${day(c.replaced_on)}` : "выключена", tone: "old" };
+    const rows = (Array.isArray(c.rows) ? c.rows : []).map((r) => [r.label || r.key, valueText(r.key, r.value)]);
+    return {
+      id: c.id, day: day(c.measured_on), test: c.test || "", scope: c.scope_label || c.scope || "",
+      nozzle: c.nozzle || "", notes: c.notes || "", rows, state, current: Boolean(c.active && covers),
+    };
+  });
+}

@@ -312,6 +312,20 @@
       tips: ["Перед печатью посуши, если катушка открыта дольше двух дней.", "Стол без клея."], sources: ["https://example.com/pla-matte", "форум"] });
     const WEIGHINGS = { 3: [{ at: "2026-11-30T10:00:00Z", date: "2026-11-30", gross_g: 800, remaining_g: 640, drift_g: -12 },
       { at: "2026-11-01T10:00:00Z", date: "2026-11-01", gross_g: 1000, remaining_g: 840, drift_g: 3 }] };
+    // GET /v1/catalogue/lines/{id}/calibrations (tab step 7): a sample history for the first line, none for the rest.
+    function calibrationsOf(id) {
+      const cal = (cid, day, scope, key, label, rows, extra = {}) => ({ id: cid, scope, scope_key: key, scope_label: label,
+        nozzle: "0.4 мм, обычное", nozzle_diameter: "0.4", nozzle_type: "standard", printer_profile: "Bambu Lab P2S", test: "flow rate",
+        measured_on: day, notes: null, active: true, replaced_on: null, rows, ...extra });
+      const calibrations = id !== LINES[0].id ? [] : [
+        cal(4, "2026-11-21", "line", "", "вся линейка", [{ key: "filament_retraction_length", label: "ретракт", value: 0.8 }], { test: "retraction" }),
+        cal(3, "2026-11-20", "colour", "red", "цвет red", [{ key: "filament_flow_ratio", label: "поток", value: 0.97 }, { key: "pressure_advance", label: "K", value: 0.025 }]),
+        cal(2, "2026-11-18", "colour", "white", "цвет white", [{ key: "filament_flow_ratio", label: "поток", value: 0.99 }]),
+        cal(1, "2026-11-10", "colour", "red", "цвет red", [{ key: "filament_flow_ratio", label: "поток", value: 0.95 }], { active: false, replaced_on: "2026-11-20", notes: "старая катушка" }),
+        cal(0, "2026-11-05", "line", "", "вся линейка", [{ key: "nozzle_temperature", label: "сопло", value: 225 }], { active: false, test: "temp tower" }),
+      ];
+      return { line_id: id, calibrations };
+    }
     function cardOf(spool) {
       const line = LINES.find((l) => l.id === spool.line_id);
       const hand = `${spool.key || "Generic PLA"} @BBL P2S`;
@@ -361,6 +375,7 @@
         if (values.name === "models") return { text: "ok", data: catalogAnswer() };
         const line = LINES.find((l) => l.id === values.id);
         if (values.name === "line" && line) return { text: "ok", data: lineFull(line) };
+        if (values.name === "calibrations" && line) return { text: "ok", data: calibrationsOf(line.id) };
         return { error: "Не понял, что показать." };
       }
       const id = Number(values.id);

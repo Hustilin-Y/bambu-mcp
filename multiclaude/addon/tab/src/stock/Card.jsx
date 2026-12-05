@@ -7,6 +7,7 @@ import { Badges } from "./Badges.jsx";
 import { EditSheet } from "./EditSheet.jsx";
 import { LineSummary } from "./LineSummary.jsx";
 import { PrintAs } from "./PrintAs.jsx";
+import { Calibrations } from "./Calibrations.jsx";
 import { Prices } from "./Prices.jsx";
 import { WeighSheet } from "./WeighSheet.jsx";
 import { Weighings } from "./Weighings.jsx";
@@ -26,7 +27,7 @@ function Pending({ error, retry }) {
 }
 
 /* An existing spool's card (v3, owner 2026-12-04): a header (circle, title, places, tiles), the sub-tabs «Обзор»
- * (remaining, badges, «Взвесить», «Изменить»), «Печать» («Печатать будет так», the line), «Цены» (shop prices of
+ * (remaining, badges, «Взвесить», «Изменить»), «Печать» («Печатать будет так», the line, its calibration history), «Цены» (shop prices of
  * the line, only for a linked spool), «Взвешивания» (the tare, history) and «Данные» (the knowledge base fields,
  * retire or restore). Weighing and editing open sheets. The card's
  * blocks come from `view spool` after the list's fields: a failed read keeps the rest working.
@@ -138,6 +139,7 @@ export function Card({ spool, inv, symbol, run, view, onDone }) {
       <>
         <PrintAs card={card} />
         <LineSummary line={card.line} />
+        {card.spool.line_id ? <Calibrations spool={card.spool} view={view} /> : null}
       </>
     ) : <Pending error={cardError} retry={loadCard} />;
   } else if (current === "prices") {
