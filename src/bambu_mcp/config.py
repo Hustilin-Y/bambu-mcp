@@ -136,6 +136,7 @@ class Settings:
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
+    ask_fit: bool = False  # after a finished print, ask «Как села деталь» with fit buttons (off: owner, 2026-12-05)
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
@@ -205,6 +206,9 @@ class Settings:
         halfway_message = raw.get("halfway_message", defaults.halfway_message)
         if not isinstance(halfway_message, bool):
             raise ValueError("halfway_message must be true or false")
+        ask_fit = raw.get("ask_fit", defaults.ask_fit)
+        if not isinstance(ask_fit, bool):
+            raise ValueError("ask_fit must be true or false")
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
@@ -241,6 +245,7 @@ class Settings:
             models_root=Path(models_root) if models_root else None,
             ready_3mf_root=Path(ready_root) if ready_root else None,
             halfway_message=halfway_message,
+            ask_fit=ask_fit,
             halfway_min_left=halfway_min_left,
             **remind,
             **urls,

@@ -1851,7 +1851,9 @@ class Service:
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
-        if event.kind is EventKind.FINISHED:  # a failed or stopped print has no part to fit
+        # A failed or stopped print has no part to fit. Off by default: presses on fit buttons sent
+        # earlier still land in the journal.
+        if event.kind is EventKind.FINISHED and self._settings.ask_fit:
             self._enqueue(
                 "fit",
                 fit_question(name),

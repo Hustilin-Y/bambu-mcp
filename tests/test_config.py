@@ -279,6 +279,16 @@ def test_drying_reminder_settings(tmp_path):
             Settings.load(toml)
 
 
+def test_ask_fit_setting(tmp_path):
+    assert Settings().ask_fit is False
+    toml = tmp_path / "config.toml"
+    toml.write_text("ask_fit = true\n")
+    assert Settings.load(toml).ask_fit is True
+    toml.write_text('ask_fit = "yes"\n')
+    with pytest.raises(ValueError, match="ask_fit"):
+        Settings.load(toml)
+
+
 def test_low_stock_setting(tmp_path):
     assert Settings().low_stock_g == 150
     toml = tmp_path / "config.toml"
