@@ -974,7 +974,7 @@ def print_buttons(job_id: int) -> list[list[Button]]:
     return [[Button(f"job:{job_id}:print", PRINT_BUTTON_TEXT)]]
 
 
-SMALL_COPIES = (2, 4)
+SMALL_COPIES = (2, 4)  # the button and reply text "{n} копии" is right only for 2..4 (5+: "копий")
 TOWER_BUTTON_TEXT = "Башня"
 
 

@@ -6488,7 +6488,7 @@ async def test_no_offer_under_the_share(tmp_path):
     store.close()
 
 
-async def test_no_offer_at_the_share_boundary_is_an_offer(tmp_path):
+async def test_offer_at_the_share_boundary(tmp_path):
     service, store, notifier = small_service(tmp_path, cooling=30)
     job = add_role_job(store, service._settings, tmp_path)
     await service.slice_job(job.id)
@@ -6550,3 +6550,29 @@ async def test_slice_job_refuses_a_small_choice_it_cannot_apply(tmp_path):
 def test_old_agent_text_fits_copies_and_towers():
     assert "копии" in OLD_AGENT_COMPILE_TEXT and "башню" in OLD_AGENT_COMPILE_TEXT
     assert "—" not in OLD_AGENT_COMPILE_TEXT and ";" not in OLD_AGENT_COMPILE_TEXT
+
+
+def test_no_offer_for_a_multi_filament_part(tmp_path):
+    from bambu_mcp.manifest import FilamentInfo, needs_mapping, parse_manifest
+
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    manifest = parse_manifest(json.loads(job.manifest_json))
+    assert service_module._small_offer(job, manifest, _cooling_lint(64)) is not None  # the gate below is the cause
+    multi = replace(manifest, filaments=(FilamentInfo(1, "PETG", "#FFFFFF"), FilamentInfo(2, "PETG", "#000000")))
+    assert needs_mapping(multi)
+    assert service_module._small_offer(job, multi, _cooling_lint(64)) is None
+    store.close()
+
+
+def test_no_offer_unless_the_lint_has_exactly_one_plate(tmp_path):
+    from bambu_mcp.manifest import parse_manifest
+
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    manifest = parse_manifest(json.loads(job.manifest_json))
+    two = {**_cooling_lint(64), "2": _cooling_lint(64)["1"]}
+    assert service_module._small_offer(job, manifest, two) is None
+    assert service_module._small_offer(job, manifest, {}) is None
+    assert service_module._small_offer(job, manifest, None) is None
+    store.close()

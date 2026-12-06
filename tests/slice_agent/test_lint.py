@@ -259,3 +259,19 @@ def test_missing_settings_count_no_cooling(tmp_path, missing):
     settings = {k: v for k, v in COOLING.items() if k != missing}
     found = lint_plate(build(tmp_path, timed([(20, 8.1)] * 10), settings=settings), 1)
     assert found["cooling_layers"] == 0 and found["layer_time_s"] == pytest.approx(8.1, abs=0.05)
+
+
+def test_a_short_layer_at_the_min_speed_floor_is_cooling(tmp_path):
+    # Studio hit slow_down_min_speed (20 mm/s) and stopped: the layer stays under 0.95 x 8 s
+    settings = {**COOLING, "slow_down_min_speed": ["20"]}
+    found = lint_plate(build(tmp_path, timed([(20, 5.0)] * 10), settings=settings), 1)
+    assert found["cooling_layers"] == 9  # the first layer is left out
+    found = lint_plate(build(tmp_path, timed([(20, 5.0)] * 10), settings=COOLING, name="b.gcode.3mf"), 1)
+    assert found["cooling_layers"] == 0  # no slow_down_min_speed: the branch never fires
+
+
+def test_a_floor_at_the_expected_speed_is_not_cooling(tmp_path):
+    # slow_down_min_speed equals the speed asked for: a wall there is not slowed
+    settings = {**COOLING, "slow_down_min_speed": ["200"]}
+    found = lint_plate(build(tmp_path, timed([(200, 5.0)] * 10), settings=settings), 1)
+    assert found["cooling_layers"] == 0

@@ -7,9 +7,11 @@ single short move is rounding noise in X/Y/E. `over_flow_moves` counts those win
 and `max_flow_mm3_s` is the highest window.
 
 Cooling: a layer's time is the sum of length / F over its moves, travel included (F modal). A layer is
-slowed for cooling when it takes at least COOLING_TIME_SHARE x the filament's `slow_down_layer_time` and its
-outer wall runs under SLOW_BELOW x the speed the settings ask for (`outer_wall_speed`, capped by the flow
-limit over the outer wall's line width x layer height). The first layers left out of the slowdowns are
+slowed for cooling when its outer wall runs under SLOW_BELOW x the speed the settings ask for
+(`outer_wall_speed`, capped by the flow limit over the outer wall's line width x layer height) and either it
+takes at least COOLING_TIME_SHARE x the filament's `slow_down_layer_time`, or its outer wall is at the
+filament's `slow_down_min_speed` floor (within MIN_SPEED_SHARE): there Studio stops slowing and does not
+dwell, so the layer stays shorter than the target time. The first layers left out of the slowdowns are
 left out here too. `layer_time_s` is the median layer time. Settings missing: no cooling layers.
 
 `lint_plate` streams `Metadata/plate_<n>.gcode` once, with the same bounds as the feature scan in
@@ -51,6 +53,7 @@ FLOW_WINDOW_MM = 1.0  # flow is measured over this much path of one role: single
 MAX_DISTINCT_F = 1000  # per layer: further new F values are not counted (a median of the rest is close enough)
 MAX_LAYER_TIME_S = 1e6  # a longer median layer time is junk G-code: reported as unknown (the server's cap too)
 COOLING_TIME_SHARE = 0.95  # a cooling-slowed layer is stretched to slow_down_layer_time: allow rounding
+MIN_SPEED_SHARE = 1.05  # a wall at most this multiple of slow_down_min_speed sits on the cooling floor
 _OUTER_WALL = b"outer wall"  # not "overhang wall": the slicer slows those on purpose
 
 
@@ -265,6 +268,7 @@ class _Inputs:
     skip: int = 1  # layers printed slower on purpose
     cool_time: float | None = None  # the filament's slow_down_layer_time, s
     wall_speed: float | None = None  # the outer wall speed the settings ask for, mm/s (capped by the flow limit)
+    min_speed: float | None = None  # the filament's slow_down_min_speed, mm/s
 
 
 def _flow_inputs(z: zipfile.ZipFile, plate: int) -> _Inputs:
@@ -290,17 +294,22 @@ def _flow_inputs(z: zipfile.ZipFile, plate: int) -> _Inputs:
     if wall is not None and width is not None and height is not None and limit is not None:
         wall_speed = min(wall, limit / (width * height))
     return _Inputs(area, limit, max(1, int(ramp)) if ramp is not None else 1,
-                   _setting(settings, "slow_down_layer_time", index, 1000.0), wall_speed)
+                   _setting(settings, "slow_down_layer_time", index, 1000.0), wall_speed,
+                   _setting(settings, "slow_down_min_speed", index, 10000.0))
 
 
 def _cooling(speeds: list[float | None], times: list[float], inputs: _Inputs) -> tuple[int, float | None]:
     """Layers slowed for cooling and the median layer time, the first `skip` layers left out."""
     speeds, times = speeds[inputs.skip:], times[inputs.skip:]
     median = _median(times) if times else None
-    if inputs.cool_time is None or inputs.wall_speed is None:
+    if inputs.wall_speed is None:
         return 0, median
-    floor, slow = COOLING_TIME_SHARE * inputs.cool_time, SLOW_BELOW * inputs.wall_speed
-    count = sum(1 for s, t in zip(speeds, times, strict=True) if s is not None and t >= floor and s < slow)
+    slow = SLOW_BELOW * inputs.wall_speed
+    # Either branch is off without its setting: no target time, or no speed floor.
+    floor = COOLING_TIME_SHARE * inputs.cool_time if inputs.cool_time is not None else math.inf
+    at_min = MIN_SPEED_SHARE * inputs.min_speed if inputs.min_speed is not None else -math.inf
+    count = sum(1 for s, t in zip(speeds, times, strict=True)
+                if s is not None and s < slow and (t >= floor or s <= at_min))
     return count, median
 
 
