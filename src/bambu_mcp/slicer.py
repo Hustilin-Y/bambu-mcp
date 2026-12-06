@@ -201,6 +201,9 @@ class SliceRequest:
     # The part compiler's directive (bambu_mcp.compiler.plan_roles), left out of the JSON when None:
     # a job without one is the same request an older agent knows.
     compile: Mapping | None = None
+    # A temperature tower's (z_from_mm, temp) per section above the first (filament KB stage 5B),
+    # left out of the JSON when empty: a job without them is the request an older agent knows.
+    layer_temps: tuple[tuple[float, int], ...] = ()
 
     @property
     def has_copy(self) -> bool:
@@ -239,6 +242,11 @@ class SliceRequest:
                 ),
                 **self._copy_fields(),
                 **({"compile": dict(self.compile)} if self.compile is not None else {}),
+                **(
+                    {"layer_temps": [{"z_from_mm": z, "temp": t} for z, t in self.layer_temps]}
+                    if self.layer_temps
+                    else {}
+                ),
             }
         ).encode("utf-8")
 
@@ -397,6 +405,8 @@ def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
     return tuple(out)
 
 
+OLD_AGENT_CALIBRATION = "slice-agent has no calibration builds: update slice-agent on the PC"
+OLD_AGENT_CALIBRATION_TEXT = "обнови slice-agent на ПК: он не умеет калибровочные сборки"
 _OLD_AGENT_STUDIO = "slice-agent has no Studio preset routes: update slice-agent on the PC"
 OLD_AGENT_STUDIO_TEXT = "обнови slice-agent на ПК: он не знает пресеты Studio"
 
@@ -686,6 +696,33 @@ class SliceClient:
         if resp.status_code == 409:
             raise FetchError("another build runs on the PC", "на ПК уже идёт сборка")
         raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build", "ПК не принял сборку")
+
+    async def start_calibration_build(self, body: Mapping[str, object]) -> str:
+        """Ask slice-agent for a calibration build (``POST /calibration-builds``, filament KB stage 5B).
+        Its build id. ``FetchError`` with the Russian reason when it refuses, is too old or does not answer."""
+        try:
+            resp = await self._http.post(
+                f"{self._url}/calibration-builds", json=dict(body), headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            )
+        except httpx.HTTPError as exc:
+            raise FetchError(f"the calibration build could not be asked for ({type(exc).__name__})",
+                             "ПК не ответил на сборку") from None
+        data = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
+        error = data.get("error") if isinstance(data, dict) else None
+        if resp.status_code == 202 and isinstance(data, dict) and isinstance(data.get("build_id"), str):
+            return data["build_id"]
+        if resp.status_code == 404 and error == "not_found":
+            raise FetchError("slice-agent has no cad-workshop models folder",
+                             "на ПК не настроена папка моделей cad-workshop (models_dir)")
+        if resp.status_code in (404, 405):
+            raise FetchError(OLD_AGENT_CALIBRATION, OLD_AGENT_CALIBRATION_TEXT)
+        if resp.status_code == 400:
+            detail = _error_detail(400, data)
+            raise FetchError(detail, f"ПК отказал в калибровочной сборке: {detail}")
+        if resp.status_code == 409:
+            raise FetchError("another build runs on the PC", "на ПК уже идёт другая сборка (вкладка или прошлый прогон)")
+        raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a calibration build",
+                         "ПК не принял калибровочную сборку")
 
     async def build_status(self, build_id: str) -> dict | None:
         """``GET /builds/<id>``: the build's status, None when the agent does not know it.

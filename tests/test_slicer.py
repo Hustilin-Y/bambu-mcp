@@ -1155,3 +1155,61 @@ def test_request_sends_the_compile_directive_only_when_there_is_one():
     directive = {"file_sha256": "a" * 64, "triangles": 12, "paint": {"enforce": [[10, 12]], "block": []},
                  "modifiers": [], "copies": 1, "tower": None}
     assert json.loads(request(compile=directive).to_json())["compile"] == directive
+
+
+def test_request_sends_layer_temps_only_when_there_are_some():
+    assert "layer_temps" not in json.loads(request().to_json())
+    body = json.loads(request(layer_temps=((11.0, 245), (21.0, 240))).to_json())
+    assert body["layer_temps"] == [{"z_from_mm": 11.0, "temp": 245}, {"z_from_mm": 21.0, "temp": 240}]
+
+
+# -- calibration builds (filament KB stage 5B) -------------------------------------------------------
+
+
+def _cal_client(status, body=None, text=None):
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, json.loads(request.content), request.headers.get("authorization")))
+        if text is not None:
+            return httpx.Response(status, text=text)
+        return httpx.Response(status, json=body)
+
+    return SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(handler))), seen
+
+
+async def test_start_calibration_build_sends_the_body():
+    client, seen = _cal_client(202, {"build_id": "ab" * 8})
+    body = {"kind": "model", "folder": "temp-tower", "set": {"START_C": 250}}
+    assert await client.start_calibration_build(body) == "ab" * 8
+    ((method, path, sent, auth),) = seen
+    assert (method, path, sent) == ("POST", "/calibration-builds", body) and auth == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "status, body, text, words",
+    [
+        (404, None, "Not Found", "обнови slice-agent"),
+        (405, None, "Method Not Allowed", "обнови slice-agent"),
+        (404, {"error": "not_found"}, None, "папка моделей"),
+        (400, {"error": "bad_request", "detail": "material 'PLA-CF' is not in printer.toml, known: PETG, PLA"}, None,
+         "PLA-CF"),
+        (409, {"error": "busy"}, None, "уже идёт другая сборка"),
+        (500, {"error": "x"}, None, "не принял"),
+    ],
+)
+async def test_start_calibration_build_refusals(status, body, text, words):
+    client, _ = _cal_client(status, body, text)
+    with pytest.raises(FetchError) as caught:
+        await client.start_calibration_build({"kind": "model"})
+    assert words in caught.value.text
+
+
+async def test_start_calibration_build_unreachable():
+    def handler(request):
+        raise httpx.ConnectError("down", request=request)
+
+    client = SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(FetchError) as caught:
+        await client.start_calibration_build({"kind": "model"})
+    assert "не ответил" in caught.value.text

@@ -24,7 +24,7 @@ def test_migration_21_keeps_spools(tmp_path: Path):
         " ALTER TABLE spools DROP COLUMN low_notified_at; PRAGMA user_version = 20; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.net_g) == (sid, "SUNLU", 1000)
     assert (sp.last_dried_on, sp.low_stock_g, sp.low_notified_at) == (None, None, None)

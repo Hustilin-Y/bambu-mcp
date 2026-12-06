@@ -740,3 +740,50 @@ def test_a_job_without_compile_calls_the_slicer_as_today(tmp_path):
     assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
     assert client.post("/slice", files=files(job(compile=None)), headers=AUTH).status_code == 200
     assert all("directive" not in call for call in slicer.calls)
+
+
+# -- per-layer temperatures (filament KB stage 5B) ----------------------------------------------------
+
+LAYERS = [{"z_from_mm": 11.0, "temp": 245}, {"z_from_mm": 21.0, "temp": 240}]
+
+
+def test_layer_temps_reach_the_slicer(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    r = client.post("/slice", files=files(job(layer_temps=LAYERS)), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert slicer.calls[0]["layer_temps"] == ((11.0, 245), (21.0, 240))
+
+
+def test_a_job_without_layer_temps_calls_the_slicer_as_today(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
+    assert "layer_temps" not in slicer.calls[0]
+
+
+def test_bad_layer_temps_422(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    for bad, text in (([{"z_from_mm": 11.0, "temp": 400}], "temp"), ("x", "list"),
+                      ([{"z_from_mm": 21.0, "temp": 240}, {"z_from_mm": 11.0, "temp": 245}], "ascending")):
+        r = client.post("/slice", files=files(job(layer_temps=bad)), headers=AUTH)
+        assert r.status_code == 422 and text in r.json()["detail"], r.text
+    r = client.post("/slice", files=files(job(kit=True, plates=[1], layer_temps=LAYERS)), headers=AUTH)
+    assert r.status_code == 422 and "not a kit" in r.json()["detail"]
+    assert slicer.calls == []
+
+
+def test_a_tower_job_slices_the_layered_copy(tmp_path):
+    stub = StudioStub()
+    slicer = functools.partial(slice_isolated, popen=stub, killer=lambda proc: None)
+    cfg, _, _, client = harness(tmp_path, slicer=slicer)
+    cfg.profiles_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.profiles_dir / "process-standard.json").write_text(
+        json.dumps({"layer_height": "0.2", "initial_layer_print_height": "0.2"}))
+    upload = io.BytesIO()
+    with zipfile.ZipFile(upload, "w") as z:
+        z.writestr("3D/3dmodel.model", "<model/>")
+    r = client.post("/slice", files=files(job(layer_temps=LAYERS), upload=upload.getvalue()), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert stub.argv[-1].endswith("layered.3mf")
+    with zipfile.ZipFile(io.BytesIO(stub.compiled)) as z:
+        xml = z.read("Metadata/custom_gcode_per_layer.xml").decode()
+    assert 'top_z="11.2"' in xml and 'gcode="M104 S240"' in xml
