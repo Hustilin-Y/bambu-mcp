@@ -33,6 +33,8 @@ OUTER_WALL_SPEED_RANGE = (20, 300)  # mm/s, int or float
 # Spellings checked against Studio 02.08 P2S project_settings.config (tests/fixtures/studio).
 SEAM_POSITIONS = ("aligned", "back", "nearest", "random")
 IRONING_TYPES = ("no ironing", "top", "topmost")
+SEAM_SLOPE_TYPES = ("none", "external", "all")
+OUTER_WALL_ACCEL_RANGE = (500, 20000)  # mm/s^2, int
 SUPPORT_TYPES = ("tree(auto)", "normal(auto)")
 BRIM_TYPES = ("no_brim", "auto_brim", "outer_only")
 _OUT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -82,6 +84,8 @@ def _checks(nozzle: str, profile: PrinterProfile | None = None) -> dict:
         "outer_wall_speed": _number_in_range(OUTER_WALL_SPEED_RANGE),
         "seam_position": _choice(SEAM_POSITIONS),
         "ironing_type": _choice(IRONING_TYPES),
+        "outer_wall_acceleration": _in_range(OUTER_WALL_ACCEL_RANGE),
+        "seam_slope_type": _choice(SEAM_SLOPE_TYPES),
     }
 
 
@@ -117,6 +121,9 @@ class Overrides:
             else:
                 text = str(value)
             out.append(f"--{key.replace('_', '-')}={text}")
+            if key == "seam_slope_type" and value != "none":
+                # Studio 02.08 ignores the scarf seam unless this switch is on (spike).
+                out.append("--override-filament-scarf-seam-setting=1")
         return out
 
 

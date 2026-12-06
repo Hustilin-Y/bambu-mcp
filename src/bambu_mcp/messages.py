@@ -476,6 +476,7 @@ def explicit_line(explicit: Mapping) -> str | None:
         "wall_loops", "sparse_infill_density", "sparse_infill_pattern", "enable_support", "brim_type",
         "layer_height", "wall_generator", "top_shell_layers", "bottom_shell_layers", "outer_wall_speed",
         "seam_position", "ironing_type",
+        "outer_wall_acceleration", "seam_slope_type",
     }
     if "enable_support" in explicit and explicit.get("enable_support"):
         covered.add("support_type")
@@ -494,7 +495,7 @@ VARIANTS_TITLE = f"{EMOJI['variants']} Варианты:"
 # Settings a table line names only when they differ from the run's baseline.
 _SHORT_EXTRA_KEYS = (
     "layer_height", "wall_generator", "top_shell_layers", "bottom_shell_layers", "outer_wall_speed",
-    "seam_position", "ironing_type",
+    "seam_position", "ironing_type", "outer_wall_acceleration", "seam_slope_type",
 )
 
 
@@ -675,6 +676,10 @@ def _setting_parts(settings: Mapping) -> list[str]:
     if "ironing_type" in settings:
         ironing = str(settings["ironing_type"])
         parts.append(_IRONING_WORDS.get(ironing, f"разглаживание {md_literal(ironing)}"))
+    if "outer_wall_acceleration" in settings:
+        parts.append(f"ускорение внешней стенки {md_literal(str(settings['outer_wall_acceleration']))}")
+    if "seam_slope_type" in settings and settings["seam_slope_type"] != "none":
+        parts.append("скошенный шов")
     return parts
 
 

@@ -134,6 +134,13 @@ def test_settings_summary_shows_the_new_whitelist_keys():
     ]
 
 
+def test_settings_summary_shows_acceleration_and_scarf():
+    assert _setting_parts({"outer_wall_acceleration": 2000, "seam_slope_type": "all"}) == [
+        "ускорение внешней стенки 2000", "скошенный шов"
+    ]
+    assert _setting_parts({"seam_slope_type": "none"}) == []
+
+
 def test_no_hardcoded_grn_left():
     """The currency symbol comes from the store: only its stored default spells it."""
     src = Path(__file__).resolve().parents[1] / "src"

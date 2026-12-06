@@ -103,9 +103,11 @@ from slice_agent.runner import (
     BRIM_TYPES,
     DENSITY_RANGE,
     IRONING_TYPES,
+    OUTER_WALL_ACCEL_RANGE,
     OUTER_WALL_SPEED_RANGE,
     OVERRIDE_KEYS,
     SEAM_POSITIONS,
+    SEAM_SLOPE_TYPES,
     SHELL_LAYERS_RANGE,
     SUPPORT_TYPES,
     WALL_GENERATORS,
@@ -552,6 +554,8 @@ def _allowed_values(key: str, nozzle: str, profile: PrinterProfile | None = None
         "outer_wall_speed": "a number {}..{} (mm/s)".format(*OUTER_WALL_SPEED_RANGE),
         "seam_position": ", ".join(SEAM_POSITIONS),
         "ironing_type": ", ".join(IRONING_TYPES),
+        "outer_wall_acceleration": "an integer {}..{} (mm/s2)".format(*OUTER_WALL_ACCEL_RANGE),
+        "seam_slope_type": ", ".join(SEAM_SLOPE_TYPES),
     }[key]
 
 
@@ -1577,7 +1581,8 @@ def build_mcp(
         `settings`: {"set": "standard" | "strong" | "draft"} and/or overrides: sparse_infill_density
         (0..100), sparse_infill_pattern, wall_loops (1..10), wall_generator, enable_support,
         support_type, brim_type, curr_bed_type, layer_height, top_shell_layers and
-        bottom_shell_layers (0..20), outer_wall_speed (20..300 mm/s), seam_position, ironing_type.
+        bottom_shell_layers (0..20), outer_wall_speed (20..300 mm/s), seam_position, ironing_type,
+        outer_wall_acceleration (500..20000 mm/s2), seam_slope_type (none, external, all).
         They win over the part's last settings and its hints, and are stored with the job:
         later slices and evaluate_job keep them fixed. `slot` (1..16, 0 the external
         spool) is the owner's choice of slot: pass it only when the owner names one. It is stored with the job. Without it the job's stored slot
