@@ -877,6 +877,42 @@ def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
     return lines
 
 
+RULE_LABELS = {
+    "bed_chamfer": "фаска по низу ({n})",
+    "teardrop": "каплевидные отверстия ({n})",
+    "sacrificial_bridge": "жертвенный мостик ({n})",
+    "overhang_chamfer": "фаски вместо скруглений ({n})",
+}
+ROLES_OFF_TEXT = "роли детали не применены (выключены)"
+ROLES_UNREAD_TEXT = "роли детали не прочитаны"
+
+
+def _rule_text(rule: str, counts: object) -> str:
+    n = sum(v for v in counts.values() if isinstance(v, int)) if isinstance(counts, Mapping) else 0
+    label = RULE_LABELS.get(rule)
+    return label.format(n=n) if label else f"{md_literal(rule)} ({n})"
+
+
+def compiler_line(compiler: Mapping | None) -> str | None:
+    """The slice summary's line on what the part compiler did: its fragments (the role plan's lines,
+    then the CAD side's geometry rules), and why a part's roles were not applied. None with nothing to say.
+
+    ``compiler`` is the job result's ``compiler`` record: ``lines``, ``rules`` ({rule: {unit: n}}),
+    ``roles`` (on or off for this slice) and ``role_map`` ("kept", "unread", None: the manifest names none).
+    """
+    if not isinstance(compiler, Mapping):
+        return None
+    fragments = [str(line) for line in compiler.get("lines") or ()]
+    rules = compiler.get("rules")
+    if isinstance(rules, Mapping):
+        fragments += [_rule_text(str(rule), counts) for rule, counts in rules.items()]
+    if compiler.get("role_map") == "unread":
+        fragments.append(ROLES_UNREAD_TEXT)
+    elif compiler.get("role_map") == "kept" and compiler.get("roles") is False:
+        fragments.append(ROLES_OFF_TEXT)
+    return f"🧩 Компилятор: {', '.join(fragments)}" if fragments else None
+
+
 def render_sliced(
     job: Job,
     plate_results: Sequence[Mapping],
@@ -887,6 +923,7 @@ def render_sliced(
     plate_type: str,
     symbol: str = DEFAULT_SYMBOL,
     lint: Mapping | None = None,
+    compiler: Mapping | None = None,
 ) -> str:
     """The slice summary, plain text.
 
@@ -895,7 +932,7 @@ def render_sliced(
     started now. A kit lists each plate with its total, then the cost lines of the sum.
     The slot's warning (a material mismatch) ends the text, as in the proposal: a job
     sliced without a proposal shows it only here. The linter's ⚠️ lines (``lint``, see ``lint_lines``)
-    follow it.
+    follow it. The part compiler's line (``compiler_line``) comes before those warnings.
     """
     if not plate_results or len(plate_results) != len(costs):
         raise ValueError("render_sliced needs one cost per plate result")
@@ -905,19 +942,21 @@ def render_sliced(
         (int(p["index"]), float(p["minutes"]), sum(float(g) for g in p["grams"].values()), c)
         for p, c in zip(plate_results, costs, strict=True)
     ]
-    warning = [slot_choice.warning] if slot_choice.warning else []
-    warning += lint_lines(lint, named=manifest.kind == "kit")
+    line = compiler_line(compiler)
+    tail = [line] if line else []
+    tail += [slot_choice.warning] if slot_choice.warning else []
+    tail += lint_lines(lint, named=manifest.kind == "kit")
     if manifest.kind != "kit":
         _index, minutes, grams, cost = rows[0]
         cost_lines = render_cost(cost, symbol, start_now=True)
-        return "\n".join([f"{head} {_result_text(minutes, grams)}", *cost_lines, *warning])
+        return "\n".join([f"{head} {_result_text(minutes, grams)}", *cost_lines, *tail])
     lines = [head]
     for i, m, g, c in rows:
         money = f", {_about(money_text(c.total.amount, symbol))}" if isinstance(c, CostBreakdown) else ""
         lines.append(f"Пластина {i}: {_result_text(m, g)}{money}")
     lines.append(f"Всего: {_result_text(sum(r[1] for r in rows), sum(r[2] for r in rows))}")
     lines += render_cost(sum_costs(costs), symbol, start_now=True)
-    return "\n".join([*lines, *warning])
+    return "\n".join([*lines, *tail])
 
 
 # -- printing (phase 3) ----------------------------------------------------------------

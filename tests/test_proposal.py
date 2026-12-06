@@ -314,6 +314,19 @@ def test_render_sliced_unknown_filament_price():
     assert "🧵 пластик: цена неизвестна" in text and "💰 итого 1.68 грн" in text
 
 
+def test_render_sliced_shows_the_compiler_line_before_the_warnings():
+    cost = _cost(14.0, 100.2, 0.39)
+    plates = [{"index": 1, "minutes": 100.2, "grams": {"PETG": 14.04}}]
+    choice = replace(CHOICE, warning="⚠️ слот не тот")
+    compiler = {"lines": ["шов в канале"], "rules": {}}
+    lines = _unescape(render_sliced(_job("part"), plates, [cost], settings=SETTINGS, slot_choice=choice,
+                                    plate_type="Textured PEI Plate", compiler=compiler)).split("\n")
+    assert lines[-2:] == ["🧩 Компилятор: шов в канале", "⚠️ слот не тот"]
+    plain = render_sliced(_job("part"), plates, [cost], settings=SETTINGS, slot_choice=choice,
+                          plate_type="Textured PEI Plate")
+    assert "Компилятор" not in plain
+
+
 def test_render_sliced_kit_lists_plates_and_total():
     raw = _raw("kit")
     amort = Amortization(date(2024, 6, 1), 30000.0, 5000.0, 2.0, "UAH")

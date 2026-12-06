@@ -37,16 +37,19 @@ from bambu_mcp.service import (
     sliced_on_server,
     ControlRefused,
     JobBusy,
+    OLD_AGENT_COMPILE_TEXT,
     PlateRefRefused,
     PrepareResult,
     PrintRefused,
     Service,
     build_notifier,
     notify_dedupe,
+    roles_on,
 )
 from bambu_mcp.slicer import FetchError, SliceOutcome, WakeError
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import SentRef
+from roles_fixtures import part as role_part
 
 FIXTURES = Path(__file__).parent / "fixtures" / "p2s"
 T0 = datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
@@ -6221,3 +6224,150 @@ async def test_sliced_result_lint_is_null_from_an_older_agent(tmp_path):
     job = await service.slice_job(add_job(store, service._settings).id)
     assert json.loads(job.result_json)["lint"] is None
     store.close()
+
+
+# -- the part compiler: role plan, directive, summary line -------------------------------------
+
+_TODAY_KEYS = {"job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type", "overrides"}
+
+
+def add_role_job(store: Store, settings: Settings, tmp_path: Path, *, sidecar: bool = True, **changes):
+    """The roles fixture box as a job: its manifest names the role map (sent with it unless ``sidecar`` is False)."""
+    folder = tmp_path / "cad"
+    folder.mkdir(exist_ok=True)
+    path, roles, manifest = role_part(folder)
+    manifest.update({"roles": "box.roles.json", **changes})
+    if manifest["roles"] is None:
+        del manifest["roles"]
+    return jobs_module.create_job_from_bytes(
+        store, settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles if sidecar else None
+    )
+
+
+def role_service(tmp_path, *, roles_default: bool, slicer=None):
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    service._settings = replace(service._settings, roles_default=roles_default)
+    add_spool(store)
+    return service, store, notifier
+
+
+def test_roles_on_takes_the_jobs_choice_over_the_default(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    assert roles_on(job, service._settings) is False
+    assert roles_on(job, replace(service._settings, roles_default=True)) is True
+    store.update_job(job.id, compile_json=json.dumps({"roles": True, "copies": None, "tower": None}))
+    assert roles_on(store.job(job.id), service._settings) is True
+    store.update_job(job.id, compile_json=json.dumps({"roles": False, "copies": None, "tower": None}))
+    assert roles_on(store.job(job.id), replace(service._settings, roles_default=True)) is False
+    store.update_job(job.id, compile_json=json.dumps({"roles": None, "copies": 2, "tower": None}))
+    assert roles_on(store.job(job.id), replace(service._settings, roles_default=True)) is True
+    store.update_job(job.id, compile_json="not json")
+    assert roles_on(store.job(job.id), service._settings) is False
+    store.close()
+
+
+async def test_roles_off_sends_todays_job(tmp_path):  # Review Focus 4
+    service, store, notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    plain = add_role_job(store, service._settings, tmp_path, roles=None)  # the same part as before roles existed
+    await service.slice_job(job.id)
+    await service.slice_job(plain.id)
+    sent, today = (json.loads(r.to_json()) for r in service._slicer.requests)
+    assert set(sent) == _TODAY_KEYS and "outer_wall_acceleration" not in sent["overrides"]
+    assert {**sent, "job_id": None} == {**today, "job_id": None}
+    assert sent["overrides"] == json.loads(store.job(job.id).settings_json)
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: роли детали не применены (выключены)" in summary
+    assert json.loads(store.job(job.id).result_json)["compiler"]["roles"] is False
+    assert json.loads(store.job(plain.id).result_json)["compiler"] is None
+    store.close()
+
+
+async def test_roles_on_sends_the_directive_and_keeps_settings_clean(tmp_path):
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path, rules={"bed_chamfer": {"edges": 4}})
+    await service.slice_job(job.id)
+    (req,) = service._slicer.requests
+    sent = json.loads(req.to_json())
+    assert sent["compile"]["paint"]["enforce"] == [[10, 12]]
+    assert sent["compile"]["file_sha256"] == job.file_sha256 and sent["compile"]["triangles"] == 12
+    assert sent["overrides"]["outer_wall_acceleration"] == 2000
+    done = store.job(job.id)
+    assert "outer_wall_acceleration" not in json.loads(done.settings_json)
+    compiler = json.loads(done.result_json)["compiler"]
+    assert compiler["roles"] is True and compiler["role_map"] == "kept"
+    assert compiler["overrides"] == {"outer_wall_acceleration": 2000}
+    assert compiler["directive"] == sent["compile"] and compiler["rules"] == {"bed_chamfer": {"edges": 4}}
+    assert compiler["lines"][0] == "шов в канале"
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: шов в канале, " in summary and "фаска по низу (4)" in summary
+    store.close()
+
+
+async def test_an_explicit_setting_beats_the_role_default(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id, {"outer_wall_acceleration": 5000})
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["overrides"]["outer_wall_acceleration"] == 5000 and "compile" in sent
+    assert "outer_wall_acceleration" not in json.loads(store.job(job.id).result_json)["compiler"]["overrides"]
+    store.close()
+
+
+async def test_old_agent_gets_a_clear_line(tmp_path):  # Review Focus 3
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: compile"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_readymade_job_never_compiles(tmp_path):  # spec item 9
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_job(store, service._settings)  # no `roles` in the manifest
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert set(sent) == _TODAY_KEYS
+    assert json.loads(store.job(job.id).result_json)["compiler"] is None
+    await drain(service)
+    assert not any("Компилятор" in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_a_kit_never_gets_a_role_plan(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_job(store, service._settings, kind="kit", roles="desk.roles.json")  # no sidecar: a note
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert "compile" not in sent and set(sent["overrides"]) == set(json.loads(store.job(job.id).settings_json))
+    assert json.loads(store.job(job.id).result_json)["compiler"] is None
+    store.close()
+
+
+async def test_a_role_map_not_kept_says_so_in_the_summary(tmp_path):
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False)
+    assert (jobs_module.job_dir(service._settings, job.id) / jobs_module.ROLES_NOTE_FILE).exists()
+    await service.slice_job(job.id)
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: роли детали не прочитаны" in summary
+    store.close()
+
+
+async def test_print_snapshot_carries_the_compiler(harness):
+    service, job, _printer = await print_harness(harness)
+    compiler = {"roles": True, "role_map": "kept", "overrides": {}, "directive": None, "lines": ["шов в канале"],
+                "rules": {}}
+    _set_result(harness, job, compiler=compiler)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert json.loads(row.slice_json)["compiler"] == compiler
+    assert passport(harness.store, row.id)["compiler"] == compiler

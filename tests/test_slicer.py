@@ -1123,3 +1123,10 @@ async def test_slice_client_fetches_a_model_role_map(tmp_path):
             await client.fetch_model_roles(entry["id"])
         with pytest.raises(ValueError):
             await client.fetch_model_roles("../x")
+
+
+def test_request_sends_the_compile_directive_only_when_there_is_one():
+    assert "compile" not in json.loads(request().to_json())
+    directive = {"file_sha256": "a" * 64, "triangles": 12, "paint": {"enforce": [[10, 12]], "block": []},
+                 "modifiers": [], "copies": 1, "tower": None}
+    assert json.loads(request(compile=directive).to_json())["compile"] == directive

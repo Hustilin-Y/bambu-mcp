@@ -506,3 +506,24 @@ def test_price_drop_notice():
     assert paid.endswith("[Открыть](https://shop.example.ua/p%281%29)")
     for t in (text, paid):
         assert "—" not in t and ";" not in t
+
+
+def test_compiler_line():
+    from bambu_mcp.messages import compiler_line
+
+    assert compiler_line({"lines": ["шов в канале"], "rules": {"bed_chamfer": {"edges": 4}}}) == \
+        "🧩 Компилятор: шов в канале, фаска по низу (4)"
+    assert compiler_line(None) is None
+    assert compiler_line({"roles": True, "role_map": "kept", "lines": [], "rules": {}}) is None
+    rules = {"teardrop": {"holes": 2}, "sacrificial_bridge": {"holes": 1}, "overhang_chamfer": {"edges": 3, "faces": 2},
+             "new_rule": {"edges": 1}}
+    assert compiler_line({"lines": [], "rules": rules}) == (
+        "🧩 Компилятор: каплевидные отверстия (2), жертвенный мостик (1), фаски вместо скруглений (5), "
+        "new\\_rule (1)"
+    )
+    off = {"roles": False, "role_map": "kept", "lines": [], "rules": {}}
+    assert compiler_line(off) == "🧩 Компилятор: роли детали не применены (выключены)"
+    unread = {"roles": True, "role_map": "unread", "lines": [], "rules": {"bed_chamfer": {"edges": 1}}}
+    assert compiler_line(unread) == "🧩 Компилятор: фаска по низу (1), роли детали не прочитаны"
+    for text in (compiler_line(off), compiler_line(unread)):
+        assert "—" not in text and ";" not in text

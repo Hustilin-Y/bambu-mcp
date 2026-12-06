@@ -23,7 +23,7 @@ import secrets as _secrets
 import shutil
 import signal
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -36,8 +36,10 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
+from bambu_mcp import rolemap
 from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
+from bambu_mcp.compiler import RolePlan, Small, plan_roles
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.prices import track as price_track
 from bambu_mcp.prices.fetch import new_client as new_prices_client
@@ -431,6 +433,9 @@ class SlicePlan:
     # The generated preset of each linked spool (filament_resolve), None for an unlinked one:
     # one entry for a single-filament job with a spool, else aligned with ``presets``.
     resolutions: tuple[Resolution | None, ...] = ()
+    # What the part compiler adds (``Service._role_plan``): its overrides go over ``settings`` in the
+    # request only, so ``settings`` (stored as ``settings_json``) never holds a role key. None: nothing.
+    role_plan: RolePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -1909,6 +1914,7 @@ class Service:
             "explicit": stored(job.explicit_json),
             "filament_presets": result.get("filament_presets"),
             "lint": lint.get(str(plate)) if plate is not None and isinstance(lint, dict) else None,
+            "compiler": result.get("compiler"),
             "file_sha256": job.file_sha256,
             "plate": plate,
         }
@@ -2173,13 +2179,16 @@ class Service:
         base = None
         if goal_now[2] != "fallback":
             base = goal_base(base_goal, None) if base_goal else goal_base(goal_now[0], goal_now[1])
+        point = base or {}  # the goal's own base point, before the last job joins it
         # The last job is another job of the part: the job's own earlier slice is never a layer
         # (a goal change must not slice the old settings again).
         last = last_settings(history, job.name, exclude_id=job.id)
         if base is not None and last is not None and _last_primary(history, job.name, job.id) == base_key:
             base = {**base, **last}  # R4: the same goal keeps what the last job (or its variant) chose
+        owner = {**_explicit(job), **(explicit or {})}
+        locked = layer_lock(manifest)
         settings = resolve_settings(
-            {**_explicit(job), **(explicit or {})},
+            owner,
             last,
             job_hints(manifest),
             named_set,
@@ -2187,8 +2196,11 @@ class Service:
             variant=variant,
             checks=manifest.checks,
             nozzle=nozzle,
-            locked=layer_lock(manifest),
+            locked=locked,
         )
+        # Precedence: the owner's words > the goal > role defaults. A role key never replaces these layers.
+        fixed = {*owner, *locked, *(variant or {}), *point}
+        role_plan = self._role_plan(job, manifest, settings, fixed, base_key)
         wanted, _reason = job_material(manifest)
         trays = self._state.trays
         spools: dict[tuple[int, int], Spool] = {}
@@ -2202,9 +2214,8 @@ class Service:
         if not multi and slots:
             raise ValueError("this job uses one filament: pass slot, not slots")
         if multi:
-            return self._multi_plan(
-                job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now
-            )
+            plan = self._multi_plan(job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now)
+            return replace(plan, role_plan=role_plan)
         number = slot if slot is not None else job.slot
         forced = slot_position(number, self._settings.profile.max_slot_number) if number is not None else None
         choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced)
@@ -2225,8 +2236,53 @@ class Service:
             filament=(spool.filament_preset or None) if spool else None,
             usable=tuple(usable_slots(trays, spools)),
             goal=goal_now,
+            role_plan=role_plan,
         )
         return self._resolved(plan, self._known_bases)
+
+    def _role_plan(
+        self, job: Job, manifest: Manifest, settings: Mapping[str, object], fixed: Collection[str], goal: str
+    ) -> RolePlan | None:
+        """What the part compiler adds to a slice of ``job`` made with ``settings``: role overrides
+        (none for a key in ``fixed``), the slice-agent directive and the summary fragments.
+
+        None when it adds nothing: a kit, a part whose manifest names no role map (a readymade job),
+        and a part with its roles off (or its role map not kept) and no small-part choice.
+        ``goal`` is the primary goal key ("fallback" counts as balanced).
+        """
+        if manifest.kind == "kit" or manifest.roles is None:
+            return None
+        small = _small_choice(job)
+        on = roles_on(job, self._settings)
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id)) if on else None
+        if loaded is None and small == Small():
+            return None
+        rm, facts = loaded if loaded is not None else (None, None)
+        height = facts.height_mm if facts is not None else _part_height(manifest)
+        return plan_roles(
+            rm, facts, goal=goal, settings=settings, fixed=fixed, file_sha256=job.file_sha256,
+            height_mm=height, small=small,
+        )
+
+    def _compiler_record(self, job: Job, plan: SlicePlan) -> dict[str, Any] | None:
+        """The job result's ``compiler``: what the part compiler applied to this slice, and why the
+        part's roles were not (``roles`` off, ``role_map`` "unread"). None for a job it never concerns."""
+        manifest, role_plan = plan.manifest, plan.role_plan
+        named = manifest.kind != "kit" and manifest.roles is not None
+        if not (named or manifest.rules or role_plan is not None):
+            return None
+        role_map = None
+        if named:
+            kept = rolemap.load(jobs_module.job_dir(self._settings, job.id)) is not None
+            role_map = "kept" if kept else "unread"
+        return {
+            "roles": named and roles_on(job, self._settings),
+            "role_map": role_map,
+            "overrides": dict(role_plan.overrides) if role_plan is not None else {},
+            "directive": role_plan.directive if role_plan is not None else None,
+            "lines": list(role_plan.lines) if role_plan is not None else [],
+            "rules": {rule: dict(counts) for rule, counts in manifest.rules.items()},
+        }
 
     def _multi_plan(
         self,
@@ -2518,8 +2574,9 @@ class Service:
         return data
 
     async def _slice_once(self, job: Job, plan: SlicePlan, slicer: Slicer, data: bytes) -> SliceOutcome:
-        """One ``/slice`` with ``plan.settings`` (one retry when the agent is busy): an ``ok``
-        outcome with a file, else ``_SliceFailed``."""
+        """One ``/slice`` with ``plan.settings`` and the role plan's overrides and directive (one
+        retry when the agent is busy): an ``ok`` outcome with a file, else ``_SliceFailed``."""
+        role_plan = plan.role_plan
         request = SliceRequest(
             job_id=job.id,
             name=slug(job.name),
@@ -2529,11 +2586,12 @@ class Service:
             process_set=PROCESS_SET,
             filament=plan.filament,
             plate_type=plan.plate_type,
-            overrides=plan.settings,
+            overrides={**plan.settings, **role_plan.overrides} if role_plan is not None else plan.settings,
             filaments=plan.presets,
             colors=plan.colors,
             filament_overrides=tuple(None if r is None else r.overrides() for r in plan.resolutions),
             filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
+            compile=role_plan.directive if role_plan is not None else None,
         )
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
@@ -2554,6 +2612,8 @@ class Service:
             if request.has_copy and re.search(r"unknown job field: filament_(?:overrides|names)", detail):
                 slicer.forget_bases()  # asked again once the agent is updated
                 raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
+            if request.compile is not None and re.search(r"unknown job field: compile\b", detail):
+                raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
             if request.has_copy and re.search(r"unknown filament", detail):
                 slicer.forget_bases()  # the cached list named a base the agent no longer resolves
             raise _SliceFailed(detail, md_literal(detail))
@@ -2585,6 +2645,7 @@ class Service:
         except Exception:
             log.exception("job %d: plate picture failed, sending the text alone", job.id)
             png = None
+        compiler = self._compiler_record(job, plan)
         text = render_sliced(
             job,
             plates,
@@ -2594,6 +2655,7 @@ class Service:
             plate_type=plan.plate_type,
             symbol=self._store.currency()[1],
             lint=outcome.lint,
+            compiler=compiler,
         )
         broken = goal_warning(plan.goal[0], plan.settings)
         if broken:
@@ -2619,6 +2681,7 @@ class Service:
             "filament": plan.filament,
             "filament_presets": _presets_record(plan),
             "lint": outcome.lint,  # None: an older agent or nothing usable
+            "compiler": compiler,  # None: the part compiler does not concern this job
             "slicer_version": outcome.slicer_version,
             "file_sha256": outcome.sha256,  # None from an older agent: the print asks for a re-slice
             "sliced_at": now.astimezone(UTC).isoformat(),
@@ -2993,7 +3056,8 @@ class Service:
             progress["done"] = n - 1
             if entries:
                 progress["variants"] = [_progress_entry(e) for e in entries]
-            variant_plan = replace(plan, settings=settings)
+            # The role plan was made for the run's own settings: the variants slice without it for now.
+            variant_plan = replace(plan, settings=settings, role_plan=None)
             try:
                 outcome = await self._slice_once(job, variant_plan, slicer, data)
             except _SliceFailed as exc:
@@ -5061,6 +5125,35 @@ def _last_color(history: list[Job], name: str) -> str | None:
 
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
+OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали"
+
+
+def roles_on(job: Job, settings: Settings) -> bool:
+    """Whether a slice of ``job`` applies its part roles: the owner's choice stored with the job
+    (``compile_json["roles"]``) when made, else ``roles_default``."""
+    chosen = (_loads_dict(job.compile_json) or {}).get("roles")
+    return chosen if isinstance(chosen, bool) else settings.roles_default
+
+
+def _small_choice(job: Job) -> Small:
+    """The owner's small-part choice stored with the job (``compile_json``), none made: ``Small()``."""
+    chosen = _loads_dict(job.compile_json) or {}
+    copies = chosen.get("copies")
+    if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
+        copies = 1
+    return Small(copies=copies, tower=chosen.get("tower") is True)
+
+
+def _part_height(manifest: Manifest) -> float:
+    """The part's height from its manifest objects (``bbox_mm`` z), 0 when none says."""
+    heights = [
+        float(box[2])
+        for plate in manifest.plates
+        for obj in plate.objects
+        if isinstance(box := obj.get("bbox_mm"), list) and len(box) == 3
+        and isinstance(box[2], int | float) and not isinstance(box[2], bool)
+    ]
+    return max(heights, default=0.0)
 
 
 def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:

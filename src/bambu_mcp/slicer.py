@@ -198,6 +198,9 @@ class SliceRequest:
     # Left out of the JSON when no entry has a copy, so an older agent slices unlinked spools.
     filament_overrides: tuple[Mapping[str, float | int] | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
+    # The part compiler's directive (bambu_mcp.compiler.plan_roles), left out of the JSON when None:
+    # a job without one is the same request an older agent knows.
+    compile: Mapping | None = None
 
     @property
     def has_copy(self) -> bool:
@@ -235,6 +238,7 @@ class SliceRequest:
                     else {}
                 ),
                 **self._copy_fields(),
+                **({"compile": dict(self.compile)} if self.compile is not None else {}),
             }
         ).encode("utf-8")
 

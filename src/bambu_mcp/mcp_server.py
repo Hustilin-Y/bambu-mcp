@@ -1979,8 +1979,9 @@ def build_mcp(
         Studio or whose start was not confirmed) and the printer firmware (null only until the printer has
         reported its version), the G-code linter's findings
         for the printed plate (`lint`), `slice_source` ("print": the slice snapshot taken at the start, or the
-        job's current result for older prints, which a re-slice may have changed),
-        its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
+        job's current result for older prints, which a re-slice may have changed), `compiler` (what the
+        part compiler applied: role overrides, the slice-agent directive, its summary lines and the CAD
+        geometry rules, null for a print sliced without it), its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
         with null model and slicer."""
         try:
             return print_passport_of(store, print_id)

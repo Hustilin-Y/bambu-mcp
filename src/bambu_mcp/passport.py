@@ -46,7 +46,7 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
     if row is None:
         raise UnknownPrint(f"print {print_id} not found")
     job = store.job(row.job_id) if row.job_id is not None else None
-    model = slicer = filaments = lint = slice_source = None
+    model = slicer = filaments = lint = slice_source = compiler = None
     if job is not None:
         manifest, result = _object(job.manifest_json), _object(job.result_json)
         source = manifest.get("source") if isinstance(manifest.get("source"), dict) else {}
@@ -73,6 +73,7 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
         }
         filaments = snap.get("filament_presets")
         lint = snap.get("lint")
+        compiler = snap.get("compiler")  # what the part compiler applied, None before it existed
     scans = []
     for scan in store.scans_for_print(print_id):
         report = _object(scan.report_json)
@@ -100,5 +101,6 @@ def passport(store: Store, print_id: int) -> dict[str, Any]:
         "firmware": row.firmware,
         "k": K_NOTE,
         "lint": lint,
+        "compiler": compiler,
         "scans": scans,
     }
