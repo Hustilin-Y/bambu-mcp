@@ -637,3 +637,34 @@ def test_bad_filament_lists_422(tmp_path, changes):
     r = client.post("/slice", files=files(job(**changes)), headers=AUTH)
     assert r.status_code == 422, r.text
     assert slicer.calls == []
+
+
+def test_model_roles_serves_the_named_sidecar_from_out_only(tmp_path):
+    cfg = dataclasses.replace(make_cfg(tmp_path), models_dir=tmp_path / "cad")
+    out = cfg.models_dir / "parts" / "lamp" / "out"
+    out.mkdir(parents=True)
+    (out / "lamp.preview.bin").write_bytes(b"CWPVlamp")
+    (out / "lamp.3mf").write_bytes(b"PK")
+    (tmp_path / "cad" / "secret.roles.json").write_bytes(b"secret")
+
+    def manifest(**extra):
+        (out / "lamp.print.json").write_text(json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64, **extra}))
+
+    app = create_app(cfg, slicer=FakeSlicer(), pc_agent=PcAgent().client())
+    client = TestClient(app, raise_server_exceptions=False)
+    (entry,) = client.get("/models", headers=AUTH).json()["models"]
+    url = f"/models/{entry['id']}/roles"
+
+    manifest()
+    assert client.get(url, headers=AUTH).status_code == 404  # none named
+    manifest(roles="lamp.roles.json")
+    assert client.get(url, headers=AUTH).status_code == 404  # named, not there
+    (out / "lamp.roles.json").write_bytes(b'{"schema": 1}')
+    got = client.get(url, headers=AUTH)
+    assert got.status_code == 200 and got.content == b'{"schema": 1}'
+    assert client.get(url).status_code == 401
+    manifest(roles="../../secret.roles.json")
+    assert client.get(url, headers=AUTH).status_code == 404  # out of the model's own out/
+    manifest(roles="lamp.roles.json")
+    (out / "lamp.roles.json").write_bytes(b" " * (2 * 1024 * 1024 + 1))
+    assert client.get(url, headers=AUTH).status_code == 413

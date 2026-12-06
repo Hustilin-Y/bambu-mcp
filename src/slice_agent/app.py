@@ -84,6 +84,7 @@ from slice_agent.toolpath import build_toolpaths
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_JOB_BYTES = 64 * 1024
 MAX_PLATES = 50
+SIDECAR_MAX_BYTES = 2 * 1024 * 1024  # rolemap.SIDECAR_MAX_BYTES, the server's cap on a role map
 MODEL_FILE_MAX = 20 * 1024 * 1024  # bambu-service's job intake cap (jobs.MAX_FILE_BYTES)
 MAX_JOB_ID = 10**12
 MAX_NAME = 60  # keeps sliced_dir\.work-<out>\<out>.gcode.3mf well under MAX_PATH
@@ -789,6 +790,26 @@ class SliceAgent:
             return _error(413, "too_large")
         return FileResponse(path, media_type="application/octet-stream")
 
+    async def model_roles(self, request: Request) -> Response:
+        """The role map sidecar a model's manifest names in ``roles``, only from the model's own ``out/``."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        model = await self._model(request)
+        data = None if model is None or model.manifest is None else read_manifest(model.manifest)
+        named = None if data is None else data.get("roles")
+        if not isinstance(named, str) or not named:
+            return _error(404, "not_found")
+        out = model.preview.parent
+        try:
+            path = (out / named).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return _error(404, "not_found")
+        if path.parent != out or not path.is_file():
+            return _error(404, "not_found")
+        if path.stat().st_size > SIDECAR_MAX_BYTES:
+            return _error(413, "too_large")
+        return FileResponse(path, media_type="application/json")
+
     async def model_file(self, request: Request) -> Response:
         if not self.authorized(request):
             return self.unauthorized()
@@ -853,6 +874,7 @@ def create_app(
             Route("/models/{id}/build", agent.build, methods=["POST"]),
             Route("/models/{id}/manifest", agent.model_manifest, methods=["GET"]),
             Route("/models/{id}/file", agent.model_3mf, methods=["GET"]),
+            Route("/models/{id}/roles", agent.model_roles, methods=["GET"]),
             Route("/builds/{build_id}", agent.build_status, methods=["GET"]),
             Route("/models/{id}/{kind}", agent.model_file, methods=["GET"]),
         ],

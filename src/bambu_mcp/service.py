@@ -1350,6 +1350,22 @@ class Service:
                 return job.id
         return None
 
+    @staticmethod
+    async def _pc_roles(key: str, manifest: bytes, slicer: Any) -> bytes | None:
+        """The role map sidecar of a PC model whose manifest names one. Never fails the job: an agent
+        without it, or one that cannot be asked, gives a plain job (intake notes the missing role map)."""
+        try:
+            named = json.loads(manifest).get("roles")
+        except (ValueError, AttributeError, RecursionError):
+            return None
+        if not named:
+            return None
+        try:
+            return await slicer.fetch_model_roles(key)
+        except FetchError as exc:
+            log.info("role map of PC model %s not fetched: %s", key, exc)
+            return None
+
     async def _pc_job(self, model_id: str, key: str, slicer: Any) -> None:
         incoming = jobs_module.incoming_dir(self._settings)
         path = incoming / f".pc-{_secrets.token_hex(8)}.3mf"
@@ -1357,8 +1373,9 @@ class Service:
             await self._wake_pc(slicer)
             manifest = await slicer.fetch_model_manifest(key)
             await slicer.fetch_model_3mf(key, path)  # streamed to disk
+            roles = await self._pc_roles(key, manifest, slicer)
             job = await asyncio.to_thread(
-                jobs_module.create_job_from_files, self._store, self._settings, manifest, path
+                jobs_module.create_job_from_files, self._store, self._settings, manifest, path, roles
             )
             preview = self.catalog.file(model_id, "preview.bin")
             if preview is not None:

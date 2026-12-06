@@ -5,9 +5,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from roles_fixtures import part
 
+from bambu_mcp import rolemap
 from bambu_mcp.config import Settings
-from bambu_mcp.jobs import JobBusy, job_dir
+from bambu_mcp.jobs import ROLES_NOTE_FILE, JobBusy, job_dir
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.service import Service
 from bambu_mcp.slicer import FetchError
@@ -333,4 +335,51 @@ async def test_a_build_gives_up_after_several_failed_reads(tmp_path):
     service.start_build("p-" + PC_ID)
     task = await finished(service, "p-" + PC_ID)
     assert task["state"] == "failed" and task["error"] == "ПК не ответил"
+    store.close()
+
+
+# -- the role map of a PC model --------------------------------------------------------------
+
+class PartSlicer(ModelSlicer):
+    """A PC model that is a cad-workshop part, with or without a role map to give."""
+
+    def __init__(self, tmp_path, *, names_roles=True, roles="ok"):
+        super().__init__(printable=True)
+        self.model, self.sidecar, manifest = part(tmp_path / "pc")
+        if names_roles:
+            manifest["roles"] = "box.roles.json"
+        self.manifest = json.dumps(manifest).encode()
+        self.roles = roles
+        self.roles_asked = 0
+
+    async def fetch_model_manifest(self, model):
+        return self.manifest
+
+    async def fetch_model_3mf(self, model, dest, max_bytes=0):
+        Path(dest).write_bytes(self.model.read_bytes())
+
+    async def fetch_model_roles(self, model):
+        self.roles_asked += 1
+        if self.roles == "error":
+            raise FetchError("down", "ПК не отдал карту ролей")
+        return None if self.roles == "none" else self.sidecar
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "kept", "asked"),
+    [({}, True, 1), ({"roles": "none"}, False, 1), ({"roles": "error"}, False, 1), ({"names_roles": False}, False, 0)],
+    ids=["kept", "agent-has-none", "agent-errors", "manifest-names-none"],
+)
+async def test_a_pc_job_keeps_the_role_map(tmp_path, kwargs, kept, asked):
+    (tmp_path / "pc").mkdir()
+    slicer = PartSlicer(tmp_path, **kwargs)
+    service, store, _ = model_service(tmp_path, slicer)
+    await service.sync_models()
+    assert service.start_model_job("p-" + PC_ID) is None
+    await finished(service, "p-" + PC_ID)
+    job_id = service.model_tasks()["p-" + PC_ID]["job_id"]
+    folder = job_dir(service._settings, job_id)
+    assert (rolemap.load(folder) is not None) is kept
+    assert (folder / ROLES_NOTE_FILE).exists() is (not kept and "names_roles" not in kwargs)
+    assert slicer.roles_asked == asked
     store.close()

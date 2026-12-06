@@ -1105,3 +1105,21 @@ async def test_huge_feature_volume_is_ignored_not_fatal():
     outcome = await Agent(httpx.Response(200, content=text.encode(),
                                          headers={"content-type": "application/json"})).client().slice(request(), UPLOAD)
     assert outcome.status == "ok" and "features" not in outcome.plates[0]
+
+
+async def test_slice_client_fetches_a_model_role_map(tmp_path):
+    app = _printable_app(tmp_path)
+    out = tmp_path / "cad" / "parts" / "lamp" / "out"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        (entry,) = await client.list_models()
+        assert await client.fetch_model_roles(entry["id"]) is None  # the manifest names none
+        (out / "lamp.roles.json").write_bytes(b'{"schema": 1}')
+        (out / "lamp.print.json").write_text(
+            json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64, "roles": "lamp.roles.json"}))
+        assert await client.fetch_model_roles(entry["id"]) == b'{"schema": 1}'
+        (out / "lamp.roles.json").write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        with pytest.raises(FetchError):
+            await client.fetch_model_roles(entry["id"])
+        with pytest.raises(ValueError):
+            await client.fetch_model_roles("../x")

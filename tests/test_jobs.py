@@ -6,13 +6,16 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from roles_fixtures import part
 from starlette.testclient import TestClient
 
-from bambu_mcp import jobs
+from bambu_mcp import jobs, rolemap
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.jobs import (
+    ROLES_NOTE_FILE,
     JobError,
     JobTooLarge,
+    JobUpload,
     create_job_from_bytes,
     create_job_from_path,
     job_dir,
@@ -502,3 +505,117 @@ def test_ready_3mf_refusal_is_russian(store, settings, tmp_path):
     assert "это не 3MF" in str(e.value)
     assert str(tmp_path) not in str(e.value)
     assert store.jobs(10) == []
+
+
+# -- the role map of a cad-workshop part ---------------------------------------------------
+
+def _part_files(tmp_path: Path, **changes):
+    """(manifest path, sidecar bytes) of a part written to tmp_path/out, the manifest naming its role map."""
+    out = tmp_path / "out"
+    out.mkdir()
+    _path, sidecar, manifest = part(out)
+    (out / "box.roles.json").write_bytes(sidecar)
+    manifest_path = out / "box.print.json"
+    manifest_path.write_text(json.dumps({**manifest, "roles": "box.roles.json", **changes}), encoding="utf-8")
+    return manifest_path, sidecar
+
+
+def test_path_intake_keeps_the_role_map(tmp_path, store, settings):
+    manifest_path, sidecar = _part_files(tmp_path)
+    job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert rolemap.load(job_dir(settings, job.id)) is not None
+    assert (job_dir(settings, job.id) / rolemap.ROLES_FILE).read_bytes() == sidecar
+    assert not (job_dir(settings, job.id) / ROLES_NOTE_FILE).exists()
+
+
+def test_a_manifest_without_roles_leaves_no_note(tmp_path, store, settings):
+    manifest_path, _ = _part_files(tmp_path)
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del data["roles"]
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+    job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert not (job_dir(settings, job.id) / ROLES_NOTE_FILE).exists()
+    assert rolemap.load(job_dir(settings, job.id)) is None
+
+
+def test_stale_role_map_makes_a_plain_job(tmp_path, store, settings, caplog):
+    manifest_path, sidecar = _part_files(tmp_path)
+    stale = json.loads(sidecar)
+    stale["file_sha256"] = "0" * 64
+    (tmp_path / "out" / "box.roles.json").write_text(json.dumps(stale), encoding="utf-8")
+    with caplog.at_level("INFO", logger="bambu_mcp.jobs"):
+        job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert rolemap.load(job_dir(settings, job.id)) is None
+    assert "another build" in (job_dir(settings, job.id) / ROLES_NOTE_FILE).read_text()
+    assert any("not kept" in r.getMessage() for r in caplog.records)
+    assert not (job_dir(settings, job.id) / rolemap.FACTS_FILE).exists()
+
+
+def test_missing_role_map_file_makes_a_plain_job(tmp_path, store, settings):
+    manifest_path, _ = _part_files(tmp_path)
+    (tmp_path / "out" / "box.roles.json").unlink()
+    job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert rolemap.load(job_dir(settings, job.id)) is None
+    assert "not found" in (job_dir(settings, job.id) / ROLES_NOTE_FILE).read_text()
+
+
+def test_role_map_outside_the_root_is_not_read(tmp_path, store, settings):
+    root = tmp_path / "root"
+    root.mkdir()
+    _part_files(tmp_path)
+    outside = tmp_path / "elsewhere.roles.json"
+    (tmp_path / "out" / "box.roles.json").replace(outside)
+    inner = root / "out"
+    inner.mkdir()
+    for name in ("box.3mf", "box.print.json"):
+        (tmp_path / "out" / name).replace(inner / name)
+    try:
+        os.symlink(outside, inner / "box.roles.json")
+    except (OSError, NotImplementedError):
+        pytest.skip("no symlinks here")
+    job = create_job_from_path(store, settings, inner / "box.print.json", root)
+    assert rolemap.load(job_dir(settings, job.id)) is None
+    assert "outside" in (job_dir(settings, job.id) / ROLES_NOTE_FILE).read_text()
+
+
+def test_oversized_role_map_makes_a_plain_job(tmp_path, store, settings):
+    manifest_path, _ = _part_files(tmp_path)
+    (tmp_path / "out" / "box.roles.json").write_bytes(b" " * (rolemap.SIDECAR_MAX_BYTES + 1))
+    job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert rolemap.load(job_dir(settings, job.id)) is None
+    assert (job_dir(settings, job.id) / ROLES_NOTE_FILE).exists()
+
+
+def test_bytes_intake_without_the_sidecar_notes_it(tmp_path, store, settings):
+    manifest_path, sidecar = _part_files(tmp_path)
+    manifest = manifest_path.read_bytes()
+    model = (tmp_path / "out" / "box.3mf").read_bytes()
+    plain = create_job_from_bytes(store, settings, manifest, model)
+    assert "not sent" in (job_dir(settings, plain.id) / ROLES_NOTE_FILE).read_text()
+    kept = create_job_from_bytes(store, settings, manifest, model, sidecar)
+    assert rolemap.load(job_dir(settings, kept.id)) is not None
+
+
+def test_upload_takes_an_optional_roles_part(tmp_path, store, settings):
+    manifest_path, sidecar = _part_files(tmp_path)
+    model = (tmp_path / "out" / "box.3mf").read_bytes()
+    app = build_app(_Service(), store, SECRETS, settings, camera=_no_camera, max_job_file_bytes=1 << 20)
+    files = [
+        ("manifest", ("m.json", manifest_path.read_bytes(), "application/json")),
+        ("file", ("box.3mf", model, "application/octet-stream")),
+        ("roles", ("box.roles.json", sidecar, "application/json")),
+    ]
+    with TestClient(app, base_url=BASE_URL) as c:
+        r = _post(c, files)
+        assert r.status_code == 201, r.text
+        assert rolemap.load(job_dir(settings, r.json()["job_id"])) is not None
+        r = _post(c, files + [files[2]])
+        assert r.status_code == 422  # roles twice
+
+
+def test_upload_roles_part_is_capped():
+    upload = JobUpload(b"abc", Path("."), 1000, 1000, max_roles=8)
+    upload._part = "roles"
+    upload.roles = bytearray()
+    with pytest.raises(JobTooLarge):
+        upload._part_data(b"123456789", 0, 9)

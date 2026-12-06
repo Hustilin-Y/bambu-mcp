@@ -2299,7 +2299,10 @@ def _jobs_endpoint(
                     raise JobTooLarge("request is too large")
                 upload.write(chunk)
             manifest_bytes, path = upload.finish()
-            job = create_job_from_bytes(store, settings, manifest_bytes, path.read_bytes())
+            job = create_job_from_bytes(
+                store, settings, manifest_bytes, path.read_bytes(),
+                None if upload.roles is None else bytes(upload.roles),
+            )
         except JobError as exc:
             return refuse(exc)
         except Exception:
