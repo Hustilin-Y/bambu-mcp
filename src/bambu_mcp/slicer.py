@@ -259,6 +259,7 @@ class SliceOutcome:
     detail: str = ""
     sha256: str | None = None
     toolpath: str | None = None
+    lint: dict[str, dict] | None = None  # per plate (string key) the G-code linter's findings, None: none known
 
 
 def _cap(text: str) -> str:
@@ -269,8 +270,11 @@ def _cap(text: str) -> str:
 def _grams(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    value = float(value)
-    return value if math.isfinite(value) and value >= 0 else None
+    try:
+        value = float(value)  # a huge JSON int does not fit a float
+    except OverflowError:
+        return None
+    return value if value >= 0 and math.isfinite(value) else None
 
 
 def _features(raw: object) -> dict[str, float] | None:
@@ -283,6 +287,76 @@ def _features(raw: object) -> dict[str, float] | None:
         log.warning("slice-agent answered 200 with unusable features")
         return None
     return volumes  # type: ignore[return-value]
+
+
+_LINT_COUNTS = ("layers", "slowed_layers", "over_flow_moves")
+_LINT_SPEEDS = ("outer_wall_mm_s", "flow_limit_mm3_s", "max_flow_mm3_s")
+LINT_MAX_RANGES = 10
+LINT_MAX_PLATES = 64
+LINT_MAX_COUNT = 10_000_000
+
+
+def _lint_plate(raw: object) -> dict | None:
+    """One plate's linter answer, checked field by field, or None when anything is off."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {}
+    for key in _LINT_COUNTS:
+        v = raw.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= LINT_MAX_COUNT:
+            return None
+        out[key] = v
+    for key in _LINT_SPEEDS:
+        v = raw.get(key)
+        if v is None:  # the agent sends null on purpose: no outer wall, no limit, no closed flow window
+            out[key] = None
+            continue
+        if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= v <= 1e6 or not math.isfinite(v):
+            return None
+        out[key] = v
+    ranges = raw.get("slowed_ranges_mm")
+    if not isinstance(ranges, list) or len(ranges) > LINT_MAX_RANGES:
+        return None
+    for r in ranges:
+        if (not isinstance(r, list) or len(r) != 2
+                or any(isinstance(x, bool) or not isinstance(x, int | float) or abs(x) > 1e6
+                       or not math.isfinite(x) for x in r)) or not 0 <= r[0] <= r[1]:
+            return None
+    out["slowed_ranges_mm"] = [list(r) for r in ranges]
+    return out
+
+
+def _lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
+    """The agent's linter findings by plate, or None when absent or unusable. A plate whose entry is
+    malformed is dropped on its own. Lint only informs the summary: it never fails a slice."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or len(raw) > LINT_MAX_PLATES:
+        log.warning("slice-agent answered 200 with unusable lint")
+        return None
+    plates: dict[str, dict] = {}
+    for key, value in raw.items():
+        if value is None:  # the agent could not read this plate's G-code
+            continue
+        if key not in {str(p) for p in wanted}:
+            log.warning("slice-agent answered 200 with lint for a plate that was not asked for")
+            continue
+        checked = _lint_plate(value)
+        if checked is None:
+            log.warning("slice-agent answered 200 with an unusable lint entry")
+            continue
+        plates[key] = checked
+    if raw and not plates and not all(v is None for v in raw.values()):
+        return None
+    return plates
+
+
+def _safe_lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
+    try:
+        return _lint(raw, wanted)
+    except (TypeError, ValueError, OverflowError):
+        log.warning("slice-agent answered 200 with unusable lint")
+        return None
 
 
 def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
@@ -491,6 +565,7 @@ class SliceClient:
             slicer_version=version if isinstance(version, str) else None,
             sha256=sha256,
             toolpath=expected if toolpath == expected else None,
+            lint=_safe_lint(body.get("lint"), job.plates),
         )
 
     async def fetch_png(self, name: str, plate: int) -> bytes | None:

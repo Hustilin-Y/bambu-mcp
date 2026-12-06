@@ -132,6 +132,7 @@ class Settings:
     jobs_root_allowed: Path | None = None  # None: create_job from a path is off
     models_root: Path | None = None  # the 3D catalog's cad-workshop folder, None: jobs_root_allowed
     ready_3mf_root: Path | None = None  # None: create_job_from_3mf is off
+    scans_root: Path | None = None  # None: attach_scan is off
     gateway_url: str | None = None
     slice_agent_url: str | None = None
     service_url: str | None = None  # default --url of `bambu-mcp upload`
@@ -201,6 +202,10 @@ class Settings:
         if ready_root is not None and (not isinstance(ready_root, str) or not Path(ready_root).is_absolute()):
             raise ValueError("ready_3mf_root must be an absolute path")
 
+        scans_root = raw.get("scans_root")
+        if scans_root is not None and (not isinstance(scans_root, str) or not Path(scans_root).is_absolute()):
+            raise ValueError("scans_root must be an absolute path")
+
         models_root = raw.get("models_root")
         if models_root is not None and (not isinstance(models_root, str) or not Path(models_root).is_absolute()):
             raise ValueError("models_root must be an absolute path")
@@ -247,6 +252,7 @@ class Settings:
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,
             models_root=Path(models_root) if models_root else None,
             ready_3mf_root=Path(ready_root) if ready_root else None,
+            scans_root=Path(scans_root) if scans_root else None,
             halfway_message=halfway_message,
             ask_fit=ask_fit,
             halfway_min_left=halfway_min_left,

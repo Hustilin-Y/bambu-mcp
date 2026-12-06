@@ -87,13 +87,15 @@ from bambu_mcp.plate_check import annotate
 from bambu_mcp.prices.track import PriceRefused, PriceTracker, check_entry, link_entry, prices_view
 from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.printgate import ControlRefused, PrintRefused
+from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
+from bambu_mcp.scans import ScanError, locked, attach_scan as attach_scan_file, report_text
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
 from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
-from bambu_mcp.store.models import Amortization, Calibration, Job, Plate, PrintRow, Spool, Tariff, Weighing
+from bambu_mcp.store.models import Amortization, Calibration, Job, Plate, PrintRow, Scan, Spool, Tariff, Weighing
 from bambu_mcp.weighing import WeighRefused, weigh
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values
@@ -516,6 +518,19 @@ def _tool_errors() -> Iterator[None]:
         raise ToolError(str(exc)) from exc
 
 
+def _scan(scan: Scan) -> dict[str, Any]:
+    report = json.loads(scan.report_json) if scan.report_json else None
+    return {
+        "scan_id": scan.id,
+        "print_id": scan.print_id,
+        "coupon": scan.coupon,
+        "layer_height_mm": scan.layer_height_mm,
+        "analysed": report is not None,
+        "report": report,
+        "created_at": scan.created_at.isoformat(),
+    }
+
+
 # -- jobs ----------------------------------------------------------------------------
 
 def _allowed_values(key: str, nozzle: str, profile: PrinterProfile | None = None) -> str:
@@ -675,6 +690,7 @@ def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
         "plate_type": result.get("plate_type"),
         "nozzle": result.get("nozzle") or _stored_nozzle(job),
         "plates": _job_plates(result),
+        "lint": result.get("lint"),
         "warning": _slot_warning(result),
         "error": job.error,
     }
@@ -1909,6 +1925,61 @@ def build_mcp(
         if nozzle_type != NOZZLE_TYPE:
             answer["note"] = HIGH_FLOW_NOTE
         return answer
+
+    @mcp.tool(annotations=WRITE)
+    async def attach_scan(
+        print_id: int,
+        path: str,
+        coupon: str = "wall",
+        layer_height_mm: float | None = None,
+        px_per_mm: float | None = None,
+    ) -> dict[str, Any]:
+        """Attach a scan of a printed reference coupon to a print, by the scan's absolute path on the
+        service machine, inside the configured scans_root. A copy is stored, so the file may be deleted.
+
+        `coupon`: wall, seam, small or other. A wall (and small) coupon is analysed for banding: the
+        answer has the index, the kind (clean, periodic = mechanics, noise = extrusion) and the scale
+        source, and `text` is the Russian answer for the owner. The other coupons are stored only.
+        `layer_height_mm` defaults to the print's sliced layer height. `px_per_mm` is the scan scale,
+        read from the file's DPI or the coupon's ticks when left out. JPEG, PNG or TIFF, up to 16 MB.
+        """
+        try:
+            # Off the event loop: decoding and the analysis are CPU-bound for a few seconds.
+            # One analysis at a time: two decoded images at once would not fit MemoryMax.
+            scan, report = await asyncio.to_thread(
+                locked, attach_scan_file, store, settings, print_id, Path(path), coupon, layer_height_mm, px_per_mm
+            )
+        except ScanError as exc:
+            raise ToolError(exc.text) from None
+        text = report_text(report) if report else f"Скан купона {coupon} сохранён, анализ не нужен."
+        return {**_scan(scan), "text": text}
+
+    @mcp.tool(annotations=READ)
+    async def scans(print_id: int) -> dict[str, Any]:
+        """Scans attached to a print, oldest first, each with its stored analysis and Russian `text`."""
+        if store.print_by_id(print_id) is None:
+            raise ToolError(f"print {print_id} not found")
+        out = []
+        for scan in store.scans_for_print(print_id):
+            item = _scan(scan)
+            item["text"] = report_text(item["report"]) if item["report"] else None
+            out.append(item)
+        return {"scans": out}
+
+    @mcp.tool(annotations=READ)
+    async def print_passport(print_id: int) -> dict[str, Any]:
+        """What a print was made from: the print, its model (manifest commit and file hashes), the slicer
+        settings, each filament's generated preset, the flags sent at start (null for a print started from
+        Studio or whose start was not confirmed) and the printer firmware (null only until the printer has
+        reported its version), the G-code linter's findings
+        for the printed plate (`lint`), `slice_source` ("print": the slice snapshot taken at the start, or the
+        job's current result for older prints, which a re-slice may have changed),
+        its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
+        with null model and slicer."""
+        try:
+            return print_passport_of(store, print_id)
+        except UnknownPrint as exc:
+            raise ToolError(str(exc)) from None
 
     @mcp.tool(annotations=READ)
     async def calibrations(line_id: str | None = None, include_inactive: bool = False) -> dict[str, Any]:

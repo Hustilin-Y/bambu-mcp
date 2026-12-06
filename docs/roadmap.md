@@ -44,9 +44,24 @@ Spec: `docs/superpowers/specs/2026-12-01-print-tab-v2-design.md`.
 | P | Empty-plate check before a start: a reference frame per plate type, the verdict in the Telegram question, the tab's sheet and `prepare_print` (advisory, the press still starts) | bambu-mcp | implemented, PR pending, `plans/2026-12-04-plate-check.md`, check `docs/plate-check-check.md` |
 | P2 | A local vision model for the plate check, only if the frame compare gives too many false alarms | bambu-mcp | idea (owner, 2026-12-04) |
 
+## Print quality
+
+Spec: `docs/superpowers/specs/2026-12-04-print-quality-program-design.md`.
+
+| Stage | What | Status | Plan |
+|---|---|---|---|
+| 0 | Physical setup (slab, table, vibration calibration, dry PETG, plate wash) and the "before" baseline print | planned | `plans/2026-12-04-print-quality-stage0-1-spike.md`, check `docs/print-quality-stage0-check.md` |
+| 1 | Measure: reference coupons, scan intake, banding analysis, print passport, linter v1, baseline | implemented, PR pending | `plans/2026-12-04-print-quality-stage0-1-spike.md`, check `docs/print-quality-stage1-check.md` |
+| Spike | Hand-made 3MF of the seam coupon sliced through our CLI: does it honour seam paint, modifiers and per-object settings | planned | `plans/2026-12-04-print-quality-stage0-1-spike.md` |
+| 2 | Material: link every active spool to a KB line, K on the printer, flow and max volumetric speed, fits, drying warning | spec | none yet |
+| 3 | Part compiler (cad-workshop front end, then bambu-mcp back end) | spec | none yet, after the spike |
+| 4 | Linter v2, start flags, plate care | spec | none yet |
+| 5 | Feedback | spec | none yet |
+
 ## Order
 
 1. KB stage 5A, then 5B (from 2026-12-05).
 2. Print tab v2 steps 1, 2, 3 (can run beside stage 5: different files, except `service.py`
    and `mcp_server.py`, so not two writers at once).
 3. Tab step V (visual) before step 5, then steps 5 to 7 and KB stage 3 as the owner picks.
+4. Print quality: stage 0 (owner) and stage 1 beside KB 5A/5B, then the spike, then stages 2 to 5 as their plans appear. `slice_agent/runner.py`, `evaluation.py`, `proposal.py`, `service.py` and `mcp_server.py` are shared with work in flight, one writer at a time.

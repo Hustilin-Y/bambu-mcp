@@ -29,6 +29,7 @@ from bambu_mcp.store.models import (
     PriceOffer,
     PrintRow,
     PrintSpool,
+    Scan,
     SentRef,
     Spool,
     Tariff,
@@ -37,7 +38,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 22
+_SCHEMA_VERSION = 23
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -245,6 +246,25 @@ _MIGRATIONS = {
     "    shipping TEXT\n"
     ");\n"
     "CREATE INDEX price_offers_check ON price_offers(check_id);",
+    # Print quality program: scans of reference coupons (the file is `<id>.<ext>` under data/scans) and
+    # their analysis, and the print passport's columns on prints: the start flags, the firmware and a snapshot
+    # of the printed slice.
+    23: "CREATE TABLE scans (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    print_id INTEGER NOT NULL REFERENCES prints(id),\n"
+    "    coupon TEXT NOT NULL,\n"
+    "    file TEXT NOT NULL,\n"
+    "    sha256 TEXT NOT NULL,\n"
+    "    layer_height_mm REAL,\n"
+    "    report_json TEXT,\n"
+    "    created_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE INDEX scans_print ON scans (print_id);\n"
+    # The print passport: the print_flags sent with project_file (JSON), the printer firmware at the start
+    # and a JSON snapshot of the printed slice.
+    "ALTER TABLE prints ADD COLUMN start_flags TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN firmware TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN slice_json TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -297,6 +317,9 @@ _PRINT_FIELDS = frozenset(
         "plan_g",
         "plan_note",
         "end_percent",
+        "start_flags",
+        "firmware",
+        "slice_json",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -354,6 +377,19 @@ def _calibration(row: sqlite3.Row) -> Calibration:
         measured_on=date.fromisoformat(row["measured_on"]),
         notes=row["notes"],
         active=bool(row["active"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+def _scan(row: sqlite3.Row) -> Scan:
+    return Scan(
+        id=row["id"],
+        print_id=row["print_id"],
+        coupon=row["coupon"],
+        file=row["file"],
+        sha256=row["sha256"],
+        layer_height_mm=row["layer_height_mm"],
+        report_json=row["report_json"],
         created_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -456,6 +492,9 @@ def _print(row: sqlite3.Row) -> PrintRow:
         plan_g=row["plan_g"],
         plan_note=row["plan_note"],
         end_percent=row["end_percent"],
+        start_flags=row["start_flags"],
+        firmware=row["firmware"],
+        slice_json=row["slice_json"],
     )
 
 
@@ -1391,6 +1430,32 @@ class Store:
                 (name, kind, manifest_json, file_sha256, created_at.isoformat()),
             )
             return int(cur.lastrowid)
+
+    def add_scan(
+        self,
+        print_id: int,
+        coupon: str,
+        ext: str,
+        sha256: str,
+        layer_height_mm: float | None,
+        report_json: str | None,
+        created_at: datetime,
+    ) -> Scan:
+        """A scan row. Its file name is `<id>.<ext>`, known only once the row has an id."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO scans (print_id, coupon, file, sha256, layer_height_mm, report_json, created_at)"
+                " VALUES (?, ?, '', ?, ?, ?, ?)",
+                (print_id, coupon, sha256, layer_height_mm, report_json, created_at.isoformat()),
+            )
+            new_id = int(cur.lastrowid)
+            conn.execute("UPDATE scans SET file = ? WHERE id = ?", (f"{new_id}.{ext}", new_id))
+            return _scan(conn.execute("SELECT * FROM scans WHERE id = ?", (new_id,)).fetchone())
+
+    def scans_for_print(self, print_id: int) -> list[Scan]:
+        """Oldest first."""
+        rows = self._conn().execute("SELECT * FROM scans WHERE print_id = ? ORDER BY id", (print_id,))
+        return [_scan(r) for r in rows]
 
     def job(self, id: int) -> Job | None:
         row = self._conn().execute("SELECT * FROM jobs WHERE id = ?", (id,)).fetchone()

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,7 +73,7 @@ def test_identity_from_running_fixture():
 
 def test_non_dict_or_info_messages_ignored():
     base = apply(PrinterState.empty(), load("running_mid"))
-    assert apply(base, load("version")) == base
+    assert apply(base, load("version")) == replace(base, firmware="01.03.00.00")  # only the firmware changes
     assert apply(base, load("gcode_line")) == base
     assert apply(base, ["not", "a", "dict"]) == base  # type: ignore[arg-type]
     assert apply(base, {"print": "nope"}) == base
@@ -386,3 +387,18 @@ def test_chamber_light_missing_keeps_previous():
 def test_chamber_light_odd_report_is_unknown():
     report = {"print": {"lights_report": [{"node": "work_light", "mode": "on"}]}}
     assert apply(PrinterState.empty(), report).chamber_light is None
+
+
+def test_get_version_sets_firmware():
+    report = {"info": {"command": "get_version", "module": [
+        {"name": "ota", "sw_ver": "01.03.00.00"}, {"name": "esp32", "sw_ver": "01.12.34.56"},
+    ]}}
+    state = apply(PrinterState.empty(), report)
+    assert state.firmware == "01.03.00.00"
+    assert apply(state, {"print": {"gcode_state": "IDLE"}}).firmware == "01.03.00.00"  # kept by later reports
+
+
+def test_get_version_without_ota_leaves_firmware_unset():
+    report = {"info": {"command": "get_version", "module": [{"name": "esp32", "sw_ver": "01.12.34.56"}]}}
+    assert apply(PrinterState.empty(), report).firmware is None
+    assert apply(PrinterState.empty(), {"info": {"command": "get_version"}}).firmware is None

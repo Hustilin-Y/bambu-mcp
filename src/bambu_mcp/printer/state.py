@@ -98,6 +98,7 @@ class PrinterState:
     # (heating, levelling, plate check, ...) or a mid-print stop (filament change, pause). None until said.
     stage: int | None = None
     chamber_light: bool | None = None  # lights_report's chamber_light: on, off, None until a report says
+    firmware: str | None = None  # the ota module's sw_ver from the get_version reply, None until it says
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -363,10 +364,24 @@ def _parse_plate(p: dict) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _firmware(info: dict) -> str | None:
+    """The ``ota`` module's ``sw_ver`` of a get_version reply, None when it has none."""
+    modules = info.get("module")
+    for module in modules if isinstance(modules, list) else ():
+        if isinstance(module, dict) and module.get("name") == "ota":
+            version = module.get("sw_ver")
+            return version if isinstance(version, str) and version else None
+    return None
+
+
 def apply(state: PrinterState, report: dict) -> PrinterState:
     """Merge a report into the state. Fields absent from the report are kept."""
     if not isinstance(report, dict):
         return state
+    info = report.get("info")
+    if isinstance(info, dict) and info.get("command") == "get_version":
+        firmware = _firmware(info)
+        return replace(state, firmware=firmware) if firmware is not None and firmware != state.firmware else state
     p = report.get("print")
     # Only status pushes describe the printer. A command's echo (project_file, gcode_line, ...)
     # repeats the request: project_file names the new job while the printer still reports the

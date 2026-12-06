@@ -31,7 +31,7 @@ def test_migrate_is_idempotent_and_seeds_tariff(tmp_path: Path):
     assert t.day_uah == 4.32
     assert t.night_uah is None
     assert t.valid_from == date(2024, 6, 1)
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     assert s._conn().execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     s.close()
 
@@ -216,7 +216,7 @@ def test_migrate_v1_database_adds_deduction_columns(tmp_path: Path):
     (row,) = s.history(None, 10)
     assert row.identity[0] == "old"
     assert (row.deducted_spool_id, row.deducted_g) == (None, None)
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     s.close()
 
 
@@ -272,7 +272,7 @@ def test_migrate_v2_database_adds_outbox(tmp_path: Path):
         + "ALTER TABLE prints ADD COLUMN deducted_g REAL;\nPRAGMA user_version = 2;"
     )
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     assert s.outbox_head() is None
     s.close()
 
@@ -372,7 +372,7 @@ def test_migrate_v3_to_v4(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     (row,) = s.history(None, 10)
     assert row.identity[0] == "kept"
     assert s.outbox_head().dedupe == "k1"
@@ -410,7 +410,7 @@ def test_migrate_v4_to_v5_adds_print_job_columns(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     row = s.print_by_id(print_id)
     assert (row.identity[0], row.spool_id, row.grams, row.deducted_g) == ("lamp-arm-1-p1", spool, 12.0, 12.0)
     assert (row.job_id, row.plate) == (None, None)
@@ -456,7 +456,7 @@ def test_migrate_v5_to_v6_adds_spool_tray_metadata(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     (row,) = s.spools()
     assert (row.id, row.filament_preset, row.remaining_g) == (spool, "Bambu PLA Basic @BBL P2S", 988)
     assert (row.tray_info_idx, row.nozzle_temp_min, row.nozzle_temp_max) == (None, None, None)
@@ -494,7 +494,7 @@ def test_migrate_v6_to_v7_adds_the_job_slot(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     job = s.job(job_id)
     assert (job.name, job.status, job.settings_json, job.slot) == ("lamp-arm", "sliced", '{"wall_loops": 4}', None)
     s.update_job(job_id, slot=2)
@@ -549,7 +549,7 @@ def test_migrate_v7_to_v8_adds_confirmations(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     job = s.job(job_id)
     assert (job.name, job.status, job.slot) == ("lamp-arm", "sliced", 3)
     assert s.spools()[0].id == spool_id and s.spools()[0].remaining_g == 640
@@ -587,7 +587,7 @@ def test_migrate_v8_to_v9_keeps_uah(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     (spool,) = s.spools()
     assert (spool.id, spool.price_uah, spool.remaining_g, spool.currency) == (spool_id, 700, 640, "UAH")
     t = s.tariff_on(date(2026, 6, 1))
@@ -620,7 +620,7 @@ def test_migrate_v9_to_v10(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     head = s.outbox_head()
     assert (head.kind, head.text, head.dedupe, head.expires_at) == ("finished", "done", "k1", None)
     s.outbox_delete(head.id)
@@ -647,7 +647,7 @@ def test_migrate_v10_to_v11_job_goal_columns(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     job = s.jobs(1)[0]
     assert (job.goal_json, job.variant_json, job.variants_json) == (None, None, None)
     s.update_job(job.id, goal_json='{"primary": "fit"}', variant_json='{"wall_loops": 3}', variants_json="[]")
@@ -671,7 +671,7 @@ def test_migrate_v11_to_v12_job_explicit_column(tmp_path: Path):
 
     s = Store(path)
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     job = s.jobs(1)[0]
     assert job.explicit_json is None
     s.update_job(job.id, explicit_json='{"wall_loops": 4}')
@@ -747,13 +747,13 @@ def test_migrate_v12_keeps_outbox_rows(tmp_path: Path):
     s = Store(tmp_path / "v12.db")
     s.migrate()
     conn = s._conn()
-    conn.executescript("DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; ALTER TABLE outbox DROP COLUMN ref; DROP TABLE sent_refs; DROP TABLE slot_presence; ALTER TABLE prints DROP COLUMN plan_g; ALTER TABLE prints DROP COLUMN plan_note; ALTER TABLE prints DROP COLUMN end_percent; ALTER TABLE outbox DROP COLUMN keep_buttons; ALTER TABLE jobs DROP COLUMN slots_json; DROP TABLE print_spools; DROP TABLE weighings; DROP TABLE catalogue_local; ALTER TABLE spools DROP COLUMN line_id; ALTER TABLE spools DROP COLUMN spool_kind; ALTER TABLE spools DROP COLUMN tare_g; ALTER TABLE spools DROP COLUMN tare_source; ALTER TABLE spools DROP COLUMN batch; ALTER TABLE spools DROP COLUMN seller; ALTER TABLE spools DROP COLUMN bought_on; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug; PRAGMA user_version = 12;")
+    conn.executescript("DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; ALTER TABLE outbox DROP COLUMN ref; DROP TABLE sent_refs; DROP TABLE slot_presence; ALTER TABLE prints DROP COLUMN plan_g; ALTER TABLE prints DROP COLUMN plan_note; ALTER TABLE prints DROP COLUMN end_percent; ALTER TABLE outbox DROP COLUMN keep_buttons; ALTER TABLE jobs DROP COLUMN slots_json; DROP TABLE print_spools; DROP TABLE weighings; DROP TABLE catalogue_local; ALTER TABLE spools DROP COLUMN line_id; ALTER TABLE spools DROP COLUMN spool_kind; ALTER TABLE spools DROP COLUMN tare_g; ALTER TABLE spools DROP COLUMN tare_source; ALTER TABLE spools DROP COLUMN batch; ALTER TABLE spools DROP COLUMN seller; ALTER TABLE spools DROP COLUMN bought_on; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug; PRAGMA user_version = 12;")
     conn.execute(
         "INSERT INTO outbox (kind, text, dedupe, created_at, next_attempt_at) VALUES ('x', 't', 'd', 1, 1)"
     )
     conn.commit()
     s.migrate()
-    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 22
+    assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 23
     assert s.outbox_head().ref is None
     s.close()
 

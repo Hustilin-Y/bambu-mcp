@@ -20,11 +20,11 @@ def test_migration_21_keeps_spools(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g;"
+        "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g;"
         " ALTER TABLE spools DROP COLUMN low_notified_at; PRAGMA user_version = 20; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.net_g) == (sid, "SUNLU", 1000)
     assert (sp.last_dried_on, sp.low_stock_g, sp.low_notified_at) == (None, None, None)
