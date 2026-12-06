@@ -53,6 +53,7 @@ from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, catalogue_reference, resolve, resolve_line
 from bambu_mcp.foreign import note_text
+from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
     EvaluationFailed,
@@ -2271,7 +2272,7 @@ def _jobs_endpoint(
     against the caps, and the 3MF goes to a temp file, never fully into memory
     before the caps hold.
     """
-    limit = max_file + MAX_MANIFEST_BYTES + _BODY_SLACK
+    limit = max_file + MAX_MANIFEST_BYTES + SIDECAR_MAX_BYTES + _BODY_SLACK
 
     def refuse(exc: JobError) -> JSONResponse:
         too_large = isinstance(exc, JobTooLarge)

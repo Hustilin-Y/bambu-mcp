@@ -613,6 +613,51 @@ def test_upload_takes_an_optional_roles_part(tmp_path, store, settings):
         assert r.status_code == 422  # roles twice
 
 
+def test_upload_with_a_full_size_file_and_a_sidecar_is_accepted(tmp_path, store, settings):
+    manifest_path, sidecar = _part_files(tmp_path)
+    model = (tmp_path / "out" / "box.3mf").read_bytes()
+    big = len(model)
+    app = build_app(_Service(), store, SECRETS, settings, camera=_no_camera, max_job_file_bytes=big)
+    files = [
+        ("manifest", ("m.json", manifest_path.read_bytes(), "application/json")),
+        ("file", ("box.3mf", model, "application/octet-stream")),
+        ("roles", ("box.roles.json", sidecar + b" " * (rolemap.SIDECAR_MAX_BYTES - len(sidecar)), "application/json")),
+    ]
+    with TestClient(app, base_url=BASE_URL) as c:
+        r = _post(c, files)
+        assert r.status_code == 201, r.text
+
+
+@pytest.mark.parametrize("damage", ["unsupported", "corrupt"])
+def test_unreadable_model_member_makes_a_plain_job(tmp_path, store, settings, damage):
+    manifest_path, sidecar = _part_files(tmp_path)
+    path = tmp_path / "out" / "box.3mf"
+    raw = bytearray(path.read_bytes())
+    name = b"3D/3dmodel.model"
+    head = raw.index(b"PK", 0)
+    while raw[head + 30 : head + 30 + len(name)] != name:
+        head = raw.index(b"PK", head + 1)
+    if damage == "unsupported":
+        raw[head + 8 : head + 10] = (99).to_bytes(2, "little")  # local header method
+        central = raw.index(b"PK")
+        while raw[central + 46 : central + 46 + len(name)] != name:
+            central = raw.index(b"PK", central + 1)
+        raw[central + 10 : central + 12] = (99).to_bytes(2, "little")
+    else:
+        start = head + 30 + len(name)
+        raw[start : start + 8] = bytes([255]) * 8  # garbage deflate stream
+    path.write_bytes(bytes(raw))
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["file_sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+    side = json.loads(sidecar)
+    side["file_sha256"] = data["file_sha256"]
+    (tmp_path / "out" / "box.roles.json").write_text(json.dumps(side), encoding="utf-8")
+    job = create_job_from_path(store, settings, manifest_path, tmp_path)
+    assert rolemap.load(job_dir(settings, job.id)) is None
+    assert (job_dir(settings, job.id) / ROLES_NOTE_FILE).exists()
+
+
 def test_upload_roles_part_is_capped():
     upload = JobUpload(b"abc", Path("."), 1000, 1000, max_roles=8)
     upload._part = "roles"

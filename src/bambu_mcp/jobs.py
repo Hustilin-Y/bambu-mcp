@@ -138,7 +138,7 @@ def _keep_roles(staging: Path, manifest: Manifest, read_roles: Callable[[Manifes
         rm = rolemap.parse_sidecar(sidecar, manifest)
         facts = rolemap.role_facts(staging / manifest.file, rm)
         rolemap.save(staging, sidecar, facts)
-    except (JobError, rolemap.RoleMapError, OSError) as exc:
+    except Exception as exc:  # zipfile and zlib raise more than ValueError. A role map never fails the job.
         reason = str(exc) if isinstance(exc, (JobError, rolemap.RoleMapError)) else type(exc).__name__
         for name in (rolemap.ROLES_FILE, rolemap.FACTS_FILE):
             for leftover in (staging / name, staging / (name + ".tmp")):
