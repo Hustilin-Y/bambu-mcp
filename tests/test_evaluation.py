@@ -252,3 +252,41 @@ def test_strength_unknown_falls_back_to_the_base_point():
     # Known strength: the base point gets no favour.
     known = [_m(100), _m(50, strength=2000), _m(150, strength=1500), _m(120, strength=1200)]
     assert score(known, ("strength", None), base_index=3)[0] == 1
+
+
+# -- role-aware grid (Task 11) -------------------------------------------------------------
+
+from bambu_mcp.compiler import IRON_MIN_MM2
+from bambu_mcp.rolemap import RoleFacts
+
+BASE = dict(HINTED)
+
+
+def facts(**changes) -> RoleFacts:
+    values = {
+        "height_mm": 30.0, "cosmetic_share": 0.8, "seam_cover": 1.0, "cosmetic_bed_mm2": 0.0,
+        "cosmetic_top_mm2": 400.0, "cosmetic_topmost_mm2": 400.0,
+    }
+    return RoleFacts(**{**values, **changes})  # type: ignore[arg-type]
+
+
+def test_quality_grid_drops_ironing_without_a_cosmetic_top():
+    pts = candidates("quality", {}, BASE, None, "0.4", facts=facts(cosmetic_top_mm2=0))
+    assert all(p.get("ironing_type", "no ironing") == "no ironing" for p in pts)
+    below = candidates("quality", {}, BASE, None, "0.4", facts=facts(cosmetic_top_mm2=IRON_MIN_MM2 - 1))
+    assert all(p.get("ironing_type", "no ironing") == "no ironing" for p in below)
+
+
+def test_quality_grid_keeps_ironing_without_facts():
+    assert any(p.get("ironing_type") == "top" for p in candidates("quality", {}, BASE, None, "0.4"))
+
+
+def test_quality_grid_keeps_ironing_on_a_cosmetic_top():
+    pts = candidates("quality", {}, BASE, None, "0.4", facts=facts(cosmetic_top_mm2=IRON_MIN_MM2))
+    assert any(p.get("ironing_type") == "top" for p in pts)
+
+
+def test_explicit_ironing_stays_without_a_cosmetic_top():
+    explicit = {"ironing_type": "top"}
+    pts = candidates("quality", explicit, {**BASE, **explicit}, None, "0.4", facts=facts(cosmetic_top_mm2=0))
+    assert len(pts) > 1 and all(p["ironing_type"] == "top" for p in pts)

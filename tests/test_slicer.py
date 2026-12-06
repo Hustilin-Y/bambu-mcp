@@ -231,7 +231,8 @@ async def test_slice_client_against_the_agent(tmp_path):
             sha256=hashlib.sha256(sliced).hexdigest(),
             toolpath="lamp-arm-7-p1.toolpath.bin",  # named always, built when fetched
             lint={"1": {"layers": 0, "slowed_layers": 0, "over_flow_moves": 0, "outer_wall_mm_s": None,
-                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": []}},  # the nulls stay
+                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": [],
+                        "cooling_layers": 0, "layer_time_s": None}},  # the nulls stay
         )
         assert await client.fetch_png(outcome.file, 1) == PNG + b"\x01"
         assert await client.fetch_png(outcome.file, 2) is None
@@ -1092,6 +1093,30 @@ async def test_huge_or_nonfinite_lint_never_fails_the_slice(plate_json):
     assert outcome.status == "ok" and outcome.lint is None
 
 
+async def test_outcome_keeps_the_cooling_fields():
+    plate = {**LINT_PLATE, "cooling_layers": 12, "layer_time_s": 8.1}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+    plate = {**LINT_PLATE, "cooling_layers": 0, "layer_time_s": None}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+
+
+async def test_an_older_agent_lint_has_no_cooling_fields():
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": LINT_PLATE}})).client().slice(
+        request(), UPLOAD)
+    assert "cooling_layers" not in outcome.lint["1"] and "layer_time_s" not in outcome.lint["1"]
+
+
+@pytest.mark.parametrize("bad", [{"cooling_layers": -1}, {"cooling_layers": 1.5}, {"cooling_layers": True},
+                                 {"cooling_layers": None}, {"layer_time_s": "8"}, {"layer_time_s": -1.0},
+                                 {"layer_time_s": True}])
+async def test_bad_cooling_fields_drop_the_plate(bad):
+    lint = {"1": {**LINT_PLATE, "cooling_layers": 3, "layer_time_s": 8.0, **bad}}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
 async def test_lint_for_a_plate_not_asked_for_is_dropped():
     body = {**OK_BODY, "lint": {"1": LINT_PLATE, "2": LINT_PLATE}}
     outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
@@ -1105,3 +1130,28 @@ async def test_huge_feature_volume_is_ignored_not_fatal():
     outcome = await Agent(httpx.Response(200, content=text.encode(),
                                          headers={"content-type": "application/json"})).client().slice(request(), UPLOAD)
     assert outcome.status == "ok" and "features" not in outcome.plates[0]
+
+
+async def test_slice_client_fetches_a_model_role_map(tmp_path):
+    app = _printable_app(tmp_path)
+    out = tmp_path / "cad" / "parts" / "lamp" / "out"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        (entry,) = await client.list_models()
+        assert await client.fetch_model_roles(entry["id"]) is None  # the manifest names none
+        (out / "lamp.roles.json").write_bytes(b'{"schema": 1}')
+        (out / "lamp.print.json").write_text(
+            json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64, "roles": "lamp.roles.json"}))
+        assert await client.fetch_model_roles(entry["id"]) == b'{"schema": 1}'
+        (out / "lamp.roles.json").write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        with pytest.raises(FetchError):
+            await client.fetch_model_roles(entry["id"])
+        with pytest.raises(ValueError):
+            await client.fetch_model_roles("../x")
+
+
+def test_request_sends_the_compile_directive_only_when_there_is_one():
+    assert "compile" not in json.loads(request().to_json())
+    directive = {"file_sha256": "a" * 64, "triangles": 12, "paint": {"enforce": [[10, 12]], "block": []},
+                 "modifiers": [], "copies": 1, "tower": None}
+    assert json.loads(request(compile=directive).to_json())["compile"] == directive

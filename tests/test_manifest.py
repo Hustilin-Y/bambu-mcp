@@ -3,9 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from bambu_mcp.manifest import ManifestError, load_manifest, verify_file
+from bambu_mcp.manifest import ManifestError, load_manifest, parse_manifest, verify_file
 
 FIX = Path(__file__).parent / "fixtures" / "manifest"
+
+
+@pytest.fixture
+def part_manifest() -> dict:
+    return json.loads((FIX / "part.print.json").read_text(encoding="utf-8"))
 
 
 def _mutated(tmp_path: Path, name: str, **changes) -> Path:
@@ -194,7 +199,7 @@ def test_manifest_accepts_goal_hints_and_rejects_unknown_goal(tmp_path):
 
 # -- filaments (multi-colour) -------------------------------------------------------
 
-from bambu_mcp.manifest import FilamentInfo, is_multi, parse_manifest, used_filaments  # noqa: E402
+from bambu_mcp.manifest import FilamentInfo, is_multi, used_filaments  # noqa: E402
 
 _TWO = [{"index": 1, "material": "PLA", "color": "#ffffff"}, {"index": 3, "material": "PLA", "color": "#792b36"}]
 
@@ -284,3 +289,26 @@ def test_layer_lock_is_read(tmp_path):
 def test_bad_layer_fields_are_refused(tmp_path, changes, match):
     with pytest.raises(ManifestError, match=match):
         load_manifest(_profile(tmp_path, **changes))
+
+
+def test_manifest_reads_roles_and_rules(part_manifest):
+    m = parse_manifest({**part_manifest, "roles": "box.roles.json",
+                        "rules": {"bed_chamfer": {"edges": 4}, "teardrop": {"holes": 2}}})
+    assert m.roles == "box.roles.json"
+    assert m.rules == {"bed_chamfer": {"edges": 4}, "teardrop": {"holes": 2}}
+
+
+def test_manifest_without_roles_is_as_before(part_manifest):
+    m = parse_manifest(part_manifest)
+    assert m.roles is None and m.rules == {}
+
+
+@pytest.mark.parametrize("bad", ["../x.roles.json", "box.json", "", 5, ".a.roles.json"])
+def test_manifest_refuses_a_bad_roles_name(part_manifest, bad):
+    with pytest.raises(ManifestError, match="roles"):
+        parse_manifest({**part_manifest, "roles": bad})
+
+
+def test_manifest_drops_rule_counts_that_are_not_positive_ints(part_manifest):
+    m = parse_manifest({**part_manifest, "rules": {"bed_chamfer": {"edges": 0}, "x": {"n": "2"}, "teardrop": {"holes": 1}}})
+    assert m.rules == {"teardrop": {"holes": 1}}

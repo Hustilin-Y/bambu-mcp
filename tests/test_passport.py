@@ -135,3 +135,20 @@ def test_passport_of_an_old_row_falls_back_to_the_job_and_says_so(store):
 def test_passport_without_a_job_has_no_slice_source(store):
     print_id = store.open_print(("studio", "t", "g"), NOW, "external")
     assert passport(store, print_id)["slice_source"] is None
+
+
+COMPILER = {"roles": True, "role_map": "kept", "overrides": {"outer_wall_acceleration": 2000},
+            "directive": None, "lines": ["шов в канале"], "rules": {"bed_chamfer": {"edges": 4}}}
+
+
+def test_passport_shows_the_compiler(store):
+    job_id = _job(store)
+    print_id = store.open_print(("quality-wall", "t1", "g1"), NOW, "job")
+    store.set_print_fields(print_id, job_id=job_id, slice_json=json.dumps({**RESULT, "compiler": COMPILER}))
+    assert passport(store, print_id)["compiler"] == COMPILER
+    old = store.open_print(("quality-wall", "t2", "g2"), NOW, "job")
+    store.set_print_fields(old, job_id=job_id)  # no snapshot: the job's result stands in
+    assert passport(store, old)["compiler"] is None
+    store.update_job(job_id, result_json=json.dumps({**RESULT, "compiler": COMPILER}))
+    assert passport(store, old)["compiler"] == COMPILER
+    assert passport(store, store.open_print(("q", "t", "g"), NOW, "job"))["compiler"] is None

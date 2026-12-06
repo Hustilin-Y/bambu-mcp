@@ -398,3 +398,23 @@ def test_bom_presets_resolve_and_flatten(tmp_path):
     stamp = cached.stat().st_mtime_ns
     assert profiles.flatten_filament(cfg, SUNLU) == cached and cached.stat().st_mtime_ns == stamp  # reused
     assert SUNLU in profiles.filament_bases(cfg)
+
+
+def test_outer_wall_acceleration_is_an_override():
+    o = Overrides.parse({"outer_wall_acceleration": 2000}, "0.4")
+    assert o.args() == ["--outer-wall-acceleration=2000"]
+
+
+@pytest.mark.parametrize("bad", [100, 50000, 2000.5, True, "2000"])
+def test_outer_wall_acceleration_bounds(bad):
+    with pytest.raises(ValueError):
+        Overrides.parse({"outer_wall_acceleration": bad}, "0.4")
+
+
+def test_scarf_brings_its_switch():
+    assert Overrides.parse({"seam_slope_type": "all"}, "0.4").args() == [
+        "--seam-slope-type=all", "--override-filament-scarf-seam-setting=1"]
+
+
+def test_no_scarf_sends_no_switch():
+    assert Overrides.parse({"seam_slope_type": "none"}, "0.4").args() == ["--seam-slope-type=none"]

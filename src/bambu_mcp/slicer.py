@@ -27,6 +27,7 @@ from typing import Literal
 import httpx
 
 from bambu_mcp.evaluation import FEATURE_KEYS
+from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +198,9 @@ class SliceRequest:
     # Left out of the JSON when no entry has a copy, so an older agent slices unlinked spools.
     filament_overrides: tuple[Mapping[str, float | int] | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
+    # The part compiler's directive (bambu_mcp.compiler.plan_roles), left out of the JSON when None:
+    # a job without one is the same request an older agent knows.
+    compile: Mapping | None = None
 
     @property
     def has_copy(self) -> bool:
@@ -234,6 +238,7 @@ class SliceRequest:
                     else {}
                 ),
                 **self._copy_fields(),
+                **({"compile": dict(self.compile)} if self.compile is not None else {}),
             }
         ).encode("utf-8")
 
@@ -291,6 +296,9 @@ def _features(raw: object) -> dict[str, float] | None:
 
 _LINT_COUNTS = ("layers", "slowed_layers", "over_flow_moves")
 _LINT_SPEEDS = ("outer_wall_mm_s", "flow_limit_mm3_s", "max_flow_mm3_s")
+# Sent by an agent with the cooling count only: an older agent's plate lacks them and stays usable.
+_LINT_OPTIONAL_COUNTS = ("cooling_layers",)
+_LINT_OPTIONAL_SPEEDS = ("layer_time_s",)
 LINT_MAX_RANGES = 10
 LINT_MAX_PLATES = 64
 LINT_MAX_COUNT = 10_000_000
@@ -301,12 +309,12 @@ def _lint_plate(raw: object) -> dict | None:
     if not isinstance(raw, dict):
         return None
     out: dict = {}
-    for key in _LINT_COUNTS:
+    for key in (*_LINT_COUNTS, *(k for k in _LINT_OPTIONAL_COUNTS if k in raw)):
         v = raw.get(key)
         if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= LINT_MAX_COUNT:
             return None
         out[key] = v
-    for key in _LINT_SPEEDS:
+    for key in (*_LINT_SPEEDS, *(k for k in _LINT_OPTIONAL_SPEEDS if k in raw)):
         v = raw.get(key)
         if v is None:  # the agent sends null on purpose: no outer wall, no limit, no closed flow window
             out[key] = None
@@ -628,6 +636,27 @@ class SliceClient:
         except httpx.HTTPError as exc:
             raise FetchError(f"a manifest could not be fetched ({type(exc).__name__})",
                              "ПК не отдал файл для печати: нет связи") from None
+
+    async def fetch_model_roles(self, model: str) -> bytes | None:
+        """A printable PC model's role map sidecar (``GET /models/<id>/roles``), at most ``SIDECAR_MAX_BYTES``.
+        None when the agent has none for it or is older (HTTP 404)."""
+        if not _MODEL_ID_RE.fullmatch(model):
+            raise ValueError("not a model id")
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/models/{model}/roles", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code != 200:
+                    raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a role map",
+                                     "ПК не отдал карту ролей")
+                return await _read_capped(resp, SIDECAR_MAX_BYTES)
+        except _TooLarge:
+            raise FetchError("a role map is too large", "карта ролей с ПК больше допустимого размера") from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"a role map could not be fetched ({type(exc).__name__})",
+                             "ПК не отдал карту ролей: нет связи") from None
 
     async def fetch_model_3mf(self, model: str, dest: Path, max_bytes: int = MODEL_3MF_MAX) -> None:
         """Stream a printable PC model's 3MF (``GET /models/<id>/file``) into dest, never whole in memory."""

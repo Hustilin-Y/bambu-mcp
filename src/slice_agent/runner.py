@@ -12,12 +12,21 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from bambu_mcp.manifest import INFILL_PATTERNS
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import base_file, flatten_filament, preset_suffix, variant_values
+from slice_agent.profiles import (
+    base_file,
+    flatten_filament,
+    preset_suffix,
+    variant_values,
+)
+
+if TYPE_CHECKING:
+    from slice_agent.compile import Directive
 
 DEFAULT_TIMEOUT_S = 300
 OUT_SUFFIX = ".gcode.3mf"
@@ -33,6 +42,8 @@ OUTER_WALL_SPEED_RANGE = (20, 300)  # mm/s, int or float
 # Spellings checked against Studio 02.08 P2S project_settings.config (tests/fixtures/studio).
 SEAM_POSITIONS = ("aligned", "back", "nearest", "random")
 IRONING_TYPES = ("no ironing", "top", "topmost")
+SEAM_SLOPE_TYPES = ("none", "external", "all")
+OUTER_WALL_ACCEL_RANGE = (500, 20000)  # mm/s^2, int
 SUPPORT_TYPES = ("tree(auto)", "normal(auto)")
 BRIM_TYPES = ("no_brim", "auto_brim", "outer_only")
 _OUT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -82,6 +93,8 @@ def _checks(nozzle: str, profile: PrinterProfile | None = None) -> dict:
         "outer_wall_speed": _number_in_range(OUTER_WALL_SPEED_RANGE),
         "seam_position": _choice(SEAM_POSITIONS),
         "ironing_type": _choice(IRONING_TYPES),
+        "outer_wall_acceleration": _in_range(OUTER_WALL_ACCEL_RANGE),
+        "seam_slope_type": _choice(SEAM_SLOPE_TYPES),
     }
 
 
@@ -117,6 +130,9 @@ class Overrides:
             else:
                 text = str(value)
             out.append(f"--{key.replace('_', '-')}={text}")
+            if key == "seam_slope_type" and value != "none":
+                # Studio 02.08 ignores the scarf seam unless this switch is on (spike).
+                out.append("--override-filament-scarf-seam-setting=1")
         return out
 
 
@@ -396,13 +412,25 @@ def slice_isolated(
     timeout_s: int = DEFAULT_TIMEOUT_S,
     popen=subprocess.Popen,
     killer=kill_tree,
+    directive: Directive | None = None,
     **build_kwargs,
 ) -> tuple[SliceRun, Path | None]:
     """Slice in a temporary work dir under sliced_dir, move only the .gcode.3mf out on success.
 
+    With a compile ``directive`` the CLI slices the compiled copy of ``input_3mf`` (``COMPILED_NAME`` in
+    the work dir); a directive that does not fit the part is a failed run with its text as the error.
     Returns (run, final_path). The work dir (plate gcode, result.json, log) is always removed.
     """
+    from slice_agent.compile import (  # compile imports runner
+        COMPILED_NAME,
+        DirectiveError,
+        write_work_copy,
+    )
+
     work = cfg.sliced_dir / f".work-{out_name}"
+    source = build_kwargs.get("input_3mf")
+    if directive is not None:
+        build_kwargs = {**build_kwargs, "input_3mf": work / COMPILED_NAME}
     cmd = build_command(cfg, out_name=out_name, out_dir=work, **build_kwargs)  # validates out_name first
     try:
         if work.exists():
@@ -423,6 +451,11 @@ def slice_isolated(
             )
         elif has_copy(filament_overrides, filament_names):
             write_filament_copies(cfg, [build_kwargs["filament"]], filament_overrides, filament_names, (), work)
+        if directive is not None:
+            try:
+                write_work_copy(Path(source), directive, work / COMPILED_NAME)
+            except DirectiveError as e:
+                return SliceRun(1, str(e)), None
         run = run_slice(cmd, work, timeout_s, popen, killer)
         produced = work / f"{out_name}{OUT_SUFFIX}"
         if run.return_code != 0 or not produced.is_file():

@@ -160,6 +160,7 @@ class Job:
     variants_json: str | None = None  # the evaluated variants of the last run
     explicit_json: str | None = None  # the owner's explicit settings (ruling R2), a settings layer
     slots_json: str | None = None  # a multi-filament job's slots {"<filament index>": slot}, None: one filament
+    compile_json: str | None = None  # the owner's compiler choices {"roles", "copies", "tower"}, None: none made
 
 
 @dataclass(frozen=True)

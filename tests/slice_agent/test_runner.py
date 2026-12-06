@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from dataclasses import replace
@@ -10,9 +11,13 @@ from pathlib import Path
 
 import pytest
 
+from slice_agent.compile import COMPILED_NAME, parse_directive
 from slice_agent.config import AgentConfig
 from slice_agent import runner
 from slice_agent.runner import Overrides, SliceRun, build_command, run_slice, slice_isolated, taskkill_exe
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: the shared role map fixture
+from roles_fixtures import part
 
 
 def make_cfg(tmp_path: Path) -> AgentConfig:
@@ -474,3 +479,53 @@ def test_write_multi_profiles(tmp_path):
     assert process["enable_prime_tower"] == "1"
     assert process["support_filament"] == "0" and process["support_interface_filament"] == "0"
     assert process["wall_loops"] == "2"
+
+
+def test_slice_isolated_without_a_directive_builds_todays_argv(tmp_path):
+    cfg, fake = isolated(tmp_path, result={"return_code": 0, "error_string": "success"})
+    work = cfg.sliced_dir / ".work-part-j1-p1"
+    today = build_command(cfg, out_name="part-j1-p1", out_dir=work, **iso_kwargs())
+    go(cfg, fake)
+    assert fake.calls["argv"] == today
+    cfg, fake = isolated(tmp_path, result={"return_code": 0, "error_string": "success"})
+    slice_isolated(cfg, out_name="part-j1-p1", popen=fake, killer=mark_killed, directive=None, **iso_kwargs())
+    assert fake.calls["argv"] == today
+
+
+def _part_directive(tmp_path, **kw):
+    src, _, _ = part(tmp_path)
+    raw = {"file_sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "triangles": 12,
+           "paint": {"enforce": [[10, 12]], "block": []}, "modifiers": [], "copies": 1, "tower": None, **kw}
+    return src, parse_directive(raw)
+
+
+def test_slice_isolated_slices_the_compiled_copy(tmp_path):
+    src, directive = _part_directive(tmp_path)
+    cfg, fake = isolated(
+        tmp_path, result={"return_code": 0, "error_string": "success"}, files=("part-j1-p1.gcode.3mf",)
+    )
+    seen = {}
+    real_call = fake.__call__
+
+    def popen(argv, **kw):
+        seen["compiled"] = Path(argv[-1]).is_file()
+        return real_call(argv, **kw)
+
+    kwargs = {**iso_kwargs(), "input_3mf": src}
+    run, final = slice_isolated(cfg, out_name="part-j1-p1", popen=popen, killer=mark_killed, directive=directive,
+                                **kwargs)
+    work = cfg.sliced_dir / ".work-part-j1-p1"
+    argv = fake.calls["argv"]
+    assert argv[-1] == str(work / COMPILED_NAME) and seen["compiled"]
+    assert argv[:-1] == build_command(cfg, out_name="part-j1-p1", out_dir=work, **kwargs)[:-1]
+    assert run.return_code == 0 and final is not None
+    assert [p.name for p in cfg.sliced_dir.iterdir()] == ["part-j1-p1.gcode.3mf"]
+
+
+def test_slice_isolated_bad_directive_is_a_failed_slice(tmp_path):
+    src, directive = _part_directive(tmp_path, file_sha256="0" * 64)
+    cfg, fake = isolated(tmp_path, result={"return_code": 0, "error_string": "success"})
+    run, final = slice_isolated(cfg, out_name="part-j1-p1", popen=fake, killer=mark_killed, directive=directive,
+                                **{**iso_kwargs(), "input_3mf": src})
+    assert final is None and run.return_code != 0 and "not the uploaded file" in run.error_string
+    assert "argv" not in fake.calls and list(cfg.sliced_dir.iterdir()) == []

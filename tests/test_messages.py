@@ -134,6 +134,21 @@ def test_settings_summary_shows_the_new_whitelist_keys():
     ]
 
 
+def test_settings_summary_shows_acceleration_and_scarf():
+    assert _setting_parts({"outer_wall_acceleration": 2000, "seam_slope_type": "all"}) == [
+        "ускорение внешней стенки 2000", "скошенный шов"
+    ]
+    assert _setting_parts({"seam_slope_type": "none"}) == ["без скошенного шва"]
+
+
+def test_explicit_no_scarf_is_named():
+    from bambu_mcp.messages import explicit_line
+
+    line = explicit_line({"seam_slope_type": "none"})
+    assert line == "✍️ твои настройки: без скошенного шва"
+    assert "—" not in line and ";" not in line
+
+
 def test_no_hardcoded_grn_left():
     """The currency symbol comes from the store: only its stored default spells it."""
     src = Path(__file__).resolve().parents[1] / "src"
@@ -499,3 +514,92 @@ def test_price_drop_notice():
     assert paid.endswith("[Открыть](https://shop.example.ua/p%281%29)")
     for t in (text, paid):
         assert "—" not in t and ";" not in t
+
+
+def test_compiler_line():
+    from bambu_mcp.messages import compiler_line
+
+    assert compiler_line({"lines": ["шов в канале"], "rules": {"bed_chamfer": {"edges": 4}}}) == \
+        "🧩 Компилятор: шов в канале, фаска по низу (4)"
+    assert compiler_line(None) is None
+    assert compiler_line({"roles": True, "role_map": "kept", "lines": [], "rules": {}}) is None
+    rules = {"teardrop": {"holes": 2}, "sacrificial_bridge": {"holes": 1}, "overhang_chamfer": {"edges": 3, "faces": 2},
+             "new_rule": {"edges": 1}}
+    assert compiler_line({"lines": [], "rules": rules}) == (
+        "🧩 Компилятор: каплевидные отверстия (2), жертвенный мостик (1), фаски вместо скруглений (5), "
+        "new\\_rule (1)"
+    )
+    off = {"roles": False, "role_map": "kept", "lines": [], "rules": {}}
+    assert compiler_line(off) == "🧩 Компилятор: роли детали не применены (выключены)"
+    unread = {"roles": True, "role_map": "unread", "lines": [], "rules": {"bed_chamfer": {"edges": 1}}}
+    assert compiler_line(unread) == "🧩 Компилятор: фаска по низу (1), роли детали не прочитаны"
+    for text in (compiler_line(off), compiler_line(unread)):
+        assert "—" not in text and ";" not in text
+
+
+def test_small_part_line_and_buttons():
+    from bambu_mcp.messages import small_part_buttons, small_part_line
+
+    line = small_part_line({"layers": 100, "cooling_layers": 64})
+    assert "Мелкая деталь: 64 % слоёв замедлены для охлаждения" in line
+    assert "—" not in line and ";" not in line
+    assert small_part_line({"layers": 3, "cooling_layers": 1}).count("33 %") == 1
+    (row,) = small_part_buttons(7)
+    assert [(b.id, b.text) for b in row] == [("job:7:copies:2", "2 копии"), ("job:7:copies:4", "4 копии"),
+                                             ("job:7:tower", "Башня")]
+
+
+def test_small_part_offer_without_a_tower():
+    from bambu_mcp.messages import small_part_buttons, small_part_line
+
+    line = small_part_line({"layers": 100, "cooling_layers": 64}, tower=False)
+    assert "Мелкая деталь: 64 % слоёв" in line and "Копии на пластине" in line and "башн" not in line
+    assert "—" not in line and ";" not in line
+    (row,) = small_part_buttons(7, tower=False)
+    assert [b.id for b in row] == ["job:7:copies:2", "job:7:copies:4"]
+
+
+def _bed_facts(mm2: float):
+    from bambu_mcp.rolemap import RoleFacts
+
+    return RoleFacts(height_mm=30.0, cosmetic_share=0.1, seam_cover=0.5, cosmetic_bed_mm2=mm2,
+                     cosmetic_top_mm2=0.0, cosmetic_topmost_mm2=0.0)
+
+
+def test_tip_names_an_owned_smooth_plate():
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    plates = [Plate(1, "Текстура", "Textured PEI Plate", True), Plate(3, "Холодная", "Cool Plate", False),
+              Plate(2, "Гладкая", "Smooth PEI Plate", False)]
+    tip = plate_tip(_bed_facts(400), "Textured PEI Plate", plates, ())
+    assert tip == "Низ детали виден: на пластине «Гладкая» он выйдет гладким."
+    plates[1] = Plate(3, "Холодная", "Cool Plate", True)  # a smooth default goes first
+    assert "«Холодная»" in plate_tip(_bed_facts(400), "Textured PEI Plate", plates, "")
+
+
+def test_tip_without_a_smooth_plate():
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    tip = plate_tip(_bed_facts(400), "Textured PEI Plate", [Plate(1, "Т", "Textured PEI Plate", True)], ())
+    assert tip == "Низ детали виден: на текстурной пластине он выйдет с текстурой."
+    assert "—" not in tip and ";" not in tip
+
+
+@pytest.mark.parametrize("case", ["no facts", "small bed area", "already smooth", "owner chose the plate"])
+def test_no_tip(case):
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    plates = [Plate(1, "Т", "Textured PEI Plate", True), Plate(2, "Г", "Smooth PEI Plate", False)]
+    facts, plate_type, explicit = _bed_facts(400), "Textured PEI Plate", ()
+    if case == "no facts":
+        facts = None
+    elif case == "small bed area":
+        facts = _bed_facts(99.9)
+    elif case == "already smooth":
+        plate_type = "Smooth PEI Plate"
+    else:
+        explicit = ("curr_bed_type",)
+    assert plate_tip(facts, plate_type, plates, explicit) is None

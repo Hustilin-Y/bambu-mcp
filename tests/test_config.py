@@ -403,3 +403,17 @@ def test_prices_must_be_a_table(tmp_path):
     path.write_text("prices = 1\n")
     with pytest.raises(ValueError, match="prices"):
         Settings.load(path)
+
+
+def test_roles_default_setting(tmp_path):
+    assert Settings().roles_default is False
+    toml = tmp_path / "config.toml"
+    toml.write_text("")
+    assert Settings.load(toml).roles_default is False
+    toml.write_text("roles_default = true\n")
+    assert Settings.load(toml).roles_default is True
+    toml.write_text("roles_default = false\n")
+    assert Settings.load(toml).roles_default is False
+    toml.write_text('roles_default = "yes"\n')
+    with pytest.raises(ValueError, match="roles_default"):
+        Settings.load(toml)

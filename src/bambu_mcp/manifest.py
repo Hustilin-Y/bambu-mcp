@@ -29,6 +29,8 @@ MAX_PLATES = 50
 MAX_OBJECTS = 200
 MAX_NUMBER = 1e9
 NAME_RE = re.compile(r"[A-Za-z0-9._ -]{1,100}")
+ROLES_SUFFIX = ".roles.json"
+MAX_RULES = 20
 
 
 class ManifestError(ValueError):
@@ -114,6 +116,10 @@ class Manifest:
     # layer (magnet pockets, bridges one layer thick). A non-empty `layer_locked` keeps it.
     layer_mm: float | None = None
     layer_locked: tuple[str, ...] = ()
+    # The role map sidecar's bare file name (CAD Workshop writes it next to the 3MF), and the
+    # geometry rules it applied: {rule: {counter: n}}. Both optional, absent in older builds.
+    roles: str | None = None
+    rules: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 MAX_FILAMENTS = 16
@@ -203,6 +209,39 @@ def needs_mapping(m: Manifest) -> bool:
 def is_multi(m: Manifest, plate: int | None = None) -> bool:
     """More than one filament used (on the plate, when given)."""
     return len(used_filaments(m, plate)) > 1
+
+
+def _roles(value: object) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not NAME_RE.fullmatch(value)
+        or value.startswith(".")
+        or not value.endswith(ROLES_SUFFIX)
+    ):
+        raise ManifestError(
+            f"manifest roles must be a bare file name ending in {ROLES_SUFFIX}, not starting with a dot"
+        )
+    return value
+
+
+def _rules(value: object) -> dict[str, dict[str, int]]:
+    """Tolerant: keep a rule only when it is an object of positive int counts, at most MAX_RULES."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for key, counts in value.items():
+        if len(out) >= MAX_RULES:
+            break
+        if (
+            isinstance(key, str)
+            and isinstance(counts, dict)
+            and counts
+            and all(isinstance(k, str) and _is_int(n) and n > 0 for k, n in counts.items())
+        ):
+            out[key] = dict(counts)
+    return out
 
 
 def _need(data: Mapping, key: str, where: str = "manifest") -> Any:
@@ -376,6 +415,7 @@ def parse_manifest(data: object) -> Manifest:
         print_ready=True, material=material, nozzle_mm=float(nozzle),
         plates=tuple(plates), checks=checks, hints=hints, estimate_g=grams, source=dict(source),
         filaments=filaments, layer_mm=layer_mm, layer_locked=layer_locked,
+        roles=_roles(root.get("roles")), rules=_rules(root.get("rules")),
     )
 
 

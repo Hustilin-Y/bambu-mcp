@@ -1,8 +1,11 @@
 import asyncio
 import dataclasses
+import functools
 import hashlib
+import io
 import json
 import os
+import sys
 import threading
 import zipfile
 from pathlib import Path
@@ -13,9 +16,10 @@ from starlette.testclient import TestClient
 
 from slice_agent import app as app_mod
 from slice_agent.app import MAX_FILE_BYTES, create_app
+from slice_agent.compile import COMPILED_NAME
 from slice_agent.config import AgentConfig
 from slice_agent.lease import Lease
-from slice_agent.runner import Overrides, SliceRun
+from slice_agent.runner import Overrides, SliceRun, slice_isolated
 
 TOKEN = "slice-secret-token"
 PC_TOKEN = "pc-agent-secret"
@@ -153,7 +157,8 @@ def test_slice_happy_path_names_output(tmp_path):
         "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),  # recorded at slicing, checked at print
         "toolpath": "example-bracket-7-p1.toolpath.bin",  # built when the server asks for it
         "lint": {"1": {"layers": 0, "outer_wall_mm_s": None, "slowed_layers": 0, "slowed_ranges_mm": [],
-                       "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "over_flow_moves": 0}},
+                       "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "over_flow_moves": 0,
+                       "cooling_layers": 0, "layer_time_s": None}},
     }
     (call,) = slicer.calls
     assert call["out_name"] == "example-bracket-7-p1"
@@ -637,3 +642,101 @@ def test_bad_filament_lists_422(tmp_path, changes):
     r = client.post("/slice", files=files(job(**changes)), headers=AUTH)
     assert r.status_code == 422, r.text
     assert slicer.calls == []
+
+
+def test_model_roles_serves_the_named_sidecar_from_out_only(tmp_path):
+    cfg = dataclasses.replace(make_cfg(tmp_path), models_dir=tmp_path / "cad")
+    out = cfg.models_dir / "parts" / "lamp" / "out"
+    out.mkdir(parents=True)
+    (out / "lamp.preview.bin").write_bytes(b"CWPVlamp")
+    (out / "lamp.3mf").write_bytes(b"PK")
+    (tmp_path / "cad" / "secret.roles.json").write_bytes(b"secret")
+
+    def manifest(**extra):
+        (out / "lamp.print.json").write_text(json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64, **extra}))
+
+    app = create_app(cfg, slicer=FakeSlicer(), pc_agent=PcAgent().client())
+    client = TestClient(app, raise_server_exceptions=False)
+    (entry,) = client.get("/models", headers=AUTH).json()["models"]
+    url = f"/models/{entry['id']}/roles"
+
+    manifest()
+    assert client.get(url, headers=AUTH).status_code == 404  # none named
+    manifest(roles="lamp.roles.json")
+    assert client.get(url, headers=AUTH).status_code == 404  # named, not there
+    (out / "lamp.roles.json").write_bytes(b'{"schema": 1}')
+    got = client.get(url, headers=AUTH)
+    assert got.status_code == 200 and got.content == b'{"schema": 1}'
+    assert client.get(url).status_code == 401
+    manifest(roles="../../secret.roles.json")
+    assert client.get(url, headers=AUTH).status_code == 404  # out of the model's own out/
+    manifest(roles="lamp.roles.json")
+    (out / "lamp.roles.json").write_bytes(b" " * (2 * 1024 * 1024 + 1))
+    assert client.get(url, headers=AUTH).status_code == 413
+
+
+def _part_upload(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: the shared role map fixture
+    from roles_fixtures import part
+
+    src, _, _ = part(tmp_path)
+    data = src.read_bytes()
+    directive = {"file_sha256": hashlib.sha256(data).hexdigest(), "triangles": 12,
+                 "paint": {"enforce": [[10, 12]], "block": [[2, 10]]},
+                 "modifiers": [{"min": [4, 4, 0], "max": [10, 10, 30], "wall_loops": 4}], "copies": 2, "tower": None}
+    return data, directive
+
+
+class StudioStub:
+    """subprocess.Popen stand-in for the real slice_isolated: records argv, writes a sliced file."""
+
+    def __init__(self):
+        self.argv = None
+        self.compiled = None
+
+    def __call__(self, argv, **kw):
+        self.argv = argv
+        last = Path(argv[-1])
+        self.compiled = last.read_bytes() if last.is_file() else None
+        out_dir = Path(argv[argv.index("--outputdir") + 1])
+        write_sliced(out_dir / argv[argv.index("--export-3mf") + 1])
+        (out_dir / "result.json").write_text(json.dumps({"return_code": 0, "error_string": "success"}))
+        self.returncode = 0
+        return self
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_a_compile_job_slices_the_compiled_copy(tmp_path):
+    upload, directive = _part_upload(tmp_path)
+    stub = StudioStub()
+    slicer = functools.partial(slice_isolated, popen=stub, killer=lambda proc: None)
+    cfg, _, _, client = harness(tmp_path, slicer=slicer)
+    r = client.post("/slice", files=files(job(compile=directive), upload=upload), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert stub.argv[-1] == str(cfg.sliced_dir / ".work-example-bracket-7-p1" / COMPILED_NAME)
+    with zipfile.ZipFile(io.BytesIO(stub.compiled)) as z:
+        assert 'paint_seam="4"' in z.read("3D/Objects/object_1.model").decode()
+    assert sorted(p.name for p in cfg.sliced_dir.iterdir() if p.is_file()) == ["example-bracket-7-p1.gcode.3mf"]
+    assert not (cfg.sliced_dir / ".work-example-bracket-7-p1").exists()
+
+
+def test_a_bad_compile_is_422_with_its_reason(tmp_path):
+    upload, directive = _part_upload(tmp_path)
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    for bad, text in (({**directive, "copies": 9}, "copies"), ({**directive, "nope": 1}, "nope"), ("x", "object")):
+        r = client.post("/slice", files=files(job(compile=bad), upload=upload), headers=AUTH)
+        assert r.status_code == 422, r.text
+        assert r.json()["error"] == "bad_request" and text in r.json()["detail"]
+    kit = job(kit=True, plates=[1], compile=directive)
+    r = client.post("/slice", files=files(kit, upload=upload), headers=AUTH)
+    assert r.status_code == 422 and "not a kit" in r.json()["detail"]
+    assert slicer.calls == []
+
+
+def test_a_job_without_compile_calls_the_slicer_as_today(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
+    assert client.post("/slice", files=files(job(compile=None)), headers=AUTH).status_code == 200
+    assert all("directive" not in call for call in slicer.calls)

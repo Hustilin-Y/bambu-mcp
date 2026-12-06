@@ -47,12 +47,14 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from bambu_mcp import camera as camera_module
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for, local_line
+from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, catalogue_reference, resolve, resolve_line
 from bambu_mcp.foreign import note_text
+from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 from bambu_mcp.jobs import (
     MAX_FILE_BYTES,
     EvaluationFailed,
@@ -64,6 +66,8 @@ from bambu_mcp.jobs import (
     create_job_from_bytes,
     create_job_from_path,
     incoming_dir,
+    role_map_state,
+    roles_note,
 )
 from bambu_mcp.jobs import (
     create_job_from_3mf as create_job_from_3mf_file,
@@ -103,9 +107,11 @@ from slice_agent.runner import (
     BRIM_TYPES,
     DENSITY_RANGE,
     IRONING_TYPES,
+    OUTER_WALL_ACCEL_RANGE,
     OUTER_WALL_SPEED_RANGE,
     OVERRIDE_KEYS,
     SEAM_POSITIONS,
+    SEAM_SLOPE_TYPES,
     SHELL_LAYERS_RANGE,
     SUPPORT_TYPES,
     WALL_GENERATORS,
@@ -195,7 +201,7 @@ class StatusSource(Protocol):
     def check_low_stock(self) -> list[int]: ...
 
     def start_evaluate(
-        self, job_id: int, goal: object = None, explicit: Mapping | None = None
+        self, job_id: int, goal: object = None, explicit: Mapping | None = None, *, roles: bool | None = None
     ) -> asyncio.Task: ...
 
     async def choose_variant(self, job_id: int, n: int) -> str: ...
@@ -210,6 +216,8 @@ class StatusSource(Protocol):
         named_set: str = ...,
         slot: int | None = None,
         goal: object = None,
+        small: Small | None = None,
+        roles: bool | None = None,
     ) -> SliceStart: ...
 
     def set_tray(
@@ -552,6 +560,8 @@ def _allowed_values(key: str, nozzle: str, profile: PrinterProfile | None = None
         "outer_wall_speed": "a number {}..{} (mm/s)".format(*OUTER_WALL_SPEED_RANGE),
         "seam_position": ", ".join(SEAM_POSITIONS),
         "ironing_type": ", ".join(IRONING_TYPES),
+        "outer_wall_acceleration": "an integer {}..{} (mm/s2)".format(*OUTER_WALL_ACCEL_RANGE),
+        "seam_slope_type": ", ".join(SEAM_SLOPE_TYPES),
     }[key]
 
 
@@ -675,7 +685,7 @@ def _job_plates(result: dict) -> list[dict[str, Any]]:
     return plates
 
 
-def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
+def _job_status(store: Store, settings: Settings, job: Job, tz: ZoneInfo) -> dict[str, Any]:
     """The job for a client: file and spool names only, never a server path."""
     result = _loads(job.result_json) or {}
     return {
@@ -691,9 +701,20 @@ def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
         "nozzle": result.get("nozzle") or _stored_nozzle(job),
         "plates": _job_plates(result),
         "lint": result.get("lint"),
+        "compile": _loads(job.compile_json),
+        "compiler_lines": _compiler_lines(result),
+        "role_map": role_map_state(settings, job),
+        "role_map_note": roles_note(settings, job.id),
         "warning": _slot_warning(result),
         "error": job.error,
     }
+
+
+def _compiler_lines(result: Mapping) -> list[str] | None:
+    """What the part compiler applied to the last slice (``result.compiler.lines``), None: no record."""
+    compiler = result.get("compiler")
+    lines = compiler.get("lines") if isinstance(compiler, dict) else None
+    return [line for line in lines if isinstance(line, str)] if isinstance(lines, list) else None
 
 
 def _job_variants(job: Job | None) -> dict[str, Any]:
@@ -1513,6 +1534,7 @@ def build_mcp(
         """Create a print job from a CAD Workshop manifest, by its absolute path on the service machine.
 
         Works only when the service allows a jobs root; otherwise upload with `bambu-mcp upload`.
+        `role_map_note` says why the role map the manifest names was not kept (null: kept or none named).
         """
         root = settings.jobs_root_allowed
         if root is None:
@@ -1525,7 +1547,10 @@ def build_mcp(
             job = create_job_from_path(store, settings, path, root)
         except JobError as exc:
             raise ToolError(str(exc)) from None
-        return {"job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status}
+        return {
+            "job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status,
+            "role_map_note": roles_note(settings, job.id),
+        }
 
     @mcp.tool(annotations=WRITE)
     async def propose_job(
@@ -1571,13 +1596,17 @@ def build_mcp(
         slot: int | None = None,
         goal: str | list[str] | None = None,
         slots: dict[str, int] | None = None,
+        roles: bool | None = None,
+        copies: int | None = None,
+        tower: bool | None = None,
     ) -> dict[str, Any]:
         """Start slicing a job on the owner's PC (woken if needed). Returns at once, never prints.
 
         `settings`: {"set": "standard" | "strong" | "draft"} and/or overrides: sparse_infill_density
         (0..100), sparse_infill_pattern, wall_loops (1..10), wall_generator, enable_support,
         support_type, brim_type, curr_bed_type, layer_height, top_shell_layers and
-        bottom_shell_layers (0..20), outer_wall_speed (20..300 mm/s), seam_position, ironing_type.
+        bottom_shell_layers (0..20), outer_wall_speed (20..300 mm/s), seam_position, ironing_type,
+        outer_wall_acceleration (500..20000 mm/s2), seam_slope_type (none, external, all).
         They win over the part's last settings and its hints, and are stored with the job:
         later slices and evaluate_job keep them fixed. `slot` (1..16, 0 the external
         spool) is the owner's choice of slot: pass it only when the owner names one. It is stored with the job. Without it the job's stored slot
@@ -1586,6 +1615,15 @@ def build_mcp(
         `settings`. Follow it with job_status; the
         summary also goes to Telegram. `warning` is the AMS slot warning (a material mismatch,
         Russian) or null: tell the owner. `slots` as in propose_job, for a multi-colour job.
+
+        `roles` (only when the owner asks) turns the part's role rules on or off: seam paint, extra
+        walls around holes and threads, smoother outer walls on visible faces. Only a cad-workshop
+        part with a role map has them. Stored with the job, null keeps the stored choice (none: off
+        by default). `copies` (1..4) and `tower` (a cooling tower) are the owner's small-part choice,
+        for a part whose layers slow down for cooling (the summary offers them). Naming either
+        replaces the stored choice (the other one resets: 1 copy, no tower), `copies` 1 with `tower`
+        false clears it. Refused for a part without a role map and for a multi-colour part.
+        job_status shows the choices under `compile` and what was applied under `compiler_lines`.
         """
         job = job_or_error(job_id)
         explicit, named = explicit_settings(settings, _job_nozzle(job), profile)
@@ -1599,6 +1637,10 @@ def build_mcp(
             options["slots"] = by_filament
         if goal is not None:
             options["goal"] = goal
+        if roles is not None:
+            options["roles"] = roles
+        if copies is not None or tower is not None:
+            options["small"] = Small(copies=1 if copies is None else copies, tower=bool(tower))
         try:
             # The Telegram button's path: claimed now, sliced in a background task, so a
             # cancelled tool call never interrupts the slice.
@@ -1613,7 +1655,10 @@ def build_mcp(
 
     @mcp.tool(annotations=WRITE)
     async def evaluate_job(
-        job_id: int, goal: str | list[str] | None = None, settings: dict[str, Any] | None = None
+        job_id: int,
+        goal: str | list[str] | None = None,
+        settings: dict[str, Any] | None = None,
+        roles: bool | None = None,
     ) -> dict[str, Any]:
         """Find the best settings for a part's goal: wake the PC and slice up to 6 variants, one
         after another (the balanced settings first, then the goal's candidates, its base point
@@ -1625,7 +1670,9 @@ def build_mcp(
         proposal with the table ("2️⃣ ✅ <settings> · ⏱ <min> мин · ⚖️ <g> г · 💰 <cost> · 💪
         <x>×", the chosen variant marked ✅, strength against the first, balanced variant, "?"
         when the agent did not measure it) goes to Telegram with one button per variant
-        ("1️⃣", "✅ 2️⃣", ...). Kits are refused.
+        ("1️⃣", "✅ 2️⃣", ...). Kits are refused. `roles` (as in slice_job, only when the owner
+        asks) is stored with the job first: with a part's roles on, every variant slices with its
+        role rules, and the grid skips ironing when the part has no visible flat top.
 
         The run takes minutes. Within 90 s this returns `status` "done" with the same text,
         `chosen` (the ✅ variant) and `variants`. Otherwise `status` "evaluating": the run goes
@@ -1638,7 +1685,7 @@ def build_mcp(
         explicit, _named = explicit_settings(settings, _job_nozzle(job), profile)  # a set is expanded into it
         _check_goal(goal)
         try:
-            task = service.start_evaluate(job_id, goal, explicit or None)
+            task = service.start_evaluate(job_id, goal, explicit or None, roles=roles)
         except JobBusy:
             raise ToolError(f"job {job_id} is being sliced or evaluated already") from None
         except KeyError:
@@ -1703,8 +1750,11 @@ def build_mcp(
         `done` with its variants and table lines, or `failed` with `error` and `failed_at`),
         plate type, nozzle, per-plate minutes, grams
         and cost (in its currency), the sliced file name, the slot warning (material mismatch)
-        and the last error."""
-        return _job_status(store, job_or_error(job_id), tz)
+        and the last error. `compile` is the owner's part compiler choice (roles, copies, tower: null
+        when not made) and `compiler_lines` what the compiler applied to the last slice (Russian).
+        `role_map` is "kept" or "unread" for a part whose manifest names a role map (null otherwise), and
+        `role_map_note` the reason one was not kept (English, null when there is none)."""
+        return _job_status(store, settings, job_or_error(job_id), tz)
 
     @mcp.tool(annotations=READ)
     async def jobs(limit: int = 10) -> dict[str, Any]:
@@ -1973,8 +2023,9 @@ def build_mcp(
         Studio or whose start was not confirmed) and the printer firmware (null only until the printer has
         reported its version), the G-code linter's findings
         for the printed plate (`lint`), `slice_source` ("print": the slice snapshot taken at the start, or the
-        job's current result for older prints, which a re-slice may have changed),
-        its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
+        job's current result for older prints, which a re-slice may have changed), `compiler` (what the
+        part compiler applied: role overrides, the slice-agent directive, its summary lines and the CAD
+        geometry rules, null for a print sliced without it), its scans, and `k` (the pressure advance value, not tracked yet). A print without a job answers
         with null model and slicer."""
         try:
             return print_passport_of(store, print_id)
@@ -2266,7 +2317,7 @@ def _jobs_endpoint(
     against the caps, and the 3MF goes to a temp file, never fully into memory
     before the caps hold.
     """
-    limit = max_file + MAX_MANIFEST_BYTES + _BODY_SLACK
+    limit = max_file + MAX_MANIFEST_BYTES + SIDECAR_MAX_BYTES + _BODY_SLACK
 
     def refuse(exc: JobError) -> JSONResponse:
         too_large = isinstance(exc, JobTooLarge)
@@ -2294,7 +2345,10 @@ def _jobs_endpoint(
                     raise JobTooLarge("request is too large")
                 upload.write(chunk)
             manifest_bytes, path = upload.finish()
-            job = create_job_from_bytes(store, settings, manifest_bytes, path.read_bytes())
+            job = create_job_from_bytes(
+                store, settings, manifest_bytes, path.read_bytes(),
+                None if upload.roles is None else bytes(upload.roles),
+            )
         except JobError as exc:
             return refuse(exc)
         except Exception:
@@ -2304,7 +2358,10 @@ def _jobs_endpoint(
             if upload is not None:
                 upload.discard()
         return JSONResponse(
-            {"job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status},
+            {
+                "job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status,
+                "role_map_note": roles_note(settings, job.id),
+            },
             status_code=201,
         )
 

@@ -1295,7 +1295,8 @@ def test_create_job_from_a_path_inside_the_root(tmp_path):
         refused = harness.error("create_job", manifest_path=str(outside))
     jobs = harness.store.jobs(10)
     harness.store.close()
-    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new"}
+    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new",
+                       "role_map_note": None}
     assert len(jobs) == 1
     assert "absolute" in relative
     assert "outside the allowed jobs root" in refused
@@ -1670,7 +1671,7 @@ def test_evaluate_job_tool_returns_table(jh):
     kit = create_job_from_bytes(jh.store, jh.settings, json.dumps(raw).encode("utf-8"), THREE_MF).id
     assert "parts only" in jh.error("evaluate_job", job_id=kit)
     tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
-    assert set(tools["evaluate_job"]["inputSchema"]["properties"]) == {"job_id", "goal", "settings"}
+    assert set(tools["evaluate_job"]["inputSchema"]["properties"]) == {"job_id", "goal", "settings", "roles"}
     assert set(tools["choose_variant"]["inputSchema"]["properties"]) == {"job_id", "n"}
 
 
@@ -2428,3 +2429,96 @@ def test_print_passport_tool(tmp_path):
     harness.store.close()
     assert got["print"]["id"] == print_id and got["model"] is None and got["k"] == "не отслеживается до KB stage 3"
     assert "999" in missing
+
+
+# -- roles, copies and tower (Task 11) -------------------------------------------------------
+
+
+def add_role_job(jh: JobHarness, tmp_path: Path, *, sidecar: bool = True, **changes) -> int:
+    from roles_fixtures import part
+
+    folder = tmp_path / "cad"
+    folder.mkdir(exist_ok=True)
+    path, roles, manifest = part(folder)
+    manifest.update({"roles": "box.roles.json", **changes})
+    return create_job_from_bytes(
+        jh.store, jh.settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles if sidecar else None
+    ).id
+
+
+def test_job_status_says_whether_the_role_map_was_kept(jh, tmp_path):
+    kept = jh.call("job_status", job_id=add_role_job(jh, tmp_path))
+    assert (kept["role_map"], kept["role_map_note"]) == ("kept", None)
+    unread = jh.call("job_status", job_id=add_role_job(jh, tmp_path, sidecar=False))
+    assert unread["role_map"] == "unread"
+    assert unread["role_map_note"] == "role map box.roles.json not kept: the role map was not sent"
+    plain = jh.call("job_status", job_id=jh.add_job())
+    assert (plain["role_map"], plain["role_map_note"]) == (None, None)
+    tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
+    assert "role_map" in tools["job_status"]["description"]
+
+
+def test_create_job_result_carries_the_role_map_note(tmp_path):
+    from roles_fixtures import part
+
+    root = tmp_path / "builds"
+    (root / "box").mkdir(parents=True)
+    _path, _roles, manifest = part(root / "box")  # the sidecar is not written next to the manifest
+    manifest.update({"roles": "box.roles.json"})
+    (root / "box" / "box.print.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", jobs_root=root)
+    with harness.client:
+        created = harness.call("create_job", manifest_path=str(root / "box" / "box.print.json"))
+    harness.store.close()
+    assert created["role_map_note"].startswith("role map box.roles.json not kept: ")
+
+
+def test_mcp_slice_job_roles_flag_is_stored(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    assert jh.call("job_status", job_id=job_id)["compile"] is None
+    assert jh.call("slice_job", job_id=job_id, roles=True)["status"] == "slicing"
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": None, "tower": None}
+    assert jh.slicer.requests[-1].compile["paint"]["enforce"] == [[10, 12]]
+    status = jh.call("job_status", job_id=job_id)
+    assert status["compile"] == {"roles": True, "copies": None, "tower": None}
+    assert status["compiler_lines"][0] == "шов в канале"
+
+    assert jh.error("slice_job", job_id=job_id, copies=9) == "copies must be 1..4"
+    assert jh.store.job(job_id).status == "sliced"  # refused before anything changed
+    jh.call("slice_job", job_id=job_id, copies=2)
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    assert jh.slicer.requests[-1].compile["copies"] == 2
+    jh.call("slice_job", job_id=job_id, tower=True)  # one named: the other is reset
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": None, "tower": True}
+
+    readymade = jh.add_job(hints={})
+    assert "cad-workshop part" in jh.error("slice_job", job_id=readymade, copies=2)
+    multi = add_role_job(jh, tmp_path, filaments=[
+        {"index": 1, "material": "PETG", "color": "#FFFFFF"}, {"index": 2, "material": "PETG", "color": "#000000"},
+    ])
+    assert "one filament" in jh.error("slice_job", job_id=multi, tower=True)
+    assert jh.store.job(multi).compile_json is None
+    tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
+    assert {"roles", "copies", "tower"} <= set(tools["slice_job"]["inputSchema"]["properties"])
+    for name in ("slice_job", "evaluate_job"):
+        assert "roles" in tools[name]["description"]
+
+
+def test_mcp_evaluate_job_roles_flag(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    result = jh.call("evaluate_job", job_id=job_id, roles=True)
+    assert result["status"] == "done"
+    assert json.loads(jh.store.job(job_id).compile_json)["roles"] is True
+    assert jh.slicer.requests and all(r.compile is not None for r in jh.slicer.requests)
+
+
+def test_mcp_roles_default_leaves_the_choice_unmade(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    jh.call("slice_job", job_id=job_id)
+    jh.wait_status(job_id, "sliced")
+    assert jh.store.job(job_id).compile_json is None  # roles_default (false) applies
+    assert jh.slicer.requests[-1].compile is None
