@@ -24,7 +24,7 @@ from bambu_mcp.journal import Journal
 from bambu_mcp.mcp_server import build_app
 from bambu_mcp.notify import LogNotifier, Press
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
-from bambu_mcp.printer.state import Hms, PrinterState, Tray
+from bambu_mcp.printer.state import AmsDryer, Hms, NozzleKind, PrinterState, Tray
 from bambu_mcp.service import ControlRefused, PrepareResult, PrintRefused, Service, StopRequest
 from bambu_mcp.slicer import SliceClient, SliceOutcome
 from bambu_mcp.store.db import Store
@@ -485,6 +485,9 @@ def test_printer_status_has_no_secrets(h):
     assert status["percent"] == 42
     assert status["job_name"] == "bracket"
     assert [e["code"] for e in status["hms"]] == ["0300_0100_0001_0001"]
+    assert status["nozzle_kind"] is None
+    h.service.state = replace(h.service.state, nozzle_kind=NozzleKind("hardened", "standard"))
+    assert h.call("printer_status")["nozzle_kind"] == {"material": "hardened", "flow": "standard"}
     raw = json.dumps(result)
     for secret in (ACCESS_CODE, SERIAL, SECRETS.host, "pc-token-abc", "notify-token-xyz"):
         assert secret not in raw
@@ -500,7 +503,19 @@ def test_ams_status_shows_mapped_spools(h):
     assert trays[0]["spool"]["color_name"] == "Red"
     assert trays[0]["remain_pct"] == 80
     assert trays[1]["spool"] is None
+    assert [t["cali_idx"] for t in trays] == [None, None]
     assert h.call("map_slot", ams=0, slot=0, spool_id=None)["spool"] is None
+
+
+def test_ams_status_shows_cali_idx_and_humidity(h):
+    h.service.state = replace(
+        h.service.state,
+        trays=(Tray(0, 0, "PLA", "FF0000FF", 80, cali_idx=7), Tray(0, 1, "PETG", None, None, cali_idx=-1)),
+        dryers=(AmsDryer(0, "off", None, None, None, None, (), humidity_pct=13.0),),
+    )
+    result = h.call("ams_status")
+    assert [t["cali_idx"] for t in result["trays"]] == [7, -1]
+    assert result["dryers"][0]["humidity_pct"] == 13.0
 
 
 def test_camera_snapshot_returns_jpeg_image(h):
@@ -559,6 +574,9 @@ def test_catalogue_line_full_and_unknown(h):
     line = h.call("catalogue_line", line_id="sunlu-petg")
     assert line["brand"] == "SUNLU" and line["nozzle_c"] == [240, 260] and line["notes"]
     assert line["tips"] and all(isinstance(t, str) for t in line["tips"])
+    assert (line["effect"], line["colour_effects"], line["effect_factor"], line["abrasive"]) == (None, {}, 1.0, False)
+    cf = h.call("catalogue_line", line_id="sunlu-pla-cf")
+    assert (cf["effect"], cf["effect_factor"], cf["abrasive"]) == ("cf", 0.7, True)
     missing = h.call_raw("catalogue_line", line_id="nope")
     assert missing["isError"] is True and "nope" in missing["content"][0]["text"]
 

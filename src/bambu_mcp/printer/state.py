@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from bambu_profiles import PrinterProfile
 
 KNOWN_STATES = frozenset(
     {"FAILED", "FINISH", "IDLE", "INIT", "OFFLINE", "PAUSE", "PREPARE", "RUNNING", "SLICING"}
@@ -29,6 +32,46 @@ EXTERNAL_TRAY = 254
 _PLATE_GCODE = re.compile(r"plate_([1-9][0-9]{0,3})\.gcode", re.ASCII)
 
 
+NozzleMaterial = Literal["stainless", "hardened", "tungsten"]
+NozzleFlow = Literal["standard", "high-flow", "tpu-high-flow"]
+
+
+@dataclass(frozen=True)
+class NozzleKind:
+    material: NozzleMaterial
+    flow: NozzleFlow
+
+
+_NOZZLE_TYPE = re.compile(r"H([SAXHEU])(00|01|05)(?:-[0-9.]+)?", re.ASCII)
+_NOZZLE_FLOW: dict[str, NozzleFlow] = {
+    "S": "standard", "A": "standard", "X": "standard", "H": "high-flow", "E": "high-flow", "U": "tpu-high-flow",
+}
+_NOZZLE_MATERIAL: dict[str, NozzleMaterial] = {"00": "stainless", "01": "hardened", "05": "tungsten"}
+_NOZZLE_OLD: dict[str, NozzleKind] = {
+    "hardened_steel": NozzleKind("hardened", "standard"),
+    "stainless_steel": NozzleKind("stainless", "standard"),
+}
+
+
+def parse_nozzle_type(text: str | None) -> NozzleKind | None:
+    """Studio's nozzle_type: ``H`` + flow letter + two material digits, optional ``-<diameter>``."""
+    if not isinstance(text, str):
+        return None
+    if text in _NOZZLE_OLD:
+        return _NOZZLE_OLD[text]
+    m = _NOZZLE_TYPE.fullmatch(text)
+    return NozzleKind(_NOZZLE_MATERIAL[m[2]], _NOZZLE_FLOW[m[1]]) if m else None
+
+
+def nozzle_hardened(state: PrinterState, profile: PrinterProfile, diameter: str) -> bool:
+    """The live nozzle kind when parsed (hardened or tungsten), else the profile's mark for the diameter.
+
+    The live kind describes the mounted nozzle whatever diameter is asked."""
+    if state.nozzle_kind is not None:
+        return state.nozzle_kind.material in ("hardened", "tungsten")
+    return diameter in profile.hardened_nozzles
+
+
 @dataclass(frozen=True)
 class Tray:
     ams: int
@@ -37,6 +80,7 @@ class Tray:
     color_rgba: str | None
     remain_pct: int | None
     present: bool | None = None  # filament in the slot (tray_exist_bits), None when not reported
+    cali_idx: int | None = None  # the printer's calibration index for the tray, -1 = none, None when not reported
 
 
 DRY_STATUS = ("off", "checking", "drying", "cooling", "stopping", "error", "runaway")  # info bits 4..7
@@ -54,6 +98,7 @@ class AmsDryer:
     hours: int | None  # dry_setting.dry_duration
     filament: str | None  # dry_setting.dry_filament
     reasons: tuple[int, ...]  # dry_sf_reason: why the unit can't dry now
+    humidity_pct: float | None = None  # humidity_raw, percent (not `humidity`, a 1-5 index)
 
 
 @dataclass(frozen=True)
@@ -99,6 +144,7 @@ class PrinterState:
     stage: int | None = None
     chamber_light: bool | None = None  # lights_report's chamber_light: on, off, None until a report says
     firmware: str | None = None  # the ota module's sw_ver from the get_version reply, None until it says
+    nozzle_kind: NozzleKind | None = None  # parsed nozzle_type, None until a report says or when unparseable
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -149,6 +195,7 @@ def _tray(ams: int, slot: int, raw: dict, present: bool | None = None) -> Tray:
         color_rgba=raw.get("tray_color") or None,
         remain_pct=remain if remain is not None and remain >= 0 else None,
         present=present,
+        cali_idx=_int(raw.get("cali_idx")),
     )
 
 
@@ -233,6 +280,7 @@ def _parse_dryers(ams_block: Any) -> tuple[AmsDryer, ...] | None:
         temp, hours = _int(setting.get("dry_temperature")), _int(setting.get("dry_duration"))
         filament = setting.get("dry_filament")
         reasons = unit.get("dry_sf_reason")
+        humidity = _float(unit.get("humidity_raw"))
         out.append(AmsDryer(
             ams=ams_id,
             status=status,
@@ -241,6 +289,7 @@ def _parse_dryers(ams_block: Any) -> tuple[AmsDryer, ...] | None:
             hours=hours if hours is not None and hours > 0 else None,
             filament=filament if isinstance(filament, str) and filament else None,
             reasons=tuple(r for r in (_int(x) for x in reasons) if r is not None) if isinstance(reasons, list) else (),
+            humidity_pct=humidity if humidity is not None and 0 <= humidity <= 100 else None,
         ))
     return tuple(out)
 
@@ -269,6 +318,20 @@ def _parse_nozzle(p: dict) -> float | None:
                 if diameter is not None:
                     return diameter
     return _float(p.get("nozzle_diameter"))
+
+
+def _parse_nozzle_kind(p: dict) -> NozzleKind | None:
+    """``print.nozzle_type``, else the type of ``device.nozzle.info`` entry 0, None when neither parses."""
+    kind = parse_nozzle_type(p.get("nozzle_type"))
+    if kind is not None:
+        return kind
+    device = p.get("device")
+    nozzle = device.get("nozzle") if isinstance(device, dict) else None
+    info = nozzle.get("info") if isinstance(nozzle, dict) else None
+    for entry in info if isinstance(info, list) else ():
+        if isinstance(entry, dict) and _int(entry.get("id")) == 0:
+            return parse_nozzle_type(entry.get("type"))
+    return None
 
 
 TEMP_RANGE = (-20.0, 500.0)  # °C: anything outside is the printer's garbage
@@ -426,6 +489,10 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
     nozzle = _parse_nozzle(p)
     if nozzle is not None:
         changes["nozzle_diameter"] = nozzle
+    if "nozzle_type" in p or "device" in p:
+        kind = _parse_nozzle_kind(p)
+        if kind is not None or "nozzle_type" in p:
+            changes["nozzle_kind"] = kind
     changes.update(_parse_telemetry(p))  # bed_temp among them
     ams_trays = _parse_trays(p.get("ams"))
     drying = _parse_drying(p.get("ams"))

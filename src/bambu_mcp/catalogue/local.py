@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _OPTIONAL = (
-    "density", "nozzle_c", "bed_c", "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic",
+    "density", "nozzle_c", "bed_c", "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic", "effect",
 )
 
 
@@ -36,6 +36,8 @@ def _raw(line: Line) -> dict[str, Any]:
         value = getattr(line, key)
         if value is not None:
             raw[key] = list(value) if isinstance(value, tuple) else value
+    if line.colour_effects:
+        raw["colour_effects"] = dict(line.colour_effects)
     return raw
 
 

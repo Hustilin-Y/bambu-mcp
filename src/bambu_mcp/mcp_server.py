@@ -26,7 +26,7 @@ import math
 import re
 import socket
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -53,6 +53,7 @@ from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
+from bambu_mcp.effects import effect_of
 from bambu_mcp.evaluation import job_goal, parse_goal
 from bambu_mcp.filament_resolve import NOZZLE_TYPE, SCOPES, Resolution, catalogue_reference, resolve, resolve_line
 from bambu_mcp.foreign import note_text
@@ -435,7 +436,12 @@ def _weighing(w: Weighing) -> dict[str, Any]:
 
 
 def _line_full(line: Line) -> dict[str, Any]:
-    return asdict(line)
+    # dataclasses.asdict cannot deep-copy the read-only colour_effects mapping, so the fields are read one by one
+    out = {f.name: getattr(line, f.name) for f in fields(line)}
+    out["spools"] = [asdict(k) for k in line.spools]
+    effect, _ = effect_of(line, None)
+    out.update(colour_effects=dict(line.colour_effects), effect_factor=effect.factor, abrasive=effect.abrasive)
+    return out
 
 
 def _line_summary(line: Line) -> dict[str, Any]:
@@ -550,6 +556,9 @@ def _status(state: PrinterState, link: LinkStatus) -> dict[str, Any]:
         "hms": [{"code": hms_code(h), "severity": severity(h)} for h in state.hms],
         "nozzle_diameter": state.nozzle_diameter,
         "bed_temp": state.bed_temp,
+        "nozzle_kind": (
+            {"material": state.nozzle_kind.material, "flow": state.nozzle_kind.flow} if state.nozzle_kind else None
+        ),
     }
 
 
@@ -1001,6 +1010,7 @@ def build_mcp(
                     "tray_type": t.tray_type,
                     "color_rgba": t.color_rgba,
                     "remain_pct": t.remain_pct,
+                    "cali_idx": t.cali_idx,
                     "spool": _spool(spool, catalogue) if spool else None,
                 }
             )
@@ -1008,7 +1018,7 @@ def build_mcp(
         watch = watch_of() if callable(watch_of) else {}
         dryers = [
             {"ams": d.ams, "status": d.status, "minutes_left": d.minutes_left, "temp": d.temp, "hours": d.hours,
-             "filament": d.filament, "reasons": list(d.reasons),
+             "filament": d.filament, "reasons": list(d.reasons), "humidity_pct": d.humidity_pct,
              "start": (watch.get(d.ams) or {}).get("state"), "why": (watch.get(d.ams) or {}).get("why")}
             for d in getattr(service.state, "dryers", ())
         ]
@@ -1343,8 +1353,10 @@ def build_mcp(
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def add_catalogue_line(line_id: str, data: dict[str, Any]) -> dict[str, Any]:
         """Add or override a catalogue line in the local layer. `data` has the keys of a catalogue
-        line (brand, name, material, tags, nozzle_c, bed_c, dry_c, dry_h, notes, sources, spool: a
-        list of {kind, net_g, tare_g, tare_source}). A new id needs a complete line. Keys in `data`
+        line (brand, name, material, tags, nozzle_c, bed_c, dry_c, dry_h, notes, sources, effect,
+        colour_effects: {colour slug: effect}, spool: a list of {kind, net_g, tare_g, tare_source}).
+        effect is plain, natural, matte, silk, metallic, glitter, wood, marble, glow, cf or gf.
+        A new id needs a complete line. Keys in `data`
         override the line's earlier local entry, keys you leave out keep their earlier local or
         built-in value, and spool kinds merge by kind (so a measured tare of another kind stays).
         Validated before anything is stored."""
@@ -2360,7 +2372,7 @@ def build_mcp(
         Keys outside the registry are never imported: `not_imported` names them. Refused when the
         preset sets no registry value."""
         # Everything but the values checked before the PC is woken: a placeholder stands in for them.
-        fields = checked_calibration(line_id, nozzle_diameter, {"filament_flow_ratio": 1.0},
+        checked = checked_calibration(line_id, nozzle_diameter, {"filament_flow_ratio": 1.0},
                                      IMPORT_TEST.format(name=name), scope, scope_key, NOZZLE_TYPE, None)
         presets = [p for p in await scanned_presets(await awake_slicer()) if p["name"] == name]
         if not presets:
@@ -2372,9 +2384,9 @@ def build_mcp(
         if not preset["values"]:
             raise ToolError(f"Studio preset {name!r} sets no registry values: nothing to import")
         with _tool_errors():
-            fields["values"] = check_values(preset["values"])
+            checked["values"] = check_values(preset["values"])
         answer = {
-            "calibration": _calibration(add_calibration(fields, None)),
+            "calibration": _calibration(add_calibration(checked, None)),
             "inherits": preset["inherits"],
             "not_imported": list(preset["other_keys"]),
         }

@@ -72,6 +72,7 @@ class PrinterProfile:
     idle_states: frozenset[str]
     stoppable_states: frozenset[str]
     unverified: frozenset[str]
+    hardened_nozzles: tuple[str, ...] = ()  # nozzle diameters fitted hardened, the fallback when the printer says nothing
     ams_drying: DryingRange | None = None  # None: the printer can't dry its AMS from us
 
     @property
@@ -180,6 +181,7 @@ def _parse(text: str, name: str) -> PrinterProfile:
               and all(_is_int(v) and v > 0 for v in drying.values()) and drying["temp_min"] < drying["temp_max"],
               "ams_drying", "a table of positive integers temp_min < temp_max and hours_max")
     unverified = _str_list(raw, "unverified")
+    hardened = _str_list(raw, "hardened_nozzles")
     bad = set(unverified) - set(_FIELDS) - set(_CAPABILITIES)
     _need(not bad, "unverified", f"field names, not {', '.join(sorted(bad))}")
 
@@ -205,6 +207,7 @@ def _parse(text: str, name: str) -> PrinterProfile:
         idle_states=frozenset(_str_list(raw, "idle_states")),
         stoppable_states=frozenset(_str_list(raw, "stoppable_states")),
         unverified=frozenset(unverified),
+        hardened_nozzles=hardened,
         ams_drying=DryingRange(**drying) if drying is not None else None,
     )
 

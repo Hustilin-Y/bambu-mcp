@@ -634,6 +634,7 @@ _HINT_WORDS = {
     "material_reason": "причина материала",
     "goal": "цель",
     "goal_reason": "причина цели",
+    "loads": "нагрузка",
 }
 _BRIM_WORDS = {"no_brim": "без каймы", "auto_brim": "кайма авто", "outer_only": "кайма снаружи"}
 _SEAM_WORDS = {"back": "шов сзади", "aligned": "шов по линии", "nearest": "шов ближайший", "random": "шов случайный"}

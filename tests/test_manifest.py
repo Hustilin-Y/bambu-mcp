@@ -197,6 +197,16 @@ def test_manifest_accepts_goal_hints_and_rejects_unknown_goal(tmp_path):
             parse_manifest(_part(hints={"goal_reason": bad}))
 
 
+def test_manifest_accepts_loads_hint():
+    from bambu_mcp.manifest import parse_manifest
+
+    assert parse_manifest(_part(hints={"loads": True})).hints["loads"] is True
+    assert parse_manifest(_part(hints={"loads": False})).hints["loads"] is False
+    for bad in ("yes", 1, None):
+        with pytest.raises(ManifestError, match="hint 'loads' must be"):
+            parse_manifest(_part(hints={"loads": bad}))
+
+
 # -- filaments (multi-colour) -------------------------------------------------------
 
 from bambu_mcp.manifest import FilamentInfo, is_multi, used_filaments  # noqa: E402

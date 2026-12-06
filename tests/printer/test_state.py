@@ -4,7 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply, identity
+from bambu_mcp.printer.state import (
+    EXTERNAL_AMS,
+    EXTERNAL_TRAY,
+    NozzleKind,
+    PrinterState,
+    Tray,
+    apply,
+    identity,
+    nozzle_hardened,
+    parse_nozzle_type,
+)
+from bambu_profiles import load_profile
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "p2s"
 
@@ -402,3 +413,48 @@ def test_get_version_without_ota_leaves_firmware_unset():
     report = {"info": {"command": "get_version", "module": [{"name": "esp32", "sw_ver": "01.12.34.56"}]}}
     assert apply(PrinterState.empty(), report).firmware is None
     assert apply(PrinterState.empty(), {"info": {"command": "get_version"}}).firmware is None
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("HS01", NozzleKind("hardened", "standard")),
+    ("HS01-0.4", NozzleKind("hardened", "standard")),
+    ("HH00-0.6", NozzleKind("stainless", "high-flow")),
+    ("HU05", NozzleKind("tungsten", "tpu-high-flow")),
+    ("HS05", NozzleKind("tungsten", "standard")),
+    ("hardened_steel", NozzleKind("hardened", "standard")),
+    ("stainless_steel", NozzleKind("stainless", "standard")),
+    ("N/A", None), ("", None), (None, None), ("HZ99", None), ("HS", None), ("HS07", None),
+])
+def test_parse_nozzle_type(text, expected):
+    assert parse_nozzle_type(text) == expected
+
+
+def test_fixture_report_has_kind_cali_and_humidity():
+    state = apply(PrinterState.empty(), load("pushall_idle"))
+    assert state.nozzle_kind == NozzleKind("hardened", "standard")
+    assert [t.cali_idx for t in state.trays if t.ams == 0][:3] == [7, -1, -1]
+    assert state.dryers[0].humidity_pct == 13.0
+
+
+def test_partial_report_keeps_nozzle_kind_and_reads_the_device_node():
+    base = apply(PrinterState.empty(), load("pushall_idle"))
+    assert apply(base, {"print": {"mc_percent": 5}}).nozzle_kind == base.nozzle_kind
+    assert apply(base, {"print": {"nozzle_type": "N/A"}}).nozzle_kind is None
+    device = {"device": {"nozzle": {"info": [{"id": 0, "type": "HH00-0.6"}]}}}
+    assert apply(PrinterState.empty(), {"print": device}).nozzle_kind == NozzleKind("stainless", "high-flow")
+
+
+def test_humidity_ignores_the_index_and_garbage():
+    unit = {"id": "0", "humidity": "5", "humidity_raw": "n/a", "tray": []}
+    state = apply(PrinterState.empty(), {"print": {"ams": {"ams": [unit]}}})
+    assert state.dryers[0].humidity_pct is None
+
+
+def test_nozzle_hardened_falls_back_to_profile():
+    p2s = load_profile("p2s")
+    empty = PrinterState.empty()
+    assert nozzle_hardened(empty, p2s, "0.4") is True
+    assert nozzle_hardened(empty, p2s, "0.2") is False
+    assert nozzle_hardened(empty, load_profile("a1"), "0.4") is False
+    assert nozzle_hardened(replace(empty, nozzle_kind=NozzleKind("stainless", "standard")), p2s, "0.4") is False
+    assert nozzle_hardened(replace(empty, nozzle_kind=NozzleKind("tungsten", "standard")), load_profile("a1"), "0.4") is True

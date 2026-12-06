@@ -39,7 +39,7 @@ from bambu_mcp import mcp_server
 from bambu_mcp import rolemap
 from bambu_mcp.calibration_runs import guard_lines, tower_job_temps
 from bambu_mcp.calibration_service import RUN_JOB_FIXED, RunDriver, kind_text, value_text
-from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
+from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.compiler import MAX_COPIES, RolePlan, Small, plan_roles
 from bambu_mcp.config import Secrets, Settings, with_country
@@ -148,7 +148,7 @@ from bambu_mcp.printer.link import (
 from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
 from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
 from bambu_mcp.scans import locked
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
+from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply, nozzle_hardened
 from bambu_mcp.printgate import (
     ControlRefused,
     PrintFileError,
@@ -193,6 +193,15 @@ from bambu_mcp.slicer import (
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
+from bambu_mcp.effects import effect_of
+from bambu_mcp.material_checks import (
+    abrasive_problem,
+    dry_due_days,
+    drying_note,
+    printer_k_note,
+    strength_note,
+    stronger_spool,
+)
 from bambu_mcp.materials import dry_settings
 
 log = logging.getLogger(__name__)
@@ -560,18 +569,6 @@ def notify_dedupe(key: str) -> str:
     if len(key) <= DEDUPE_MAX:
         return key
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-
-def dry_due_days(spool: Spool, line: Line | None, settings: Settings, today: date) -> tuple[bool, int | None]:
-    """(due, days since the last drying or None when unknown): the daily drying reminder's rule for
-    one spool. Due when its level (the line's, else the material's: composites take the base
-    polymer's) is high or medium and the last drying is older than that level's limit or unknown."""
-    days = (today - date.fromisoformat(spool.last_dried_on)).days if spool.last_dried_on else None
-    if line is None:  # no line: the material's default level
-        line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
-    limits = {"high": settings.dry_remind_days_high, "medium": settings.dry_remind_days_medium}
-    limit = limits.get(effective_hygroscopic(line))
-    return limit is not None and (days is None or days > limit), days
 
 
 def default_plate_type(store: Store, profile: Any) -> str:
@@ -2276,7 +2273,8 @@ class Service:
             return replace(plan, role_plan=role_plan, fixed=frozenset(fixed))
         number = slot if slot is not None else job.slot
         forced = slot_position(number, self._settings.profile.max_slot_number) if number is not None else None
-        choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced)
+        refused = self._refused_slots(spools, nozzle)
+        choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced, refused=refused)
         where = (choice.ams, choice.slot)
         spool = spools.get(where) if choice.ams is not None else None
         tray = next((t for t in trays if (t.ams, t.slot) == where), None)
@@ -2292,12 +2290,25 @@ class Service:
             nozzle=nozzle,
             named_set=named_set,
             filament=(spool.filament_preset or None) if spool else None,
-            usable=tuple(usable_slots(trays, spools)),
+            usable=tuple(usable_slots(trays, spools, refused)),
             goal=goal_now,
             role_plan=role_plan,
             fixed=frozenset(fixed),
         )
         return self._resolved(plan, self._known_bases)
+
+    def _refused_slots(self, spools: Mapping[tuple[int, int], Spool], nozzle: str) -> dict[tuple[int, int], str]:
+        """{(ams, slot): reason} for the spools whose effect the nozzle cannot take (abrasive on a
+        0.2 or a not hardened nozzle). An automatic slot pick passes over them."""
+        lines = catalogue_for(self._store).lines
+        hardened = nozzle_hardened(self._state, self._settings.profile, nozzle)
+        out: dict[tuple[int, int], str] = {}
+        for where, spool in spools.items():
+            effect, _source = effect_of(lines.get(spool.line_id) if spool.line_id else None, spool.colour_slug or None)
+            reason = abrasive_problem(effect, nozzle, hardened, spool_id=spool.id)
+            if reason:
+                out[where] = reason
+        return out
 
     def _role_plan(
         self, job: Job, manifest: Manifest, settings: Mapping[str, object], fixed: Collection[str], goal: str
@@ -2365,7 +2376,8 @@ class Service:
         if unknown:
             raise ValueError(f"the job has no filament {unknown[0]} (it uses {sorted(known)})")
         forced = {i: slot_position(n, max_slot) for i, n in wanted_slots.items()}
-        choices = pick_slots(trays, spools, filaments, forced)
+        refused = self._refused_slots(spools, nozzle)
+        choices = pick_slots(trays, spools, filaments, forced, refused)
         by_filament = {
             i: spools.get((c.ams, c.slot)) if c.ams is not None else None for i, c in choices.items()
         }
@@ -2403,7 +2415,7 @@ class Service:
             nozzle=nozzle,
             named_set=named_set,
             filament=(first_spool.filament_preset or None) if first_spool else None,
-            usable=tuple(usable_slots(trays, spools)),
+            usable=tuple(usable_slots(trays, spools, refused)),
             goal=goal_now,
             choices=choices,
             presets=tuple(presets),
@@ -2530,11 +2542,67 @@ class Service:
             tips += self._plate_tips(job, plan)
         except Exception:
             log.exception("job %d: the proposal's plate tip failed, sent without it", job.id)
-        text, buttons = _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
+        try:
+            material = self._material_lines(plan)
+        except Exception:
+            log.exception("job %d: the proposal's material lines failed, sent without them", job.id)
+            material = []
+        text, buttons = _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips, material=material)
         found = self._store.run_for_job(job.id)
         if found is not None:
             text += f"\nКалибровка: прогон #{found[0].id}, {kind_text(found[0])} {value_text(*found)}".rstrip()
         return text, buttons
+
+    def _material_lines(self, plan: SlicePlan) -> list[str]:
+        """The proposal's material lines, per filament: a weak effect on a part that has to be strong,
+        drying and the AMS humidity, the printer's own K for the slot. A multi-colour job prefixes
+        each with «Цвет N: ». An abrasive spool on a forced slot is in the slot's warning already."""
+        lines = catalogue_for(self._store).lines
+        today = self._clock().astimezone(self._tz).date()
+        warn = self._settings.effect_warn_factor
+        hardened = nozzle_hardened(self._state, self._settings.profile, plan.nozzle)
+
+        def line_of(spool: Spool) -> Line | None:
+            return lines.get(spool.line_id) if spool.line_id else None
+
+        # A stronger spool is offered only when the nozzle can take it.
+        candidates = []
+        for s in self._store.spools():
+            effect = effect_of(line_of(s), s.colour_slug or None)[0]
+            if abrasive_problem(effect, plan.nozzle, hardened, spool_id=s.id) is None:
+                candidates.append((s, effect))
+        loads = job_hints(plan.manifest).get("loads") is True
+        if plan.choices:
+            # The manifest has no grams per filament: any stronger spool with some left will do.
+            items = [
+                (f"Цвет {i}: ", plan.choices[i], plan.spools_by_filament.get(i),
+                 plan.resolutions[i - 1] if i <= len(plan.resolutions) else None, 0.0)
+                for i in sorted(plan.choices)
+            ]
+        else:
+            grams = sum(p.estimate_g for p in plan.manifest.plates)
+            items = [("", plan.choice, plan.spool, plan.resolutions[0] if plan.resolutions else None, grams)]
+        out: list[str] = []
+        for prefix, choice, spool, resolution, grams in items:
+            notes: list[str | None] = []
+            if spool is not None:
+                line = line_of(spool)
+                own, source = effect_of(line, spool.colour_slug or None)
+                # stronger_spool reads the chosen spool's factor from the candidates.
+                pool = candidates if any(s.id == spool.id for s, _e in candidates) else [*candidates, (spool, own)]
+                stronger = stronger_spool(spool, pool, grams, warn)
+                notes.append(
+                    strength_note(spool, own, source, goal=plan.goal[0], loads=loads, stronger=stronger, warn_factor=warn)
+                )
+                dryer = self._dryer(choice.ams) if choice.ams is not None else None
+                humidity = dryer.humidity_pct if dryer is not None else None
+                notes.append(drying_note(spool, line, self._settings, today, humidity))
+            tray = next((t for t in self._state.trays if (t.ams, t.slot) == (choice.ams, choice.slot)), None)
+            pa = resolution.values.get("pressure_advance") if resolution is not None else None
+            notes.append(printer_k_note(tray.cali_idx if tray is not None else None, pa.value if pa is not None else None))
+            # The fixed words carry no Markdown character: escaping the whole line escapes the owner's text.
+            out += [prefix + md_literal(n) for n in notes if n]
+        return out
 
     def _plate_tips(self, job: Job, plan: SlicePlan) -> list[str]:
         """The smooth-plate tip of a part whose bottom is seen, whether its roles are on or off."""
@@ -5170,12 +5238,14 @@ def _proposal(
     code: str | None = None,
     stale: bool = False,
     tips: Sequence[str] = (),
+    material: Sequence[str] = (),
 ) -> tuple[str, list[list[Button]]]:
     """The proposal's text and buttons: slice and change, the slot rows, the goal rows and,
     for a part, «Подобрать», then the variant row after an evaluation. At most
     ``MAX_BUTTONS``: the slot rows give way, and the goal rows to the variant row.
     ``stale``: the cost's time is from a slice made with other settings. ``tips``: one
-    owner tip per filament, each a «Совет:» line after the source lines."""
+    owner tip per filament, each a «Совет:» line after the source lines. ``material``: the
+    material lines (``Service._material_lines``), after the warnings."""
     explicit = _explicit(job)
     text = render_proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
@@ -5188,6 +5258,7 @@ def _proposal(
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
+    text = "\n".join([text, *material])
     choice = plan.choice
     chosen = None
     if choice.ams is not None and choice.slot is not None:

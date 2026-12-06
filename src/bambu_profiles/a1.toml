@@ -16,6 +16,7 @@ filaments = ["Generic PLA @BBL A1", "Generic PETG @BBL A1"]
 plate_types = ["Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Smooth PEI Plate"]
 idle_states = ["IDLE", "FINISH", "FAILED"]
 stoppable_states = ["PREPARE", "RUNNING", "PAUSE"]
+hardened_nozzles = []  # no hardened nozzle fitted
 unverified = [
   "hms_prefix", "multi_filament",
   "machine_presets", "process_sets", "filaments", "plate_types", "layer_heights",

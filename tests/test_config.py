@@ -276,6 +276,20 @@ def _empty(tmp_path):
     return path
 
 
+def test_material_warning_settings(tmp_path):
+    s = Settings()
+    assert (s.ams_humidity_warn_pct, s.effect_warn_factor) == (40.0, 0.85)
+    toml = tmp_path / "config.toml"
+    toml.write_text("ams_humidity_warn_pct = 55\neffect_warn_factor = 0.7\n")
+    s = Settings.load(toml)
+    assert (s.ams_humidity_warn_pct, s.effect_warn_factor) == (55.0, 0.7)
+    for bad in ("ams_humidity_warn_pct = 0", "ams_humidity_warn_pct = 101", "effect_warn_factor = 1.5",
+                "effect_warn_factor = true", 'effect_warn_factor = "0.8"'):
+        toml.write_text(bad + "\n")
+        with pytest.raises(ValueError):
+            Settings.load(toml)
+
+
 def test_drying_reminder_settings(tmp_path):
     s = Settings()
     assert (s.dry_remind_days_high, s.dry_remind_days_medium, s.dry_remind_hour) == (7, 21, 10)
