@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from bambu_mcp.plate_check import PlateCheckSettings
+from bambu_mcp.prices.settings import PricesSettings
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
 
 # A finished print is reported ready to take off once the bed is down to this, °C: Bambu's plates
@@ -137,10 +138,12 @@ class Settings:
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
+    ask_fit: bool = False  # after a finished print, ask «Как села деталь» with fit buttons (off: owner, 2026-12-05)
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
     plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
+    prices: PricesSettings = field(default_factory=PricesSettings)  # [prices]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
@@ -210,6 +213,9 @@ class Settings:
         halfway_message = raw.get("halfway_message", defaults.halfway_message)
         if not isinstance(halfway_message, bool):
             raise ValueError("halfway_message must be true or false")
+        ask_fit = raw.get("ask_fit", defaults.ask_fit)
+        if not isinstance(ask_fit, bool):
+            raise ValueError("ask_fit must be true or false")
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
@@ -227,6 +233,7 @@ class Settings:
         ca_file = raw.get("ca_file")
         return cls(
             plate_check=_plate_check(raw.get("plate_check", {})),
+            prices=_prices(raw.get("prices", {})),
             printer=printer,
             data_dir=Path(raw.get("data_dir", defaults.data_dir)),
             listen=listen,
@@ -247,6 +254,7 @@ class Settings:
             ready_3mf_root=Path(ready_root) if ready_root else None,
             scans_root=Path(scans_root) if scans_root else None,
             halfway_message=halfway_message,
+            ask_fit=ask_fit,
             halfway_min_left=halfway_min_left,
             **remind,
             **urls,
@@ -288,6 +296,37 @@ def _plate_check(raw: Any) -> PlateCheckSettings:
         raise ValueError("plate_check.roi must be 3 to 16 [x, y] points, each from 0 to 1")
     values["roi"] = tuple(points)
     return PlateCheckSettings(**values)
+
+
+def _prices(raw: Any) -> PricesSettings:
+    """The ``[prices]`` table. Every key is optional, an unknown or odd one is an error."""
+    if not isinstance(raw, dict):
+        raise ValueError("prices must be a table")
+    defaults = PricesSettings()
+    unknown = set(raw) - set(PricesSettings.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"unknown prices keys: {', '.join(sorted(unknown))}")
+    enabled = raw.get("enabled", defaults.enabled)
+    if not isinstance(enabled, bool):
+        raise ValueError("prices.enabled must be true or false")
+    ints = {}
+    for key, low, high in (("hour", 0, 23), ("max_bytes", 10_000, 10_000_000), ("drop_alert_pct", 0, 90)):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(f"prices.{key} must be a whole number, {low} to {high}")
+        ints[key] = value
+    floats = {}
+    # spacing_s is the politeness pause between two shops: never 0.
+    for key, low, high in (("spacing_s", 1.0, 600.0), ("timeout_s", 1.0, 120.0)):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+            raise ValueError(f"prices.{key} must be a number, {low:g} to {high:g}")
+        floats[key] = float(value)
+    agent = raw.get("user_agent", defaults.user_agent)
+    if (not isinstance(agent, str) or not agent.strip() or len(agent) > 200 or not agent.isprintable()
+            or not agent.isascii()):  # an HTTP header value: httpx refuses anything else
+        raise ValueError("prices.user_agent must be a printable ASCII string of 1 to 200 characters")
+    return PricesSettings(enabled=enabled, user_agent=agent, **ints, **floats)
 
 
 def _url(raw: dict[str, Any], key: str) -> str | None:

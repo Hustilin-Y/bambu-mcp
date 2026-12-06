@@ -79,3 +79,16 @@ timezone = "Europe/Kyiv"
 # timeout_s = 8.0       # how long a start question waits for the camera
 # roi = [[0.07, 0.72], [0.22, 0.55], [0.32, 0.46], [0.62, 0.44], [0.78, 0.53],
 #        [0.79, 0.86], [0.62, 0.96], [0.20, 0.96], [0.07, 0.86]]  # the bed, x and y from 0 to 1
+
+# Shop prices of KB lines (links per line and colour, MCP add_price_link or the tab).
+# One check per link per day at `hour` (local), links one after another. Pages behind bot
+# protection are never bypassed: they take a manual price.
+# [prices]
+# enabled = true
+# hour = 9               # local hour of the daily run, 0 to 23
+# spacing_s = 5.0        # pause between two links of a run, seconds, 1 to 600
+# timeout_s = 20.0       # total time of one fetch, redirects included
+# max_bytes = 3000000    # body cap, decoded, 10000 to 10000000
+# drop_alert_pct = 0     # 0: no Telegram notes. E.g. 10: a note when a price is at least 10 % under
+#                        # its 30-day minimum, or under the last price paid per kg for that line and colour
+# user_agent = "bambu-mcp-prices/1.0 (+personal price tracker)"  # ASCII only

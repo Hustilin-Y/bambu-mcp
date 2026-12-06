@@ -20,6 +20,7 @@ from bambu_mcp.config import Settings
 from bambu_mcp.filament_resolve import SCOPES, Resolution, resolve
 from bambu_mcp.materials import Material, material_key, materials
 from bambu_mcp.messages import value_word
+from bambu_mcp.prices.track import PriceIndex
 from bambu_mcp.proposal import slot_number
 from bambu_mcp.service import default_plate_type, dry_due_days
 from bambu_mcp.spool_lines import effective_tare
@@ -285,22 +286,25 @@ def _kb_blocks(spool: Spool, store: Store, settings: Settings, service: Any,
 def card(spool: Spool, store: Store, settings: Settings, service: Any) -> dict[str, Any]:
     """The spool card: every field, «Печатать будет так», the line summary and the last weighings."""
     reader = BadgeReader(store, settings, service)
+    prices = PriceIndex(store, reader.loaded_catalogue())
     entry = spool_entry(spool, store.spool_slots(spool.id), settings,
                         materials(settings.profile, store.spools(active_only=False)), reader.loaded_catalogue(),
-                        badges=reader(spool))
+                        badges=reader(spool), cheaper_pct=prices.cheaper_pct(spool))
     shown, line = _kb_blocks(spool, store, settings, service, reader)
     return {
         "spool": {**entry, **kb_fields(spool, settings)},
         "print_as": shown,
         "line": line,
         "weighings": [_weighing(w, settings) for w in store.weighings(spool.id, WEIGHINGS_SHOWN)],
+        "prices": prices.card(spool),
     }
 
 
 def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
                 listed: list[Material], catalogue: Catalogue | None = None,
-                badges: list[str] | None = None) -> dict[str, Any]:
-    """One spool as the tab lists it. ``catalogue`` None: only the spool's own tare."""
+                badges: list[str] | None = None, cheaper_pct: int | None = None) -> dict[str, Any]:
+    """One spool as the tab lists it. ``catalogue`` None: only the spool's own tare. ``cheaper_pct``:
+    how many percent a shop sells the line under what the spool cost per kg (``PriceIndex``)."""
     key = material_key(spool, settings.profile)
     label = next((m.label for m in listed if m.key == key), spool.material)
     numbers = sorted(slot_number(a, s) for a, s in slots)
@@ -315,5 +319,44 @@ def spool_entry(spool: Spool, slots: list[tuple[int, int]], settings: Settings,
         "slots": places, "line_id": spool.line_id,
         "tare_g": tare[0] if tare else None, "tare_source": tare[1] if tare else None,
         "last_dried_on": spool.last_dried_on, "badges": badges if badges is not None else [],
+        "cheaper_pct": cheaper_pct,
     }
 
+
+# -- calibration history of a line (print tab v2 step 7, read-only) -----------------------------------------------
+
+SCOPE_LABELS = {"line": "вся линейка", "colour": "цвет", "batch": "партия", "spool": "катушка"}
+NOZZLE_TYPE_LABELS = {"standard": "обычное", "high-flow": "высокопоточное"}
+ROW_LABELS = dict(ROWS)
+
+
+def calibration_entry(c: Calibration, replaced_on: str | None) -> dict[str, Any]:
+    """One calibration for the tab: what it covers, the nozzle, the values with Russian labels (ROWS order
+    first), whether it is in force. replaced_on: the ISO date of the newer calibration of the same key."""
+    order = [k for k, _ in ROWS]
+    keys = sorted(c.values, key=lambda k: (order.index(k) if k in order else len(order), k))
+    scope = SCOPE_LABELS.get(c.scope, c.scope)
+    if c.scope == "spool":
+        scope = f"катушка #{c.scope_key}"
+    elif c.scope_key:
+        scope = f"{scope} {c.scope_key}"
+    return {
+        "id": c.id, "scope": c.scope, "scope_key": c.scope_key, "scope_label": scope,
+        "nozzle": f"{c.nozzle_diameter} мм, {NOZZLE_TYPE_LABELS.get(c.nozzle_type, c.nozzle_type)}",
+        "nozzle_diameter": c.nozzle_diameter, "nozzle_type": c.nozzle_type,
+        "printer_profile": c.printer_profile, "test": c.test, "measured_on": c.measured_on.isoformat(),
+        "notes": c.notes, "active": c.active, "replaced_on": replaced_on,
+        "rows": [{"key": k, "label": ROW_LABELS.get(k) or row_label(k), "value": c.values[k]} for k in keys],
+    }
+
+
+def calibration_history(calibrations: Sequence[Calibration]) -> list[dict[str, Any]]:
+    """A line's calibrations, newest first as given, each inactive one with the date of the calibration that
+    replaced it (same scope, key, printer and nozzle, newer), None when it was switched off by hand."""
+    def key(c: Calibration) -> tuple:
+        return (c.scope, c.scope_key, c.printer_profile, c.nozzle_diameter, c.nozzle_type)
+    out = []
+    for i, c in enumerate(calibrations):
+        newer = next((n for n in reversed(calibrations[:i]) if key(n) == key(c)), None) if not c.active else None
+        out.append(calibration_entry(c, newer.measured_on.isoformat() if newer else None))
+    return out

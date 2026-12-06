@@ -164,17 +164,27 @@ async function mounted(opts = {}, model = { groups: [], plates: [] }) {
   return { handle, calls, canvas, flush };
 }
 
-test("the head: a box carriage over a cone nozzle whose tip is the origin, with an outline", async () => {
+test("the head: an enclosed toolhead over a brass nozzle whose tip is the origin, cheap, with an outline", async () => {
   const { headMesh } = await import("../../multiclaude/addon/relay-public/viewer.js");
   const m = headMesh();
-  assert.equal(m.tri.length, (12 + 8) * 9, "12 box triangles and 8 nozzle ones");
+  const triangles = m.tri.length / 9;
+  assert.ok(triangles > 100 && triangles <= 2000, `${triangles} triangles`);
   assert.equal(m.normals.length, m.tri.length);
-  const zs = [...m.tri].filter((_, i) => i % 3 === 2);
-  assert.deepEqual([Math.min(...zs), Math.max(...zs)], [0, 26], "the tip on the point, the box 14 mm over a 12 mm nozzle");
-  const xs = [...m.tri].filter((_, i) => i % 3 === 0);
+  assert.equal(m.colours.length, m.tri.length);
+  const axis = (k) => [...m.tri].filter((_, i) => i % 3 === k);
+  const [xs, ys, zs] = [axis(0), axis(1), axis(2)];
+  assert.deepEqual([Math.min(...zs), Math.max(...zs)], [0, 26], "the tip on the point, 26 mm tall");
   assert.deepEqual([Math.min(...xs), Math.max(...xs)], [-10, 10], "20 mm wide");
+  const tip = [];
+  for (let i = 0; i < zs.length; i++) if (zs[i] === 0) tip.push(Math.hypot(xs[i], ys[i]));
+  assert.ok(Math.max(...tip) <= 0.5, "the lowest point is the nozzle's small tip, centred on the point");
+  assert.ok(m.tinted.length > 0 && m.tinted.every((v) => v < m.tri.length / 3), "the status strip takes the tint");
+  const brass = [0.82, 0.63, 0.3];
+  const lowest = [...Array(m.tri.length / 3).keys()].filter((v) => m.tri[v * 3 + 2] === 0);
+  for (const v of lowest) assert.deepEqual([...m.colours.slice(v * 3, v * 3 + 3)].map((c) => Math.round(c * 100) / 100), brass);
   assert.equal(m.lines.length % 6, 0);
-  assert.ok(m.normals.every(Number.isFinite));
+  assert.ok([...m.normals].every(Number.isFinite));
+  for (let i = 0; i < m.normals.length; i += 3) assert.ok(Math.abs(Math.hypot(m.normals[i], m.normals[i + 1], m.normals[i + 2]) - 1) < 1e-5);
 });
 
 test("maxDpr caps the canvas's pixel ratio, the detail keeps the device's", async () => {
@@ -213,6 +223,27 @@ test("setHead uploads the mesh once, moves it by the place uniform, null hides i
   assert.equal(count("drawArrays", "TRIANGLES"), plainTriangles);
   assert.equal(count("drawArrays", "LINES"), plainLines);
   assert.ok(places().every(([x, y, z, w]) => x === 0 && y === 0 && z === 0 && w === 1));
+});
+
+test("setHead's rgb tints only the status strip, a new colour re-uploads the colours alone", async () => {
+  const { headMesh } = await import("../../multiclaude/addon/relay-public/viewer.js");
+  const mesh = headMesh();
+  const s = await mounted();
+  s.handle.setHead([0, 0, 0], [0.1, 0.2, 0.3]);
+  s.flush();
+  s.calls.length = 0;
+  s.handle.setHead([0, 0, 0], [1, 0, 0]);
+  s.flush();
+  const uploads = s.calls.filter(([w]) => w === "bufferData");
+  assert.equal(uploads.length, 1, "the triangles' colours, the outline stays");
+  const colours = uploads[0][2];
+  assert.equal(colours.length, mesh.tri.length);
+  const tinted = new Set(mesh.tinted);
+  for (let v = 0; v < colours.length / 3; v++) {
+    const c = [...colours.slice(v * 3, v * 3 + 3)];
+    if (tinted.has(v)) assert.deepEqual(c, [1, 0, 0]);
+    else assert.deepEqual(c, [...mesh.colours.slice(v * 3, v * 3 + 3)]);
+  }
 });
 
 test("setClip passes the cut to the shader and draws the ghost, null restores the full draw", async () => {

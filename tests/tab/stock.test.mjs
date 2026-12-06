@@ -6,6 +6,7 @@ import {
   PALETTE, addedNumber, badgeLabels, cardSpool, changedValues, draftOf, filterSpools, firstMaterial, fullSpool, grossValue,
   kbChanges, kbDraftOf, kindChoices, lineSearch, lineSummary, materialChips, newSpoolDefaults, printAsRows, retireQuestion,
   tareLine, viewParams, weighLine, weighNote, weighedSpool, weighingRows,
+  calibrationCovers, calibrationHistory, NO_CALIBRATIONS,
   CARD_TABS, SORTS, SORT_KEY, dataRows, headOf, inAms, lineTitle, loadSort, pickSort, placePills, saveSort, sortSpools, spoolDisc,
 } from "../../multiclaude/addon/tab/src/stock/stock.js";
 
@@ -432,7 +433,7 @@ test("the card's header: title, subtitle, place pills and the tiles with a value
 });
 
 test("the card's tabs", () => {
-  assert.deepEqual(CARD_TABS.map(([, label]) => label), ["Обзор", "Печать", "Взвешивания", "Данные"]);
+  assert.deepEqual(CARD_TABS.map(([, label]) => label), ["Обзор", "Печать", "Цены", "Взвешивания", "Данные"]);
 });
 
 test("the «Данные» rows: the form's labels, a row without a value left out, «Линейка» always", () => {
@@ -490,10 +491,10 @@ test("badges are the slot sheet's pills, the warn ones orange", () => {
   assert.ok(!badges.includes("bt-badge-warn"));
 });
 
-test("the card has the header, the four tabs and its two sheets", () => {
+test("the card has the header, its tabs and its two sheets", () => {
   const card = src("Card.jsx");
   assert.match(card, /<SubTabs /);
-  assert.match(card, /CARD_TABS/);
+  assert.match(card, /cardTabs\(/);
   assert.match(card, /<WeighSheet /);
   assert.match(card, /<EditSheet /);
   assert.match(card, /headOf\(/);
@@ -518,10 +519,83 @@ test("a new spool is added in a sheet, one add per press, then its number", () =
 });
 
 test("no «скоро» placeholder ships (owner, 2026-12-04)", () => {
-  for (const [name, source] of sources) assert.ok(!/скоро|Сканировать|Сейчас от/.test(source), name);
+  for (const [name, source] of sources) assert.ok(!/скоро|Сканировать/.test(source), name);
 });
 
 test("AMS first puts the external holder after the AMS slots, a spool in two places by its AMS slot", () => {
   const list = [spool(7, { slot: 0, slots: [0] }), spool(3, { slot: 1, slots: [1] }), spool(9, { slot: 0, slots: [4, 0] }), spool(1)];
   assert.deepEqual(sortedIds(list, "ams"), [3, 9, 7, 1]);
+});
+
+// -- «Убранные» and Telegram's back button (fix/tab-polish-head) ------------------------------------------
+
+test("«Убранные» holds the back button: back returns to the list, a card opened from it closes first", async () => {
+  const stock = src("Stock.jsx");
+  assert.match(stock, /useBack\(all, \(\) => setAll\(false\)\)/);
+  assert.match(stock, /useBack\(opened, close\)/);
+  assert.ok(stock.indexOf("useBack(all,") < stock.indexOf("useBack(opened,"), "the retired view is held under the card");
+  // the stack the two hooks build: list → «Убранные» → a card, then back, back
+  const { backStack } = await import("../../multiclaude/addon/tab/src/ui/back.js");
+  const set = [];
+  const host = { back: (fn) => set.push(fn) };
+  let all = false;
+  let open = null;
+  assert.equal(set.length, 0, "the main list holds nothing: back behaves as before");
+  all = true;
+  const releaseAll = backStack(host).hold(() => { all = false; releaseAll(); });
+  open = 7;
+  const releaseCard = backStack(host).hold(() => { open = null; releaseCard(); });
+  set.at(-1)();
+  assert.deepEqual([all, open], [true, null]);
+  set.at(-1)();
+  assert.deepEqual([all, open], [false, null]);
+  assert.equal(set.at(-1), null, "back on the main list is the host's again");
+});
+
+// -- «История калибровок» (tab step 7) ---------------------------------------------------------------------
+
+const cal = (id, extra = {}) => ({ id, scope: "line", scope_key: "", scope_label: "вся линейка", nozzle: "0.4 мм, обычное",
+  test: "flow rate", measured_on: "2026-12-03", notes: null, active: true, replaced_on: null,
+  rows: [{ key: "filament_flow_ratio", label: "поток", value: 0.98 }, { key: "nozzle_temperature", label: "сопло", value: 245 }],
+  ...extra });
+
+test("a calibration covers the spool by its scope", () => {
+  const s = { id: 7, colour_slug: "jet-black", batch: "B12" };
+  assert.ok(calibrationCovers(cal(1), s));
+  assert.ok(calibrationCovers(cal(1, { scope: "colour", scope_key: "jet-black" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "colour", scope_key: "white" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "colour", scope_key: "jet-black" }), { id: 7 }));
+  assert.ok(calibrationCovers(cal(1, { scope: "batch", scope_key: "B12" }), s));
+  assert.ok(calibrationCovers(cal(1, { scope: "spool", scope_key: "7" }), s));
+  assert.ok(!calibrationCovers(cal(1, { scope: "spool", scope_key: "8" }), s));
+});
+
+test("the history: state per spool, values with units, dates as the tab writes them", () => {
+  const s = { id: 7, colour_slug: "jet-black" };
+  const got = calibrationHistory({ calibrations: [
+    cal(3),
+    cal(2, { scope: "colour", scope_key: "white", scope_label: "цвет white" }),
+    cal(1, { active: false, replaced_on: "2026-12-03", measured_on: "2026-12-01" }),
+    cal(0, { active: false, scope: "spool", scope_key: "7" }),
+  ] }, s);
+  assert.deepEqual(got.map((c) => c.state.label), ["действует", "другой цвет", "заменена 03.12.2026", "выключена"]);
+  assert.deepEqual(got.map((c) => c.current), [true, false, false, false]);
+  assert.equal(got[0].day, "03.12.2026");
+  assert.deepEqual(got[0].rows, [["поток", "0.98"], ["сопло", "245 °C"]]);
+  assert.equal(got[2].state.tone, "old");
+});
+
+test("the history of nothing, or of a broken answer, is empty", () => {
+  assert.deepEqual(calibrationHistory({ calibrations: [] }, {}), []);
+  assert.deepEqual(calibrationHistory(null, {}), []);
+  assert.deepEqual(calibrationHistory({ calibrations: [null, "x"] }, {}), []);
+  assert.match(NO_CALIBRATIONS, /пока нет/);
+});
+
+test("the print sub-tab reads the history only for a linked spool", () => {
+  const card = readFileSync(new URL("../../multiclaude/addon/tab/src/stock/Card.jsx", import.meta.url), "utf8");
+  assert.match(card, /card\.spool\.line_id \? <Calibrations spool=\{card\.spool\} view=\{view\} \/> : null/);
+  const comp = readFileSync(new URL("../../multiclaude/addon/tab/src/stock/Calibrations.jsx", import.meta.url), "utf8");
+  assert.match(comp, /view\("calibrations", \{ id: spool\.line_id \}\)/);
+  assert.ok(!/run\(/.test(comp), "read-only: no actions");
 });

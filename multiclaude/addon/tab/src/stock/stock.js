@@ -117,7 +117,12 @@ export function headOf(spool, card, symbol = "") {
   return { title: `Катушка №${s.id}`, subtitle: [name, s.brand].filter(Boolean).join(" · "), pills: placePills(s), tiles };
 }
 
-export const CARD_TABS = [["overview", "Обзор"], ["print", "Печать"], ["weighings", "Взвешивания"], ["data", "Данные"]];
+export const CARD_TABS = [["overview", "Обзор"], ["print", "Печать"], ["prices", "Цены"], ["weighings", "Взвешивания"], ["data", "Данные"]];
+
+/* The card's sub-tabs for a spool: «Цены» only when it is linked to a line (prices are kept per line). */
+export function cardTabs(spool) {
+  return CARD_TABS.filter(([id]) => id !== "prices" || Boolean(spool?.line_id));
+}
 
 /* The line's name for «Данные», as the picker titles it: «без линейки», a line gone from the catalogue. */
 export function lineTitle(card) {
@@ -367,4 +372,266 @@ export function kbChanges(kb, s) {
   }
   if (clear.length) out.clear = clear.join(",");
   return out;
+}
+
+/* -- Shop prices (plan 2026-12-05-prices, Task 7): «Цены» in the card, the list's cheaper badge ----------------- */
+
+export const PRICES_HINT = "Привяжи катушку к линии KB, чтобы следить за ценами";
+export const POLL_MS = 5000;  // while a link is being checked, the view is read again this often
+export const POLL_MAX = 6;  // and at most this many times after the last press: no endless polling
+const STALE_MS = 2 * 24 * 3600 * 1000;
+const DAY_MS = 24 * 3600 * 1000;
+const DAYS_AS_DATE = 30;  // older checks show their date
+const PRICE_MAX = 100000;
+const NET_G_MAX = 10000;
+const DECIMAL = /^\d+([.,]\d{1,2})?$/;  // «640», «640,5», «640.50»: no exponent, no hex, one separator
+
+const currencyName = (code) => (!code || code === "UAH" ? "грн" : code);
+
+/* «659 грн», «640,50 грн», «12,99 EUR», with a unit after the currency («/кг»). null without a price. */
+export function priceText(value, currency, unit = "") {
+  if (value == null || !Number.isFinite(Number(value))) return null;
+  return `${money(value)}${NB}${currencyName(currency)}${unit}`;
+}
+
+/* Russian plural: plural(5, ["день", "дня", "дней"]) is «дней». */
+function plural(n, [one, few, many]) {
+  const ten = n % 10;
+  const hundred = n % 100;
+  if (ten === 1 && hundred !== 11) return one;
+  if (ten >= 2 && ten <= 4 && (hundred < 12 || hundred > 14)) return few;
+  return many;
+}
+
+const two = (n) => String(n).padStart(2, "0");
+const parsed = (iso) => {
+  const t = iso ? new Date(iso) : null;
+  return t && Number.isFinite(t.getTime()) ? t : null;
+};
+
+/* When a check was, in the owner's local time: «сегодня 09:00», «вчера 21:00», «3 дня назад», after a month the
+ * date. null for no time. A time a little ahead of the device's clock is today. */
+export function ago(iso, now = new Date()) {
+  const t = parsed(iso);
+  if (!t) return null;
+  const midnight = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.max(0, Math.round((midnight(now) - midnight(t)) / DAY_MS));
+  const clock = `${two(t.getHours())}:${two(t.getMinutes())}`;
+  if (days === 0) return `сегодня ${clock}`;
+  if (days === 1) return `вчера ${clock}`;
+  if (days <= DAYS_AS_DATE) return `${days} ${plural(days, ["день", "дня", "дней"])} назад`;
+  return `${two(t.getDate())}.${two(t.getMonth() + 1)}.${t.getFullYear()}`;
+}
+
+/* A price checked more than two days ago is stale. */
+export function isStale(iso, now = new Date()) {
+  const t = parsed(iso);
+  return Boolean(t) && now.getTime() - t.getTime() > STALE_MS;
+}
+
+/* The service's short English reasons of a failed check, in Russian. Unknown ones as they come. */
+const REASONS = [
+  [/^timeout$/, () => "нет ответа"],
+  [/^http (\d+)/, (m) => `HTTP ${m[1]}`],
+  [/^tls/, () => "сертификат сайта не прошёл проверку"],
+  [/^dns/, () => "адрес сайта не найден"],
+  [/^address not public/, () => "адрес сайта не публичный"],
+  [/^too large$/, () => "страница слишком большая"],
+  [/^too many redirects$/, () => "слишком много переадресаций"],
+  [/^bad url$/, () => "ссылка не читается"],
+  [/^parse failed$/, () => "страницу не удалось разобрать"],
+  [/^fetch failed$/, () => "страницу не удалось получить"],
+  [/^bad price data$/, () => "цена не подходит"],
+];
+function reasonText(reason) {
+  const text = String(reason || "").trim();
+  for (const [re, say] of REASONS) {
+    const m = re.exec(text);
+    if (m) return say(m);
+  }
+  return text || "неизвестная";
+}
+
+/* A link's state line: {text, kind} with kind ok (green), muted, warn or bad. */
+function linkStatus(link) {
+  if (link.checking) return { text: "проверяю…", kind: "muted" };
+  const last = link.last;
+  if (!last) return { text: link.manual ? "введи цену" : "ещё не проверяли", kind: "muted" };
+  if (last.status === "blocked") return { text: "блокирует проверку", kind: "warn" };
+  if (last.status === "error") return { text: `ошибка: ${reasonText(last.reason)}`, kind: "bad" };
+  if (last.status === "no_price") return { text: "цена на странице не найдена", kind: "warn" };
+  if (last.in_stock === true) return { text: "в наличии", kind: "ok" };
+  if (last.in_stock === false) return { text: "нет в наличии", kind: "muted" };
+  return { text: last.status === "manual" ? "цена вручную" : "наличие не указано", kind: "muted" };
+}
+
+/* A hotline link's shops, cheapest first (a shop without a price last). */
+function offerRows(offers, currency) {
+  if (!Array.isArray(offers)) return null;
+  const price = (o) => (o.price == null ? Infinity : Number(o.price));
+  return [...offers].sort((a, b) => price(a) - price(b)).map((o) => ({
+    key: o.url || o.shop, shop: o.shop || o.website || "магазин", price: priceText(o.price, currency || "UAH"),
+    value: o.price == null ? null : Number(o.price), shipping: o.shipping || "", url: safeUrl(o.url) }));
+}
+
+/* One link of GET /v1/prices as the «Цены» row shows it. bestId: the view's best link. */
+export function linkRow(link, now = new Date(), bestId = null) {
+  const current = link.current || null;
+  const last = link.last || null;
+  const currency = link.currency || current?.currency || "UAH";
+  const shown = current || last;
+  const offers = offerRows(link.offers, currency);  // hotline only: the shops of the newest good check (30 days)
+  // The shop count and top price of the current check, else of the last good shops (older than the current window).
+  const count = Number(current?.offers) || offers?.length || 0;
+  const prices = (offers || []).map((o) => o.value).filter((v) => v != null);
+  const high = current ? current.high : prices.length ? Math.max(...prices) : null;
+  const trend = link.trend_30d;
+  return {
+    id: link.id, host: link.host || "", url: safeUrl(link.url), manual: Boolean(link.manual),
+    hasPrice: current?.price != null,
+    price: priceText(current?.price, currency), perKg: priceText(link.per_kg, currency, "/кг"),
+    status: linkStatus(link),
+    checked: ago(shown?.checked_at, now),
+    stale: Boolean(current) && isStale(current.checked_at, now),
+    best: bestId != null && link.id === bestId,
+    suspicious: Boolean(link.suspicious),  // under 50 грн/кг: the service never counts it as the best price
+    shops: offers && count ? [`${count} ${plural(count, ["магазин", "магазина", "магазинов"])}`,
+      high != null ? `до ${priceText(high, currency)}` : null].filter(Boolean).join(", ") : null,
+    offers,
+    shopsOpen: Boolean(offers?.length),  // only the aggregate came: the count is plain text, nothing to fold out
+    offersNote: offers?.length && link.offers_checked_at && (!current || !last || last.status !== "ok")
+      ? `магазины по проверке ${ago(link.offers_checked_at, now)}` : null,
+    trend: trend && trend.min != null && trend.max != null && trend.min !== trend.max
+      ? `за 30 дней ${money(trend.min)}–${priceText(trend.max, currency)}` : null,
+    checking: Boolean(link.checking),
+    canCheck: !link.manual && !link.checking,
+    canSet: Boolean(link.manual) || !last || last.status !== "ok",
+  };
+}
+
+/* «Цены»: the head tiles («Сейчас от» the best per kg, «Ты платил» the spool's), the rows, whether a check
+ * is running. data: GET /v1/prices (null before it comes: the card's numbers), card: the spool's card. */
+export function pricesView(data, card, now = new Date()) {
+  const prices = card?.prices || {};
+  const best = data ? data.best?.per_kg ?? null : prices.best_per_kg ?? null;
+  const paid = priceText(prices.paid_per_kg, prices.currency, "/кг");
+  const links = Array.isArray(data?.links) ? data.links : [];
+  // «дешевле всех» says something only when there is more than one price to compare
+  const priced = links.filter((l) => l.current?.price != null).length;
+  const bestId = priced >= 2 ? data?.best?.link_id ?? null : null;
+  return {
+    tiles: [["Сейчас от", priceText(best, "UAH", "/кг") || "нет цены"], ["Ты платил", paid || "нет данных"]],
+    note: prices.currency && prices.currency !== "UAH"
+      ? `Катушка куплена в ${prices.currency}, цены магазинов в грн, не сравниваются` : null,
+    rows: links.map((l) => linkRow(l, now, bestId)),
+    checking: links.some((l) => l.checking),
+    empty: "Ссылок пока нет. Добавь ссылку на товар в магазине или на hotline.",
+  };
+}
+
+/* Read the view again: a link is being checked and the budget since the last press is not spent. */
+export function shouldPoll(data, polled) {
+  return polled < POLL_MAX && Array.isArray(data?.links) && data.links.some((l) => l.checking);
+}
+
+/* Polling gave up while a link still says it is being checked: the tab offers «Обновить». */
+export function pollStalled(data, polled) {
+  return polled >= POLL_MAX && Array.isArray(data?.links) && data.links.some((l) => l.checking);
+}
+
+/* The next step of the view's polling after a read: {wait: ms} for one more read, or {wait: null, stalled}.
+ * The card runs it in an effect with one timer, cleared on unmount. */
+export function pollStep(data, polled) {
+  return shouldPoll(data, polled) ? { wait: POLL_MS, stalled: false } : { wait: null, stalled: pollStalled(data, polled) };
+}
+
+/* What «Добавить ссылку» sends (strings, as the chat host passes them), or {error}. form: {url, colour, net_g,
+ * manual}, colour "" for any colour. */
+export function linkValues(form, spool) {
+  const url = String(form?.url ?? "").trim();
+  if (!url) return { error: "Вставь ссылку на товар." };
+  if (!/^https:\/\/\S+$/i.test(url)) return { error: "Нужна ссылка, которая начинается с https://" };
+  const out = { url, line_id: String(spool?.line_id || "") };
+  if (form.colour) out.colour_slug = String(form.colour);
+  const grams = String(form.net_g ?? "").trim();
+  if (grams) {
+    if (!/^\d+$/.test(grams) || Number(grams) < 1 || Number(grams) > NET_G_MAX) {
+      return { error: `Граммы в упаковке: целое число от 1 до ${NET_G_MAX}.` };
+    }
+    out.net_g = String(Number(grams));
+  }
+  out.manual = form.manual ? "1" : "0";
+  return out;
+}
+
+/* What «Ввести цену» sends, or {error}. */
+export function priceValues(linkId, text, inStock) {
+  const typed = String(text ?? "").trim();
+  const value = Number(typed.replace(",", "."));
+  if (!DECIMAL.test(typed) || value < 1 || value > PRICE_MAX) {
+    return { error: `Цена в гривнах: число от 1 до ${PRICE_MAX}.` };
+  }
+  return { link_id: String(linkId), price_uah: String(value), in_stock: inStock ? "1" : "0" };
+}
+
+/* The list's green badge: «−12 %» when a shop sells the line that much under what the spool cost per kg. */
+export function cheaperBadge(spool) {
+  const pct = Number(spool?.cheaper_pct);
+  return Number.isFinite(pct) && pct > 0 ? `−${Math.round(pct)}${NB}%` : null;
+}
+
+/* The badge's accessible name: «дешевле на 12 %». */
+export function cheaperLabel(spool) {
+  const pct = Number(spool?.cheaper_pct);
+  return Number.isFinite(pct) && pct > 0 ? `дешевле на ${Math.round(pct)}${NB}%` : null;
+}
+
+/* A shop URL the tab may open: absolute http(s) only, else null (nothing is rendered as a link). */
+export function safeUrl(href) {
+  if (typeof href !== "string" || !href) return null;
+  try {
+    const url = new URL(href);
+    return url.protocol === "https:" || url.protocol === "http:" ? href : null;
+  } catch {
+    return null;
+  }
+}
+
+/* Opens a shop link through Telegram's openLink (a plain link would open inside the WebView). Returns true when
+ * Telegram took it: the caller's click then must not follow the link. An unsafe URL is never opened. */
+export function openShop(href, webApp = globalThis.Telegram?.WebApp) {
+  const url = safeUrl(href);
+  if (!url || typeof webApp?.openLink !== "function") return false;
+  webApp.openLink(url);
+  return true;
+}
+
+/* «История калибровок» (tab step 7, read-only): a line's calibrations from `view calibrations`, newest first, each
+ * with what it covers, the nozzle, the values and its state for this spool: «действует» (in force and covers it),
+ * «другой цвет / партия / катушка» (in force for another one), «заменена <date>» or «выключена» (history). */
+const OTHER_SCOPE = { colour: "другой цвет", batch: "другая партия", spool: "другая катушка" };
+export const NO_CALIBRATIONS = "Калибровок этой линейки пока нет.";
+export const CALIBRATIONS_SHOWN = 5;
+
+export function calibrationCovers(c, spool) {
+  if (c.scope === "line") return true;
+  if (c.scope === "colour") return Boolean(spool?.colour_slug) && c.scope_key === spool.colour_slug;
+  if (c.scope === "batch") return Boolean(spool?.batch) && c.scope_key === spool.batch;
+  if (c.scope === "spool") return spool?.id != null && c.scope_key === String(spool.id);
+  return false;
+}
+
+export function calibrationHistory(data, spool) {
+  const list = Array.isArray(data?.calibrations) ? data.calibrations : [];
+  return list.filter((c) => c && typeof c === "object").map((c) => {
+    const covers = calibrationCovers(c, spool);
+    let state;
+    if (c.active) state = covers ? { label: "действует", tone: "good" } : { label: OTHER_SCOPE[c.scope] || "не для этой катушки", tone: "" };
+    else state = { label: c.replaced_on ? `заменена ${day(c.replaced_on)}` : "выключена", tone: "old" };
+    const rows = (Array.isArray(c.rows) ? c.rows : []).map((r) => [r.label || r.key, valueText(r.key, r.value)]);
+    return {
+      id: c.id, day: day(c.measured_on), test: c.test || "", scope: c.scope_label || c.scope || "",
+      nozzle: c.nozzle || "", notes: c.notes || "", rows, state, current: Boolean(c.active && covers),
+    };
+  });
 }

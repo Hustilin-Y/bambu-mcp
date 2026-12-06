@@ -38,9 +38,8 @@ from bambu_mcp.readymade import (
     DENSITY,
     ReadyError,
     ascii_name,
-    clean_3mf,
     manifest_for,
-    read_3mf,
+    read_and_clean_3mf,
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job
@@ -379,8 +378,7 @@ class JobUpload:
 def ready_job_parts(data: bytes, original_name: str, name: str | None = None) -> tuple[bytes, bytes]:
     """(manifest bytes, cleaned 3MF) for a ready 3MF. ``JobError`` with the Russian reason."""
     try:
-        info = read_3mf(data)
-        clean = clean_3mf(data)
+        info, clean = read_and_clean_3mf(data)
     except ReadyError as exc:
         raise JobError(exc.text) from None
     title = name or Path(original_name).stem

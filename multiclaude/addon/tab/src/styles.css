@@ -19,7 +19,7 @@
   border-radius: var(--bt-r-sm); background: var(--bt-card); box-shadow: var(--bt-shadow);
 }
 .bambu-tab .bt-logo img { display: block; max-width: 30px; max-height: 37px; object-fit: contain; }
-.bambu-tab .bt-error { margin: 0; color: var(--bt-danger); }
+.bambu-tab .bt-error { margin: 0; color: var(--bt-danger-text); }
 
 /* The segments: a track, the chosen one a raised card */
 .bambu-tab .bt-segs {
@@ -46,7 +46,7 @@
 }
 .bambu-tab .bt-button-primary { background: var(--bt-accent); color: var(--bt-accent-text); }
 .bambu-tab .bt-button-plain { background: var(--bt-tile); color: var(--bt-accent-ink); }
-.bambu-tab .bt-button-danger { background: var(--bt-danger-bg); color: var(--bt-danger); }
+.bambu-tab .bt-button-danger { background: var(--bt-danger-bg); color: var(--bt-danger-text); }
 .bambu-tab .bt-seg:disabled,
 .bambu-tab .bt-chip:disabled,
 .bambu-tab .bt-button:disabled { opacity: 0.5; cursor: default; }
@@ -97,7 +97,7 @@
 
 /* The outage: one banner under the header on every segment and over the detail */
 .bambu-tab .bt-banner {
-  margin: 0; padding: 12px 16px; border-radius: var(--bt-r-md); background: var(--bt-danger-bg); color: var(--bt-danger);
+  margin: 0; padding: 12px 16px; border-radius: var(--bt-r-md); background: var(--bt-danger-bg); color: var(--bt-danger-text);
   font-size: 14px; font-weight: 600;
 }
 
@@ -136,7 +136,7 @@
   border: 1px solid var(--bt-hint); border-radius: 8px; background: var(--bt-field);
 }
 .bambu-tab .bt-note { margin: 0; color: var(--bt-hint); }
-.bambu-tab .bt-note-warn { color: var(--bt-danger); }
+.bambu-tab .bt-note-warn { color: var(--bt-danger-text); }
 .bambu-tab .bt-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .bambu-tab .bt-done { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
 .bambu-tab .bt-done p { margin: 0; }
@@ -168,7 +168,7 @@
 .bambu-tab .bt-icon { display: inline-block; flex: none; width: 1.1em; height: 1.1em; margin-right: 6px; vertical-align: -0.2em; background: currentColor; }
 .bambu-tab .bt-icon-button { width: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .bambu-tab .bt-icon-button .bt-icon { width: 20px; height: 20px; margin: 0; }
-.bambu-tab .bt-armed { background: var(--bt-danger-bg); color: var(--bt-danger); }
+.bambu-tab .bt-armed { background: var(--bt-danger-bg); color: var(--bt-danger-text); }
 .bambu-tab .bt-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bambu-tab .bt-placeholder {
   display: flex; align-items: center; justify-content: center; background: var(--bt-tile); color: var(--bt-hint);
@@ -209,7 +209,7 @@
 .bambu-tab .bt-checks { display: flex; flex-direction: column; }
 .bambu-tab .bt-check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 0; font-size: 15px; overflow-wrap: anywhere; }
 .bambu-tab .bt-check + .bt-check { border-top: 1px solid var(--bt-line); }
-.bambu-tab .bt-check-warn { color: var(--bt-warn); }
+.bambu-tab .bt-check-warn { color: var(--bt-warn-text); }
 .bambu-tab .bt-dot-28 { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--bt-tile); box-shadow: inset 0 0 0 1px var(--bt-line); }
 .bambu-tab .bt-check-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: var(--bt-hint); }
 .bambu-tab .bt-check-icon .bt-icon { margin: 0; }
@@ -284,9 +284,9 @@
 .bambu-tab .bt-word-small { font-size: 13px; font-weight: 600; }
 .bambu-tab .bt-codes { overflow-wrap: anywhere; }
 .bambu-tab .bt-tone-error .bt-word,
-.bambu-tab .bt-tone-down .bt-word { color: var(--bt-danger); }
+.bambu-tab .bt-tone-down .bt-word { color: var(--bt-danger-text); }
 .bambu-tab .bt-tone-pause .bt-word,
-.bambu-tab .bt-tone-pause .bt-word-small { color: var(--bt-warn); }
+.bambu-tab .bt-tone-pause .bt-word-small { color: var(--bt-warn-text); }
 .bambu-tab .bt-status .bt-actions { display: grid; gap: 8px; padding: 0 16px 16px; }
 .bambu-tab .bt-status .bt-actions .bt-button { min-width: 0; padding: 0 10px; }
 .bambu-tab .bt-stop { width: auto; }
@@ -308,8 +308,8 @@
 .bambu-tab .bt-strip-title { min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .bambu-tab .bt-strip-right { flex: none; color: var(--bt-accent-ink); font-size: 13px; font-weight: 600; }
 .bambu-tab .bt-tone-error .bt-strip-title,
-.bambu-tab .bt-tone-down .bt-strip-title { color: var(--bt-danger); }
-.bambu-tab .bt-tone-pause .bt-strip-title { color: var(--bt-warn); }
+.bambu-tab .bt-tone-down .bt-strip-title { color: var(--bt-danger-text); }
+.bambu-tab .bt-tone-pause .bt-strip-title { color: var(--bt-warn-text); }
 
 /* Quiet sub-tabs: an underline, not a second segment control */
 .bambu-tab .bt-subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--bt-line); }
@@ -318,9 +318,15 @@
   min-height: 44px; margin: 0 0 -1px; padding: 0 8px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; color: var(--bt-hint); font: inherit; font-size: 15px; font-weight: 500; box-shadow: none; cursor: pointer;
 }
+/* A spool's card has five tabs with «Цены»: a little smaller, and the row scrolls sideways (no bar) when it still
+ * does not fit. The row line is an inset shadow there, so the scroll box does not clip the tab's underline. */
+.bambu-tab .bt-stock .bt-subtabs { gap: 2px; border-bottom: 0; box-shadow: inset 0 -1px 0 var(--bt-line); overflow-x: auto; scrollbar-width: none; }
+.bambu-tab .bt-stock .bt-subtabs::-webkit-scrollbar { display: none; }
+.bambu-tab .bt-stock .bt-subtab { flex: 1 0 auto; margin: 0; padding: 0 6px; font-size: 14px; white-space: nowrap; }
+.bambu-tab .bt-stock .bt-subtab:focus-visible { outline-offset: -2px; }
 .bambu-tab .bt-subtab-on { border-bottom-color: var(--bt-accent); color: var(--bt-text); font-weight: 600; }
 .bambu-tab .bt-subtab-count { color: var(--bt-hint); font-size: 12px; font-weight: 400; }
-.bambu-tab .bt-subtab-mark { color: var(--bt-warn); font-weight: 700; }
+.bambu-tab .bt-subtab-mark { color: var(--bt-warn-text); font-weight: 700; }
 
 /* «Слоты»: an AMS card of spools, the external holder as a row, the slot's sheet */
 .bambu-tab .bt-ams { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
@@ -341,7 +347,7 @@
 .bambu-tab .bt-spool-kind { max-width: 100%; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; text-align: center; }
 .bambu-tab .bt-badge-alert {
   position: absolute; top: 6px; right: 6px; display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px; border-radius: 50%; background: var(--bt-warn); color: var(--bt-accent-text); font-size: 12px; font-weight: 700;
+  width: 18px; height: 18px; border-radius: 50%; background: var(--bt-warn-fill); color: var(--bt-warn-on); font-size: 12px; font-weight: 700;
 }
 .bambu-tab .bt-badge-print {
   position: absolute; top: 6px; left: 6px; padding: 1px 5px; border-radius: 999px;
@@ -359,7 +365,7 @@
 .bambu-tab .bt-spool-name { font-size: 17px; font-weight: 600; }
 .bambu-tab .bt-pills { display: flex; flex-wrap: wrap; gap: 4px; }
 .bambu-tab .bt-pill { padding: 2px 8px; border-radius: 999px; background: var(--bt-tile); color: var(--bt-hint); font-size: 12px; }
-.bambu-tab .bt-pill-warn { background: var(--bt-warn-bg); color: var(--bt-warn); font-weight: 600; }
+.bambu-tab .bt-pill-warn { background: var(--bt-warn-bg); color: var(--bt-warn-text); font-weight: 600; }
 .bambu-tab .bt-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .bambu-tab .bt-info-box { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 16px; background: var(--bt-tile); }
 .bambu-tab .bt-info-box b { font-size: 15px; font-weight: 600; }
@@ -387,7 +393,7 @@
 .bambu-tab .bt-job-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
 .bambu-tab .bt-job-body { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
 .bambu-tab .bt-job-name { font-size: 16px; }
-.bambu-tab .bt-reason { color: var(--bt-warn); font-size: 12px; }
+.bambu-tab .bt-reason { color: var(--bt-warn-text); font-size: 12px; }
 .bambu-tab .bt-job { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: var(--bt-r-lg); cursor: pointer; }
 .bambu-tab .bt-job .bt-row-title { font-size: 15px; }
 .bambu-tab .bt-job-act { flex: none; }
@@ -533,3 +539,29 @@
 .bambu-tab .bt-big { font-size: 24px; font-weight: 700; }
 .bambu-tab .bt-kv-split dd { text-align: right; }
 .bambu-tab .bt-stock-line { padding-top: 12px; border-top: 1px solid var(--bt-line); }
+/* «Цены» in the card and the list's cheaper badge (plan 2026-12-05-prices, Task 7) */
+.bambu-tab .bt-pill-good { flex: none; background: var(--bt-good-bg); color: var(--bt-good-text); font-weight: 600; white-space: nowrap; }
+.bambu-tab .bt-prices { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.bambu-tab .bt-price { display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-price:first-child { border-top: 0; padding-top: 0; }
+.bambu-tab .bt-price-head { display: flex; flex-direction: column; gap: 3px; color: var(--bt-text); text-decoration: none; }
+.bambu-tab .bt-price-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.bambu-tab .bt-price-host { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.bambu-tab .bt-price-value { flex: none; font-size: 16px; white-space: nowrap; }
+.bambu-tab .bt-price-status { flex: 1; min-width: 0; font-size: 0.875em; overflow-wrap: anywhere; }
+.bambu-tab .bt-price-ok { color: var(--bt-good-text); font-weight: 600; }
+.bambu-tab .bt-price-muted { color: var(--bt-hint); }
+.bambu-tab .bt-price-warn { color: var(--bt-warn-text); font-weight: 600; }
+.bambu-tab .bt-price-bad { color: var(--bt-danger-text); }
+.bambu-tab .bt-price-stale { color: var(--bt-warn-text); }
+.bambu-tab .bt-price-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bambu-tab .bt-price-actions .bt-button { min-height: 44px; padding: 0 10px; font-size: 13px; }
+.bambu-tab .bt-offers { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 0 0 10px; list-style: none; border-left: 2px solid var(--bt-line); }
+.bambu-tab .bt-offer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 44px; padding: 6px 0; box-sizing: border-box; color: var(--bt-text); text-decoration: none; }
+.bambu-tab .bt-offer-shop { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bambu-tab .bt-offer-ship { flex-basis: 100%; }
+/* «История калибровок» (tab step 7) */
+.bambu-tab .bt-cal-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.bambu-tab .bt-cal { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; }
+.bambu-tab .bt-cal + .bt-cal { border-top: 1px solid var(--bt-line); }
+.bambu-tab .bt-cal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

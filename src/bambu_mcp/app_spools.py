@@ -22,6 +22,7 @@ from bambu_mcp.config import Settings
 from bambu_mcp.materials import material_key, material_of, materials, preset_name
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
+from bambu_mcp.prices.track import PriceIndex
 from bambu_mcp.spool_card import BadgeReader, card, spool_entry
 from bambu_mcp.spool_edit import KbRefused, check_kb_fields
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
@@ -54,13 +55,15 @@ def inventory(store: Store, settings: Settings, everything: bool, service: Any) 
     badges = BadgeReader(store, settings, service)
     catalogue = badges.loaded_catalogue()  # None when the knowledge base is broken: own tares only
     shown = [s for s in every if everything or s.active]
+    prices = PriceIndex(store, catalogue)
     defaults: dict[str, dict[str, Any]] = {}
     for s in every:  # by id: the newest spool of a material wins, retired ones included
         key = material_key(s, settings.profile)
         if key is not None:
             defaults[key] = {"brand": s.brand, "price": round(s.price_uah, 2), "net_g": s.net_g}
     return {
-        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed, catalogue, badges(s)) for s in shown],
+        "spools": [spool_entry(s, mappings.get(s.id, []), settings, listed, catalogue, badges(s), prices.cheaper_pct(s))
+                   for s in shown],
         "materials": [{"key": m.key, "label": m.label, "type": m.tray_type} for m in listed],
         "defaults": defaults,
     }
@@ -177,8 +180,9 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         every = store.spools(active_only=False)
         spool = next(s for s in every if s.id == spool_id)
         badges = BadgeReader(store, settings, service)
+        catalogue = badges.loaded_catalogue()
         return spool_entry(spool, store.spool_slots(spool_id), settings, materials(profile, every),
-                           badges.loaded_catalogue(), badges(spool))
+                           catalogue, badges(spool), PriceIndex(store, catalogue).cheaper_pct(spool))
 
     async def list_spools(request: Request) -> Response:
         return JSONResponse(inventory(store, settings, request.query_params.get("all") == "1", service))

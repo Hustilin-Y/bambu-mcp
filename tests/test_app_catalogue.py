@@ -37,3 +37,44 @@ def test_unknown_line_404_in_russian(api):
 def test_lines_need_the_app_token(api):
     assert api.get("/v1/catalogue/lines").status_code in (401, 403)
     assert api.get("/v1/catalogue/lines/sunlu-petg").status_code in (401, 403)
+
+
+# -- a line's calibration history (print tab v2 step 7) -----------------------------------------------------
+
+def _cal(store, day, values, scope="line", key="", nozzle="0.4", kind="standard", notes=None):
+    from datetime import UTC, date, datetime
+    return store.add_calibration("sunlu-petg", scope, key, "Bambu Lab P2S", nozzle, kind, values, "flow rate",
+                                 date.fromisoformat(day), notes, datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=UTC))
+
+
+def test_calibrations_empty(api):
+    r = api.get("/v1/catalogue/lines/sunlu-petg/calibrations", headers=APP)
+    assert r.status_code == 200 and r.json() == {"line_id": "sunlu-petg", "calibrations": []}
+
+
+def test_calibrations_newest_first_with_replaced_and_labels(api):
+    old = _cal(api.store, "2026-12-01", {"pressure_advance": 0.03, "filament_flow_ratio": 0.97})
+    _cal(api.store, "2026-12-02", {"nozzle_temperature": 245}, scope="colour", key="jet-black", kind="high-flow")
+    _cal(api.store, "2026-12-03", {"filament_flow_ratio": 0.98, "textured_plate_temp": 75}, notes="new roll")
+    got = api.get("/v1/catalogue/lines/sunlu-petg/calibrations", headers=APP).json()["calibrations"]
+    assert [c["measured_on"] for c in got] == ["2026-12-03", "2026-12-02", "2026-12-01"]
+    newest, colour, first = got
+    assert newest["active"] and newest["replaced_on"] is None and newest["notes"] == "new roll"
+    assert newest["scope_label"] == "вся линейка" and newest["nozzle"] == "0.4 мм, обычное"
+    assert [r["key"] for r in newest["rows"]] == ["filament_flow_ratio", "textured_plate_temp"]
+    assert newest["rows"][0] == {"key": "filament_flow_ratio", "label": "поток", "value": 0.98}
+    assert colour["scope_label"] == "цвет jet-black" and colour["nozzle"] == "0.4 мм, высокопоточное"
+    assert colour["active"] and colour["replaced_on"] is None  # another key: not replaced
+    assert first["id"] == old.id and not first["active"] and first["replaced_on"] == "2026-12-03"
+    assert [r["label"] for r in first["rows"]] == ["поток", "K"]
+
+
+def test_calibration_switched_off_by_hand_has_no_replacement(api):
+    c = _cal(api.store, "2026-12-01", {"pressure_advance": 0.03}, scope="spool", key="7")
+    api.store.set_calibration_active(c.id, False)
+    got = api.get("/v1/catalogue/lines/sunlu-petg/calibrations", headers=APP).json()["calibrations"]
+    assert got[0]["scope_label"] == "катушка #7" and not got[0]["active"] and got[0]["replaced_on"] is None
+
+
+def test_calibrations_need_the_app_token(api):
+    assert api.get("/v1/catalogue/lines/sunlu-petg/calibrations").status_code in (401, 403)

@@ -279,6 +279,26 @@ def low_stock_notice(spool: Spool, symbol: str, code: str | None = None) -> str:
     return text
 
 
+def price_drop_notice(line_title: str, colour: str | None, host: str, price: float, per_kg: float | None,
+                      was: float | None, url: str, *, symbol: str, paid_per_kg: float | None = None) -> str:
+    """A shop price under its 30-day low or under the price paid: «📉 PLA+ ELEGOO, чёрный: 784 <symbol>
+    в hotline.ua (784 <symbol>/кг), за 30 дней было от 850 <symbol>.», then a link «Открыть» to the page.
+    Amounts in UAH, ``symbol`` is how the store spells it."""
+    unit = md_literal(symbol)
+    name = md_literal(line_title) + (f", {md_literal(colour)}" if colour else "")
+    text = f"📉 {name}: {_number(price)} {unit} в {md_literal(host)}"
+    if per_kg is not None:
+        text += f" ({_number(per_kg)} {unit}/кг)"
+    if was is not None:
+        text += f", за 30 дней было от {_number(was)} {unit}."
+    elif paid_per_kg is not None:
+        text += f", ты платил {_number(paid_per_kg)} {unit}/кг."
+    else:
+        text += "."
+    target = url.replace("(", "%28").replace(")", "%29")
+    return f"{text}\n[Открыть]({target})"
+
+
 def _duration(minutes: int) -> str:
     hours, mins = divmod(max(minutes, 0), 60)
     return f"{hours} ч {mins:02d} мин" if hours else f"{mins} мин"

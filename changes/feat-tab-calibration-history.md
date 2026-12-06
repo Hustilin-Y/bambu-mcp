@@ -1,0 +1,2 @@
+### Added
+- Print tab, spool card «Печать»: «История калибровок» of the spool's line, read-only, newest first. Each entry shows the date, test, what it covers (line, colour, batch, spool), the nozzle, the values and its state for this spool: «действует», «другой цвет / партия / катушка», «заменена <date>» or «выключена». Service route `GET /v1/catalogue/lines/{id}/calibrations`, router view `calibrations` (print tab v2 step 7).

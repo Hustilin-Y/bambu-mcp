@@ -27,7 +27,7 @@ import re
 import socket
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -84,6 +84,7 @@ from bambu_mcp.printer.link import (
 )
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.plate_check import annotate
+from bambu_mcp.prices.track import PriceRefused, PriceTracker, check_entry, link_entry, prices_view
 from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.printgate import ControlRefused, PrintRefused
 from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
@@ -159,11 +160,13 @@ STOP_NOTE = (
     "Telegram (valid 10 minutes)."
 )
 
-# All four hints on every tool, explicit booleans. open_world is false everywhere: the tools reach
-# only the owner's printer, PC, database and Telegram chat. Idempotent: the same call again changes
+# All four hints on every tool, explicit booleans. open_world is false except WRITE_OPEN: the tools
+# reach only the owner's printer, PC, database and Telegram chat, the WRITE_OPEN ones also fetch
+# public shop pages (add_price_link, check_prices). Idempotent: the same call again changes
 # nothing more (the plain WRITE and DESTRUCTIVE ones add rows, start work or send a new message).
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+WRITE_OPEN = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
 WRITE_IDEMPOTENT = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
 )
@@ -2118,6 +2121,102 @@ def build_mcp(
                     raise ToolError(str(exc)) from None
                 refused.append({"name": r.preset_name, "error": str(exc)})
         return {"nozzle": nozzle, "exported": exported, "refused": refused}
+
+    # -- shop prices (plan 2026-12-05-prices) ------------------------------------
+
+    def price_tracker() -> PriceTracker:
+        tracker = getattr(service, "prices", None)
+        if not isinstance(tracker, PriceTracker):
+            raise ToolError("price tracking is not available in this service")
+        return tracker
+
+    def price_link_entry(tracker: PriceTracker, link_id: int) -> dict[str, Any] | None:
+        link = store.price_link(link_id)
+        if link is None:
+            return None
+        line = catalogue_for(store).lines.get(link.line_id)
+        return link_entry(store, link, line, None, datetime.now(UTC), tracker.checking())
+
+    @mcp.tool(annotations=READ)
+    async def price_links(line_id: str | None = None) -> dict[str, Any]:
+        """Shop links whose prices are tracked, of one catalogue line or of all. Each link: its last
+        check (status ok, no_price, blocked, error or manual, price, high, offers, in_stock, reason),
+        the current price (newest ok or manual price of the last 14 days), per_kg (that price per
+        kilogram: the link's net_g, else the line's first spool kind), suspicious (a UAH price under
+        50 per kg: a placeholder or a slip, never the best price), trend_30d {min, max} and, for
+        hotline.ua, the shops of the last check. Prices are in major units of `currency` (UAH).
+        With line_id also `best`: the cheapest current UAH price per kg."""
+        tracker = price_tracker()
+        catalogue = catalogue_for(store)
+        if line_id is not None:
+            return prices_view(store, catalogue, line_id, None, datetime.now(UTC), checking=tracker.checking())
+        now = datetime.now(UTC)
+        return {"links": [link_entry(store, link, catalogue.lines.get(link.line_id), None, now, tracker.checking())
+                          for link in store.price_links()]}
+
+    @mcp.tool(annotations=WRITE_OPEN)
+    async def add_price_link(
+        line_id: str, url: str, colour_slug: str | None = None, net_g: int | None = None, manual: bool = False
+    ) -> dict[str, Any]:
+        """Track a shop page's price for a catalogue line (and colour: colour_slug, e.g. jet-black,
+        none for any colour). url: https only, the page of one product. A hotline.ua link must be a
+        product (one colour), not a group page. net_g: grams in the listing when it is not the line's
+        default spool. manual: never fetched, the owner enters prices (record_price). Unless manual,
+        the page is checked once now. Pages behind bot protection end as blocked and are never
+        bypassed: they take a manual price."""
+        tracker = price_tracker()
+        try:
+            link = tracker.add_link(line_id, url, colour_slug=colour_slug, net_g=net_g, manual=manual)
+        except PriceRefused as exc:
+            raise ToolError(str(exc)) from None
+        check, note = None, None
+        if not link.manual:
+            try:
+                check = await tracker.start_check(link.id)
+            except PriceRefused as exc:
+                note = str(exc)
+        return {"link": price_link_entry(tracker, link.id), "check": check_entry(check), "note": note}
+
+    @mcp.tool(annotations=DESTRUCTIVE)
+    async def remove_price_link(link_id: int) -> dict[str, Any]:
+        """Stop tracking a shop link: deletes the link with its whole price history."""
+        try:
+            price_tracker().remove_link(link_id)
+        except PriceRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"removed": link_id}
+
+    @mcp.tool(annotations=WRITE_OPEN)
+    async def check_prices(link_id: int | None = None) -> dict[str, Any]:
+        """Check a link's price now (fetches the shop page), or every fetched link when link_id is
+        omitted, one after another. At most once per link per 10 minutes: one link checked sooner is
+        refused with the minutes left, links checked sooner are skipped when all are checked."""
+        try:
+            checks = await price_tracker().check_now(link_id)
+        except PriceRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"checks": [check_entry(c) for c in checks]}
+
+    @mcp.tool(annotations=WRITE)
+    async def record_price(link_id: int, price_uah: float, in_stock: bool | None = None) -> dict[str, Any]:
+        """Record a price the owner read on the page (UAH, 1 to 100000), status manual: for a manual
+        link, or one whose page can't be read (blocked, error, no price)."""
+        tracker = price_tracker()
+        try:
+            check = tracker.record_price(link_id, price_uah, in_stock)
+        except PriceRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"check": check_entry(check), "link": price_link_entry(tracker, link_id)}
+
+    @mcp.tool(annotations=READ)
+    async def price_history(link_id: int, days: int = 90) -> dict[str, Any]:
+        """A link's checks of the last `days` (1 to 400), oldest first."""
+        tracker = price_tracker()
+        entry = price_link_entry(tracker, link_id)
+        if entry is None:
+            raise ToolError(f"no price link {link_id}")
+        since = datetime.now(UTC) - timedelta(days=max(1, min(days, 400)))
+        return {"link": entry, "checks": [check_entry(c) for c in store.price_checks(link_id, since=since)]}
 
     return mcp
 

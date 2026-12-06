@@ -3,13 +3,14 @@ import { Chip } from "../ui/Chip.jsx";
 import { Icon } from "../ui/Icon.jsx";
 import { cls } from "../ui/cls.js";
 import { Badges } from "./Badges.jsx";
-import { SORTS, filterSpools, inAms, materialChips, placePills, spoolDisc } from "./stock.js";
+import { SORTS, cheaperBadge, cheaperLabel, filterSpools, inAms, materialChips, placePills, spoolDisc } from "./stock.js";
 
-/* One spool as a card (v3): the spool circle, «№7 PETG синий», brand and grams, a pill per place, the badges.
- * In the AMS or on the external holder: the accent border. */
+/* One spool as a card (v3): the spool circle, «№7 PETG синий», brand and grams, a pill per place, the badges,
+ * the green «−N %» when a shop sells its line cheaper now. In the AMS or on the external holder: the accent border. */
 function Row({ row, onOpen }) {
   const s = row.raw;
   const pills = row.active ? placePills(s) : [];
+  const cheaper = row.active ? cheaperBadge(s) : null;
   return (
     <button type="button" class={cls("bt-stock-row", row.active && inAms(s) && "bt-stock-row-ams", !row.active && "bt-row-retired")}
       onClick={() => onOpen(row.id)}>
@@ -18,6 +19,7 @@ function Row({ row, onOpen }) {
         <span class="bt-stock-row-top">
           <span class="bt-stock-row-name">{row.number} {row.title}</span>
           {pills.map((p) => <span key={p} class="bt-pill bt-pill-place">{p}</span>)}
+          {cheaper ? <span class="bt-pill bt-pill-good" role="img" aria-label={cheaperLabel(s)}>{cheaper}</span> : null}
           {row.active ? null : <span class="bt-pill">убрана</span>}
         </span>
         <span class="bt-sub">{[row.brand, row.left].filter(Boolean).join(" · ")}</span>

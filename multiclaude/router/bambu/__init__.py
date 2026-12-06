@@ -58,8 +58,23 @@ POSTS = {  # action -> (path, what the tab shows when the service took it)
     "prepare": ("/v1/prepare", "Готовлю печать. Подтверждение появится здесь и в Telegram."),
     # the empty-plate check's reference (plan 2026-12-04-plate-check): a fresh frame of the empty bed
     "plateref": ("/v1/plate-reference", "Пустой стол запомнен. Следующая проверка сравнит с ним."),
+    # shop prices (plan 2026-12-05-prices): {link_id} comes from the checked values
+    "pricelink": ("/v1/price-links", "Ссылка добавлена"),
+    "pricelinkdel": ("/v1/price-links/{link_id}/remove", "Ссылка удалена"),
+    "pricecheck": ("/v1/price-links/{link_id}/check", "Цена обновлена"),
+    "priceset": ("/v1/price-links/{link_id}/price", "Цена записана"),
 }
 PLATE_TYPE_MAX = 64
+PRICE_POSTS = ("pricelink", "pricelinkdel", "pricecheck", "priceset")
+PRICE_CHECKING = "Проверяю цену, результат появится через минуту"  # the service answered 202: the check goes on
+PRICE_CHECK_FAILED = {  # a finished check that read no price: its status -> what the tab shows
+    "blocked": "Магазин блокирует проверку, введи цену вручную",
+    "no_price": "Цену на странице найти не удалось",
+    "error": "Цену прочитать не удалось",
+}
+URL_MAX = 2000
+NET_G_MAX = 10000
+PRICE_UAH_MAX = 100000
 
 _people = {}  # person -> _Person, the owner's only in practice
 _lock = threading.Lock()
@@ -178,10 +193,76 @@ def _post(action, values):
         if not isinstance(plate_type, str) or not 1 <= len(plate_type) <= PLATE_TYPE_MAX:
             return {"error": "Не понял, какая пластина."}
         body = {"plate_type": plate_type}
+    elif action in PRICE_POSTS:
+        checked = _price_body(action, values)
+        if "error" in checked:
+            return checked
+        path, body = path.replace("{link_id}", str(checked.pop("link_id", ""))), checked["body"]
     status, answer = _service().post(path, body)
+    if action in PRICE_POSTS and status in (200, 202):
+        text = done
+        if action == "pricecheck":
+            check = answer.get("check") if isinstance(answer.get("check"), dict) else {}
+            if status == 202:
+                text = PRICE_CHECKING
+            elif check.get("status") != "ok":
+                text = PRICE_CHECK_FAILED.get(check.get("status"), PRICE_CHECK_FAILED["error"])
+        return {"text": text, "data": answer}
     if status in (200, 202):
         return {"text": done}
     return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+
+
+def _bool(value):
+    """True, False, or None when the tab's value is neither."""
+    if isinstance(value, bool):
+        return value
+    return BOOLS.get(value) if isinstance(value, str) else None
+
+
+def _price_body(action, values):
+    """The checked values of a price action: {"body", "link_id"?} or {"error"}. The service checks again."""
+    if action == "pricelink":
+        url = values.get("url")
+        if (not isinstance(url, str) or not url.startswith("https://") or len(url) > URL_MAX
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in url)):
+            return {"error": "Не понял ссылку: нужна ссылка https:// не длиннее 2000 символов."}
+        line_id = values.get("line_id")
+        if not isinstance(line_id, str) or not SLUG_RE.fullmatch(line_id):
+            return {"error": "Не понял, какая линейка."}
+        body = {"line_id": line_id, "url": url}
+        colour = values.get("colour_slug")
+        if colour not in (None, ""):
+            if not isinstance(colour, str) or not SLUG_RE.fullmatch(colour):
+                return {"error": "Не понял цвет."}
+            body["colour_slug"] = colour
+        if values.get("net_g") not in (None, ""):
+            net_g = _number(values.get("net_g"))
+            if net_g is None or net_g > NET_G_MAX:
+                return {"error": f"Не понял граммы: целое число от 1 до {NET_G_MAX}."}
+            body["net_g"] = net_g
+        if values.get("manual") not in (None, ""):
+            manual = _bool(values.get("manual"))
+            if manual is None:
+                return {"error": "Не понял, только ли вручную."}
+            body["manual"] = manual
+        return {"body": body}
+    raw = values.get("link_id")
+    link_id = _view_value("int", str(raw) if type(raw) is int else raw)
+    if link_id is None:
+        return {"error": "Не понял, какая ссылка."}
+    if action != "priceset":
+        return {"body": None, "link_id": link_id}
+    price = _float(values.get("price_uah"))
+    if price is None or not 1 <= price <= PRICE_UAH_MAX:
+        return {"error": f"Не понял цену: число от 1 до {PRICE_UAH_MAX}."}
+    body = {"price_uah": price}
+    if values.get("in_stock") not in (None, ""):
+        in_stock = _bool(values.get("in_stock"))
+        if in_stock is None:
+            return {"error": "Не понял, есть ли в наличии."}
+        body["in_stock"] = in_stock
+    return {"body": body, "link_id": link_id}
 
 
 def _file(user, action, values):
@@ -513,8 +594,12 @@ VIEWS = {  # name -> (the service's path, {value: type}): what the page may read
     "spool": ("/v1/spools/{id}", {"id": "int"}),
     "lines": ("/v1/catalogue/lines", {}),
     "line": ("/v1/catalogue/lines/{id}", {"id": "slug"}),
+    "calibrations": ("/v1/catalogue/lines/{id}/calibrations", {"id": "slug"}),  # a line's history (tab step 7)
     "models": ("/v1/models", {}),  # the 3D catalog, newest first, capped by the service (print tab v2 step 5)
+    "prices": ("/v1/prices", {"line_id": "slug", "colour_slug": "slug", "spool_id": "int"}),  # a line's shop links (plan 2026-12-05-prices)
 }
+VIEW_REQUIRED = {"prices": ("line_id",)}  # values a view needs that are not in its path
+VIEW_OPTIONAL_EMPTY = {"prices"}  # views where an empty value means "not given" (a spool without a colour)
 SLUG_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 INT_RE = re.compile(r"[0-9]{1,10}")
 INT_MAX = 10**9
@@ -544,7 +629,9 @@ def _view(user, values):
         return {"error": BAD_VIEW}
     template, declared = view
     given = {k: v for k, v in values.items() if k != "name"}
-    if not set(given) <= set(declared):
+    if name in VIEW_OPTIONAL_EMPTY:
+        given = {k: v for k, v in given.items() if v != ""}
+    if not set(given) <= set(declared) or not set(VIEW_REQUIRED.get(name, ())) <= set(given):
         return {"error": BAD_VIEW}
     path, query = template, ""
     for key, kind in declared.items():
@@ -557,8 +644,10 @@ def _view(user, values):
             return {"error": BAD_VIEW}
         if kind == "bool":
             query = f"?{key}=1" if value else ""
-        else:
+        elif "{" + key + "}" in template:
             path = path.replace("{" + key + "}", value)
+        else:  # a slug or a number: nothing to encode
+            query += ("&" if query else "?") + f"{key}={value}"
     data = _service().get_json(path + query)
     if name == "models":
         _remember_builds(user, data)

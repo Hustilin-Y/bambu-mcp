@@ -1,6 +1,7 @@
 // The Preact shell's pure logic (print tab v2, design 4). Run: node --test tests/tab/
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { SEGMENTS, SEGMENT_KEY, loadSegment, pickSegment, saveSegment } from "../../multiclaude/addon/tab/src/segment.js";
 import { accentPair, alpha, applyTheme, colorScheme, contrast, mix, themeVars } from "../../multiclaude/addon/tab/src/theme.js";
 import { namedKeys, picturesOf } from "../../multiclaude/addon/tab/src/pictures.js";
@@ -187,7 +188,6 @@ test("the logo is a picture of the state's own, kept while named", () => {
 });
 
 test("the shell owns every segment: no legacy loader, «Модели» is its own (step 5)", async () => {
-  const { readFileSync } = await import("node:fs");
   const src = (name) => readFileSync(new URL(`../../multiclaude/addon/tab/src/${name}`, import.meta.url), "utf8");
   const main = src("main.jsx");
   const shell = src("shell.jsx");
@@ -287,4 +287,63 @@ test("the back stack releases out of order without losing the top", async () => 
   backStack(host).hold(() => "b");
   a();
   assert.equal(set.at(-1)(), "b");
+});
+
+// -- danger text and the «!» badge: derived for 4.5:1 (fix/tab-polish-head) -------------------------------
+
+const THEMES = [
+  [{}, "light"], [{}, "dark"], [LIGHT_TG, "light"], [DARK_TG, "dark"],
+  [{ ...LIGHT_TG, destructive_text_color: "#ff3b30" }, "light"],
+  [{ ...DARK_TG, destructive_text_color: "#ec3942" }, "dark"],
+  [{ ...DARK_TG, destructive_text_color: "#ec3942", bg_color: "#212121", secondary_bg_color: "#0f0f0f" }, "dark"],
+];
+
+const DARK_TG_RED = { ...DARK_TG, destructive_text_color: "#ec3942" };
+
+test("the danger text reads at 4.5:1 on its tint, the card and the page in every theme", () => {
+  for (const [params, scheme] of THEMES) {
+    const v = themeVars(params, scheme);
+    for (const under of ["--bt-danger-bg", "--bt-card", "--bt-bg"]) {
+      const ratio = contrast(v["--bt-danger-text"], v[under]);
+      assert.ok(ratio >= 4.5, `${params.destructive_text_color} ${scheme} on ${under}: ${ratio}`);
+    }
+    assert.match(v["--bt-danger-text"], /^#[0-9a-f]{6}$/);
+  }
+  // Telegram's dark red was 3.7:1 on its tint, and a red that passes stays as given
+  assert.ok(contrast("#ec3942", themeVars(DARK_TG_RED, "dark")["--bt-danger-bg"]) < 4.5);
+  assert.equal(themeVars({}, "light")["--bt-danger-text"], "#c62828");
+  assert.equal(themeVars({}, "dark")["--bt-danger-text"], "#ff8f8f");
+});
+
+test("the «!» badge reads at 4.5:1 in every theme, the orange kept where it passes", () => {
+  for (const [params, scheme] of THEMES) {
+    const v = themeVars(params, scheme);
+    const ratio = contrast(v["--bt-warn-fill"], v["--bt-warn-on"]);
+    assert.ok(ratio >= 4.5, `${scheme}: ${ratio}`);
+  }
+  assert.equal(themeVars({}, "light")["--bt-warn-fill"], "#d9822b");
+  const css = readFileSync(new URL("../../multiclaude/addon/tab/src/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.bt-badge-alert \{[^}]*background: var\(--bt-warn-fill\); color: var\(--bt-warn-on\)/);
+  assert.ok(!/color: var\(--bt-danger\)/.test(css), "red text uses --bt-danger-text");
+});
+
+// -- orange and green text: derived for 4.5:1 on their pills, the card and the page (fix/pill-warn-contrast) --
+
+test("the orange and the green text read at 4.5:1 on their tint, the card and the page in every theme", () => {
+  for (const [params, scheme] of THEMES) {
+    const v = themeVars(params, scheme);
+    for (const [text, tint] of [["--bt-warn-text", "--bt-warn-bg"], ["--bt-good-text", "--bt-good-bg"]]) {
+      for (const under of [tint, "--bt-card", "--bt-bg"]) {
+        const ratio = contrast(v[text], v[under]);
+        assert.ok(ratio >= 4.5, `${scheme} ${text} on ${under}: ${ratio}`);
+      }
+    }
+  }
+  // the «мало» pill was the raw orange on its tint, about 2.6:1 in the light scheme
+  const light = themeVars({}, "light");
+  assert.ok(contrast("#d9822b", light["--bt-warn-bg"]) < 3);
+  const css = readFileSync(new URL("../../multiclaude/addon/tab/src/styles.css", import.meta.url), "utf8");
+  assert.ok(!/(^|[;{]\s*)color: var\(--bt-warn\);[^\n]*$/m.test(css.replace(/\.bt-dry-icon \{[^}]*\}/, "")),
+    "orange text uses --bt-warn-text");
+  assert.ok(!/color: var\(--bt-good\)/.test(css), "green text uses --bt-good-text");
 });
