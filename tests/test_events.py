@@ -231,6 +231,29 @@ def test_reprint_with_unchanged_identity_starts_one_report_later():
     assert kinds(events) == [EventKind.STARTED]
 
 
+@pytest.mark.synthetic
+def test_new_task_id_reported_while_finished_starts_at_once():
+    # 2026-12-06 job 58: after job A finished the printer sent the new task id still in FINISH, then
+    # PREPARE with that same identity. The new job starts on the PREPARE report, not one report later
+    # (the start watch announced it meanwhile and the owner got "Печать началась" twice).
+    finished_a = fx("pushall_idle")
+    new_id_in_finish = replace(finished_a, subtask_name="cube", task_id="222", gcode_start_time="")
+    preparing = replace(fx("running_layer0"), subtask_name="cube", task_id="222", gcode_start_time="")
+    events = run(EventDetector(FakeSeen()), [finished_a, new_id_in_finish, preparing])
+    assert kinds(events) == [EventKind.STARTED]
+    assert events[0].state is preparing
+
+
+@pytest.mark.synthetic
+def test_reprint_waits_even_after_a_finish_report_repeats_the_old_job():
+    # The deferral still holds for the job that ended: two FINISH reports of A, then RUNNING still naming A.
+    finished_a = fx("pushall_idle")
+    stale = replace(fx("running_layer0"), subtask_name=finished_a.subtask_name, task_id=finished_a.task_id,
+                    gcode_start_time=finished_a.gcode_start_time)
+    events = run(EventDetector(FakeSeen()), [finished_a, finished_a, stale])
+    assert events == []
+
+
 def test_plate_cooled_once_after_a_finish():
     finished = replace(fx("finish"), bed_temp=60.0)
     cooling = [replace(finished, bed_temp=t) for t in (50.0, 35.5, 35.0, 30.0, 36.0, 34.0)]
