@@ -1542,9 +1542,9 @@ def build_mcp(
         path = Path(manifest_path)
         if not path.is_absolute():
             raise ToolError("manifest_path must be an absolute path")
-        # Synchronous on the event loop on purpose (no await, no thread): intakes never interleave.
+        # In a worker thread: the role facts pass is slow. jobs keeps intakes from interleaving.
         try:
-            job = create_job_from_path(store, settings, path, root)
+            job = await asyncio.to_thread(create_job_from_path, store, settings, path, root)
         except JobError as exc:
             raise ToolError(str(exc)) from None
         return {
@@ -2345,7 +2345,8 @@ def _jobs_endpoint(
                     raise JobTooLarge("request is too large")
                 upload.write(chunk)
             manifest_bytes, path = upload.finish()
-            job = create_job_from_bytes(
+            job = await asyncio.to_thread(
+                create_job_from_bytes,
                 store, settings, manifest_bytes, path.read_bytes(),
                 None if upload.roles is None else bytes(upload.roles),
             )

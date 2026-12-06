@@ -518,7 +518,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         if not _MODEL_ID.fullmatch(model):
             return _refused(404, "нет такой модели")
         try:
-            job_id = service.start_model_job(model)
+            job_id = await service.start_model_job(model)
         except KeyError:
             return _refused(404, "нет такой модели, обнови список")
         except JobError as exc:

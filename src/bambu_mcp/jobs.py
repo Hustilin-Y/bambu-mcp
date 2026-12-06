@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -173,12 +174,28 @@ def _keep_roles(staging: Path, manifest: Manifest, read_roles: Callable[[Manifes
         log.info("%s (%s)", note, manifest.name)
 
 
+# One intake at a time, whichever thread runs it: the role facts pass is slow, so callers on the event
+# loop run intake in a worker thread (asyncio.to_thread) and this lock keeps intakes from interleaving.
+_INTAKE_LOCK = threading.Lock()
+
+
 def _create(
     store: Store,
     settings: Settings,
     manifest_bytes: bytes,
     read_file: Callable[[Manifest], bytes],
     read_roles: Callable[[Manifest], bytes] | None = None,
+) -> Job:
+    with _INTAKE_LOCK:
+        return _create_locked(store, settings, manifest_bytes, read_file, read_roles)
+
+
+def _create_locked(
+    store: Store,
+    settings: Settings,
+    manifest_bytes: bytes,
+    read_file: Callable[[Manifest], bytes],
+    read_roles: Callable[[Manifest], bytes] | None,
 ) -> Job:
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise JobTooLarge(f"manifest is too large (max {_size(MAX_MANIFEST_BYTES)})")

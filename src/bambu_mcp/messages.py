@@ -998,6 +998,7 @@ def print_buttons(job_id: int) -> list[list[Button]]:
 
 SMALL_COPIES = (2, 4)  # the button and reply text "{n} копии" is right only for 2..4 (5+: "копий")
 TOWER_BUTTON_TEXT = "Башня"
+SINGLE_BUTTON_TEXT = "Одна деталь"
 
 
 def small_part_line(found: Mapping, *, tower: bool = True) -> str:
@@ -1013,6 +1014,11 @@ def small_part_buttons(job_id: int, *, tower: bool = True) -> list[list[Button]]
     """The offer's row: ``job:<id>:copies:2``, ``job:<id>:copies:4`` and, with ``tower``, ``job:<id>:tower``."""
     copies = [Button(f"job:{job_id}:copies:{n}", f"{n} копии") for n in SMALL_COPIES]
     return [[*copies, Button(f"job:{job_id}:tower", TOWER_BUTTON_TEXT)] if tower else copies]
+
+
+def single_part_buttons(job_id: int) -> list[list[Button]]:
+    """The way back from a copies or tower choice: ``job:<id>:single`` slices one part again."""
+    return [[Button(f"job:{job_id}:single", SINGLE_BUTTON_TEXT)]]
 
 
 def plate_question(name: str | None) -> str:
