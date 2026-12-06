@@ -191,7 +191,7 @@ async def test_one_build_at_a_time(tmp_path):
 async def test_a_server_model_makes_a_job_at_once(tmp_path):
     service, store, root = model_service(tmp_path)
     server_model(root)
-    job_id = service.start_model_job(server_id(service))
+    job_id = await service.start_model_job(server_id(service))
     job = store.job(job_id)
     assert job is not None and job.status == "new" and job.file_sha256 == SHA
     assert (job_dir(service._settings, job_id) / "preview.bin").read_bytes() == b"CWPVbracket"
@@ -202,7 +202,7 @@ async def test_a_pc_model_makes_a_job_in_the_background(tmp_path):
     slicer, waker = ModelSlicer(printable=True), FakeWaker()
     service, store, _ = model_service(tmp_path, slicer, waker)
     await service.sync_models()
-    assert service.start_model_job("p-" + PC_ID) is None
+    assert await service.start_model_job("p-" + PC_ID) is None
     task = await finished(service, "p-" + PC_ID)
     assert task["kind"] == "job" and task["state"] == "done"
     job = store.job(task["job_id"])
@@ -216,9 +216,9 @@ async def test_the_same_model_twice_gives_the_same_job_without_waking(tmp_path):
     slicer, waker = ModelSlicer(printable=True), FakeWaker()
     service, store, _ = model_service(tmp_path, slicer, waker)
     await service.sync_models()
-    service.start_model_job("p-" + PC_ID)
+    await service.start_model_job("p-" + PC_ID)
     first = (await finished(service, "p-" + PC_ID))["job_id"]
-    assert service.start_model_job("p-" + PC_ID) == first
+    assert await service.start_model_job("p-" + PC_ID) == first
     assert waker.budgets == [120] and slicer.manifests == 1
     store.close()
 
@@ -226,11 +226,11 @@ async def test_the_same_model_twice_gives_the_same_job_without_waking(tmp_path):
 async def test_a_printed_job_is_not_reused(tmp_path):
     service, store, root = model_service(tmp_path)
     server_model(root)
-    first = service.start_model_job(server_id(service))
+    first = await service.start_model_job(server_id(service))
     row = store.open_print(("bracket", "1", None), T0, "job")
     store.set_print_fields(row, job_id=first)
     assert store.job_printed(first)
-    assert service.start_model_job(server_id(service)) != first
+    assert await service.start_model_job(server_id(service)) != first
     store.close()
 
 
@@ -239,9 +239,9 @@ async def test_a_job_needs_a_printable_model(tmp_path):
     server_model(root, printable=False)
     await service.sync_models()
     with pytest.raises(ValueError, match="не готова к печати"):
-        service.start_model_job(server_id(service))
+        await service.start_model_job(server_id(service))
     with pytest.raises(ValueError, match="не готова к печати"):
-        service.start_model_job("p-" + PC_ID)
+        await service.start_model_job("p-" + PC_ID)
     store.close()
 
 
@@ -249,8 +249,8 @@ async def test_a_pc_job_while_one_is_made_is_pending(tmp_path):
     slicer = ModelSlicer(printable=True)
     service, store, _ = model_service(tmp_path, slicer)
     await service.sync_models()
-    assert service.start_model_job("p-" + PC_ID) is None
-    assert service.start_model_job("p-" + PC_ID) is None  # the same creation, not a second one
+    assert await service.start_model_job("p-" + PC_ID) is None
+    assert await service.start_model_job("p-" + PC_ID) is None  # the same creation, not a second one
     await finished(service, "p-" + PC_ID)
     assert slicer.manifests == 1
     store.close()
@@ -375,11 +375,38 @@ async def test_a_pc_job_keeps_the_role_map(tmp_path, kwargs, kept, asked):
     slicer = PartSlicer(tmp_path, **kwargs)
     service, store, _ = model_service(tmp_path, slicer)
     await service.sync_models()
-    assert service.start_model_job("p-" + PC_ID) is None
+    assert await service.start_model_job("p-" + PC_ID) is None
     await finished(service, "p-" + PC_ID)
     job_id = service.model_tasks()["p-" + PC_ID]["job_id"]
     folder = job_dir(service._settings, job_id)
     assert (rolemap.load(folder) is not None) is kept
     assert (folder / ROLES_NOTE_FILE).exists() is (not kept and "names_roles" not in kwargs)
     assert slicer.roles_asked == asked
+    store.close()
+
+
+async def test_a_server_model_job_reads_its_facts_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+
+    from bambu_mcp import jobs as jobs_module
+
+    seen: list[bool] = []
+    real = jobs_module.create_job_from_path
+
+    def recording(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_module, "create_job_from_path", recording)
+    service, store, root = model_service(tmp_path)
+    server_model(root)
+    first, second = await asyncio.gather(
+        service.start_model_job(server_id(service)), service.start_model_job(server_id(service))
+    )
+    assert first == second  # two presses at once still give one job
+    assert seen == [False]
     store.close()

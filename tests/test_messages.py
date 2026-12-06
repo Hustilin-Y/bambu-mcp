@@ -603,3 +603,10 @@ def test_no_tip(case):
     else:
         explicit = ("curr_bed_type",)
     assert plate_tip(facts, plate_type, plates, explicit) is None
+
+
+def test_single_part_button():
+    from bambu_mcp.messages import single_part_buttons
+
+    ((button,),) = single_part_buttons(7)
+    assert button.id == "job:7:single" and button.text == "Одна деталь"

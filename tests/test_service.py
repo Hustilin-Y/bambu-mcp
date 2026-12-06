@@ -6537,7 +6537,34 @@ async def test_offer_press_reslices_with_the_choice(tmp_path):
     summary = _summary(notifier, job.id)
     assert "4 копии на пластине" in summary["text"]
     assert "Мелкая деталь" not in summary["text"]  # chosen already: no second offer
-    assert _button_ids(summary) == [[f"job:{job.id}:print"]]
+    assert _button_ids(summary) == [[f"job:{job.id}:print"], [f"job:{job.id}:single"]]  # the way back
+    store.close()
+
+
+async def test_single_press_undoes_the_choice_and_offers_again(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": True, "copies": None, "tower": True}))
+    await service.slice_job(job.id)
+    await drain(service)
+    text = service._on_job_press(Press(1, "m1", f"job:{job.id}:single", T0))
+    assert text == "✂️ Режу «box» заново: одна деталь, без копий и башни. Пришлю результат"
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": None, "tower": None}
+    await _settle(service)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 1 and sent["compile"]["tower"] is None
+    assert sent["compile"]["paint"]["enforce"] == [[10, 12]]  # the roles choice stays
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь" in summary["text"]  # no choice left: the offer is back
+    assert [f"job:{job.id}:single"] not in _button_ids(summary)
+    store.close()
+
+
+async def test_single_press_without_a_choice_is_ignored(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    assert service._on_job_press(Press(1, "m1", f"job:{job.id}:single", T0)) is None
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
     store.close()
 
 

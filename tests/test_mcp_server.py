@@ -2522,3 +2522,37 @@ def test_mcp_roles_default_leaves_the_choice_unmade(jh, tmp_path):
     jh.wait_status(job_id, "sliced")
     assert jh.store.job(job_id).compile_json is None  # roles_default (false) applies
     assert jh.slicer.requests[-1].compile is None
+
+
+def test_create_job_reads_the_role_facts_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+
+    from roles_fixtures import part
+
+    from bambu_mcp import rolemap
+
+    seen: list[bool] = []
+    real = rolemap.role_facts
+
+    def recording(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rolemap, "role_facts", recording)
+    root = tmp_path / "builds"
+    (root / "box").mkdir(parents=True)
+    _path, sidecar, manifest = part(root / "box")
+    manifest.update({"roles": "box.roles.json"})
+    (root / "box" / "box.roles.json").write_bytes(sidecar)
+    (root / "box" / "box.print.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", jobs_root=root)
+    with harness.client:
+        created = harness.call("create_job", manifest_path=str(root / "box" / "box.print.json"))
+    harness.store.close()
+    assert created["role_map_note"] is None
+    assert seen == [False]

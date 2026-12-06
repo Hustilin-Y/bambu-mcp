@@ -596,7 +596,7 @@ class FlowService(EndpointService):
         self.calls.append(("build", model_id))
         self._maybe_raise()
 
-    def start_model_job(self, model_id):
+    async def start_model_job(self, model_id):
         self.calls.append(("job", model_id))
         self._maybe_raise()
         return self.job_answer

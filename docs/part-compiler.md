@@ -31,7 +31,8 @@ The back end turns that map into Bambu features for one slice:
 4. **Report.** The job result's `compiler` records what was applied and why roles were not. The slice
    summary gets one line with the plan's fragments. The linter counts cooling-slowed layers
    (`cooling_layers`, `layer_time_s`), and when at least 30 % of a part's layers are slowed the summary
-   offers «2 копии», «4 копии» or «Башня». A cosmetic face on the bed adds a plate tip.
+   offers «2 копии», «4 копии» or «Башня». Once one is chosen, «Одна деталь» clears the choice and
+   slices one part again. A cosmetic face on the bed adds a plate tip.
 
 Roles apply to cad-workshop parts only (a manifest with a `roles` key and a sidecar that checks out).
 Kits and ready-made 3MFs never get them: `readymade.clean_3mf` still strips foreign paint.
@@ -82,7 +83,8 @@ telling the owner to update the slice-agent.
   part's height. A `hidden` pocket inside the part does not reach the outer wall's seam. A part with no
   `seam` faces blocks nothing (blocking every cosmetic triangle would leave the seam placer no candidate).
 - **D6. Small parts:** offered when at least 30 % of layers are cooling-slowed. Buttons «2 копии»,
-  «4 копии», «Башня» on the slice summary. Tower: a 15 x 15 mm box as tall as the part.
+  «4 копии», «Башня» on the slice summary, «Одна деталь» to go back. Tower: a 15 x 15 mm box as tall
+  as the part.
 - **D7. Zones:** `wall_loops = 4` inside a zone around every `mating` (any fit) and `thread` group, only
   when the resolved `wall_loops` is below 4. Never fewer walls. At most 64 zones, more are skipped and
   counted.

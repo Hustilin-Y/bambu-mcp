@@ -231,3 +231,62 @@ def test_upload_cli_ready_3mf_refused(tmp_path, capsys):
     code = upload.main(["upload", "--3mf", str(path), "--url", "http://192.0.2.10:8765"], transport=Recorder().transport)
     assert code == 1
     assert "not a zip" in _one_line(capsys.readouterr().err)
+
+
+def _named_roles(manifest: Path, sidecar: bytes | None) -> None:
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["roles"] = "lamp-arm.roles.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    if sidecar is not None:
+        (manifest.parent / "lamp-arm.roles.json").write_bytes(sidecar)
+
+
+def test_upload_cli_sends_the_role_map_the_manifest_names(manifest, capsys):
+    sidecar = b'{"schema": 1, "file": "lamp-arm.3mf"}'
+    _named_roles(manifest, sidecar)
+    rec = Recorder()
+    code = upload.main(["upload", str(manifest), "--url", "http://192.0.2.10:8765"], transport=rec.transport)
+    out = capsys.readouterr()
+    assert code == 0
+    assert out.out == "42\n"
+    assert out.err == ""
+    body = rec.requests[0].content
+    assert b'name="roles"; filename="lamp-arm.roles.json"' in body
+    assert sidecar in body
+
+
+def test_upload_cli_without_a_roles_key_sends_no_roles_part(manifest, capsys):
+    rec = Recorder()
+    assert upload.main(["upload", str(manifest), "--url", "http://192.0.2.10:8765"], transport=rec.transport) == 0
+    assert b'name="roles"' not in rec.requests[0].content
+
+
+def test_upload_cli_missing_role_map_warns_and_uploads_plain(manifest, capsys):
+    _named_roles(manifest, None)
+    rec = Recorder()
+    code = upload.main(["upload", str(manifest), "--url", "http://192.0.2.10:8765"], transport=rec.transport)
+    out = capsys.readouterr()
+    assert code == 0
+    assert out.out == "42\n"
+    assert _one_line(out.err) == "bambu-mcp: warning: lamp-arm.roles.json not found, the job stays without part roles"
+    assert b'name="roles"' not in rec.requests[0].content
+
+
+def test_upload_cli_oversized_role_map_warns_and_uploads_plain(manifest, capsys, monkeypatch):
+    monkeypatch.setattr(upload, "SIDECAR_MAX_BYTES", 8)
+    _named_roles(manifest, b"x" * 9)
+    rec = Recorder()
+    code = upload.main(["upload", str(manifest), "--url", "http://192.0.2.10:8765"], transport=rec.transport)
+    out = capsys.readouterr()
+    assert code == 0
+    assert _one_line(out.err) == "bambu-mcp: warning: lamp-arm.roles.json is too large, the job stays without part roles"
+    assert b'name="roles"' not in rec.requests[0].content
+
+
+def test_upload_cli_prints_the_services_role_map_note(manifest, capsys):
+    _named_roles(manifest, b"{}")
+    rec = Recorder(body={"job_id": 42, "role_map_note": "role map lamp-arm.roles.json not kept: stale\nsidecar"})
+    assert upload.main(["upload", str(manifest), "--url", "http://192.0.2.10:8765"], transport=rec.transport) == 0
+    out = capsys.readouterr()
+    assert out.out == "42\n"
+    assert _one_line(out.err) == "bambu-mcp: note: role map lamp-arm.roles.json not kept: stale sidecar"

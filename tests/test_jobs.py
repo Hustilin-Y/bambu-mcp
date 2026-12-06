@@ -669,3 +669,69 @@ def test_upload_roles_part_is_capped():
     upload.roles = bytearray()
     with pytest.raises(JobTooLarge):
         upload._part_data(b"123456789", 0, 9)
+
+
+def _facts_on_the_loop(monkeypatch) -> list[bool]:
+    """Patch the role facts pass to record whether it ran on an event loop's thread."""
+    import asyncio
+
+    seen: list[bool] = []
+    real = rolemap.role_facts
+
+    def recording(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rolemap, "role_facts", recording)
+    return seen
+
+
+def test_upload_reads_the_role_facts_off_the_event_loop(tmp_path, store, settings, monkeypatch):
+    seen = _facts_on_the_loop(monkeypatch)
+    manifest_path, sidecar = _part_files(tmp_path)
+    model = (tmp_path / "out" / "box.3mf").read_bytes()
+    app = build_app(_Service(), store, SECRETS, settings, camera=_no_camera, max_job_file_bytes=1 << 20)
+    files = [
+        ("manifest", ("m.json", manifest_path.read_bytes(), "application/json")),
+        ("file", ("box.3mf", model, "application/octet-stream")),
+        ("roles", ("box.roles.json", sidecar, "application/json")),
+    ]
+    with TestClient(app, base_url=BASE_URL) as c:
+        r = _post(c, files)
+    assert r.status_code == 201, r.text
+    assert seen == [False]
+
+
+def test_intakes_never_interleave(tmp_path, store, settings, monkeypatch):
+    import threading
+
+    inside = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    real = jobs._keep_roles
+
+    def slow(staging, manifest, read_roles):
+        order.append("start")
+        if not inside.is_set():
+            inside.set()
+            assert release.wait(5)
+        real(staging, manifest, read_roles)
+        order.append("end")
+
+    monkeypatch.setattr(jobs, "_keep_roles", slow)
+    first = threading.Thread(target=lambda: jobs.create_job_from_bytes(store, settings, manifest_bytes(), THREE_MF))
+    first.start()
+    assert inside.wait(5)
+    second = threading.Thread(target=lambda: jobs.create_job_from_bytes(store, settings, manifest_bytes(), THREE_MF))
+    second.start()
+    second.join(0.3)
+    assert order == ["start"]  # the second intake waits for the first
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert order == ["start", "end", "start", "end"]
+    assert len(store.jobs(10)) == 2

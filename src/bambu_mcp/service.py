@@ -117,6 +117,7 @@ from bambu_mcp.messages import (
     goal_warning,
     SMALL_COPIES,
     slot_buttons,
+    single_part_buttons,
     small_part_buttons,
     small_part_line,
     spool_buttons,
@@ -692,6 +693,7 @@ class Service:
         self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
         self._models_wake = asyncio.Event()  # set: the models loop syncs now, not in 10 minutes
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
+        self._model_job_lock = asyncio.Lock()  # one start_model_job at a time
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
         # A print without a usable task id (the printer screen reports "0"): its control key, kept
@@ -1328,10 +1330,17 @@ class Service:
             log.exception("building PC model %s failed", key)
             self._end_task(model_id, "failed", error="внутренняя ошибка сервиса")
 
-    def start_model_job(self, model_id: str) -> int | None:
+    async def start_model_job(self, model_id: str) -> int | None:
         """A job from a printable model (14.5): an unfinished job with the same 3MF at once, a server
         model's new job at once, a PC model's in the background (None: see ``model_tasks``).
-        ``KeyError`` (unknown model), ``ValueError`` (not printable), ``JobError`` (intake refused)."""
+        ``KeyError`` (unknown model), ``ValueError`` (not printable), ``JobError`` (intake refused).
+
+        A server model's intake runs in a worker thread (the role facts pass is slow), one press at a
+        time, so a second press finds the first one's job."""
+        async with self._model_job_lock:
+            return await self._start_model_job(model_id)
+
+    async def _start_model_job(self, model_id: str) -> int | None:
         entry = self._model_entry(model_id)
         if not entry["printable"]:
             raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
@@ -1342,7 +1351,9 @@ class Service:
             root = self._settings.models_root or self._settings.jobs_root_allowed
             if root is None or entry["manifest"] is None:
                 raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
-            job = jobs_module.create_job_from_path(self._store, self._settings, entry["manifest"], root)
+            job = await asyncio.to_thread(
+                jobs_module.create_job_from_path, self._store, self._settings, entry["manifest"], root
+            )
             return job.id
         task = self._model_tasks.get(model_id)
         if task is not None and task["kind"] == "job" and task["state"] == "running":
@@ -2705,6 +2716,8 @@ class Service:
             tower = _known_height(self._settings, job, plan.manifest) > 0  # a tower needs the part's height
             text = f"{text}\n{small_part_line(offer, tower=tower)}"
             buttons += small_part_buttons(job.id, tower=tower)
+        elif _small_choice(job) != Small():
+            buttons += single_part_buttons(job.id)
         choice = plan.choice
         result = {
             "plates": plates,
@@ -2928,7 +2941,8 @@ class Service:
         """``job:<id>:slice`` starts the slice once, ``job:<id>:change`` asks for the changes.
 
         ``job:<id>:copies:<n>`` and ``job:<id>:tower`` (the small-part offer) store the owner's choice
-        with the job and slice it again with it."""
+        with the job and slice it again with it, ``job:<id>:single`` clears that choice and slices one
+        part again (ignored when no choice is stored)."""
         _kind, _sep, rest = press.button_id.partition(":")
         raw_id, sep, action = rest.partition(":")
         small = _small_press(action)
@@ -2944,6 +2958,8 @@ class Service:
             return None
         if action == "change":
             return CHANGE_TEXT
+        if action == "single" and _small_choice(job) == Small():
+            return None
         name = job_name(job.name)
         if job.status == "slicing":
             return self._busy_text(job)
@@ -2958,7 +2974,12 @@ class Service:
             log.exception("job %d: slice press failed", job.id)
             return f"Не получилось начать нарезку «{name}»: внутренняя ошибка сервиса"
         if small is not None:
-            what = f"{small.copies} копии на пластине" if small.copies > 1 else "башня для охлаждения"
+            if small == Small():
+                what = "одна деталь, без копий и башни"
+            elif small.copies > 1:
+                what = f"{small.copies} копии на пластине"
+            else:
+                what = "башня для охлаждения"
             return f"✂️ Режу «{name}» заново: {what}. Пришлю результат"
         return f"✂️ Режу «{name}», пришлю результат"
 
@@ -5283,9 +5304,12 @@ def _compile_fields(job: Job, small: Small | None, roles: bool | None, settings:
 
 
 def _small_press(action: str) -> Small | None:
-    """The choice of a small-part offer button's action (``copies:<n>``, ``tower``), None for any other."""
+    """The choice of a small-part offer button's action (``copies:<n>``, ``tower``, ``single``: none),
+    None for any other."""
     if action == "tower":
         return Small(tower=True)
+    if action == "single":
+        return Small()
     kind, sep, raw = action.partition(":")
     if kind != "copies" or not sep or raw not in {str(n) for n in SMALL_COPIES}:
         return None
