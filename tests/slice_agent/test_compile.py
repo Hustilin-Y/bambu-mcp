@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from bambu_mcp import readymade
 from bambu_mcp.readymade import read_3mf
 from slice_agent import app as app_mod
 from slice_agent.compile import DirectiveError, parse_directive, write_work_copy
@@ -231,3 +232,71 @@ def test_compile_subcommand(tmp_path, capsys):
     assert app_mod.main(["compile", str(src), str(directive), str(tmp_path / "x.3mf")]) == 1
     assert "copies" in capsys.readouterr().err
     assert app_mod.main(["compile", str(src)]) == 2
+
+
+def _with_model(tmp_path: Path, model: bytes, name: str = "odd.3mf") -> Path:
+    odd = tmp_path / name
+    with zipfile.ZipFile(odd, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("3D/3dmodel.model", model)
+    return odd
+
+
+def _model_text(tmp_path: Path) -> str:
+    src, _, _ = part(tmp_path)
+    with zipfile.ZipFile(src) as z:
+        return z.read("3D/3dmodel.model").decode()
+
+
+def _refused(src: Path, dest: Path, match: str, triangles=12) -> None:
+    with pytest.raises(DirectiveError, match=match):
+        write_work_copy(src, parse_directive({**OK, "file_sha256": sha(src), "triangles": triangles}), dest)
+    assert not dest.exists()
+
+
+def test_a_utf16_model_with_entities_is_refused(tmp_path):
+    model = _model_text(tmp_path).split("?>", 1)[1]
+    model = model.replace('name="box"', 'name="&a;"')
+    text = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE m [<!ENTITY a "expanded">]>' + model
+    _refused(_with_model(tmp_path, text.encode("utf-16")), tmp_path / "c.3mf", "UTF-8")
+
+
+def test_the_model_size_is_capped(tmp_path, monkeypatch):
+    src, _, _ = part(tmp_path)
+    monkeypatch.setattr(readymade, "MAX_MEMBER_BYTES", 500)
+    _refused(src, tmp_path / "c.3mf", "too big")
+
+
+def test_more_triangles_than_the_directive_stop_the_read(tmp_path):
+    model = _model_text(tmp_path)
+    extra = '<triangle v1="0" v2="1" v3="2"/>' * 5000
+    src = _with_model(tmp_path, model.replace("</triangles>", extra + "</triangles>").encode())
+    _refused(src, tmp_path / "c.3mf", "more than 12 triangles")
+
+
+def test_a_corrupt_member_is_not_a_readable_3mf(tmp_path, capsys):
+    model = _model_text(tmp_path) + "<!-- " + "padding " * 2000 + "-->"
+    src = _with_model(tmp_path, model.encode())
+    with zipfile.ZipFile(src) as z:
+        info = z.getinfo("3D/3dmodel.model")
+    data = bytearray(src.read_bytes())
+    start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    for i in range(start + 20, start + info.compress_size - 20, 7):
+        data[i] ^= 0x55
+    src.write_bytes(bytes(data))
+    _refused(src, tmp_path / "c.3mf", "not a readable 3MF")
+    directive = tmp_path / "d.json"
+    directive.write_text(json.dumps({**OK, "file_sha256": sha(src)}), encoding="utf-8")
+    assert app_mod.main(["compile", str(src), str(directive), str(tmp_path / "x.3mf")]) == 1
+    err = capsys.readouterr().err
+    assert "not a readable 3MF" in err and "Traceback" not in err
+
+
+def test_a_build_item_that_moves_the_part_is_refused(tmp_path):
+    model = _model_text(tmp_path)
+    moved = model.replace('<item objectid="1"/>', '<item objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>')
+    _refused(_with_model(tmp_path, moved.encode()), tmp_path / "c.3mf", "transform")
+    same = model.replace('<item objectid="1"/>', '<item objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>')
+    src = _with_model(tmp_path, same.encode(), "same.3mf")
+    write_work_copy(src, parse_directive({**OK, "file_sha256": sha(src)}), tmp_path / "c.3mf")
+    assert (tmp_path / "c.3mf").is_file()

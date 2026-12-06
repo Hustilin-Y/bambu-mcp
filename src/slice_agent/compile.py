@@ -23,11 +23,13 @@ import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 from xml.sax.saxutils import escape, quoteattr
 
+from bambu_mcp.readymade import ReadyError, _scan
 from slice_agent.runner import WALL_LOOPS_RANGE
 
 COMPILED_NAME = "compiled.3mf"  # the work copy in the slice's work dir
@@ -53,9 +55,7 @@ _CORE = "{" + _NS_CORE + "}"
 _STUDIO_APP = "BambuStudio-"
 _KEYS = ("file_sha256", "triangles", "paint", "modifiers", "copies", "tower")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
-_CHUNK = 64 * 1024
-_MARKS = (b"<!DOCTYPE", b"<!ENTITY")
-_MARK_TAIL = len(b"<!DOCTYPE") - 1
+_IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 _FLUSH = 256 * 1024  # characters buffered before a write to the zip member
 _MODEL_HEAD = (
     '<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" '
@@ -238,33 +238,41 @@ def _paint_runs(paint: Paint) -> list[tuple[int, int, str]]:
     return sorted(runs)
 
 
-def _chunks(src: IO[bytes]):
-    """The member in chunks, refusing a DOCTYPE or ENTITY declaration before the parser sees it."""
-    tail = b""
-    while chunk := src.read(_CHUNK):
-        seen = tail + chunk
-        if any(mark in seen for mark in _MARKS):
-            raise DirectiveError("the part's model has a DOCTYPE")
-        tail = seen[-_MARK_TAIL:]
-        yield chunk
+class _PartReader:
+    """A sink for ``readymade._scan``: copies the part's mesh from the input model into object 1 of the
+    sub-model, painting the ranges. ``_scan`` feeds it only chunks that passed its checks (UTF-8 without
+    NUL bytes, no DOCTYPE or ENTITY, the member size cap). Every element leaves the tree once handled,
+    so memory holds neither the mesh nor the XML. Stops as soon as the part has more triangles than
+    ``max_triangles``."""
 
+    def __init__(self, out: _Writer, paint: Paint, max_triangles: int | None) -> None:
+        self.out, self.max_triangles = out, max_triangles
+        self.part = _Part()
+        self.runs, self.run = _paint_runs(paint), 0
+        self.parser = ET.XMLPullParser(events=("start", "end"))
+        self.stack: list[ET.Element] = []
+        self.in_mesh = False
 
-def _stream_part(src: IO[bytes], out: _Writer, paint: Paint) -> _Part:
-    """Copy the part's mesh from the input model into object 1 of the sub-model, painting the ranges.
+    def feed(self, data: bytes) -> None:
+        try:
+            self.parser.feed(data)
+        except ET.ParseError:
+            raise DirectiveError("the part's model is not valid XML") from None
+        self._handle()
 
-    Every element leaves the tree once handled, so memory holds neither the mesh nor the XML."""
-    part = _Part()
-    runs, run = _paint_runs(paint), 0
-    parser = ET.XMLPullParser(events=("start", "end"))
-    stack: list[ET.Element] = []
-    in_mesh = False
+    def close(self) -> None:
+        try:
+            self.parser.close()
+        except ET.ParseError:
+            raise DirectiveError("the part's model is not valid XML") from None
+        self._handle()
 
-    def handle() -> None:
-        nonlocal run, in_mesh
-        for event, elem in parser.read_events():
+    def _handle(self) -> None:
+        part, out = self.part, self.out
+        for event, elem in self.parser.read_events():
             tag = elem.tag
             if event == "start":
-                stack.append(elem)
+                self.stack.append(elem)
                 if tag == _CORE + "object":
                     part.objects += 1
                     if part.objects > 1:
@@ -272,44 +280,55 @@ def _stream_part(src: IO[bytes], out: _Writer, paint: Paint) -> _Part:
                     part.name = elem.get("name") or part.name
                 elif tag == _CORE + "component":
                     raise DirectiveError("the part's model has components, not a mesh")
+                elif tag == _CORE + "item":
+                    _check_item(elem)
                 elif tag == _CORE + "mesh":
-                    in_mesh = True
+                    self.in_mesh = True
                     out.write('  <object id="1" type="model">\n   <mesh>\n')
-                elif tag == _CORE + "vertices" and in_mesh:
+                elif tag == _CORE + "vertices" and self.in_mesh:
                     out.write("    <vertices>\n")
-                elif tag == _CORE + "triangles" and in_mesh:
-                    out.write("    </vertices>\n    <triangles>\n")
+                elif tag == _CORE + "triangles" and self.in_mesh:
+                    out.write("    <triangles>\n")
                 continue
-            stack.pop()
-            parent = stack[-1] if stack else None
-            if tag == _CORE + "vertex" and in_mesh:
+            self.stack.pop()
+            parent = self.stack[-1] if self.stack else None
+            if tag == _CORE + "vertex" and self.in_mesh:
                 _vertex(elem, part, out)
-            elif tag == _CORE + "triangle" and in_mesh:
-                while run < len(runs) and runs[run][1] <= part.triangles:
-                    run += 1
-                code = runs[run][2] if run < len(runs) and runs[run][0] <= part.triangles else None
-                _triangle(elem, part, out, code)
-            elif tag == _CORE + "triangles" and in_mesh:
+            elif tag == _CORE + "triangle" and self.in_mesh:
+                self._triangle(elem)
+            elif tag == _CORE + "vertices" and self.in_mesh:
+                out.write("    </vertices>\n")
+            elif tag == _CORE + "triangles" and self.in_mesh:
                 out.write("    </triangles>\n")
             elif tag == _CORE + "mesh":
-                in_mesh = False
+                self.in_mesh = False
                 out.write("   </mesh>\n  </object>\n")
-            elif tag == _CORE + "metadata" and len(stack) == 1 and elem.get("name") == "Application":
+            elif tag == _CORE + "metadata" and len(self.stack) == 1 and elem.get("name") == "Application":
                 part.application = (elem.text or "").strip()
             if parent is not None:
                 del parent[:]  # the handled element leaves the tree
 
+    def _triangle(self, elem: ET.Element) -> None:
+        runs, i = self.runs, self.part.triangles
+        while self.run < len(runs) and runs[self.run][1] <= i:
+            self.run += 1
+        code = runs[self.run][2] if self.run < len(runs) and runs[self.run][0] <= i else None
+        _triangle(elem, self.part, self.out, code)
+        if self.max_triangles is not None and self.part.triangles > self.max_triangles:
+            raise DirectiveError(f"the part has more than {self.max_triangles} triangles, the directive {self.max_triangles}")
+
+
+def _check_item(elem: ET.Element) -> None:
+    """cad-workshop places the part in model coordinates: a build item that moves it would be lost."""
+    transform = elem.get("transform")
+    if transform is None:
+        return
     try:
-        for chunk in _chunks(src):
-            parser.feed(chunk)
-            handle()
-        parser.close()
-        handle()
-    except ET.ParseError:
-        raise DirectiveError("the part's model is not valid XML") from None
-    if part.objects != 1 or part.lo is None:
-        raise DirectiveError("the part's model has no mesh object")
-    return part
+        values = [float(v) for v in transform.split()]
+    except ValueError:
+        values = []
+    if values != _IDENTITY:
+        raise DirectiveError("the part's build item has a transform, a cad-workshop part has none")
 
 
 def _vertex(elem: ET.Element, part: _Part, out: _Writer) -> None:
@@ -425,30 +444,41 @@ def _write(src: Path, d: Directive, dest: Path) -> None:
     except (zipfile.BadZipFile, OSError):
         raise DirectiveError("the part is not a 3MF archive") from None
     with zin, zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zout:
-        try:
-            info = zin.getinfo(_MAIN)
-        except KeyError:
-            raise DirectiveError(f"the part has no {_MAIN}") from None
-        with zin.open(info) as fin, zout.open(SUB_MODEL, "w", force_zip64=True) as fout:
+        if _MAIN not in zin.namelist():
+            raise DirectiveError(f"the part has no {_MAIN}")
+        with zout.open(SUB_MODEL, "w", force_zip64=True) as fout:
             out = _Writer(fout)
             out.write(_MODEL_HEAD + " <resources>\n")
-            part = _stream_part(fin, out, d.paint)
+            reader = _PartReader(out, d.paint, d.triangles)
+            try:
+                # readymade's checks: UTF-8 without NUL bytes, no DOCTYPE or ENTITY, the member size cap
+                _scan(zin, _MAIN, reader)
+            except ReadyError as e:
+                raise DirectiveError(f"the part's model: {e}") from None
+            except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError):
+                raise DirectiveError("the part is not a readable 3MF") from None
+            part = reader.part
+            if part.objects != 1 or part.lo is None:
+                raise DirectiveError("the part's model has no mesh object")
             if part.application and part.application.startswith(_STUDIO_APP):
                 raise DirectiveError("the part is a Bambu Studio project, not a cad-workshop part")
             if d.triangles is not None and part.triangles != d.triangles:
                 raise DirectiveError(f"the part has {part.triangles} triangles, the directive {d.triangles}")
-            ids = iter(range(2, 2 + len(d.modifiers) + 3))
-            mod_ids = [next(ids) for _ in d.modifiers]
+            # Sub-model ids: 1 the part, then the modifiers, then the tower's box. Root ids follow.
+            mod_ids = list(range(2, 2 + len(d.modifiers)))
             for oid, m in zip(mod_ids, d.modifiers):
                 out.write(_box_xml(oid, m.min, m.max))
-            tower_mesh = next(ids) if d.tower else None
-            if d.tower and tower_mesh is not None:
+            last = 1 + len(d.modifiers)
+            tower_mesh = tower_id = None
+            if d.tower is not None:
+                tower_mesh = last = last + 1
                 size = d.tower.size_mm
                 out.write(_box_xml(tower_mesh, (0.0, 0.0, 0.0), (size, size, d.tower.height_mm)))
             out.write(" </resources>\n <build/>\n</model>\n")
             out.flush()
-        root_id = next(ids)
-        tower_id = next(ids) if d.tower else None
+        root_id = last + 1
+        if d.tower is not None:
+            tower_id = root_id + 1
 
         assert part.lo is not None and part.hi is not None
         step = part.hi[0] - part.lo[0] + COPY_GAP_MM
