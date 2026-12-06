@@ -14,7 +14,7 @@ Spec: `docs/superpowers/specs/2026-12-01-filament-knowledge-base-design.md`.
 |---|---|---|---|
 | 1 | Catalogue, tare, weighing, drift | done | `plans/2026-12-01-filament-kb-stage1.md` |
 | 2 | Calibrations, overrides, presets, Studio import/export | done (PR #51) | `plans/2026-12-02-filament-kb-stage2.md` |
-| 3 | K on the printer (spike first: MQTT calibration table on P2S) | idea | none yet, spec section 5 |
+| 3 | K on the printer (spike first: MQTT calibration table on P2S) | spike part A done, part B is the owner's live probe (`spike/k_probe.py`) | `docs/k-on-printer-spike.md` |
 | 4 | Drying, tips, low stock | done (PR #52) | `plans/2026-12-02-filament-kb-stage4.md` |
 | 5A | Calibration models in cad-workshop (temp tower, retraction, manifest block) | done, cad-workshop PR #62, released to main 2026-12-06 (#65) | `plans/2026-12-01-filament-kb-stage5a-cad-models.md` |
 | 5B | Calibration runs in bambu-mcp (builds, per-layer M104, runs, spool guard, tools) | implemented on `feat/kb-stage5b-calibration-runs`, not deployed (owner check: `docs/filament-kb-stage5-check.md`) | `plans/2026-12-01-filament-kb-stage5b-calibration-runs.md` |

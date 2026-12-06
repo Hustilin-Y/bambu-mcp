@@ -55,6 +55,7 @@ TOOL_NAMES = {
     "set_spool_weight",
     "catalogue_lines",
     "catalogue_line",
+    "spool_links",
     "add_catalogue_line",
     "remove_catalogue_line",
     "weigh_spool",
@@ -85,6 +86,7 @@ TOOL_NAMES = {
     "stop_drying",
     "mark_dried",
     "calibration_add",
+    "record_wizard",
     "calibrations",
     "calibration_set_active",
     "calibration_resolve",
@@ -118,6 +120,7 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "camera_snapshot",
     "print_history",
     "spools",
+    "spool_links",
     "plates",
     "job_status",
     "jobs",
@@ -2184,6 +2187,70 @@ def test_calibration_resolve_shows_layers_and_sources(h):
     assert "nozzle_diameter" in _err(h.call_raw("calibration_resolve", spool_id=spool["id"]))
 
 
+def test_record_wizard_flow_ratio_line_scope(h):
+    spool = _line_spool(h)
+    got = h.call("record_wizard", spool_id=spool["id"], flow_ratio=0.97, max_volumetric_speed=18,
+                 nozzle_diameter="0.4", measured_on="2026-12-05", notes="pass 2")
+    cal = got["calibration"]
+    assert (cal["line_id"], cal["scope"], cal["scope_key"], cal["nozzle_type"]) == ("sunlu-petg", "line", "", "standard")
+    assert cal["values"] == {"filament_flow_ratio": 0.97, "filament_max_volumetric_speed": 18}
+    assert cal["test"] == "Studio wizard: flow ratio, max volumetric speed"
+    assert (cal["measured_on"], cal["notes"], cal["active"]) == ("2026-12-05", "pass 2", True)
+    assert got["preset_name"] == "BMCP SUNLU PETG @P2S 0.4"
+    assert h.call("calibrations", line_id="sunlu-petg")["calibrations"][0]["id"] == cal["id"]
+    k = h.call("record_wizard", spool_id=spool["id"], pressure_advance=0.03, scope="spool", nozzle_diameter=0.4)
+    assert k["calibration"]["test"] == "Studio wizard: flow dynamics"
+    assert k["calibration"]["scope_key"] == str(spool["id"])
+    assert k["preset_name"] == f"BMCP SUNLU PETG #{spool['id']} @P2S 0.4"
+
+
+def test_record_wizard_takes_the_printer_nozzle_when_not_named(h):
+    spool = _line_spool(h)
+    h.service.state = replace(h.service.state, nozzle_diameter="0.4")
+    got = h.call("record_wizard", spool_id=spool["id"], flow_ratio=0.97)
+    assert got["calibration"]["nozzle_diameter"] == "0.4"
+
+
+def test_record_wizard_without_reported_nozzle_asks_for_it(h):
+    spool = _line_spool(h)
+    h.service.state = replace(h.service.state, nozzle_diameter=None)
+    assert "pass nozzle_diameter" in _err(h.call_raw("record_wizard", spool_id=spool["id"], flow_ratio=0.97))
+
+
+def test_record_wizard_refuses_unlinked_spool(h):
+    unlinked = h.call("add_spool", brand="X", material="PLA", net_g=1000, color_name="X", color_hex="#000000",
+                      price_uah=1.0)
+    err = _err(h.call_raw("record_wizard", spool_id=unlinked["id"], flow_ratio=0.97, nozzle_diameter="0.4"))
+    assert f"spool {unlinked['id']} has no catalogue line" in err and "spool_links" in err and "line_id" in err
+    assert "no spool 999" in _err(h.call_raw("record_wizard", spool_id=999, flow_ratio=0.97, nozzle_diameter="0.4"))
+    assert h.call("calibrations", include_inactive=True)["calibrations"] == []
+
+
+def test_record_wizard_colour_scope_needs_slug(h):
+    plain = _line_spool(h)
+    err = _err(h.call_raw("record_wizard", spool_id=plain["id"], flow_ratio=0.97, scope="colour",
+                          nozzle_diameter="0.4"))
+    assert "update_spool(colour_slug=...)" in err
+    err = _err(h.call_raw("record_wizard", spool_id=plain["id"], flow_ratio=0.97, scope="batch",
+                          nozzle_diameter="0.4"))
+    assert "update_spool(batch=...)" in err
+    full = _line_spool(h, colour_slug="black", batch="B7")
+    by_colour = h.call("record_wizard", spool_id=full["id"], flow_ratio=0.97, scope="colour", nozzle_diameter="0.4")
+    assert by_colour["calibration"]["scope_key"] == "black"
+    by_batch = h.call("record_wizard", spool_id=full["id"], flow_ratio=0.96, scope="batch", nozzle_diameter="0.4")
+    assert by_batch["calibration"]["scope_key"] == "B7"
+    assert "scope" in _err(h.call_raw("record_wizard", spool_id=full["id"], flow_ratio=0.97, scope="roll",
+                                      nozzle_diameter="0.4"))
+
+
+def test_record_wizard_out_of_range_refused(h):
+    spool = _line_spool(h)
+    assert "filament_flow_ratio" in _err(h.call_raw("record_wizard", spool_id=spool["id"], flow_ratio=1.5,
+                                                    nozzle_diameter="0.4"))
+    assert "at least one" in _err(h.call_raw("record_wizard", spool_id=spool["id"], nozzle_diameter="0.4"))
+    assert h.call("calibrations", include_inactive=True)["calibrations"] == []
+
+
 def test_studio_presets_scan_lists_the_agent_answer(h):
     h.service.slicer.presets = [{"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S",
                                  "account": "1234", "values": {"filament_flow_ratio": 1.0189},
@@ -2663,3 +2730,24 @@ def test_calibration_run_create_and_list(h):
     assert listed["id"] == out["id"]
     assert h.call("calibration_runs", run_id=out["id"])["runs"][0]["id"] == out["id"]
     assert "нет" in _err(h.call_raw("calibration_runs", run_id=999))
+
+
+def test_spool_links_lists_only_unlinked_active_spools(h):
+    cols = {"color_hex": "#FF0000", "price_uah": 600, "net_g": 1000}
+    h.call("add_spool", line_id="sunlu-petg", spool_kind="plastic", color_name="Blue", **cols)
+    unlinked = h.call("add_spool", brand="Sunlu", material="PETG", color_name="Grey", **cols)
+    retired = h.call("add_spool", brand="Sunlu", material="PETG", color_name="Old", **cols)
+    h.call("update_spool", spool_id=retired["id"], active=False)
+    odd = h.call("add_spool", brand="555", material="PETG", color_name="Black", **cols)
+    result = h.call("spool_links")
+    assert result["linked"] == 1
+    by_id = {e["spool"]["id"]: e for e in result["unlinked"]}
+    assert set(by_id) == {unlinked["id"], odd["id"]}
+    assert any(c["line_id"] == "sunlu-petg" for c in by_id[unlinked["id"]]["candidates"])
+    assert "hint" not in by_id[unlinked["id"]]
+    assert by_id[odd["id"]]["candidates"] == []
+    assert "add_catalogue_line" in by_id[odd["id"]]["hint"] and "555" in by_id[odd["id"]]["hint"]
+    assert {sp.id: sp.line_id for sp in h.store.spools(active_only=False)}[unlinked["id"]] is None  # read only
+    known_brand = h.call("add_spool", brand="Sunlu", material="PVA", color_name="Red", **cols)
+    hint = {e["spool"]["id"]: e for e in h.call("spool_links")["unlinked"]}[known_brand["id"]]["hint"]
+    assert hint == "У Sunlu в каталоге нет линейки из PVA. Можно создать свою через add_catalogue_line."
