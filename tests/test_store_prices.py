@@ -25,13 +25,13 @@ def test_migration_21_to_22_keeps_data(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware;"
+        "BEGIN; ALTER TABLE jobs DROP COLUMN compile_json; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware;"
         " ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links;"
         " PRAGMA user_version = 21; COMMIT;"
     )
     s.migrate()
-    assert _SCHEMA_VERSION == 23
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+    assert _SCHEMA_VERSION == 24
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.price_uah) == (sid, "SUNLU", 700)
     assert s.price_links() == []

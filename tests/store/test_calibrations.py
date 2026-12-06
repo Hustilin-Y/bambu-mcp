@@ -30,11 +30,11 @@ def test_migration_20_keeps_spools(tmp_path: Path):
     sid = s.add_spool("SUNLU", "PETG", "Black", "#000000", None, 700, 1000)
     conn = s._conn()
     conn.executescript(
-        "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
+        "BEGIN; ALTER TABLE jobs DROP COLUMN compile_json; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links; ALTER TABLE spools DROP COLUMN last_dried_on; ALTER TABLE spools DROP COLUMN low_stock_g; ALTER TABLE spools DROP COLUMN low_notified_at; DROP TABLE calibrations; ALTER TABLE spools DROP COLUMN colour_slug;"
         " PRAGMA user_version = 19; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.net_g, sp.colour_slug) == (sid, "SUNLU", 1000, None)
     assert s.calibrations() == []
@@ -101,11 +101,11 @@ def test_migration_23_adds_scans(tmp_path: Path):
     pid = s.open_print(("a", "t", "g"), NOW, "external")
     conn = s._conn()
     conn.executescript(
-        "BEGIN; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags;"
+        "BEGIN; ALTER TABLE jobs DROP COLUMN compile_json; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags;"
         " ALTER TABLE prints DROP COLUMN firmware; ALTER TABLE prints DROP COLUMN slice_json; PRAGMA user_version = 22; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
     assert s.scans_for_print(pid) == []
     scan = s.add_scan(pid, "wall", "png", "ab" * 32, 0.2, '{"index": 1.0}', NOW)
     assert (scan.file, scan.coupon, scan.layer_height_mm) == (f"{scan.id}.png", "wall", 0.2)
