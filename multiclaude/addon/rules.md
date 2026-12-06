@@ -11,7 +11,9 @@
   - A new spool from a catalogue line: `add_spool(line_id=...)` (colour and price are still needed). When the line sells several spool kinds, ask which one before adding.
   - When {{BAMBU_DISPLAY}} weighs an empty spool, call `set_spool_tare(spool_id, empty_g)`. Ask before `update_line_default=true`: it changes the tare of every new spool of that line.
   - To tie an existing spool to a line: `update_spool(spool_id, line_id=..., spool_kind=...)`.
+  - `spool_links` lists active spools without a catalogue line and candidate lines. Show the list to {{BAMBU_DISPLAY}} and link with `update_spool(spool_id, line_id=...)` only after he confirms each one. Never guess.
 - **Calibrations and generated presets**: a spool linked to a line is sliced with a generated `BMCP ...` preset (base, catalogue values, calibrations by line, colour, batch, spool). `calibration_resolve` shows what a spool or a line would use, `calibrations` lists the stored ones, `calibration_set_active` switches one on or off.
+  - When {{BAMBU_DISPLAY}} reports a Studio wizard result for a spool (flow ratio, max volumetric speed, flow dynamics K), call `record_wizard(spool_id, ...)`. `calibration_add` stays for results that are not tied to a spool.
   - When {{BAMBU_DISPLAY}} reports a test result (flow ratio, pressure advance, temperature), call `calibration_add` with the scope the result holds for: `line`, `colour` (the spool's `colour_slug`), `batch` or `spool`. If the line, colour or nozzle is unclear, ask first. A colour scope needs `colour_slug` on the spool (`update_spool`).
   - «Перенеси пресет X из Studio»: `studio_presets_scan`, confirm line, scope and nozzle with {{BAMBU_DISPLAY}}, then `studio_preset_import`. Relay `not_imported` (keys that were not carried over) and any `warning` as they are.
   - `export_presets` writes presets into Studio: only on an explicit request, always with `spool_id` or `line_id`. Relay what was refused and why.

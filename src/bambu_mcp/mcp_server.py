@@ -99,6 +99,7 @@ from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
 from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
+from bambu_mcp.spool_links import link_candidates
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import (
@@ -152,6 +153,11 @@ PATH_INTAKE_OFF = "path intake is off: upload with `bambu-mcp upload`"
 _SPOOL_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}", re.ASCII)  # a spool's color_hex, exactly
 NOZZLE_TYPES = (NOZZLE_TYPE, "high-flow")
 IMPORT_TEST = "imported from Studio: {name}"
+WIZARD_NAMES = {
+    "filament_flow_ratio": "flow ratio",
+    "filament_max_volumetric_speed": "max volumetric speed",
+    "pressure_advance": "flow dynamics",
+}
 HIGH_FLOW_NOTE = "high-flow calibrations are stored but not applied yet: slicing uses the standard nozzle ones"
 BASES_UNKNOWN_NOTE = (
     "slice-agent has not reported its filament bases since it started: the vendor base is assumed. "
@@ -1033,6 +1039,31 @@ def build_mcp(
         """All spools, active and inactive."""
         catalogue = catalogue_for(store)
         return {"spools": [_spool(s, catalogue) for s in store.spools(active_only=False)]}
+
+    @mcp.tool(annotations=READ)
+    async def spool_links() -> dict[str, Any]:
+        """Active spools with no catalogue line, each with up to 3 candidate lines (same brand and
+        material) and why each matched. Read only: show them to the owner and link with
+        update_spool(spool_id, line_id=...) only after the owner confirms. A brand with no line
+        gets a hint to create a local one with add_catalogue_line."""
+        catalogue = catalogue_for(store)
+        active = store.spools(active_only=True)
+        unlinked = []
+        for spool in (s for s in active if s.line_id is None):
+            found = link_candidates(spool, catalogue)
+            entry: dict[str, Any] = {
+                "spool": _spool(spool, catalogue),
+                "candidates": [{"line_id": line.id, "name": line.name, "why": why} for line, why in found],
+            }
+            if not found:
+                brand = spool.brand.strip().lower()
+                if any(line.brand.strip().lower() == brand for line in catalogue.lines.values()):
+                    missing = f"У {spool.brand} в каталоге нет линейки из {spool.material}."
+                else:
+                    missing = f"Линейки бренда {spool.brand} в каталоге нет."
+                entry["hint"] = f"{missing} Можно создать свою через add_catalogue_line."
+            unlinked.append(entry)
+        return {"unlinked": unlinked, "linked": len(active) - len(unlinked)}
 
     @mcp.tool(annotations=READ)
     async def spool_weighings(spool_id: int, limit: int = 20) -> dict[str, Any]:
@@ -1936,7 +1967,7 @@ def build_mcp(
         return bases() if callable(bases) else None
 
     def checked_calibration(
-        line_id: str, nozzle_diameter: str | float, values: Mapping[str, Any], test: str, scope: str,
+        line_id: str, nozzle_diameter: str | float | None, values: Mapping[str, Any], test: str, scope: str,
         scope_key: str | None, nozzle_type: str, measured_on: str | None,
     ) -> dict[str, Any]:
         """``store.add_calibration`` arguments, every one checked (ToolError naming the bad one)."""
@@ -2007,6 +2038,55 @@ def build_mcp(
         if nozzle_type != NOZZLE_TYPE:
             answer["note"] = HIGH_FLOW_NOTE
         return answer
+
+    @mcp.tool(annotations=WRITE)
+    async def record_wizard(
+        spool_id: int,
+        flow_ratio: float | None = None,
+        max_volumetric_speed: float | None = None,
+        pressure_advance: float | None = None,
+        scope: str = "line",
+        nozzle_diameter: str | float | None = None,
+        measured_on: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Record what the owner read off Bambu Studio's calibration wizards for a spool: flow ratio
+        (filament_flow_ratio), max volumetric speed (filament_max_volumetric_speed, mm3/s) and flow
+        dynamics K (pressure_advance), at least one. Stored as a calibration, as calibration_add does,
+        of the spool's catalogue line (a spool with no line is refused: spool_links, update_spool).
+        scope: line (default), colour (needs the spool's colour_slug), batch (needs its batch) or spool
+        (this spool only). The nozzle is the printer's current one unless given, standard nozzle type.
+        Answers the stored `calibration` and the spool's new `preset_name` (see calibration_resolve).
+        """
+        spool = _spool_by_id(store, spool_id)
+        if not spool.line_id:
+            raise ToolError(f"spool {spool_id} has no catalogue line: link it first "
+                            "(spool_links lists candidates, update_spool sets line_id)")
+        keys = {"colour": ("colour_slug", spool.colour_slug), "batch": ("batch", spool.batch)}
+        scope_key = str(spool.id) if scope == "spool" else None
+        if scope in keys:
+            key_name, scope_key = keys[scope]
+            if not scope_key:
+                raise ToolError(f"spool {spool_id} has no {key_name} for scope {scope}: "
+                                f"set it with update_spool({key_name}=...)")
+        values = {
+            key: value
+            for key, value in (
+                ("filament_flow_ratio", flow_ratio),
+                ("filament_max_volumetric_speed", max_volumetric_speed),
+                ("pressure_advance", pressure_advance),
+            )
+            if value is not None
+        }
+        names = [WIZARD_NAMES[key] for key in values]
+        checked = checked_calibration(spool.line_id, nozzle_diameter, values, "Studio wizard: " + ", ".join(names),
+                                     scope, scope_key, NOZZLE_TYPE, measured_on)
+        stored = add_calibration(checked, notes)
+        with _tool_errors():
+            result = resolve(spool, catalogue_for(store), store.calibrations(), profile, checked["nozzle_diameter"],
+                             known_bases())
+        assert result is not None  # the spool's line_id was checked above
+        return {"calibration": _calibration(stored), "preset_name": result.preset_name}
 
     @mcp.tool(annotations=WRITE)
     async def attach_scan(
