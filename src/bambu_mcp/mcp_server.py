@@ -66,6 +66,8 @@ from bambu_mcp.jobs import (
     create_job_from_bytes,
     create_job_from_path,
     incoming_dir,
+    role_map_state,
+    roles_note,
 )
 from bambu_mcp.jobs import (
     create_job_from_3mf as create_job_from_3mf_file,
@@ -683,7 +685,7 @@ def _job_plates(result: dict) -> list[dict[str, Any]]:
     return plates
 
 
-def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
+def _job_status(store: Store, settings: Settings, job: Job, tz: ZoneInfo) -> dict[str, Any]:
     """The job for a client: file and spool names only, never a server path."""
     result = _loads(job.result_json) or {}
     return {
@@ -701,6 +703,8 @@ def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
         "lint": result.get("lint"),
         "compile": _loads(job.compile_json),
         "compiler_lines": _compiler_lines(result),
+        "role_map": role_map_state(settings, job),
+        "role_map_note": roles_note(settings, job.id),
         "warning": _slot_warning(result),
         "error": job.error,
     }
@@ -1530,6 +1534,7 @@ def build_mcp(
         """Create a print job from a CAD Workshop manifest, by its absolute path on the service machine.
 
         Works only when the service allows a jobs root; otherwise upload with `bambu-mcp upload`.
+        `role_map_note` says why the role map the manifest names was not kept (null: kept or none named).
         """
         root = settings.jobs_root_allowed
         if root is None:
@@ -1542,7 +1547,10 @@ def build_mcp(
             job = create_job_from_path(store, settings, path, root)
         except JobError as exc:
             raise ToolError(str(exc)) from None
-        return {"job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status}
+        return {
+            "job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status,
+            "role_map_note": roles_note(settings, job.id),
+        }
 
     @mcp.tool(annotations=WRITE)
     async def propose_job(
@@ -1743,8 +1751,10 @@ def build_mcp(
         plate type, nozzle, per-plate minutes, grams
         and cost (in its currency), the sliced file name, the slot warning (material mismatch)
         and the last error. `compile` is the owner's part compiler choice (roles, copies, tower: null
-        when not made) and `compiler_lines` what the compiler applied to the last slice (Russian)."""
-        return _job_status(store, job_or_error(job_id), tz)
+        when not made) and `compiler_lines` what the compiler applied to the last slice (Russian).
+        `role_map` is "kept" or "unread" for a part whose manifest names a role map (null otherwise), and
+        `role_map_note` the reason one was not kept (English, null when there is none)."""
+        return _job_status(store, settings, job_or_error(job_id), tz)
 
     @mcp.tool(annotations=READ)
     async def jobs(limit: int = 10) -> dict[str, Any]:
@@ -2348,7 +2358,10 @@ def _jobs_endpoint(
             if upload is not None:
                 upload.discard()
         return JSONResponse(
-            {"job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status},
+            {
+                "job_id": job.id, "name": job.name, "kind": job.kind, "status": job.status,
+                "role_map_note": roles_note(settings, job.id),
+            },
             status_code=201,
         )
 

@@ -26,8 +26,8 @@ from bambu_mcp.proposal import (
     slot_number,
     slot_words,
 )
-from bambu_mcp.store.db import DEFAULT_CURRENCY
 from bambu_mcp.rolemap import RoleFacts
+from bambu_mcp.store.db import DEFAULT_CURRENCY
 from bambu_mcp.store.models import Job, Plate, Spool, Tariff
 
 DEFAULT_TZ = ZoneInfo("Europe/Kyiv")  # the service passes settings.timezone
@@ -700,8 +700,8 @@ def _setting_parts(settings: Mapping) -> list[str]:
         parts.append(_IRONING_WORDS.get(ironing, f"разглаживание {md_literal(ironing)}"))
     if "outer_wall_acceleration" in settings:
         parts.append(f"ускорение внешней стенки {md_literal(str(settings['outer_wall_acceleration']))}")
-    if "seam_slope_type" in settings and settings["seam_slope_type"] != "none":
-        parts.append("скошенный шов")
+    if "seam_slope_type" in settings:
+        parts.append("без скошенного шва" if settings["seam_slope_type"] == "none" else "скошенный шов")
     return parts
 
 
@@ -1000,20 +1000,19 @@ SMALL_COPIES = (2, 4)  # the button and reply text "{n} копии" is right onl
 TOWER_BUTTON_TEXT = "Башня"
 
 
-def small_part_line(found: Mapping) -> str:
+def small_part_line(found: Mapping, *, tower: bool = True) -> str:
     """The slice summary's offer for a small part: the share of its layers the slicer slowed for cooling.
-    ``found`` is the plate's lint entry (``layers`` > 0, ``cooling_layers``)."""
+    ``found`` is the plate's lint entry (``layers`` > 0, ``cooling_layers``). ``tower`` False: the
+    part's height is unknown, so only copies are offered."""
     share = round(100 * found["cooling_layers"] / found["layers"])
-    return (
-        f"🐢 Мелкая деталь: {share} % слоёв замедлены для охлаждения. "
-        "Копии на пластине или башня рядом дадут слою остыть, пока печатается другое"
-    )
+    what = "Копии на пластине или башня рядом дадут" if tower else "Копии на пластине дадут"
+    return f"🐢 Мелкая деталь: {share} % слоёв замедлены для охлаждения. {what} слою остыть, пока печатается другое"
 
 
-def small_part_buttons(job_id: int) -> list[list[Button]]:
-    """The offer's row: ``job:<id>:copies:2``, ``job:<id>:copies:4``, ``job:<id>:tower``."""
-    return [[*(Button(f"job:{job_id}:copies:{n}", f"{n} копии") for n in SMALL_COPIES),
-             Button(f"job:{job_id}:tower", TOWER_BUTTON_TEXT)]]
+def small_part_buttons(job_id: int, *, tower: bool = True) -> list[list[Button]]:
+    """The offer's row: ``job:<id>:copies:2``, ``job:<id>:copies:4`` and, with ``tower``, ``job:<id>:tower``."""
+    copies = [Button(f"job:{job_id}:copies:{n}", f"{n} копии") for n in SMALL_COPIES]
+    return [[*copies, Button(f"job:{job_id}:tower", TOWER_BUTTON_TEXT)] if tower else copies]
 
 
 def plate_question(name: str | None) -> str:

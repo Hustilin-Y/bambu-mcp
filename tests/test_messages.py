@@ -138,7 +138,15 @@ def test_settings_summary_shows_acceleration_and_scarf():
     assert _setting_parts({"outer_wall_acceleration": 2000, "seam_slope_type": "all"}) == [
         "ускорение внешней стенки 2000", "скошенный шов"
     ]
-    assert _setting_parts({"seam_slope_type": "none"}) == []
+    assert _setting_parts({"seam_slope_type": "none"}) == ["без скошенного шва"]
+
+
+def test_explicit_no_scarf_is_named():
+    from bambu_mcp.messages import explicit_line
+
+    line = explicit_line({"seam_slope_type": "none"})
+    assert line == "✍️ твои настройки: без скошенного шва"
+    assert "—" not in line and ";" not in line
 
 
 def test_no_hardcoded_grn_left():
@@ -539,6 +547,16 @@ def test_small_part_line_and_buttons():
     (row,) = small_part_buttons(7)
     assert [(b.id, b.text) for b in row] == [("job:7:copies:2", "2 копии"), ("job:7:copies:4", "4 копии"),
                                              ("job:7:tower", "Башня")]
+
+
+def test_small_part_offer_without_a_tower():
+    from bambu_mcp.messages import small_part_buttons, small_part_line
+
+    line = small_part_line({"layers": 100, "cooling_layers": 64}, tower=False)
+    assert "Мелкая деталь: 64 % слоёв" in line and "Копии на пластине" in line and "башн" not in line
+    assert "—" not in line and ";" not in line
+    (row,) = small_part_buttons(7, tower=False)
+    assert [b.id for b in row] == ["job:7:copies:2", "job:7:copies:4"]
 
 
 def _bed_facts(mm2: float):

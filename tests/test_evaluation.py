@@ -256,8 +256,8 @@ def test_strength_unknown_falls_back_to_the_base_point():
 
 # -- role-aware grid (Task 11) -------------------------------------------------------------
 
-from bambu_mcp.compiler import IRON_MIN_MM2  # noqa: E402
-from bambu_mcp.rolemap import RoleFacts  # noqa: E402
+from bambu_mcp.compiler import IRON_MIN_MM2
+from bambu_mcp.rolemap import RoleFacts
 
 BASE = dict(HINTED)
 

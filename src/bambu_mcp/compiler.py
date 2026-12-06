@@ -94,10 +94,12 @@ def _modifiers(rm: RoleMap, wall_loops: int) -> tuple[list[dict], list[str]]:
     lines = []
     if modifiers:
         lines.append(f"{ZONE_WALLS} стенки у отверстий и резьбы ({len(modifiers)})")
+    # The count goes last: "N зон" would need the plural form (compiler cannot import messages._plural,
+    # messages -> evaluation -> compiler is a cycle).
     if touching:
-        lines.append(f"{touching} зон без стенок: задевают видимую грань")
+        lines.append(f"зон без стенок у видимой грани: {touching}")
     if over:
-        lines.append(f"{over} зон без стенок: больше {MAX_ZONES}")
+        lines.append(f"зон без стенок сверх {MAX_ZONES}: {over}")
     return modifiers, lines
 
 

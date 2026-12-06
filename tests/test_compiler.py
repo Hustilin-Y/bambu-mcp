@@ -138,8 +138,8 @@ def test_zones_never_lower_walls(seam_part):
 
 def test_zone_touching_a_cosmetic_face_is_skipped_and_counted(touching_zone_part):
     p = plan(touching_zone_part)
-    assert p.directive["modifiers"] == [] and any("задевают видимую грань" in line for line in p.lines)
-    assert "1 зон без стенок: задевают видимую грань" in p.lines
+    assert p.directive["modifiers"] == []
+    assert "зон без стенок у видимой грани: 1" in p.lines
 
 
 def test_zones_over_the_cap_are_counted(seam_part):
@@ -147,7 +147,8 @@ def test_zones_over_the_cap_are_counted(seam_part):
     many = RoleMap(rm.triangles, rm.ranges, rm.areas_mm2, (ZONE,) * (MAX_ZONES + 3))
     p = plan((many, facts))
     assert len(p.directive["modifiers"]) == MAX_ZONES
-    assert "3 зон без стенок: больше 64" in p.lines
+    assert "зон без стенок сверх 64: 3" in p.lines
+    assert all("—" not in line and ";" not in line for line in p.lines)
     assert f"4 стенки у отверстий и резьбы ({MAX_ZONES})" in p.lines
 
 

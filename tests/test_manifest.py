@@ -199,7 +199,7 @@ def test_manifest_accepts_goal_hints_and_rejects_unknown_goal(tmp_path):
 
 # -- filaments (multi-colour) -------------------------------------------------------
 
-from bambu_mcp.manifest import FilamentInfo, is_multi, parse_manifest, used_filaments  # noqa: E402
+from bambu_mcp.manifest import FilamentInfo, is_multi, used_filaments  # noqa: E402
 
 _TWO = [{"index": 1, "material": "PLA", "color": "#ffffff"}, {"index": 3, "material": "PLA", "color": "#792b36"}]
 

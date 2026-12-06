@@ -108,6 +108,10 @@ Two override keys are new: `outer_wall_acceleration` (global only) and `seam_slo
 ignores the scarf unless `override_filament_scarf_seam_setting = 1`, so the slice-agent adds that switch
 whenever `seam_slope_type` is not `none`.
 
+`outer_wall_acceleration` lands in the sliced file's `Metadata/project_settings.config` as a one-element
+list, `["2000"]`, where Studio's own value is per variant, three elements. The CLI takes it all the
+same: the G-code of such a slice applies `M204 S2000` on the outer wall (checked with the CLI).
+
 Evaluation (`evaluate_job`) slices every variant with its own role plan. It drops the ironing variants
 of a part whose role map shows no cosmetic flat top.
 

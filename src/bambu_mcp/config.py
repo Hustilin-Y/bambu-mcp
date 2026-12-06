@@ -219,7 +219,7 @@ class Settings:
             raise ValueError("ask_fit must be true or false")
         roles_default = raw.get("roles_default", defaults.roles_default)
         if not isinstance(roles_default, bool):
-            raise ValueError("roles_default must be true or false")
+            raise ValueError("roles_default must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")

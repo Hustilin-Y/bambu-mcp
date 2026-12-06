@@ -6366,6 +6366,75 @@ async def test_old_agent_gets_a_clear_line(tmp_path):  # Review Focus 3
     store.close()
 
 
+@pytest.mark.parametrize("key", ["outer_wall_acceleration", "seam_slope_type"])
+async def test_old_agent_refusing_a_role_override_gets_the_clear_line(tmp_path, monkeypatch, key):
+    # An overrides-only role plan (no directive) reaches an agent that predates the role keys.
+    from bambu_mcp.compiler import RolePlan
+
+    old = FakeSlicer(SliceOutcome("failed", detail=f"422: unknown override: {key}"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    monkeypatch.setattr(service, "_role_plan", lambda *_a: RolePlan({key: "x"}, None, ("x",)))
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert "compile" not in json.loads(old.requests[-1].to_json())
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    assert not any("unknown override" in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_an_unknown_override_outside_the_role_plan_stays_raw(tmp_path):
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown override: wall_loops"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert not any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    assert any("unknown override: wall\\_loops" in m["text"] or "unknown override: wall_loops" in m["text"]
+               for m in notifier.sent)
+    store.close()
+
+
+# -- layering: no role key replaces a layer above role defaults ------------------------------------
+
+async def test_a_variant_key_beats_the_role_override(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, variant_json=json.dumps({"outer_wall_acceleration": 5000}))
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["overrides"]["outer_wall_acceleration"] == 5000 and "compile" in sent
+    assert "outer_wall_acceleration" not in json.loads(store.job(job.id).result_json)["compiler"]["overrides"]
+    store.close()
+
+
+async def test_a_goal_base_key_beats_the_role_override(tmp_path, monkeypatch):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    plan = service._plan(job, None, "standard", goal=("quality", None))
+    assert plan.role_plan.overrides["ironing_type"] == "topmost"  # the role default when no layer names it
+    monkeypatch.setitem(GOALS["quality"].base, "ironing_type", "no ironing")
+    plan = service._plan(job, None, "standard", goal=("quality", None))
+    assert plan.settings["ironing_type"] == "no ironing" and "ironing_type" in plan.fixed
+    assert "ironing_type" not in plan.role_plan.overrides
+    store.close()
+
+
+async def test_a_layer_lock_key_beats_the_role_override(tmp_path, monkeypatch):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    profile = {"material": "PETG", "nozzle_mm": 0.4, "layer_mm": 0.2, "layer_locked": ["magnets"]}
+    job = add_role_job(store, service._settings, tmp_path, profile=profile)
+    plan = service._plan(job, None, "standard")
+    assert plan.settings["layer_height"] == 0.2 and "layer_height" in plan.fixed
+    lock = {"layer_height": 0.2, "outer_wall_acceleration": 1000}
+    monkeypatch.setattr(service_module, "layer_lock", lambda _m: dict(lock))
+    plan = service._plan(job, None, "standard")
+    assert plan.settings["outer_wall_acceleration"] == 1000 and "outer_wall_acceleration" in plan.fixed
+    assert "outer_wall_acceleration" not in plan.role_plan.overrides
+    store.close()
+
+
 async def test_readymade_job_never_compiles(tmp_path):  # spec item 9
     service, store, notifier = role_service(tmp_path, roles_default=True)
     job = add_job(store, service._settings)  # no `roles` in the manifest
@@ -6581,6 +6650,43 @@ async def test_slice_job_refuses_a_small_choice_it_cannot_apply(tmp_path):
             await service.slice_job(job_id, small=small)
         assert store.job(job_id).status == "new" and store.job(job_id).compile_json is None
     assert not service._slicer.requests
+    store.close()
+
+
+_NO_BBOX = [{"index": 1, "objects": [{"name": "box", "volume_mm3": 12000.0}]}]
+
+
+async def test_no_tower_button_when_the_height_is_unknown(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False, plates=_NO_BBOX)  # no facts, no bbox
+    await service.slice_job(job.id)
+    await drain(service)
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь" in summary["text"] and "башня" not in summary["text"]
+    assert _button_ids(summary) == [
+        [f"job:{job.id}:print"], [f"job:{job.id}:copies:2", f"job:{job.id}:copies:4"],
+    ]
+    store.close()
+
+
+async def test_tower_refused_in_russian_when_the_height_is_unknown(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False, plates=_NO_BBOX)
+    with pytest.raises(ValueError, match="высота детали неизвестна") as info:
+        await service.slice_job(job.id, small=Small(tower=True))
+    assert "—" not in str(info.value) and ";" not in str(info.value)
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    text = service._on_job_press(Press(1, "m1", f"job:{job.id}:tower", T0))
+    assert "высота детали неизвестна" in text and store.job(job.id).compile_json is None
+    store.close()
+
+
+async def test_tower_takes_the_kept_facts_height_with_roles_off(tmp_path):
+    service, store, _notifier = small_service(tmp_path)  # roles off: the kept facts still know the height
+    job = add_role_job(store, service._settings, tmp_path, plates=_NO_BBOX)
+    await service.slice_job(job.id, small=Small(tower=True))
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["tower"]["height_mm"] == pytest.approx(30)
     store.close()
 
 

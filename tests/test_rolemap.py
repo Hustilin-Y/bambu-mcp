@@ -99,6 +99,35 @@ def test_facts_refuse_components_and_a_foreign_file(tmp_path):
         role_facts(empty, rm)
 
 
+def _with_item(tmp_path, name, path, item):
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    out = tmp_path / name
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("3D/3dmodel.model", model.replace('<item objectid="1"/>', item))
+    return out
+
+
+@pytest.mark.parametrize("transform", ["1 0 0 0 1 0 0 0 1 0 0 0", "1.0 0 0 0 1 0 0 0 1.000 0 0 0"])
+def test_facts_take_an_identity_build_transform(tmp_path, transform):
+    # The same rule as slice_agent's compile._check_item: identity places the part as written.
+    path, sidecar, manifest = part(tmp_path)
+    rm = parse_sidecar(sidecar, parse_manifest(manifest))
+    same = _with_item(tmp_path, "same.3mf", path, f'<item objectid="1" transform="{transform}"/>')
+    assert role_facts(same, rm) == role_facts(path, rm)
+
+
+@pytest.mark.parametrize("transform", ["1 0 0 0 1 0 0 0 1 0 0 5", "x", "1 0 0", ""])
+def test_facts_refuse_a_moving_build_transform(tmp_path, transform):
+    path, sidecar, manifest = part(tmp_path)
+    rm = parse_sidecar(sidecar, parse_manifest(manifest))
+    moved = _with_item(tmp_path, "moved.3mf", path, f'<item objectid="1" transform="{transform}"/>')
+    with pytest.raises(RoleMapError, match="transformed"):
+        role_facts(moved, rm)
+
+
 def test_save_and_load_round_trip(tmp_path):
     path, sidecar, manifest = part(tmp_path)
     rm = parse_sidecar(sidecar, parse_manifest(manifest)); facts = role_facts(path, rm)

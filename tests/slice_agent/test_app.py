@@ -16,8 +16,8 @@ from starlette.testclient import TestClient
 
 from slice_agent import app as app_mod
 from slice_agent.app import MAX_FILE_BYTES, create_app
-from slice_agent.config import AgentConfig
 from slice_agent.compile import COMPILED_NAME
+from slice_agent.config import AgentConfig
 from slice_agent.lease import Lease
 from slice_agent.runner import Overrides, SliceRun, slice_isolated
 

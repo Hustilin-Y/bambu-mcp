@@ -342,7 +342,8 @@ def test_jobs_route_requires_token(client, store):
     assert store.jobs(10) == []
     r = _post(client, _parts())
     assert r.status_code == 201, r.text
-    assert r.json() == {"job_id": 1, "name": "lamp-arm", "kind": "part", "status": "new"}
+    assert r.json() == {"job_id": 1, "name": "lamp-arm", "kind": "part", "status": "new",
+                        "role_map_note": None}
 
 
 def test_jobs_route_stores_under_manifest_file_name(client, store, settings):
@@ -609,8 +610,12 @@ def test_upload_takes_an_optional_roles_part(tmp_path, store, settings):
         r = _post(c, files)
         assert r.status_code == 201, r.text
         assert rolemap.load(job_dir(settings, r.json()["job_id"])) is not None
+        assert r.json()["role_map_note"] is None
         r = _post(c, files + [files[2]])
         assert r.status_code == 422  # roles twice
+        r = _post(c, files[:2])  # no sidecar: a plain job, and the answer says why
+        assert r.status_code == 201, r.text
+        assert r.json()["role_map_note"] == "role map box.roles.json not kept: the role map was not sent"
 
 
 def test_upload_with_a_full_size_file_and_a_sidecar_is_accepted(tmp_path, store, settings):

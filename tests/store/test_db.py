@@ -1,7 +1,7 @@
 import sqlite3
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -787,7 +787,7 @@ def test_jobs_slots_json(tmp_path: Path):
 def test_migrate_v23_to_v24_adds_compile_json(tmp_path: Path):
     s = Store(tmp_path / "c.db")
     s.migrate()
-    job_id = s.add_job("x", "part", "{}", "a" * 64, datetime.now(timezone.utc))
+    job_id = s.add_job("x", "part", "{}", "a" * 64, datetime.now(UTC))
     conn = s._conn()
     conn.executescript("ALTER TABLE jobs DROP COLUMN compile_json; PRAGMA user_version = 23;")
     s.close()
@@ -801,7 +801,7 @@ def test_migrate_v23_to_v24_adds_compile_json(tmp_path: Path):
 def test_jobs_compile_json_round_trip(tmp_path: Path):
     s = Store(tmp_path / "d.db")
     s.migrate()
-    job_id = s.add_job("x", "part", "{}", "a" * 64, datetime.now(timezone.utc))
+    job_id = s.add_job("x", "part", "{}", "a" * 64, datetime.now(UTC))
     assert s.job(job_id).compile_json is None
     s.update_job(job_id, compile_json='{"roles": true}')
     assert s.job(job_id).compile_json == '{"roles": true}'

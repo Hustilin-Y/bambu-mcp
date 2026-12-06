@@ -1295,7 +1295,8 @@ def test_create_job_from_a_path_inside_the_root(tmp_path):
         refused = harness.error("create_job", manifest_path=str(outside))
     jobs = harness.store.jobs(10)
     harness.store.close()
-    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new"}
+    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new",
+                       "role_map_note": None}
     assert len(jobs) == 1
     assert "absolute" in relative
     assert "outside the allowed jobs root" in refused
@@ -2433,7 +2434,7 @@ def test_print_passport_tool(tmp_path):
 # -- roles, copies and tower (Task 11) -------------------------------------------------------
 
 
-def add_role_job(jh: JobHarness, tmp_path: Path, **changes) -> int:
+def add_role_job(jh: JobHarness, tmp_path: Path, *, sidecar: bool = True, **changes) -> int:
     from roles_fixtures import part
 
     folder = tmp_path / "cad"
@@ -2441,8 +2442,36 @@ def add_role_job(jh: JobHarness, tmp_path: Path, **changes) -> int:
     path, roles, manifest = part(folder)
     manifest.update({"roles": "box.roles.json", **changes})
     return create_job_from_bytes(
-        jh.store, jh.settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles
+        jh.store, jh.settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles if sidecar else None
     ).id
+
+
+def test_job_status_says_whether_the_role_map_was_kept(jh, tmp_path):
+    kept = jh.call("job_status", job_id=add_role_job(jh, tmp_path))
+    assert (kept["role_map"], kept["role_map_note"]) == ("kept", None)
+    unread = jh.call("job_status", job_id=add_role_job(jh, tmp_path, sidecar=False))
+    assert unread["role_map"] == "unread"
+    assert unread["role_map_note"] == "role map box.roles.json not kept: the role map was not sent"
+    plain = jh.call("job_status", job_id=jh.add_job())
+    assert (plain["role_map"], plain["role_map_note"]) == (None, None)
+    tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
+    assert "role_map" in tools["job_status"]["description"]
+
+
+def test_create_job_result_carries_the_role_map_note(tmp_path):
+    from roles_fixtures import part
+
+    root = tmp_path / "builds"
+    (root / "box").mkdir(parents=True)
+    _path, _roles, manifest = part(root / "box")  # the sidecar is not written next to the manifest
+    manifest.update({"roles": "box.roles.json"})
+    (root / "box" / "box.print.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", jobs_root=root)
+    with harness.client:
+        created = harness.call("create_job", manifest_path=str(root / "box" / "box.print.json"))
+    harness.store.close()
+    assert created["role_map_note"].startswith("role map box.roles.json not kept: ")
 
 
 def test_mcp_slice_job_roles_flag_is_stored(jh, tmp_path):

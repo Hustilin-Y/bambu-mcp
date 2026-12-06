@@ -2141,7 +2141,7 @@ class Service:
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
-        compile_fields = _compile_fields(job, small, roles)
+        compile_fields = _compile_fields(job, small, roles, self._settings)
         job = replace(job, **compile_fields)  # the plan reads the choices from the job
         plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
         chosen = {**_chosen_fields(slot, owner_goal, _merged_slots(job, slots)), **compile_fields}
@@ -2279,7 +2279,7 @@ class Service:
         if loaded is None and small == Small():
             return None
         rm, facts = loaded if loaded is not None else (None, None)
-        height = facts.height_mm if facts is not None else _part_height(manifest)
+        height = facts.height_mm if facts is not None else _known_height(self._settings, job, manifest)
         return plan_roles(
             rm, facts, goal=goal, settings=settings, fixed=fixed, file_sha256=job.file_sha256,
             height_mm=height, small=small,
@@ -2649,6 +2649,10 @@ class Service:
                 raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
             if request.compile is not None and re.search(r"unknown job field: compile\b", detail):
                 raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
+            # An agent older than the role keys refuses them as overrides, with or without a directive.
+            unknown = re.search(r"unknown override: (\w+)", detail)
+            if role_plan is not None and unknown and unknown.group(1) in role_plan.overrides:
+                raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
             if request.has_copy and re.search(r"unknown filament", detail):
                 slicer.forget_bases()  # the cached list named a base the agent no longer resolves
             raise _SliceFailed(detail, md_literal(detail))
@@ -2698,8 +2702,9 @@ class Service:
         buttons = print_buttons(job.id)
         offer = _small_offer(job, plan.manifest, outcome.lint)
         if offer is not None:
-            text = f"{text}\n{small_part_line(offer)}"
-            buttons += small_part_buttons(job.id)
+            tower = _known_height(self._settings, job, plan.manifest) > 0  # a tower needs the part's height
+            text = f"{text}\n{small_part_line(offer, tower=tower)}"
+            buttons += small_part_buttons(job.id, tower=tower)
         choice = plan.choice
         result = {
             "plates": plates,
@@ -3024,7 +3029,7 @@ class Service:
             raise ValueError(f"job {job.id} is a kit: the evaluation runs for parts only")
         if job.status not in CLAIMABLE:
             raise JobBusy(f"job {job.id} is being sliced or evaluated already")
-        compile_fields = _compile_fields(job, None, roles)
+        compile_fields = _compile_fields(job, None, roles, self._settings)
         job = replace(job, **compile_fields)  # the plans and the variants read the choice from the job
         fixed = {**_explicit(job), **(explicit or {})}
         before_text, before_buttons = self._proposal(job, self._plan(job, None, DEFAULT_NAMED_SET))
@@ -5209,6 +5214,7 @@ def _last_color(history: list[Job], name: str) -> str | None:
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
 OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали, копии или башню"
+TOWER_NO_HEIGHT_TEXT = "высота детали неизвестна, башню для охлаждения не построить"
 SMALL_SHARE = 0.3  # the summary offers copies or a tower when this share of the layers is slowed for cooling
 
 
@@ -5228,10 +5234,11 @@ def _small_choice(job: Job) -> Small:
     return Small(copies=copies, tower=chosen.get("tower") is True)
 
 
-def _with_small(job: Job, small: Small) -> str:
+def _with_small(job: Job, small: Small, settings: Settings) -> str:
     """``job``'s ``compile_json`` with the owner's small-part choice: copies and tower replaced, the roles
     choice kept. ``Small()`` clears both. ``ValueError`` for a job the part compiler never touches (a kit,
-    a part whose manifest names no role map) or copies outside 1..MAX_COPIES."""
+    a part whose manifest names no role map), copies outside 1..MAX_COPIES or a tower for a part of
+    unknown height (``TOWER_NO_HEIGHT_TEXT``)."""
     if isinstance(small.copies, bool) or not isinstance(small.copies, int) or not 1 <= small.copies <= MAX_COPIES:
         raise ValueError(f"copies must be 1..{MAX_COPIES}")
     if small != Small():
@@ -5240,6 +5247,8 @@ def _with_small(job: Job, small: Small) -> str:
             raise ValueError("copies and a cooling tower apply to a cad-workshop part (a manifest with a role map)")
         if needs_mapping(manifest):
             raise ValueError("copies and a cooling tower apply to a part printed with one filament")
+        if small.tower and _known_height(settings, job, manifest) <= 0:
+            raise ValueError(TOWER_NO_HEIGHT_TEXT)
     stored = _loads_dict(job.compile_json) or {}
     return json.dumps({
         "roles": stored.get("roles") if isinstance(stored.get("roles"), bool) else None,
@@ -5252,7 +5261,7 @@ def _with_roles(job: Job, roles: bool) -> str:
     """``job``'s ``compile_json`` with the owner's roles choice, the small-part choice kept.
     ``ValueError`` for a choice that is not a bool."""
     if not isinstance(roles, bool):
-        raise ValueError(f"roles must be true or false, got {roles!r}")
+        raise ValueError(f"roles must be true or false, got {roles!r}")  # noqa: TRY004 -- callers map ValueError to a refusal
     small = _small_choice(job)
     return json.dumps({
         "roles": roles,
@@ -5261,7 +5270,7 @@ def _with_roles(job: Job, roles: bool) -> str:
     })
 
 
-def _compile_fields(job: Job, small: Small | None, roles: bool | None) -> dict[str, Any]:
+def _compile_fields(job: Job, small: Small | None, roles: bool | None, settings: Settings) -> dict[str, Any]:
     """The job fields that store the owner's roles and small-part choices (None: keep), {} when none
     is made. Raises what ``_with_roles`` and ``_with_small`` raise."""
     if roles is None and small is None:
@@ -5269,7 +5278,7 @@ def _compile_fields(job: Job, small: Small | None, roles: bool | None) -> dict[s
     if roles is not None:
         job = replace(job, compile_json=_with_roles(job, roles))
     if small is not None:
-        job = replace(job, compile_json=_with_small(job, small))
+        job = replace(job, compile_json=_with_small(job, small, settings))
     return {"compile_json": job.compile_json}
 
 
@@ -5302,6 +5311,13 @@ def _small_offer(job: Job, manifest: Manifest, lint: Mapping | None) -> Mapping 
     if not isinstance(cooling, int) or cooling < 0:
         return None
     return found if cooling / layers >= SMALL_SHARE else None
+
+
+def _known_height(settings: Settings, job: Job, manifest: Manifest) -> float:
+    """The part's height: the role facts kept at intake (whether roles are on or not), else the
+    manifest's ``bbox_mm``. 0 when neither says: no cooling tower then."""
+    kept = rolemap.load(jobs_module.job_dir(settings, job.id))
+    return kept[1].height_mm if kept is not None else _part_height(manifest)
 
 
 def _part_height(manifest: Manifest) -> float:

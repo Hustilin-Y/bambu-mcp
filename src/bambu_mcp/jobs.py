@@ -26,15 +26,16 @@ from pathlib import Path
 
 from python_multipart.multipart import MultipartParser, parse_options_header
 
+from bambu_mcp import rolemap
 from bambu_mcp.config import Settings
 from bambu_mcp.manifest import (
     MAX_MANIFEST_BYTES,
     Manifest,
     ManifestError,
     load_manifest,
+    parse_manifest,
     verify_file,
 )
-from bambu_mcp import rolemap
 from bambu_mcp.readymade import (
     DENSITY,
     ReadyError,
@@ -104,6 +105,28 @@ def job_dir(settings: Settings, job_id: int) -> Path:
     return jobs_root(settings) / str(int(job_id))
 
 
+def roles_note(settings: Settings, job_id: int) -> str | None:
+    """The one line of the job's ``roles-note.txt``: why the role map its manifest names was not kept.
+    None without one."""
+    try:
+        text = (job_dir(settings, job_id) / ROLES_NOTE_FILE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text.strip() or None
+
+
+def role_map_state(settings: Settings, job: Job) -> str | None:
+    """The job's role map for a client: ``kept`` or ``unread`` for a part whose manifest names one, None
+    for any other job (a kit's roles never apply). ``unread``: not kept at intake, or its files no longer load."""
+    try:
+        manifest = parse_manifest(json.loads(job.manifest_json))
+    except (ValueError, RecursionError):
+        return None
+    if manifest.kind == "kit" or manifest.roles is None:
+        return None
+    return "kept" if rolemap.load(job_dir(settings, job.id)) is not None else "unread"
+
+
 def load_job_manifest(settings: Settings, job: Job) -> Manifest:
     return load_manifest(job_dir(settings, job.id) / MANIFEST_NAME)
 
@@ -138,7 +161,7 @@ def _keep_roles(staging: Path, manifest: Manifest, read_roles: Callable[[Manifes
         rm = rolemap.parse_sidecar(sidecar, manifest)
         facts = rolemap.role_facts(staging / manifest.file, rm)
         rolemap.save(staging, sidecar, facts)
-    except Exception as exc:  # zipfile and zlib raise more than ValueError. A role map never fails the job.
+    except Exception as exc:  # noqa: BLE001 -- zipfile and zlib raise more than ValueError. A role map never fails the job.
         reason = str(exc) if isinstance(exc, (JobError, rolemap.RoleMapError)) else type(exc).__name__
         for name in (rolemap.ROLES_FILE, rolemap.FACTS_FILE):
             for leftover in (staging / name, staging / (name + ".tmp")):

@@ -18,7 +18,12 @@ from bambu_mcp.manifest import INFILL_PATTERNS
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import base_file, flatten_filament, preset_suffix, variant_values
+from slice_agent.profiles import (
+    base_file,
+    flatten_filament,
+    preset_suffix,
+    variant_values,
+)
 
 if TYPE_CHECKING:
     from slice_agent.compile import Directive
@@ -416,7 +421,11 @@ def slice_isolated(
     the work dir); a directive that does not fit the part is a failed run with its text as the error.
     Returns (run, final_path). The work dir (plate gcode, result.json, log) is always removed.
     """
-    from slice_agent.compile import COMPILED_NAME, DirectiveError, write_work_copy  # compile imports runner
+    from slice_agent.compile import (  # compile imports runner
+        COMPILED_NAME,
+        DirectiveError,
+        write_work_copy,
+    )
 
     work = cfg.sliced_dir / f".work-{out_name}"
     source = build_kwargs.get("input_3mf")

@@ -180,6 +180,20 @@ def parse_sidecar(data: bytes, manifest: Manifest) -> RoleMap:
 
 # -- facts from the 3MF -----------------------------------------------------------------------
 
+_IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+
+def _identity(transform: str | None) -> bool:
+    """Whether a build item's ``transform`` leaves the part where cad-workshop wrote it: none or the
+    identity matrix (the rule of slice_agent's ``compile._check_item``)."""
+    if transform is None:
+        return True
+    try:
+        return [float(v) for v in transform.split()] == _IDENTITY
+    except ValueError:
+        return False
+
+
 class _FactsReader:
     """Feeds on the model's chunks (see `readymade._scan`): vertices go into three arrays, each
     triangle is measured as it streams and dropped, every element leaves the tree as it ends."""
@@ -227,7 +241,11 @@ class _FactsReader:
             else:
                 self.stack.pop()
                 if self.stack:
-                    del self.stack[-1][-1]  # the element that just ended is its parent's last child
+                    # One child of the parent goes per ended child, so the tree stays small. The
+                    # parser runs ahead of the events read here, so the last child may be a later
+                    # sibling, not this element: the queued events still hold that sibling, and its
+                    # start and end are still seen (each child is removed once, the count matches).
+                    del self.stack[-1][-1]
 
     def _start(self, elem: ET.Element) -> None:
         tag = elem.tag
@@ -241,7 +259,7 @@ class _FactsReader:
             self.meshes += 1
             if self.meshes > 1:
                 raise RoleMapError("the model has more than one mesh: roles need exactly one")
-        elif tag == _ITEM and elem.get("transform"):
+        elif tag == _ITEM and not _identity(elem.get("transform")):
             raise RoleMapError("the model's build item is transformed: roles need the part as written")
 
     def _vertex(self, elem: ET.Element) -> None:
