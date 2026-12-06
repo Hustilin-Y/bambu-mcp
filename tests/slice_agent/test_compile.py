@@ -1,0 +1,233 @@
+"""slice-agent compiles a part's work copy: seam paint, modifier boxes, copies, a cooling tower."""
+
+import hashlib
+import json
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from bambu_mcp.readymade import read_3mf
+from slice_agent import app as app_mod
+from slice_agent.compile import DirectiveError, parse_directive, write_work_copy
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/: the shared role map fixture
+from roles_fixtures import part
+
+CORE = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+PATH = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}path"
+SUB = "3D/Objects/object_1.model"
+OK = {"file_sha256": "a" * 64, "triangles": 12, "paint": {"enforce": [], "block": []}, "modifiers": [],
+      "copies": 1, "tower": None}
+BOX = {"min": [4, 4, 0], "max": [10, 10, 30], "wall_loops": 4}
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def directive_for(src: Path, *, enforce=(), block=(), modifiers=(), copies=1, tower=None, triangles=12) -> dict:
+    return {"file_sha256": sha(src), "triangles": triangles,
+            "paint": {"enforce": [list(r) for r in enforce], "block": [list(r) for r in block]},
+            "modifiers": list(modifiers), "copies": copies, "tower": tower}
+
+
+def compiled(tmp_path: Path, **kw) -> Path:
+    src, _, _ = part(tmp_path)
+    dest = tmp_path / "c.3mf"
+    write_work_copy(src, parse_directive(directive_for(src, **kw)), dest)
+    return dest
+
+
+def xml(path: Path, member: str) -> ET.Element:
+    with zipfile.ZipFile(path) as z:
+        return ET.fromstring(z.read(member))
+
+
+def objects(root: ET.Element) -> dict[str, ET.Element]:
+    return {o.get("id"): o for o in root.iter(CORE + "object")}
+
+
+def triangles_of(path: Path, oid: str = "1") -> list[tuple]:
+    obj = objects(xml(path, SUB))[oid]
+    return [(t.get("v1"), t.get("v2"), t.get("v3"), t.get("paint_seam")) for t in obj.iter(CORE + "triangle")]
+
+
+def bbox(path: Path, oid: str) -> tuple[list[float], list[float]]:
+    pts = [[float(v.get(a)) for a in "xyz"] for v in objects(xml(path, SUB))[oid].iter(CORE + "vertex")]
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+# -- parse_directive --------------------------------------------------------------------------------
+
+
+def test_directive_parses_the_compiler_shape():
+    d = parse_directive({**OK, "paint": {"enforce": [[10, 12]], "block": [[2, 10]]}, "modifiers": [BOX],
+                         "copies": 2, "tower": {"size_mm": 15.0, "height_mm": 30}})
+    assert d.file_sha256 == "a" * 64 and d.triangles == 12 and d.copies == 2
+    assert d.paint.enforce == ((10, 12),) and d.paint.block == ((2, 10),)
+    (m,) = d.modifiers
+    assert m.min == (4.0, 4.0, 0.0) and m.max == (10.0, 10.0, 30.0) and m.wall_loops == 4
+    assert d.tower is not None and d.tower.size_mm == 15.0 and d.tower.height_mm == 30.0
+    plain = parse_directive({**OK, "triangles": None, "copies": 3})
+    assert plain.triangles is None and plain.tower is None and plain.modifiers == ()
+
+
+def test_directive_limits():
+    box = dict(BOX)
+    bad = [
+        {"file_sha256": "x"},
+        "not an object",
+        {**OK, "file_sha256": "A" * 64},
+        {**OK, "copies": 9}, {**OK, "copies": 0}, {**OK, "copies": True}, {**OK, "copies": 1.0},
+        {**OK, "modifiers": [{**box, "wall_loops": 11}]},
+        {**OK, "modifiers": [{**box, "wall_loops": 0}]},
+        {**OK, "modifiers": [{**box, "min": [0, 0, float("nan")]}]},
+        {**OK, "modifiers": [{**box, "max": [10, 10, 1001]}]},
+        {**OK, "modifiers": [{**box, "min": [10, 4, 0]}]},  # empty along x
+        {**OK, "modifiers": [{**box, "min": [4, 4]}]},
+        {**OK, "modifiers": [{**box, "extra": 1}]},
+        {**OK, "modifiers": [box] * 65},
+        {**OK, "paint": {"enforce": [[4, 2]], "block": []}},
+        {**OK, "paint": {"enforce": [[0, 13]], "block": []}},
+        {**OK, "paint": {"enforce": [[-1, 2]], "block": []}},
+        {**OK, "paint": {"enforce": [[0, 4]], "block": [[2, 6]]}},  # overlapping
+        {**OK, "paint": {"enforce": [[i, i + 1] for i in range(13)], "block": []}},
+        {**OK, "paint": {"enforce": []}},
+        {**OK, "triangles": None, "paint": {"enforce": [[0, 2]], "block": []}},
+        {**OK, "triangles": None, "modifiers": [box]},
+        {**OK, "triangles": 0},
+        {**OK, "tower": {"size_mm": 4, "height_mm": 10}},
+        {**OK, "tower": {"size_mm": 15, "height_mm": 401}},
+        {**OK, "tower": {"size_mm": 15}},
+        {**OK, "unknown": 1},
+    ]
+    for raw in bad:
+        with pytest.raises(DirectiveError):
+            parse_directive(raw)
+
+
+# -- write_work_copy --------------------------------------------------------------------------------
+
+
+def test_paint_lands_on_the_ranges(tmp_path):
+    out = compiled(tmp_path, enforce=[[10, 12]], block=[[2, 10]])
+    tris = triangles_of(out)
+    assert [t[3] for t in tris] == [None, None] + ["8"] * 8 + ["4", "4"]
+    src_tris = [(t.get("v1"), t.get("v2"), t.get("v3")) for t in xml(tmp_path / "box.3mf", "3D/3dmodel.model")
+                .iter(CORE + "triangle")]
+    assert [t[:3] for t in tris] == src_tris  # the mesh itself is unchanged
+
+
+def test_modifier_and_settings_config(tmp_path):
+    out = compiled(tmp_path, modifiers=[BOX])
+    sub = objects(xml(out, SUB))
+    assert sorted(sub) == ["1", "2"]
+    assert len(triangles_of(out, "2")) == 12
+    assert bbox(out, "2") == ([4.0, 4.0, 0.0], [10.0, 10.0, 30.0])
+
+    root = xml(out, "3D/3dmodel.model")
+    meta = {m.get("name"): m.text for m in root.iter(CORE + "metadata")}
+    assert meta["Application"] == "cad-workshop"
+    (part_obj,) = [o for o in objects(root).values() if o.find(CORE + "components") is not None]
+    comps = part_obj.findall(f"{CORE}components/{CORE}component")
+    assert [(c.get("objectid"), c.get(PATH)) for c in comps] == [("1", "/" + SUB), ("2", "/" + SUB)]
+    assert [i.get("objectid") for i in root.iter(CORE + "item")] == [part_obj.get("id")]
+
+    cfg = xml(out, "Metadata/model_settings.config")
+    (obj,) = cfg.findall("object")
+    assert obj.get("id") == part_obj.get("id")
+    assert {m.get("key"): m.get("value") for m in obj.findall("metadata")} == {"name": "box", "extruder": "1"}  # D1
+    parts = {p.get("id"): (p.get("subtype"), {m.get("key"): m.get("value") for m in p.findall("metadata")})
+             for p in obj.findall("part")}
+    assert parts["1"] == ("normal_part", {"name": "box"})
+    assert parts["2"][0] == "modifier_part" and parts["2"][1]["wall_loops"] == "4"
+    with zipfile.ZipFile(out) as z:
+        names = set(z.namelist())
+        assert {"3D/_rels/3dmodel.model.rels", "_rels/.rels", "[Content_Types].xml"} <= names
+        assert "/" + SUB in z.read("3D/_rels/3dmodel.model.rels").decode()
+        assert 'Extension="config"' in z.read("[Content_Types].xml").decode()
+
+
+def test_copies_and_tower(tmp_path):
+    out = compiled(tmp_path, copies=3, tower={"size_mm": 15, "height_mm": 30})
+    root = xml(out, "3D/3dmodel.model")
+    objs = objects(root)
+    items = [i.get("objectid") for i in root.iter(CORE + "item")]
+    cfg = {o.get("id"): {m.get("key"): m.get("value") for m in o.findall("metadata")}
+           for o in xml(out, "Metadata/model_settings.config").findall("object")}
+    tower_id = next(oid for oid, meta in cfg.items() if meta["name"] == "tower")
+    part_id = next(oid for oid, meta in cfg.items() if meta["name"] == "box")
+    assert items == [part_id] * 3 + [tower_id]
+    xs = [float(i.get("transform").split()[9]) for i in root.iter(CORE + "item")]
+    assert xs[:3] == [0.0, 25.0, 50.0] and xs[3] >= 75.0  # the part is 20 mm wide, 5 mm apart
+    (comp,) = objs[tower_id].findall(f"{CORE}components/{CORE}component")
+    lo, hi = bbox(out, comp.get("objectid"))
+    assert [h - lo_ for lo_, h in zip(lo, hi)] == [15.0, 15.0, 30.0] and lo[2] == 0.0
+    assert triangles_of(out) and all(t[3] is None for t in triangles_of(out))
+
+
+def test_wrong_file_or_triangle_count_is_refused(tmp_path):
+    src, _, _ = part(tmp_path)
+    dest = tmp_path / "c.3mf"
+    wrong = {**directive_for(src), "file_sha256": "0" * 64}
+    with pytest.raises(DirectiveError, match="not the uploaded file"):
+        write_work_copy(src, parse_directive(wrong), dest)
+    with pytest.raises(DirectiveError, match="triangles"):
+        write_work_copy(src, parse_directive(directive_for(src, triangles=14)), dest)
+    assert not dest.exists()  # nothing half-written is left to slice
+
+
+def test_a_studio_project_or_odd_part_is_refused(tmp_path):
+    src, _, _ = part(tmp_path)
+    with zipfile.ZipFile(src) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    second = '<object id="2" type="model"><mesh><vertices/><triangles/></mesh></object></resources>'
+    for changed in (
+        model.replace(">cad-workshop<", ">BambuStudio-02.08.02.61<"),
+        model.replace("</resources>", second),
+        '<!DOCTYPE m [<!ENTITY a "b">]>' + model.split("?>", 1)[1],
+    ):
+        odd = tmp_path / "odd.3mf"
+        with zipfile.ZipFile(odd, "w") as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            z.writestr("3D/3dmodel.model", changed)
+        with pytest.raises(DirectiveError):
+            write_work_copy(odd, parse_directive({**OK, "file_sha256": sha(odd)}), tmp_path / "c.3mf")
+
+
+def test_compiled_copy_reads_as_today(tmp_path):
+    out = compiled(tmp_path, enforce=[[10, 12]], block=[[2, 10]], modifiers=[BOX])
+    # read_3mf reads Studio projects only: give the copy the filament list and the plate a project has.
+    with zipfile.ZipFile(out) as z:
+        members = {n: z.read(n) for n in z.namelist()}
+    cfg = members["Metadata/model_settings.config"].decode()
+    oid = xml(out, "Metadata/model_settings.config").find("object").get("id")
+    plate = f'<plate><model_instance><metadata key="object_id" value="{oid}"/></model_instance></plate>'
+    members["Metadata/model_settings.config"] = cfg.replace("</config>", plate + "</config>").encode()
+    members["Metadata/project_settings.config"] = json.dumps(
+        {"filament_colour": ["#FFFFFF"], "filament_type": ["PLA"]}).encode()
+    project = tmp_path / "project.3mf"
+    with zipfile.ZipFile(project, "w") as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    info = read_3mf(project.read_bytes())
+    (plate_info,) = info.plates
+    (obj,) = plate_info.objects
+    assert obj["name"] == "box"
+    assert all(abs(a - b) < 0.01 for a, b in zip(obj["bbox_mm"], [20.0, 20.0, 30.0]))
+
+
+def test_compile_subcommand(tmp_path, capsys):
+    src, _, _ = part(tmp_path)
+    directive = tmp_path / "d.json"
+    directive.write_text(json.dumps(directive_for(src, enforce=[[10, 12]])), encoding="utf-8")
+    out = tmp_path / "out.3mf"
+    assert app_mod.main(["compile", str(src), str(directive), str(out)]) == 0
+    assert [t[3] for t in triangles_of(out)][-2:] == ["4", "4"]
+    directive.write_text(json.dumps({**OK, "copies": 9}), encoding="utf-8")
+    assert app_mod.main(["compile", str(src), str(directive), str(tmp_path / "x.3mf")]) == 1
+    assert "copies" in capsys.readouterr().err
+    assert app_mod.main(["compile", str(src)]) == 2

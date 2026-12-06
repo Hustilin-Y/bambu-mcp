@@ -1,6 +1,7 @@
 """slice-agent entry point and HTTP API.
 
-Subcommands: `flatten` (write the flattened presets) and `serve` (HTTP API on cfg.listen).
+Subcommands: `flatten` (write the flattened presets), `serve` (HTTP API on cfg.listen) and
+`compile <in.3mf> <directive.json> <out.3mf>` (write a part's compiled copy, slice_agent.compile).
 
 API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - POST /slice: multipart with a `file` part (3MF, max 50 MB) and a `job` part (JSON, max 64 KB).
@@ -16,6 +17,8 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   (an object, or for `filaments` a list of objects or nulls) and `filament_names` (a string, or a list
   of strings or nulls) give a filament registry values (bambu_profiles.filament_keys) and a preset
   name, 400 {"error": "bad filament override: <key>..."} when invalid, before any slicing.
+  Optional `compile` (a part only, slice_agent.compile): the directive that turns the upload into the
+  compiled copy the CLI slices (seam paint, modifiers, copies, a tower), 422 with its reason when invalid.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
@@ -64,6 +67,7 @@ from bambu_mcp.manifest import NAME_RE
 from bambu_profiles.filament_keys import FilamentKeyError, check_values
 from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
 from slice_agent.models import ModelFile, read_manifest, scan_models
+from slice_agent.compile import Directive, parse_directive, write_work_copy
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.lint import lint_plate
@@ -93,7 +97,7 @@ ZIP_MAGIC = b"PK\x03\x04"
 _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
-_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names"}
+_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile"}
 _FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
@@ -141,6 +145,7 @@ class Job:
     # One entry per sliced filament (None: the plain base), both empty when no filament has one.
     filament_overrides: tuple[dict | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
+    directive: Directive | None = None  # the part's compile directive, None: the upload is sliced as is
 
     @property
     def out_name(self) -> str:
@@ -249,12 +254,16 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     if not isinstance(colors, list) or not all(isinstance(c, str) for c in colors):
         raise BadRequest("colors must be a list of #RRGGBB")
     filament_overrides, filament_names = _filament_fields(data, len(filaments) if len(filaments) > 1 else 1)
+    raw_directive = data.get("compile")
+    if raw_directive is not None and kit:
+        raise BadRequest("compile is for a part, not a kit")
     try:
+        directive = None if raw_directive is None else parse_directive(raw_directive)
         overrides = Overrides.parse(raw_overrides, names["nozzle"], cfg.profile)
         job = Job(
             job_id, name, kit, tuple(plates), overrides=overrides,
             filaments=tuple(filaments), colors=tuple(colors),
-            filament_overrides=filament_overrides, filament_names=filament_names, **names,
+            filament_overrides=filament_overrides, filament_names=filament_names, directive=directive, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
@@ -653,6 +662,7 @@ class SliceAgent:
             overrides=job.overrides,
             **({"filaments": job.filaments, "colors": job.colors} if len(job.filaments) > 1 else {}),
             **job.filament_kwargs(),
+            **({"directive": job.directive} if job.directive is not None else {}),
         )
         if final is None:
             if run.error_string and run.error_string.lower() != "success":
@@ -923,11 +933,31 @@ def flatten(cfg: AgentConfig) -> int:
     return 0
 
 
+def compile_part(src: str, directive: str, dest: str) -> int:
+    """Write the compiled copy of a part 3MF, for the owner's check in the Studio GUI."""
+    try:
+        raw = json.loads(Path(directive).read_text(encoding="utf-8"))
+        write_work_copy(Path(src), parse_directive(raw), Path(dest))
+    except (OSError, ValueError) as e:  # DirectiveError and bad JSON are ValueErrors
+        print(f"compile failed: {e}", file=sys.stderr)
+        return 1
+    print(f"wrote {dest}")
+    return 0
+
+
+_USAGE = "usage: slice-agent flatten | serve | compile <in.3mf> <directive.json> <out.3mf>"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == "compile":
+        if len(args) != 4:
+            print(_USAGE, file=sys.stderr)
+            return 2
+        return compile_part(*args[1:])
     commands = {"flatten": flatten, "serve": serve}
     if len(args) != 1 or args[0] not in commands:
-        print("usage: slice-agent flatten | serve", file=sys.stderr)
+        print(_USAGE, file=sys.stderr)
         return 2
     return commands[args[0]](load_config())
 
