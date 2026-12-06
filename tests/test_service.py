@@ -2666,6 +2666,7 @@ class PrintLink(FakeLink):
         self.refuse = False
         self.after_send: Exception | None = None  # raised once the project_file is out
         self.echo = False  # answer a project_file with its echo first, as the printer does
+        self.finish_push = False  # then a status push still in FINISH naming the new job (2026-12-06)
         self.events: list[str] = []
 
     def request_full_report(self) -> None:
@@ -2699,6 +2700,11 @@ class PrintLink(FakeLink):
             self.on_report({"print": {
                 "command": "project_file", "sequence_id": "1", "result": "success", "param": "Metadata/plate_1.gcode",
                 "subtask_name": fields["subtask_name"], "task_id": fields["task_id"],
+            }})
+        if self.finish_push:
+            self.on_report({"print": {
+                "command": "push_status", "gcode_state": "FINISH",
+                "task_id": fields["task_id"], "subtask_name": fields["subtask_name"],
             }})
         if self.answer is not None:
             self.on_report({"print": {
@@ -2966,6 +2972,31 @@ async def test_a_start_after_a_finished_print_is_announced_once(harness):
     printer["print"].update(gcode_state="FINISH", subtask_name="last-job-1-p1", task_id="1795858419")
     link = harness.links[-1]
     link.echo, link.answer = True, "PREPARE"
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await until(lambda: harness.store.outbox_count() == 0)
+
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+
+    task_id = link.projects[0]["task_id"]
+    name = link.projects[0]["subtask_name"]
+    await harness.feed_report({"print": {
+        "command": "push_status", "gcode_state": "RUNNING", "subtask_name": name, "task_id": task_id,
+        "mc_percent": 0, "layer_num": 0, "total_layer_num": 50,
+    }})
+    await until(lambda: harness.store.outbox_count() == 0)
+    started = [m for m in harness.notifier.sent if "Печать началась" in m["text"]]
+    assert len(started) == 1
+    assert plain(started[0]["buttons"])[0] == [(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]
+
+
+async def test_a_new_job_named_in_a_finish_push_is_announced_once(harness):
+    # 2026-12-06, job 58: a status push still in FINISH already named the new job, then PREPARE came.
+    # The detector held the start a report, so the press fallback announced it and the event did too.
+    service, job, printer = await print_harness(harness)
+    printer["print"].update(gcode_state="FINISH", subtask_name="last-job-1-p1", task_id="1795858419")
+    link = harness.links[-1]
+    link.finish_push, link.answer = True, "PREPARE"
     cid = (await service.prepare_print(job.id)).confirm_id
     await until(lambda: harness.store.outbox_count() == 0)
 
