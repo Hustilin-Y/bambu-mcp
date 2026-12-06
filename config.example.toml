@@ -40,6 +40,10 @@ tls_mode = "ca"
 # Scans of printed reference coupons for attach_scan: off unless set; absolute path. The assistant saves
 # the owner's scan here and passes its path, the service keeps its own copy under the data directory.
 # scans_root = "/srv/scans"
+# Part compiler (docs/part-compiler.md): apply a cad-workshop part's role map (seam paint, walls around
+# fits and threads, role settings by goal) when the owner made no choice for the job. Off until the
+# time gate (scripts/roles_time_gate.py) and a printed part confirm it. MCP slice_job(roles=...) wins.
+# roles_default = false
 
 # orchestra-gateway, used to wake the PC (key in .env as GATEWAY_KEY).
 # gateway_url = "http://<gateway host>:<port>"
