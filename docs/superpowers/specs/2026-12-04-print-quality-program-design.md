@@ -8,6 +8,8 @@ stops a print, every print still starts on the owner's Telegram press.
 This is a program document: it fixes what we want, the order and the boundaries. Each stage gets its
 own plan (and, where marked, a spike first) in `docs/superpowers/plans/`.
 
+Amended 2026-12-06 (owner): colour and filament effect added to stage 2 and stage 5.
+
 ## Why
 
 The owner wants better parts, both in look and in dimensional accuracy, printing without wasted time
@@ -168,6 +170,25 @@ decides their shape.
   stage 5's pinned process still holds, roles apply on top of it.
 - **Drying warning**: the proposal warns when a hygroscopic spool's `last_dried_on` is empty or older
   than its line's interval.
+- **Colour and effect** (owner, 2026-12-06). The colour hex says nothing reliable about additives:
+  the same colour is made with different pigments and loadings by different vendors, so the
+  service never infers additives or strength from it. What changes a part's strength is the
+  filament's **effect**, which is stated by the vendor and goes into the KB as data:
+  - A KB field `effect` on a line, overridable per colour: one of `plain`, `natural`
+    (unpigmented or translucent), `silk`, `matte`, `metallic`, `glitter`, `wood`, `marble`, `glow`,
+    `cf`. Source: the line's name and TDS, entered explicitly, never guessed from the hex.
+  - Each effect carries a default layer-strength factor (share of the line's `plain` strength
+    across layers, `natural` and `plain` = 1.0, lower for `silk`, `matte`, filled and particle
+    effects; values are the builder's call, marked as estimates) and an `abrasive` flag
+    (`glow`, `cf`, `metallic`, `glitter`, `wood`: hardened nozzle, never 0.2).
+  - The proposal uses them: the «Прочно» goal and a part with `LOADS` warn when the chosen spool's
+    factor is low and name a stronger owned spool; an abrasive spool on a nozzle the printer profile does not mark hardened, or a
+    0.2 nozzle is refused with a reason. Never silent, the owner can still choose it.
+  - The hex itself is used only for appearance: seam visibility (glossy and silk show a seam more,
+    which feeds role-aware settings in stage 3), plate suggestion, and a heat note for dark PLA on
+    a part meant for outdoors.
+  - Temperature, flow and K per colour stay measured, not derived: the existing `colour` scope of
+    KB calibrations (`filament_resolve`: line < colour < batch < spool) already holds them.
 
 KB stages 5A and 5B (from 2026-12-05) are part of this stage as already planned; this program adds
 no tests to them.
@@ -245,6 +266,11 @@ bambu-mcp (back end, slice-agent work copy):
   (buttons «Села отлично / Туго / Люфт / Не подошла», about fit only) and a new appearance rating
   (seam, layer lines, surface), with an optional scan or photo attached.
 - Coupon measurements in Telegram go to the fit table (KB stage 5) or a calibration.
+- **Layer strength per spool** (owner, 2026-12-06): a small layer-adhesion coupon (a hook or a bar
+  pulled across its layers, from cad-workshop's calibration set) broken by hand or with a luggage
+  scale; the owner types the reading in Telegram and it lands as a `colour`- or `spool`-scope
+  calibration of the layer-strength factor, replacing the effect's estimate from stage 2 for that
+  colour. The proposal says which value it used and where it came from (estimate or measured).
 - Evaluation reads the history (settings and roles against rating and banding index) to rank
   variants.
 
@@ -298,4 +324,6 @@ Files shared with work in flight: `slice_agent/runner.py`, `evaluation.py`, `pro
 - The role override API in `model.py`, the sidecar format, how "visible from outside" is computed.
 - Where banding analysis runs, image formats accepted, the exact banding index formula.
 - Linter thresholds, small-part thresholds, plate wash interval.
+- Effect strength factors (estimates until measured), the layer-adhesion coupon's shape and how a
+  reading turns into a factor.
 - How zone volumes are sized around `mating` and `thread` faces.
