@@ -19,6 +19,9 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   name, 400 {"error": "bad filament override: <key>..."} when invalid, before any slicing.
   Optional `compile` (a part only, slice_agent.compile): the directive that turns the upload into the
   compiled copy the CLI slices (seam paint, modifiers, copies, a tower), 422 with its reason when invalid.
+  Optional `layer_temps` (a part with one filament only): [{z_from_mm, temp}, ...] ascending, each an
+  `M104 S<temp>` at the first layer whose bottom is at or above z_from_mm (slice_agent.layer_temps), 422
+  when invalid. It composes with `compile`: the per-layer G-code goes into the compiled copy.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
@@ -32,6 +35,10 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
   (and again when the sliced file is newer). 404 when there is nothing to draw, 409 while a slice runs.
+- POST /calibration-builds: JSON {"kind": "model", "folder": "temp-tower"|"retraction", "set": {...}} or
+  {"kind": "coupon", "feature", "material", "nozzle", "from"?, "to"?, "step"?} (slice_agent.build
+  calibration_command whitelist). 202 {build_id}, 400 {"error": "bad_request", detail}, 409 busy. A done
+  build's GET /builds/{id} names the model it wrote in `model`.
 - GET /health: {"ok": true}.
 Nothing from a request reaches a path or the CLI except validated names and whitelisted overrides.
 """
@@ -65,7 +72,7 @@ from starlette.routing import Route
 
 from bambu_mcp.manifest import NAME_RE
 from bambu_profiles.filament_keys import FilamentKeyError, check_values
-from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
+from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, calibration_command, run_process
 from slice_agent.models import ModelFile, read_manifest, scan_models
 from slice_agent.compile import Directive, parse_directive, write_work_copy
 from slice_agent.config import AgentConfig, load_config
@@ -73,7 +80,7 @@ from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
 from slice_agent.lint import lint_plate
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
 from slice_agent.profiles import UnknownFilament, filament_bases, filament_tray_info, flatten_all
-from slice_agent import studio_presets
+from slice_agent import layer_temps, studio_presets
 from slice_agent.runner import (
     OUT_SUFFIX,
     Overrides,
@@ -97,7 +104,8 @@ ZIP_MAGIC = b"PK\x03\x04"
 _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
-_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile"}
+_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile",
+          "layer_temps"}
 _FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
@@ -146,6 +154,8 @@ class Job:
     filament_overrides: tuple[dict | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
     directive: Directive | None = None  # the part's compile directive, None: the upload is sliced as is
+    # A temperature tower's (z_from_mm, temp) per section above the first (slice_agent.layer_temps).
+    layer_temps: tuple[tuple[float, int], ...] = ()
 
     @property
     def out_name(self) -> str:
@@ -257,13 +267,18 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     raw_directive = data.get("compile")
     if raw_directive is not None and kit:
         raise BadRequest("compile is for a part, not a kit")
+    raw_layers = data.get("layer_temps")
+    if raw_layers is not None and (kit or len(filaments) > 1):
+        raise BadRequest("layer_temps is for a part with one filament, not a kit")
     try:
+        layers = () if raw_layers is None else layer_temps.parse(raw_layers)
         directive = None if raw_directive is None else parse_directive(raw_directive)
         overrides = Overrides.parse(raw_overrides, names["nozzle"], cfg.profile)
         job = Job(
             job_id, name, kit, tuple(plates), overrides=overrides,
             filaments=tuple(filaments), colors=tuple(colors),
-            filament_overrides=filament_overrides, filament_names=filament_names, directive=directive, **names,
+            filament_overrides=filament_overrides, filament_names=filament_names, directive=directive,
+            layer_temps=layers, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
@@ -663,6 +678,7 @@ class SliceAgent:
             **({"filaments": job.filaments, "colors": job.colors} if len(job.filaments) > 1 else {}),
             **job.filament_kwargs(),
             **({"directive": job.directive} if job.directive is not None else {}),
+            **({"layer_temps": job.layer_temps} if job.layer_temps else {}),
         )
         if final is None:
             if run.error_string and run.error_string.lower() != "success":
@@ -761,6 +777,29 @@ class SliceAgent:
             return _error(409, "printable", detail="the model (or a kit beside it) has a print manifest already")
         try:
             build_id = self.builds.start(model)
+        except BuildBusy:
+            return _error(409, "busy", detail="another build is running")
+        return JSONResponse({"build_id": build_id}, status_code=202)
+
+    async def calibration_build(self, request: Request) -> Response:
+        """A whitelisted calibration build (filament KB stage 5B). 202 with its build id, 400 with the
+        refused part, 409 while another build runs, 404 without a models folder."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        if self.cfg.models_dir is None:
+            return _error(404, "not_found")
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return _error(400, "bad_request", detail="body must be JSON")
+        try:
+            argv, out_dir = await anyio.to_thread.run_sync(
+                calibration_command, body, self.cfg.models_dir, self.cfg.uv_path
+            )
+        except ValueError as e:
+            return _error(400, "bad_request", detail=_detail(self.redact(str(e))))
+        try:
+            build_id = self.builds.start_calibration(argv, out_dir)
         except BuildBusy:
             return _error(409, "busy", detail="another build is running")
         return JSONResponse({"build_id": build_id}, status_code=202)
@@ -886,6 +925,7 @@ def create_app(
             Route("/models/{id}/file", agent.model_3mf, methods=["GET"]),
             Route("/models/{id}/roles", agent.model_roles, methods=["GET"]),
             Route("/builds/{build_id}", agent.build_status, methods=["GET"]),
+            Route("/calibration-builds", agent.calibration_build, methods=["POST"]),
             Route("/models/{id}/{kind}", agent.model_file, methods=["GET"]),
         ],
         lifespan=lifespan,

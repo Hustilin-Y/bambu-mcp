@@ -30,8 +30,8 @@ def test_migration_21_to_22_keeps_data(tmp_path: Path):
         " PRAGMA user_version = 21; COMMIT;"
     )
     s.migrate()
-    assert _SCHEMA_VERSION == 24
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
+    assert _SCHEMA_VERSION == 25
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.price_uah) == (sid, "SUNLU", 700)
     assert s.price_links() == []

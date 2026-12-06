@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from bambu_mcp.manifest import INFILL_PATTERNS
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values, preset_values
+from slice_agent import layer_temps as layer_temps_module
 from slice_agent.config import AgentConfig
 from slice_agent.profiles import (
     base_file,
@@ -405,6 +406,24 @@ def run_slice(
     return SliceRun(code or 0, err, _tail_file(log))
 
 
+def write_layered_copy(
+    cfg: AgentConfig,
+    src: Path,
+    dst: Path,
+    items: Sequence[tuple[float, int]],
+    *,
+    nozzle: str,
+    process_set: str,
+    overrides: Overrides,
+    **_rest: object,
+) -> None:
+    """``src`` with the per-layer temperatures, at the layer heights of the job's process."""
+    process = nozzle_process_set(cfg, process_set, nozzle)
+    data = json.loads((cfg.profiles_dir / f"process-{process}.json").read_text(encoding="utf-8-sig"))
+    first, layer = layer_temps_module.process_heights(data, overrides.values)
+    layer_temps_module.inject(src, dst, items, first, layer)
+
+
 def slice_isolated(
     cfg: AgentConfig,
     *,
@@ -413,12 +432,16 @@ def slice_isolated(
     popen=subprocess.Popen,
     killer=kill_tree,
     directive: Directive | None = None,
+    layer_temps: Sequence[tuple[float, int]] = (),
     **build_kwargs,
 ) -> tuple[SliceRun, Path | None]:
     """Slice in a temporary work dir under sliced_dir, move only the .gcode.3mf out on success.
 
     With a compile ``directive`` the CLI slices the compiled copy of ``input_3mf`` (``COMPILED_NAME`` in
     the work dir); a directive that does not fit the part is a failed run with its text as the error.
+    With ``layer_temps`` ((z_from_mm, temp), ...) the CLI slices a further copy (``LAYERED_NAME``): the
+    compiled copy, else the upload, with the per-layer ``M104`` G-code added (slice_agent.layer_temps).
+    The compiler rebuilds the archive and never writes that member, so the two compose in this order.
     Returns (run, final_path). The work dir (plate gcode, result.json, log) is always removed.
     """
     from slice_agent.compile import (  # compile imports runner
@@ -431,6 +454,9 @@ def slice_isolated(
     source = build_kwargs.get("input_3mf")
     if directive is not None:
         build_kwargs = {**build_kwargs, "input_3mf": work / COMPILED_NAME}
+    layered_from = build_kwargs.get("input_3mf")
+    if layer_temps:
+        build_kwargs = {**build_kwargs, "input_3mf": work / layer_temps_module.LAYERED_NAME}
     cmd = build_command(cfg, out_name=out_name, out_dir=work, **build_kwargs)  # validates out_name first
     try:
         if work.exists():
@@ -456,6 +482,12 @@ def slice_isolated(
                 write_work_copy(Path(source), directive, work / COMPILED_NAME)
             except DirectiveError as e:
                 return SliceRun(1, str(e)), None
+        if layer_temps:
+            try:
+                write_layered_copy(cfg, Path(layered_from), work / layer_temps_module.LAYERED_NAME, layer_temps,
+                                   **build_kwargs)
+            except (OSError, ValueError) as e:
+                return SliceRun(1, f"layer temperatures: {e}"), None
         run = run_slice(cmd, work, timeout_s, popen, killer)
         produced = work / f"{out_name}{OUT_SUFFIX}"
         if run.return_code != 0 or not produced.is_file():

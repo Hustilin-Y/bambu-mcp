@@ -37,6 +37,8 @@ from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
 from bambu_mcp import rolemap
+from bambu_mcp.calibration_runs import guard_lines, tower_job_temps
+from bambu_mcp.calibration_service import RUN_JOB_FIXED, RunDriver, kind_text, value_text
 from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
 from bambu_mcp.compiler import MAX_COPIES, RolePlan, Small, plan_roles
@@ -701,6 +703,7 @@ class Service:
         self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
         # Shop prices: the one client comes from _amain (prices.fetch.new_client), None: nothing is fetched.
+        self.runs = RunDriver(self)  # calibration runs (filament KB stage 5B)
         self.prices = price_track.PriceTracker(
             store, settings.prices, prices_client, clock=clock,
             **({"resolver": prices_resolver} if prices_resolver is not None else {}),
@@ -961,6 +964,10 @@ class Service:
             self._fail_interrupted_jobs()
         except Exception:
             log.exception("checking for interrupted slices failed")
+        try:
+            self._fail_interrupted_runs()
+        except Exception:
+            log.exception("checking for interrupted calibration runs failed")
         try:
             self._sweep_attachments()
         except Exception:
@@ -1289,27 +1296,34 @@ class Service:
             raise ValueError("слайсер на ПК не настроен")
         self._begin_task(model_id, "build", self._build(model_id, model_id[2:], slicer))
 
+    async def _wait_build(self, slicer: Any, build_id: str) -> dict | None:
+        """Poll a PC build until it ends: its last status (state ``running`` when it did not end in
+        BUILD_WAIT_S), None when the agent no longer knows it. ``FetchError`` after BUILD_MISSES
+        failed reads in a row."""
+        status, misses = None, 0
+        for _ in range(int(BUILD_WAIT_S / BUILD_POLL_S)):
+            await self._sleep(BUILD_POLL_S)
+            try:
+                status = await slicer.build_status(build_id)
+            except FetchError:
+                misses += 1  # a blip: the build goes on on the PC
+                if misses >= BUILD_MISSES:
+                    raise
+                continue
+            misses = 0
+            if status is None or status["state"] != "running":
+                return status
+        return status if status is not None else {"state": "running"}
+
     async def _build(self, model_id: str, key: str, slicer: Any) -> None:
         try:
             await self._wake_pc(slicer)
             build_id = await slicer.start_build(key)
-            status, misses = None, 0
-            for _ in range(int(BUILD_WAIT_S / BUILD_POLL_S)):
-                await self._sleep(BUILD_POLL_S)
-                try:
-                    status = await slicer.build_status(build_id)
-                except FetchError:
-                    misses += 1  # a blip: the build goes on on the PC
-                    if misses >= BUILD_MISSES:
-                        raise
-                    continue
-                misses = 0
-                if status is None:
-                    self._end_task(model_id, "failed", error="сборка пропала на ПК (slice-agent перезапускался?)")
-                    return
-                if status["state"] != "running":
-                    break
-            if status is None or status["state"] == "running":
+            status = await self._wait_build(slicer, build_id)
+            if status is None:
+                self._end_task(model_id, "failed", error="сборка пропала на ПК (slice-agent перезапускался?)")
+                return
+            if status["state"] == "running":
                 self._end_task(model_id, "failed", error="сборка не закончилась за 11 минут")
             elif status["state"] == "done":
                 await self.sync_models()  # printable in the catalog before the tab hears "done"
@@ -2152,6 +2166,8 @@ class Service:
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
+        if (small is not None or roles is not None) and self._store.run_for_job(job.id) is not None:
+            raise ValueError(RUN_JOB_FIXED)
         compile_fields = _compile_fields(job, small, roles, self._settings)
         job = replace(job, **compile_fields)  # the plan reads the choices from the job
         plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
@@ -2198,8 +2214,17 @@ class Service:
         manifest = parse_manifest(json.loads(job.manifest_json))  # checked at intake
         nozzle = f"{manifest.nozzle_mm:g}"
         history = self._store.jobs(JOB_HISTORY)
-        if goal is not None:
-            goal_now: tuple[str, str | None, str, str | None] = (goal[0], goal[1], "owner", None)
+        # A calibration run's job (spec 2026-12-01 section 7 item 12): the default named set, no goal,
+        # variant or last job, no owner settings, the run's slot. Only the part's locked layer holds.
+        pin = self._run_pin(job, explicit, goal, slot)
+        if pin is not None:
+            slot, named_set, use_variant, base_goal = pin.slot, DEFAULT_NAMED_SET, False, None
+        goal_now: tuple[str, str | None, str, str | None]
+        if pin is not None:
+            goal_now = (DEFAULT_GOAL, None, "fallback", None)
+            variant = None
+        elif goal is not None:
+            goal_now = (goal[0], goal[1], "owner", None)
             variant = None
         else:
             goal_now = job_goal(job, manifest)
@@ -2213,7 +2238,7 @@ class Service:
         point = base or {}  # the goal's own base point, before the last job joins it
         # The last job is another job of the part: the job's own earlier slice is never a layer
         # (a goal change must not slice the old settings again).
-        last = last_settings(history, job.name, exclude_id=job.id)
+        last = last_settings(history, job.name, exclude_id=job.id) if pin is None else None
         if base is not None and last is not None and _last_primary(history, job.name, job.id) == base_key:
             base = {**base, **last}  # R4: the same goal keeps what the last job (or its variant) chose
         owner = {**_explicit(job), **(explicit or {})}
@@ -2221,7 +2246,7 @@ class Service:
         settings = resolve_settings(
             owner,
             last,
-            job_hints(manifest),
+            job_hints(manifest) if pin is None else {},
             named_set,
             goal_base=base,
             variant=variant,
@@ -2231,8 +2256,10 @@ class Service:
         )
         # Precedence: the owner's words > the goal > role defaults. A role key never replaces these layers.
         fixed = {*owner, *locked, *(variant or {}), *point}
-        role_plan = self._role_plan(job, manifest, settings, fixed, base_key)
+        role_plan = self._role_plan(job, manifest, settings, fixed, base_key) if pin is None else None
         wanted, _reason = job_material(manifest)
+        if pin is not None:
+            wanted = pin.material  # the run's spool material: no mismatch warning from the CAD default
         trays = self._state.trays
         spools: dict[tuple[int, int], Spool] = {}
         for tray in trays:
@@ -2503,7 +2530,11 @@ class Service:
             tips += self._plate_tips(job, plan)
         except Exception:
             log.exception("job %d: the proposal's plate tip failed, sent without it", job.id)
-        return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
+        text, buttons = _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
+        found = self._store.run_for_job(job.id)
+        if found is not None:
+            text += f"\nКалибровка: прогон #{found[0].id}, {kind_text(found[0])} {value_text(*found)}".rstrip()
+        return text, buttons
 
     def _plate_tips(self, job: Job, plan: SlicePlan) -> list[str]:
         """The smooth-plate tip of a part whose bottom is seen, whether its roles are on or off."""
@@ -2639,6 +2670,7 @@ class Service:
             filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
             compile=role_plan.directive if role_plan is not None else None,
         )
+        request = self._run_request(job, plan, request)
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
         if outcome.status == "busy":
@@ -2660,6 +2692,8 @@ class Service:
                 raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
             if request.compile is not None and re.search(r"unknown job field: compile\b", detail):
                 raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
+            if request.layer_temps and re.search(r"unknown job field: layer_temps", detail):
+                raise _SliceFailed(detail, OLD_AGENT_LAYERS_TEXT)
             # An agent older than the role keys refuses them as overrides, with or without a directive.
             unknown = re.search(r"unknown override: (\w+)", detail)
             if role_plan is not None and unknown and unknown.group(1) in role_plan.overrides:
@@ -2795,6 +2829,59 @@ class Service:
                     )
         except Exception:
             log.exception("marking job %d failed did not work", job.id)
+
+    def _fail_interrupted_runs(self) -> None:
+        """Calibration runs left ``building`` by a stop: their background task went with it."""
+        for run_id in self.runs.fail_interrupted():
+            log.warning("calibration run %d failed: interrupted by a service stop", run_id)
+
+    # -- calibration runs (filament KB stage 5B) ---------------------------------------------------
+
+    def start_calibration_run(self, kind: str, slot: int, **kw: Any) -> Any:
+        """Start a calibration run for the spool in ``slot`` (``RunDriver.start``)."""
+        return self.runs.start(kind, slot, **kw)
+
+    def cancel_calibration_run(self, run_id: int) -> Any:
+        return self.runs.cancel(run_id)
+
+    def _run_pin(self, job: Job, explicit: Mapping | None, goal: object, slot: int | None) -> Any:
+        """The open or closed run a job belongs to (its slice is pinned), None for any other job.
+        ``ValueError`` when the caller asks a run job for settings, a goal or another slot."""
+        found = self._store.run_for_job(job.id)
+        if found is None:
+            return None
+        run = found[0]
+        if explicit or goal is not None or _explicit(job):
+            raise ValueError(RUN_JOB_FIXED)
+        if slot is not None and slot != run.slot:
+            raise ValueError(f"задание калибровочного прогона #{run.id} печатается из слота {run.slot}")
+        return run
+
+    def _refuse_run_job(self, job: Job) -> None:
+        found = self._store.run_for_job(job.id)
+        if found is not None:
+            raise ValueError(f"{RUN_JOB_FIXED}: прогон #{found[0].id}, без оценки и вариантов")
+
+    def _run_request(self, job: Job, plan: SlicePlan, request: SliceRequest) -> SliceRequest:
+        """A run job's slice: the value under test as a filament override on the resolved preset (named
+        `<preset> cal<run>`), a tower's per-layer temperatures. A fit coupon slices as it is."""
+        found = self._store.run_for_job(job.id)
+        if found is None:
+            return request
+        run, value = found
+        values: dict[str, float | int] = {}
+        layers: tuple[tuple[float, int], ...] = ()
+        if run.kind == "retraction" and value is not None:
+            values = {run.variable: int(value) if run.variable == "filament_retraction_speed" else value}
+        elif run.kind == "temp_tower" and plan.manifest.calibration is not None:
+            first, layers = tower_job_temps(plan.manifest.calibration)
+            values = {"nozzle_temperature": first, "nozzle_temperature_initial_layer": first}
+        if not values:
+            return request
+        res = plan.resolutions[0] if plan.resolutions else None
+        overrides = {**(res.overrides() if res is not None else {}), **values}
+        name = f"{res.preset_name} cal{run.id}" if res is not None else None
+        return replace(request, filament_overrides=(overrides,), filament_names=(name,), layer_temps=layers)
 
     def _fail_interrupted_jobs(self) -> None:
         """Jobs left ``slicing`` by a stop that could not mark them: no slice runs for them now."""
@@ -3046,6 +3133,7 @@ class Service:
     ) -> _EvalRun:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
+        self._refuse_run_job(job)
         if job.kind != "part":
             raise ValueError(f"job {job.id} is a kit: the evaluation runs for parts only")
         if job.status not in CLAIMABLE:
@@ -3466,6 +3554,7 @@ class Service:
         return None if progress is None else {**progress, "variants": list(progress["variants"])}
 
     def _choose(self, job: Job, n: int) -> tuple[str, list[list[Button]]]:
+        self._refuse_run_job(job)
         data = _variants(job)
         if data is None:
             raise ValueError(f"job {job.id} has no evaluation: run evaluate_job first")
@@ -3747,10 +3836,11 @@ class Service:
             choices=dict(target.choices) or None,
             spools_by_filament=dict(target.spools_by_filament) or None,
         )
-        if check.blocking:
+        blocking = [*check.blocking, *self._run_guard(target)]
+        if blocking:
             if manual_unload_needed(self.last_feed, target.choice):
                 self._ask_unload()
-            raise PrintRefused(check.blocking)
+            raise PrintRefused(blocking)
         return _CheckedFile(target, info, path, file_sha, tuple(check.warnings))
 
     async def _fetch_sliced(self, slicer: Slicer, name: str, cache: Path, path: Path) -> str:
@@ -4273,10 +4363,18 @@ class Service:
             choices=dict(target.choices) or None,
             spools_by_filament=dict(target.spools_by_filament) or None,
         )
-        if check.blocking:
+        blocking = [*check.blocking, *self._run_guard(target)]
+        if blocking:
             if manual_unload_needed(self.last_feed, target.choice):
                 self._ask_unload()
-            raise _StartRefused("preflight", check.blocking)
+            raise _StartRefused("preflight", blocking)
+
+    def _run_guard(self, target: _PrintTarget) -> list[str]:
+        """A calibration run job prints only from a ready run, with the run's spool in the slot."""
+        found = self._store.run_for_job(target.job.id)
+        if found is None:
+            return []
+        return guard_lines(found[0], target.spool)
 
     def _new_task_id(self) -> str:
         """A fresh numeric task id: epoch seconds as in phase 0, never one seen or sent before."""
@@ -5235,6 +5333,7 @@ def _last_color(history: list[Job], name: str) -> str | None:
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
 OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали, копии или башню"
+OLD_AGENT_LAYERS_TEXT = "обнови slice-agent на ПК: он не умеет температуры по слоям для башни"
 TOWER_NO_HEIGHT_TEXT = "высота детали неизвестна, башню для охлаждения не построить"
 SMALL_SHARE = 0.3  # the summary offers copies or a tower when this share of the layers is slowed for cooling
 

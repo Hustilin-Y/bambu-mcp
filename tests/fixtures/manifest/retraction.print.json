@@ -1,0 +1,57 @@
+{
+ "calibration": {
+  "test": "retraction",
+  "value": 0.8,
+  "variable": "filament_retraction_length"
+ },
+ "checks": {
+  "base_warn": false,
+  "bodies_above_bed": 0,
+  "failed": false,
+  "islands": 0,
+  "overhang_warn": false,
+  "supports_suggested": false
+ },
+ "estimate": {
+  "grams": 14.2
+ },
+ "file": "retraction.3mf",
+ "file_sha256": "7c60f0ea3da6b845423df529ad2c441b06d7bf514bc5ffeeefd822de536d5d5b",
+ "hints": {
+  "goal": [
+   "speed",
+   "cheap"
+  ],
+  "goal_reason": "calibration piece"
+ },
+ "kind": "part",
+ "name": "retraction",
+ "plates": [
+  {
+   "index": 1,
+   "objects": [
+    {
+     "bbox_mm": [
+      30.0,
+      8.0,
+      10.6
+     ],
+     "name": "retraction",
+     "volume_mm3": 9800.0
+    }
+   ]
+  }
+ ],
+ "print_ready": true,
+ "profile": {
+  "material": "PETG",
+  "nozzle_mm": 0.4
+ },
+ "schema": 1,
+ "source": {
+  "git_commit": "abc1234",
+  "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "original_sha256": null,
+  "overrides": {}
+ }
+}
