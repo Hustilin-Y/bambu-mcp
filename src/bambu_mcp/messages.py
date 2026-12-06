@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, tzinfo
 from zoneinfo import ZoneInfo
 
@@ -27,7 +27,8 @@ from bambu_mcp.proposal import (
     slot_words,
 )
 from bambu_mcp.store.db import DEFAULT_CURRENCY
-from bambu_mcp.store.models import Job, Spool, Tariff
+from bambu_mcp.rolemap import RoleFacts
+from bambu_mcp.store.models import Job, Plate, Spool, Tariff
 
 DEFAULT_TZ = ZoneInfo("Europe/Kyiv")  # the service passes settings.timezone
 DEFAULT_SYMBOL = DEFAULT_CURRENCY[1]  # the service passes the store's currency symbol
@@ -422,6 +423,27 @@ def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]
         if c.warning:
             lines.append(c.warning)
     return lines
+
+
+SMOOTH_PLATES = ("Smooth PEI Plate", "Cool Plate", "High Temp Plate", "Engineering Plate")
+BED_COSMETIC_MIN_MM2 = 100.0  # a visible bottom smaller than this is not worth a tip
+_PLATE_KEY = "curr_bed_type"
+
+
+def plate_tip(
+    facts: RoleFacts | None, plate_type: str, plates: Sequence[Plate], explicit: Collection[str]
+) -> str | None:
+    """A tip when the part's bottom is cosmetic and the plate would texture it: the owner's first smooth
+    plate (default first, then by id), else a warning about the textured one. None without facts, with a
+    small bottom, on a smooth plate already, or when the owner named the plate (``explicit`` keys)."""
+    if facts is None or facts.cosmetic_bed_mm2 < BED_COSMETIC_MIN_MM2:
+        return None
+    if plate_type in SMOOTH_PLATES or _PLATE_KEY in explicit:
+        return None
+    smooth = sorted((p for p in plates if p.bed_type in SMOOTH_PLATES), key=lambda p: (not p.is_default, p.id))
+    if smooth:
+        return f"Низ детали виден: на пластине «{smooth[0].name}» он выйдет гладким."
+    return "Низ детали виден: на текстурной пластине он выйдет с текстурой."
 
 
 def tip_lines(tips: Sequence[str]) -> list[str]:

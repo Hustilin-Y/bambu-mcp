@@ -101,6 +101,7 @@ from bambu_mcp.messages import (
     md_literal,
     plate_buttons,
     plate_question,
+    plate_tip,
     post_print_buttons,
     print_buttons,
     reset_buttons,
@@ -2480,7 +2481,21 @@ class Service:
         except Exception:
             log.exception("job %d: the proposal's tips failed, sent without them", job.id)
             tips = []
+        try:
+            tips += self._plate_tips(job, plan)
+        except Exception:
+            log.exception("job %d: the proposal's plate tip failed, sent without it", job.id)
         return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
+
+    def _plate_tips(self, job: Job, plan: SlicePlan) -> list[str]:
+        """The smooth-plate tip of a part whose bottom is seen, whether its roles are on or off."""
+        if plan.manifest.kind == "kit" or plan.manifest.roles is None:
+            return []
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id))
+        facts = loaded[1] if loaded is not None else None
+        explicit = {*_explicit(job), *job_hints(plan.manifest)}
+        tip = plate_tip(facts, plan.plate_type, self._store.plates(), explicit)
+        return [tip] if tip else []
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:
         """The material whose power draw prices the plate: the slot spool's, else the file's."""

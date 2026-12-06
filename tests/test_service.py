@@ -6308,6 +6308,43 @@ async def test_roles_on_sends_the_directive_and_keeps_settings_clean(tmp_path):
     store.close()
 
 
+def _set_bed_area(service, job, mm2):
+    from bambu_mcp.rolemap import FACTS_FILE
+
+    path = jobs_module.job_dir(service._settings, job.id) / FACTS_FILE
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    facts["cosmetic_bed_mm2"] = mm2
+    path.write_text(json.dumps(facts), encoding="utf-8")
+
+
+@pytest.mark.parametrize("roles_default", [False, True])
+async def test_proposal_suggests_a_smooth_plate_with_roles_on_or_off(tmp_path, roles_default):
+    service, store, _notifier = role_service(tmp_path, roles_default=roles_default)
+    store.add_plate("Гладкая", "Smooth PEI Plate")
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_bed_area(service, job, 400.0)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет: Низ детали виден: на пластине «Гладкая» он выйдет гладким." in text
+    _set_bed_area(service, job, 10.0)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Низ детали" not in text
+    store.close()
+
+
+async def test_proposal_has_no_plate_tip_when_the_owner_chose_the_plate_or_there_are_no_facts(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_bed_area(service, job, 400.0)
+    chosen = service._plan(job, {"curr_bed_type": "Textured PEI Plate"}, "standard")
+    store.update_job(job.id, explicit_json=json.dumps({"curr_bed_type": "Textured PEI Plate"}))
+    text, _rows = service._proposal(store.job(job.id), chosen)
+    assert "Низ детали" not in text
+    plain = add_job(store, service._settings)  # a readymade job has no facts
+    text, _rows = service._proposal(plain, service._plan(plain, None, "standard"))
+    assert "Низ детали" not in text
+    store.close()
+
+
 async def test_an_explicit_setting_beats_the_role_default(tmp_path):
     service, store, _notifier = role_service(tmp_path, roles_default=True)
     job = add_role_job(store, service._settings, tmp_path)

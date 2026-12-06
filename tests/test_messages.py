@@ -539,3 +539,49 @@ def test_small_part_line_and_buttons():
     (row,) = small_part_buttons(7)
     assert [(b.id, b.text) for b in row] == [("job:7:copies:2", "2 копии"), ("job:7:copies:4", "4 копии"),
                                              ("job:7:tower", "Башня")]
+
+
+def _bed_facts(mm2: float):
+    from bambu_mcp.rolemap import RoleFacts
+
+    return RoleFacts(height_mm=30.0, cosmetic_share=0.1, seam_cover=0.5, cosmetic_bed_mm2=mm2,
+                     cosmetic_top_mm2=0.0, cosmetic_topmost_mm2=0.0)
+
+
+def test_tip_names_an_owned_smooth_plate():
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    plates = [Plate(1, "Текстура", "Textured PEI Plate", True), Plate(3, "Холодная", "Cool Plate", False),
+              Plate(2, "Гладкая", "Smooth PEI Plate", False)]
+    tip = plate_tip(_bed_facts(400), "Textured PEI Plate", plates, ())
+    assert tip == "Низ детали виден: на пластине «Гладкая» он выйдет гладким."
+    plates[1] = Plate(3, "Холодная", "Cool Plate", True)  # a smooth default goes first
+    assert "«Холодная»" in plate_tip(_bed_facts(400), "Textured PEI Plate", plates, "")
+
+
+def test_tip_without_a_smooth_plate():
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    tip = plate_tip(_bed_facts(400), "Textured PEI Plate", [Plate(1, "Т", "Textured PEI Plate", True)], ())
+    assert tip == "Низ детали виден: на текстурной пластине он выйдет с текстурой."
+    assert "—" not in tip and ";" not in tip
+
+
+@pytest.mark.parametrize("case", ["no facts", "small bed area", "already smooth", "owner chose the plate"])
+def test_no_tip(case):
+    from bambu_mcp.messages import plate_tip
+    from bambu_mcp.store.models import Plate
+
+    plates = [Plate(1, "Т", "Textured PEI Plate", True), Plate(2, "Г", "Smooth PEI Plate", False)]
+    facts, plate_type, explicit = _bed_facts(400), "Textured PEI Plate", ()
+    if case == "no facts":
+        facts = None
+    elif case == "small bed area":
+        facts = _bed_facts(99.9)
+    elif case == "already smooth":
+        plate_type = "Smooth PEI Plate"
+    else:
+        explicit = ("curr_bed_type",)
+    assert plate_tip(facts, plate_type, plates, explicit) is None
