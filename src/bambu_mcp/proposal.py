@@ -227,6 +227,7 @@ class UsableSlot:
     ams: int
     slot: int
     spool: Spool
+    refused: str | None = None  # why an automatic pick passes over it (the owner may still force it)
 
     @property
     def label(self) -> str:
@@ -261,15 +262,20 @@ def _loaded(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spoo
     )
 
 
-def usable_slots(trays: Sequence[Tray], spools_by_slot: Mapping[tuple[int, int], Spool]) -> list[UsableSlot]:
+def usable_slots(
+    trays: Sequence[Tray],
+    spools_by_slot: Mapping[tuple[int, int], Spool],
+    refused: Mapping[tuple[int, int], str] = {},
+) -> list[UsableSlot]:
     """Loaded slots mapped to an active spool with a filament preset, in slot order. A spool linked
-    to a catalogue line counts as having one: its preset comes from the line (filament_resolve)."""
+    to a catalogue line counts as having one: its preset comes from the line (filament_resolve).
+    ``refused`` {(ams, slot): reason} marks the slots an automatic pick passes over."""
     out = []
     for tray in _loaded(trays, spools_by_slot):
         spool = spools_by_slot.get((tray.ams, tray.slot))
         if spool is None or not spool.active or not ((spool.filament_preset or "").strip() or spool.line_id):
             continue
-        out.append(UsableSlot(slot_number(tray.ams, tray.slot), tray.ams, tray.slot, spool))
+        out.append(UsableSlot(slot_number(tray.ams, tray.slot), tray.ams, tray.slot, spool, refused.get((tray.ams, tray.slot))))
     return out
 
 
@@ -294,6 +300,7 @@ def pick_slot(
     last_color: str | None,
     *,
     forced: tuple[int, int] | None = None,
+    refused: Mapping[tuple[int, int], str] = {},
 ) -> SlotChoice:
     """A loaded slot with ``material`` (case-insensitive), the last colour first.
 
@@ -303,24 +310,34 @@ def pick_slot(
 
     ``forced`` (ams, slot) is the owner's choice: that slot, with a warning when its
     tray holds another material. ``SlotUnusable`` when it is not a ``usable_slots`` slot.
+
+    ``refused`` {(ams, slot): reason}: an automatic pick never takes such a slot while another
+    fits. When only refused slots fit, no slot is taken and the warning is the first reason. A
+    forced refused slot is kept and its reason joins the warning.
     """
     from bambu_mcp.messages import md_literal  # messages imports this module
 
     if forced is not None:
-        return _forced_slot(trays, spools_by_slot, material, forced)
+        return _forced_slot(trays, spools_by_slot, material, forced, refused)
     loaded = _loaded(trays, spools_by_slot)
     if not loaded:
         return SlotChoice(None, None, None, f"⚠️ В AMS нет заправленных слотов, а нужен {md_literal(material)}")
     matching = [t for t in loaded if _norm(t.tray_type) == _norm(material)]
     warning = None
+    if matching and all((t.ams, t.slot) in refused for t in matching):
+        return SlotChoice(None, None, None, refused[(matching[0].ams, matching[0].slot)])
     if matching:
+        matching = [t for t in matching if (t.ams, t.slot) not in refused]
         preferred = [
             t for t in matching
             if last_color and _color_match(t, spools_by_slot.get((t.ams, t.slot)), last_color)
         ]
         tray = (preferred or matching)[0]
     else:
-        tray = loaded[0]
+        allowed = [t for t in loaded if (t.ams, t.slot) not in refused]
+        if not allowed:
+            return SlotChoice(None, None, None, refused[(loaded[0].ams, loaded[0].slot)])
+        tray = allowed[0]
         have = md_literal(tray.tray_type or "")
         want = md_literal(material)
         warning = (
@@ -344,6 +361,7 @@ def _forced_slot(
     spools_by_slot: Mapping[tuple[int, int], Spool],
     material: str,
     forced: tuple[int, int],
+    refused: Mapping[tuple[int, int], str] = {},
 ) -> SlotChoice:
     from bambu_mcp.messages import md_literal  # messages imports this module
 
@@ -359,6 +377,8 @@ def _forced_slot(
             f"⚠️ Нужен {md_literal(material)}, а выбран {slot_words(chosen.number)['nom']} {have}: "
             f"печать будет из {have}"
         )
+    if forced in refused:
+        warning = "\n".join(filter(None, (warning, refused[forced])))
     spool = chosen.spool
     return SlotChoice(
         chosen.ams,
@@ -396,6 +416,7 @@ def pick_slots(
     spools_by_slot: Mapping[tuple[int, int], Spool],
     filaments: Sequence[FilamentInfo],
     forced: Mapping[int, tuple[int, int]],
+    refused: Mapping[tuple[int, int], str] = {},
 ) -> dict[int, SlotChoice]:
     """A slot per filament of one plate, keyed by filament index.
 
@@ -403,6 +424,8 @@ def pick_slots(
     may serve two filaments only when the owner says so). The rest take a free usable slot of
     the same material with the nearest colour (spool hex, else the tray's), ties by slot
     number. None left: a choice without a slot and a warning naming material and filament.
+    A ``refused`` slot is never taken automatically: when only refused slots fit, the warning
+    is the reason of the first of them.
     """
     from bambu_mcp.messages import md_literal  # messages imports this module
 
@@ -410,10 +433,10 @@ def pick_slots(
     taken: set[tuple[int, int]] = set()
     for f in filaments:
         if f.index in forced:
-            choice = _forced_slot(trays, spools_by_slot, f.material, forced[f.index])
+            choice = _forced_slot(trays, spools_by_slot, f.material, forced[f.index], refused)
             out[f.index] = choice
             taken.add((choice.ams, choice.slot))
-    usable = usable_slots(trays, spools_by_slot)
+    usable = usable_slots(trays, spools_by_slot, refused)
     colours = {(t.ams, t.slot): (t.color_rgba or "")[:6] for t in trays}
     for f in filaments:
         if f.index in out:
@@ -422,11 +445,12 @@ def pick_slots(
             u for u in usable
             if (u.ams, u.slot) not in taken and _norm(u.spool.material) == _norm(f.material)
         ]
-        if not pool:
-            out[f.index] = SlotChoice(
-                None, None, None, f"⚠️ Нет свободного слота с {md_literal(f.material)} для цвета {f.index}"
-            )
+        free = [u for u in pool if u.refused is None]
+        if not free:
+            warning = (pool[0].refused if pool else None) or f"⚠️ Нет свободного слота с {md_literal(f.material)} для цвета {f.index}"
+            out[f.index] = SlotChoice(None, None, None, warning)
             continue
+        pool = free
         best = min(
             pool,
             key=lambda u: (_distance(f.color, u.spool.color_hex or colours.get((u.ams, u.slot))), u.number),

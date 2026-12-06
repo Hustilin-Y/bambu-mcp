@@ -122,3 +122,13 @@ def test_local_bad_tips_are_rejected_naming_the_line(tip):
     cat = merged(load_builtin(), {"sunlu-petg": {"tips": [tip]}})
     assert "sunlu-petg" in cat.broken
     assert cat.get("sunlu-petg") == load_builtin().get("sunlu-petg")
+
+
+def test_local_effect_overlay_keeps_builtin_and_overrides():
+    b = load_builtin()
+    assert merged(b, {"sunlu-silk-pla-plus": {"notes": ["n"]}}).get("sunlu-silk-pla-plus").effect == "silk"
+    line = merged(b, {"sunlu-silk-pla-plus": {"colour_effects": {"glow-green": "glow"}}}).get("sunlu-silk-pla-plus")
+    assert line.effect == "silk" and dict(line.colour_effects) == {"glow-green": "glow"}
+    assert merged(b, {"sunlu-pla": {"effect": "marble"}}).get("sunlu-pla").effect == "marble"
+    bad = merged(b, {"sunlu-pla": {"effect": "sparkly"}})
+    assert "sunlu-pla" in bad.broken and bad.get("sunlu-pla").effect is None

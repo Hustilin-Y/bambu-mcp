@@ -53,7 +53,7 @@ Spec: `docs/superpowers/specs/2026-12-04-print-quality-program-design.md`.
 | 0 | Physical setup (slab, table, vibration calibration, dry PETG, plate wash) and the "before" baseline print | planned | `plans/2026-12-04-print-quality-stage0-1-spike.md`, check `docs/print-quality-stage0-check.md` |
 | 1 | Measure: reference coupons, scan intake, banding analysis, print passport, linter v1, baseline | implemented, PR pending | `plans/2026-12-04-print-quality-stage0-1-spike.md`, check `docs/print-quality-stage1-check.md` |
 | Spike | Hand-made 3MF of the seam coupon sliced through our CLI: does it honour seam paint, modifiers and per-object settings | planned | `plans/2026-12-04-print-quality-stage0-1-spike.md` |
-| 2 | Material: link every active spool to a KB line, K on the printer, flow and max volumetric speed, fits, drying warning | spec | none yet |
+| 2 | Material: link every active spool to a KB line, K on the printer, flow and max volumetric speed, fits, drying warning | implemented (PR A material checks, PR B tooling) | `plans/2026-12-06-print-quality-stage2-material.md`, check `docs/print-quality-stage2-check.md` |
 | 3 | Part compiler (cad-workshop front end, then bambu-mcp back end) | spec | none yet, after the spike |
 | 4 | Linter v2, start flags, plate care | spec | none yet |
 | 5 | Feedback | spec | none yet |

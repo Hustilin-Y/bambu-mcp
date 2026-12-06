@@ -17,6 +17,7 @@ from importlib.resources.abc import Traversable
 from types import MappingProxyType
 from typing import Any
 
+from bambu_mcp.effects import EFFECTS
 from bambu_mcp.printer.link import TRAY_TYPES
 
 SPOOL_KINDS: tuple[str, ...] = ("plastic", "cardboard", "refill")
@@ -33,7 +34,7 @@ _LINE_KEYS = frozenset(
     {
         "id", "brand", "name", "material", "tags", "diameter_mm", "density", "nozzle_c", "bed_c",
         "base_preset", "tray_info_idx", "dry_c", "dry_h", "hygroscopic", "notes", "tips", "sources",
-        "spool", "verified", "researched",
+        "spool", "verified", "researched", "effect", "colour_effects",
     }
 )
 _SPOOL_KEYS = frozenset({"kind", "net_g", "tare_g", "tare_source"})
@@ -74,6 +75,11 @@ class Line:
     verified: bool = False
     researched: bool = False
     local: bool = False
+    effect: str | None = None  # a key of EFFECTS, None: the line does not state one
+    colour_effects: Mapping[str, str] = field(default_factory=dict)  # colour slug -> effect, beats the line's
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "colour_effects", MappingProxyType(dict(self.colour_effects)))
 
     def spool(self, kind: str) -> SpoolKind | None:
         return next((s for s in self.spools if s.kind == kind), None)
@@ -203,6 +209,23 @@ def _bounded(raw: dict, key: str, lo: float, hi: float, *, required: bool = Fals
     return v if integer else float(v)
 
 
+def _effect_name(value: Any, key: str) -> str:
+    if not isinstance(value, str) or value not in EFFECTS:
+        raise ValueError(f"{key} must be one of {', '.join(EFFECTS)}, not {value!r}")
+    return value
+
+
+def _colour_effects(raw: dict) -> dict[str, str]:
+    v = raw.get("colour_effects", {})
+    if not isinstance(v, dict):
+        raise ValueError("colour_effects must be a table of colour slug = effect")
+    for slug, name in v.items():
+        if not isinstance(slug, str) or not _ID_RE.match(slug):
+            raise ValueError(f"colour_effects: colour {slug!r} must be a slug matching {_ID_RE.pattern}")
+        _effect_name(name, f"colour_effects.{slug} effect")
+    return dict(v)
+
+
 def _spool(raw: Any) -> SpoolKind:
     if not isinstance(raw, dict):
         raise ValueError("spool must be a table")
@@ -264,6 +287,8 @@ def _line(raw: Any) -> Line:
         spools=spools,
         verified=_flag(raw, "verified"),
         researched=_flag(raw, "researched"),
+        effect=_effect_name(raw["effect"], "effect") if "effect" in raw else None,
+        colour_effects=_colour_effects(raw),
     )
 
 

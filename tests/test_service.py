@@ -1127,6 +1127,7 @@ def job_service(tmp_path, slicer=None, waker=None, *, configured=True, sleep=Non
 async def test_propose_sends_the_summary_with_slice_and_change_buttons(tmp_path):
     service, store, notifier = job_service(tmp_path)
     spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     await service.propose(job.id)
     await drain(service)
@@ -1205,7 +1206,7 @@ async def test_proposal_says_when_a_price_is_in_another_currency(tmp_path):
 
 async def test_propose_warns_when_the_spool_has_no_filament_preset(tmp_path):
     service, store, notifier = job_service(tmp_path)
-    add_spool(store, preset=None)
+    store.update_spool(add_spool(store, preset=None), last_dried_on=T0.date().isoformat())  # no drying line
     job = add_job(store, service._settings)
     await service.propose(job.id)
     await drain(service)
@@ -1881,7 +1882,7 @@ async def test_fallback_goal_keeps_the_hints(tmp_path):
 
 async def test_explicit_setting_breaking_the_goal_rule_is_warned(tmp_path):
     service, store, notifier = job_service(tmp_path)
-    add_spool(store)
+    store.update_spool(add_spool(store), last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     assert "⚠️" not in await service.propose(job.id, goal="fit")
     await drain(service)
@@ -5588,7 +5589,7 @@ async def test_linked_proposal_names_the_fallback_base(tmp_path):
 
 async def test_unlinked_proposal_text_is_unchanged(tmp_path):
     service, store, _notifier = job_service(tmp_path)
-    add_spool(store)
+    store.update_spool(add_spool(store), last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     plan = service._plan(job, None, "standard")
     assert plan.resolutions == (None,)
@@ -6835,4 +6836,203 @@ async def test_copies_refused_for_a_multi_filament_role_part(tmp_path):
         with pytest.raises(ValueError, match="one filament"):
             await service.slice_job(job.id, small=small)
     assert store.job(job.id).compile_json is None and not service._slicer.requests
+    store.close()
+
+
+# -- abrasive spool the nozzle cannot take (stage 2, Task 4) ---------------------------------
+
+
+def _abrasive_setup(tmp_path, *, hardened: bool):
+    from bambu_mcp.printer.state import NozzleKind
+
+    service, store, _notifier = job_service(tmp_path)
+    cf = add_spool(store)
+    store.update_spool(cf, line_id="elegoo-paht-cf")
+    plain = add_blue_spool(store)
+    service._state = replace(service._state, nozzle_kind=NozzleKind("hardened" if hardened else "stainless", "standard"))
+    return service, store, cf, plain
+
+
+async def test_plan_passes_over_an_abrasive_spool_on_a_soft_nozzle(tmp_path):
+    service, store, cf, plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert (plan.choice.ams, plan.choice.slot, plan.choice.spool_id) == (0, 1, plain)
+    refused = {u.number: u.refused for u in plan.usable}
+    assert refused[2] is None and f"№{cf}" in refused[1] and "не закалённое" in refused[1]
+    store.close()
+
+
+async def test_plan_keeps_a_forced_abrasive_spool_with_the_reason(tmp_path):
+    service, store, cf, _plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard", slot=1)
+    assert plan.choice.spool_id == cf and "не закалённое" in plan.choice.warning
+    store.close()
+
+
+async def test_plan_takes_an_abrasive_spool_on_a_hardened_nozzle(tmp_path):
+    service, store, cf, _plain = _abrasive_setup(tmp_path, hardened=True)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choice.spool_id == cf and plan.choice.warning is None
+    assert all(u.refused is None for u in plan.usable)
+    store.close()
+
+
+async def test_multi_plan_passes_over_an_abrasive_spool_on_a_soft_nozzle(tmp_path):
+    service, store, cf, plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choices[1].ams == 0 and plan.choices[1].spool_id == plain
+    assert plan.choices[3].ams is None and f"№{cf}" in plan.choices[3].warning
+    store.close()
+
+
+
+# -- material lines in the proposal (stage 2, Task 5) --------------------------------------------
+
+PLA_TRAYS = (Tray(0, 0, "PLA", "C0C0C0FF", None), Tray(0, 1, "PLA", "FFFFFFFF", None))
+
+
+def _silk_setup(tmp_path):
+    """A silk PLA spool in slot 1, a plain PLA one in slot 2: the plain one is stronger."""
+    service, store, _notifier = job_service(tmp_path)
+    service._state = replace(service._state, trays=PLA_TRAYS)
+    silk = add_spool(store, material="PLA")
+    store.update_spool(silk, line_id="elegoo-silk-pla")
+    plain = store.add_spool("Elegoo", "PLA", "белый_снег", "#FFFFFF", PRESET, 600.0, 1000.0)
+    store.map_slot(0, 1, plain)
+    return service, store, silk, plain
+
+
+async def test_proposal_warns_silk_for_strength_goal(tmp_path):
+    service, store, silk, plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    text = await service.propose(job.id, slot=1, goal="strength")
+    assert f"⚠️ Катушка №{silk}: шёлк, прочность между слоями около 70 % от обычного PLA (оценка)." in text
+    assert f"Прочнее: катушка №{plain} белый\\_снег." in text  # the owner's colour name is escaped
+    store.close()
+
+
+async def test_proposal_has_no_strength_line_for_a_balanced_goal(tmp_path):
+    service, store, _silk, _plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    assert "прочность между слоями" not in await service.propose(job.id, slot=1)
+    store.close()
+
+
+async def test_proposal_warns_silk_for_a_loaded_part(tmp_path):
+    service, store, silk, _plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA", "loads": True})
+    assert f"Катушка №{silk}: шёлк, прочность между слоями" in await service.propose(job.id, slot=1)
+    store.close()
+
+
+
+async def test_proposal_offers_no_stronger_spool_the_nozzle_cannot_take(tmp_path):
+    from bambu_mcp.printer.state import NozzleKind
+
+    service, store, silk, plain = _silk_setup(tmp_path)
+    store.update_spool(plain, line_id="sunlu-glow-pla")  # glow 0.8: stronger than silk, but abrasive
+    service._settings = replace(service._settings, effect_warn_factor=0.75)
+    soft = NozzleKind("stainless", "standard")
+    service._state = replace(service._state, nozzle_kind=soft)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    text = await service.propose(job.id, slot=1, goal="strength")
+    assert f"Катушка №{silk}: шёлк" in text and "Прочнее" not in text
+    service._state = replace(service._state, nozzle_kind=NozzleKind("hardened", "standard"))
+    assert f"Прочнее: катушка №{plain}" in await service.propose(job.id, slot=1, goal="strength")
+    store.close()
+
+async def test_proposal_warns_undried_petg(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert f"⚠️ Катушка №{spool} PETG ни разу не сушилась, а она впитывает влагу." in text.split("\n")
+    store.close()
+
+
+async def test_proposal_names_the_ams_humidity(tmp_path):
+    from bambu_mcp.printer.state import AmsDryer
+
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())
+    service._state = replace(service._state, dryers=(AmsDryer(0, "off", None, None, None, None, (), 55.0),))
+    job = add_job(store, service._settings)
+    assert f"⚠️ В AMS влажность 55 %, катушка №{spool} PETG впитывает влагу." in await service.propose(job.id)
+    store.close()
+
+
+async def test_proposal_names_printer_k_slot(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=7), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    assert "Принтер держит для слота свою калибровку K #7." in (await service.propose(job.id)).split("\n")
+    store.close()
+
+
+async def test_proposal_names_printer_k_slot_and_the_preset_k(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer(bases=frozenset({SUNLU, GENERIC})))
+    link_spool(store, add_spool(store))
+    calibrate(store, pressure_advance=0.03)
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=7), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert "свою калибровку K #7, пресет тоже задаёт K 0.03: скорее всего в печати будет K из пресета." in text
+    store.close()
+
+
+async def test_plain_dried_spool_adds_no_lines(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=-1), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert "⚠️" not in text and "⛔" not in text and "калибровку K" not in text
+    store.close()
+
+
+async def test_multi_proposal_prefixes_material_lines_with_the_colour(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    white = add_spool(store)
+    blue = add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    lines = (await service.propose(job.id)).split("\n")
+    assert f"Цвет 1: ⚠️ Катушка №{white} PETG ни разу не сушилась, а она впитывает влагу." in lines
+    assert f"Цвет 3: ⚠️ Катушка №{blue} PETG ни разу не сушилась, а она впитывает влагу." in lines
+    store.close()
+
+
+async def test_proposal_goes_out_without_material_lines_when_they_fail(tmp_path, monkeypatch, caplog):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("bad line")
+
+    monkeypatch.setattr("bambu_mcp.service.drying_note", broken)
+    text = await service.propose(job.id)
+    assert "сушилась" not in text and "material lines failed" in caplog.text
+    store.close()
+
+
+async def test_forced_abrasive_slot_on_a_02_nozzle_still_slices(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    cf = add_spool(store)
+    store.update_spool(cf, line_id="elegoo-paht-cf")
+    add_blue_spool(store)
+    job = add_job(store, service._settings, profile={"material": "PETG", "nozzle_mm": 0.2})
+    text = await service.propose(job.id, slot=1)
+    assert f"⛔ Катушка №{cf}" in text and "сопло 0.2 мм" in text
+    assert text.count("⛔") == 1  # the slot's warning, not repeated by the material lines
+    done = await service.slice_job(job.id, slot=1)
+    assert done.status == "sliced"
+    slot = json.loads(store.job(job.id).result_json)["slot"]
+    assert (slot["ams"], slot["slot"], slot["spool_id"]) == (0, 0, cf) and "⛔" in slot["warning"]
     store.close()

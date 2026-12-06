@@ -143,6 +143,8 @@ class Settings:
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
+    ams_humidity_warn_pct: float = 40.0  # warn about a hygroscopic spool when its AMS unit reads above this humidity
+    effect_warn_factor: float = 0.85  # warn when an effect's strength factor is below this and the part must be strong
     plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
     prices: PricesSettings = field(default_factory=PricesSettings)  # [prices]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
@@ -234,6 +236,13 @@ class Settings:
                 raise ValueError(f"{key} must be a whole number, {limit}")
             remind[key] = value
 
+        factors = {}
+        for key, top in (("ams_humidity_warn_pct", 100.0), ("effect_warn_factor", 1.0)):
+            value = raw.get(key, getattr(defaults, key))
+            if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= top:
+                raise ValueError(f"{key} must be a number above 0, up to {top:g}")
+            factors[key] = float(value)
+
         ca_file = raw.get("ca_file")
         return cls(
             plate_check=_plate_check(raw.get("plate_check", {})),
@@ -262,6 +271,7 @@ class Settings:
             roles_default=roles_default,
             halfway_min_left=halfway_min_left,
             **remind,
+            **factors,
             **urls,
         )
 

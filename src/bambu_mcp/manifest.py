@@ -72,6 +72,7 @@ HINT_VALIDATORS = {
     "material_reason": (lambda v: isinstance(v, str) and len(v) <= 200, "a string of at most 200 characters"),
     "goal": (is_goal, "one of " + ", ".join(GOAL_KEYS) + ", or a list of two different ones"),
     "goal_reason": (lambda v: isinstance(v, str) and len(v) <= 200, "a string of at most 200 characters"),
+    "loads": (lambda v: isinstance(v, bool), "true or false"),  # the part carries a load: weak effects are warned about
 }
 
 

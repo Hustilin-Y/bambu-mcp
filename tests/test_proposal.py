@@ -1004,3 +1004,81 @@ def test_summary_lint_words_agree_with_the_numbers(n, layers_word, moves_word):
     text = _sliced(lint)
     assert f"1 из {n} {layers_word} печатаются" in text
     assert f"{n} {moves_word} быстрее предела" in text
+
+
+# -- abrasive spools the nozzle cannot take (stage 2, Task 4) ---------------------------------
+
+REASON = "⛔ причина"
+
+
+def _two_pla():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PLA"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PLA", "синий")}
+    return trays, spools
+
+
+def test_pick_slot_skips_refused_for_plain_one():
+    trays, spools = _two_pla()
+    choice = pick_slot(trays, spools, "PLA", "белый", refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot, choice.warning) == (0, 1, None)
+
+
+def test_pick_slot_only_refused_left():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert choice.ams is None and choice.slot is None and choice.warning == REASON
+
+
+def test_pick_slot_only_refused_loaded_and_no_match():
+    trays = (_tray(0, 0, "PETG"),)
+    spools = {(0, 0): _preset_spool(1, "PETG", "белый")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert choice.ams is None and choice.warning == REASON
+
+
+def test_pick_slot_mismatch_fallback_skips_refused():
+    trays = (_tray(0, 0, "PETG"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PETG", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot) == (0, 1) and "Нужен PLA" in choice.warning
+
+
+def test_forced_refused_slot_kept_with_reason():
+    trays, spools = _two_pla()
+    choice = pick_slot(trays, spools, "PLA", None, forced=(0, 0), refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot) == (0, 0) and choice.warning == REASON
+
+
+def test_forced_refused_slot_joins_the_mismatch_warning_and_the_reason():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, forced=(0, 1), refused={(0, 1): REASON})
+    assert choice.warning == "⚠️ Нужен PLA, а выбран слот 2 PETG: печать будет из PETG\n" + REASON
+
+
+def test_usable_slots_mark_refused_ones_and_keep_them():
+    trays, spools = _two_pla()
+    usable = usable_slots(trays, spools, {(0, 1): REASON})
+    assert [(u.number, u.refused) for u in usable] == [(1, None), (2, REASON)]
+    assert [u.refused for u in usable_slots(trays, spools)] == [None, None]
+
+
+def test_multi_colour_one_refused_does_not_refuse_others():
+    trays, spools = _ams_three()
+    trays, spools = [trays[0], trays[2]], {k: v for k, v in spools.items() if k != (0, 2)}  # white and red only
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {}, {(0, 3): REASON})
+    assert (got[1].ams, got[1].slot, got[1].warning) == (0, 0, None)
+    assert got[3].ams is None and got[3].warning == REASON
+
+
+def test_multi_colour_refused_slot_not_taken_when_another_fits():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE], {}, {(0, 0): REASON})
+    assert (got[1].ams, got[1].slot) == (0, 2)
+
+
+def test_multi_colour_forced_refused_slot_keeps_the_reason():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {1: (0, 0)}, {(0, 0): REASON})
+    assert (got[1].ams, got[1].slot, got[1].warning) == (0, 0, REASON)

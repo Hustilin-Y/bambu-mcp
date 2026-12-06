@@ -236,7 +236,7 @@ def test_ams_status_shows_the_dryers_and_the_watch(h):
     h.service.drying_watch = lambda: {0: {"state": "ignored", "why": "Принтер не принял команду сушки."}}
     out = h.call("ams_status")
     assert out["dryers"] == [{"ams": 0, "status": "off", "minutes_left": 0, "temp": None, "hours": None,
-                              "filament": None, "reasons": [], "start": "ignored", "why": "Принтер не принял команду сушки."}]
+                              "filament": None, "reasons": [], "humidity_pct": None, "start": "ignored", "why": "Принтер не принял команду сушки."}]
 
 
 STOPPING = "10001043"
