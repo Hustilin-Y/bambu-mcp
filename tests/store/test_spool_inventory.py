@@ -102,7 +102,7 @@ def test_migration_15_on_existing_db(tmp_path):
         " VALUES ('SUNLU', 'PETG', 'blue', '#1E4FC8', 700, 1000, 1000)"
     ).lastrowid
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
     assert s.spools()[0].id == spool
     assert 15 in _MIGRATIONS
     s.close()

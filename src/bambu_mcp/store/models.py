@@ -261,3 +261,55 @@ class Scan:
     layer_height_mm: float | None
     report_json: str | None  # banding.BandingReport as JSON, None when the coupon is not analysed
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class CalibrationRun:
+    """A calibration run (filament KB stage 5B): the recorded plan of a temperature tower, a
+    retraction series or a fit coupon for the spool in a slot, and what the owner picked."""
+
+    id: int
+    kind: str  # temp_tower | retraction | fit
+    line_id: str
+    spool_id: int
+    slot: int  # the owner's slot number the run prints from
+    nozzle_diameter: str
+    nozzle_type: str
+    material: str  # the line's material (fit: the printer.toml [materials.*] key)
+    variable: str  # registry key, or the printer.toml key for a fit
+    plan: dict  # values, sections, feature, the range asked
+    process: str  # the pinned process preset
+    status: str  # building | ready | done | cancelled | failed
+    error: str | None
+    winner: float | None
+    calibration_id: int | None
+    fit_id: int | None
+    created_at: datetime
+    closed_at: datetime | None
+
+    @property
+    def open(self) -> bool:
+        return self.status in ("building", "ready")
+
+
+@dataclass(frozen=True)
+class RunJob:
+    run_id: int
+    job_id: int
+    value: float | None  # the value under test (None: a tower or coupon job carries all of them)
+
+
+@dataclass(frozen=True)
+class FitResult:
+    """A fit coupon's winning clearance for a material and nozzle (cad-workshop printer.toml key)."""
+
+    id: int
+    material: str
+    nozzle_diameter: str
+    feature: str  # hole | press | slide | magnet | thread
+    value: float
+    run_id: int | None
+    measured_on: date
+    notes: str | None
+    active: bool
+    created_at: datetime

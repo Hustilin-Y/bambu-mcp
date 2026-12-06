@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 from bambu_mcp.store.models import (
     PRICE_STATUSES,
     Calibration,
+    CalibrationRun,
+    FitResult,
+    RunJob,
     CONFIRMATION_TTL_S,
     JOB_STATUSES,
     Amortization,
@@ -38,7 +41,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 24
+_SCHEMA_VERSION = 25
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -267,6 +270,49 @@ _MIGRATIONS = {
     "ALTER TABLE prints ADD COLUMN slice_json TEXT;",
     # Part compiler: the owner's compiler choices of a job {"roles", "copies", "tower"}, NULL: none made.
     24: "ALTER TABLE jobs ADD COLUMN compile_json TEXT;",
+    # Filament KB stage 5B: calibration runs (the recorded plan), the job of each tested value, and the
+    # winning clearance of fit coupons per material, nozzle and feature (history kept, one active).
+    25: "CREATE TABLE IF NOT EXISTS calibration_runs (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    kind TEXT NOT NULL CHECK (kind IN ('temp_tower','retraction','fit')),\n"
+    "    line_id TEXT NOT NULL,\n"
+    "    spool_id INTEGER NOT NULL,\n"
+    "    slot INTEGER NOT NULL,\n"
+    "    nozzle_diameter TEXT NOT NULL,\n"
+    "    nozzle_type TEXT NOT NULL,\n"
+    "    material TEXT NOT NULL,\n"
+    "    variable TEXT NOT NULL,\n"
+    "    plan_json TEXT NOT NULL,\n"
+    "    process TEXT NOT NULL,\n"
+    "    status TEXT NOT NULL DEFAULT 'building'"
+    " CHECK (status IN ('building','ready','done','cancelled','failed')),\n"
+    "    error TEXT,\n"
+    "    winner REAL,\n"
+    "    calibration_id INTEGER,\n"
+    "    fit_id INTEGER,\n"
+    "    created_at TEXT NOT NULL,\n"
+    "    closed_at TEXT\n"
+    ");\n"
+    "CREATE INDEX IF NOT EXISTS calibration_runs_status ON calibration_runs (status);\n"
+    "CREATE TABLE IF NOT EXISTS calibration_run_jobs (\n"
+    "    run_id INTEGER NOT NULL REFERENCES calibration_runs(id),\n"
+    "    job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id),\n"
+    "    value REAL,\n"
+    "    PRIMARY KEY (run_id, job_id)\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS fit_results (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    material TEXT NOT NULL,\n"
+    "    nozzle_diameter TEXT NOT NULL,\n"
+    "    feature TEXT NOT NULL,\n"
+    "    value REAL NOT NULL,\n"
+    "    run_id INTEGER REFERENCES calibration_runs(id),\n"
+    "    measured_on TEXT NOT NULL,\n"
+    "    notes TEXT,\n"
+    "    active INTEGER NOT NULL DEFAULT 1,\n"
+    "    created_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE INDEX IF NOT EXISTS fit_results_key ON fit_results (material, nozzle_diameter, feature, active);",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -376,6 +422,44 @@ def _calibration(row: sqlite3.Row) -> Calibration:
         nozzle_type=row["nozzle_type"],
         values=json.loads(row["values_json"]),
         test=row["test"],
+        measured_on=date.fromisoformat(row["measured_on"]),
+        notes=row["notes"],
+        active=bool(row["active"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+def _run(row: sqlite3.Row) -> CalibrationRun:
+    return CalibrationRun(
+        id=row["id"],
+        kind=row["kind"],
+        line_id=row["line_id"],
+        spool_id=row["spool_id"],
+        slot=row["slot"],
+        nozzle_diameter=row["nozzle_diameter"],
+        nozzle_type=row["nozzle_type"],
+        material=row["material"],
+        variable=row["variable"],
+        plan=json.loads(row["plan_json"]),
+        process=row["process"],
+        status=row["status"],
+        error=row["error"],
+        winner=row["winner"],
+        calibration_id=row["calibration_id"],
+        fit_id=row["fit_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        closed_at=datetime.fromisoformat(row["closed_at"]) if row["closed_at"] else None,
+    )
+
+
+def _fit(row: sqlite3.Row) -> FitResult:
+    return FitResult(
+        id=row["id"],
+        material=row["material"],
+        nozzle_diameter=row["nozzle_diameter"],
+        feature=row["feature"],
+        value=row["value"],
+        run_id=row["run_id"],
         measured_on=date.fromisoformat(row["measured_on"]),
         notes=row["notes"],
         active=bool(row["active"]),
@@ -838,6 +922,153 @@ class Store:
         sql = "SELECT * FROM calibrations" + (" WHERE " + " AND ".join(where) if where else "")
         rows = self._conn().execute(sql + " ORDER BY created_at DESC, id DESC", args)
         return [_calibration(r) for r in rows]
+
+    # -- calibration runs (filament KB stage 5B) -----------------------------
+
+    _OPEN_RUN = ("building", "ready")
+    _CLOSED_RUN = ("done", "cancelled", "failed")
+
+    def add_run(
+        self,
+        *,
+        kind: str,
+        line_id: str,
+        spool_id: int,
+        slot: int,
+        nozzle_diameter: str,
+        nozzle_type: str,
+        material: str,
+        variable: str,
+        plan: Mapping[str, Any],
+        process: str,
+        now: datetime,
+    ) -> CalibrationRun:
+        """A new run in status ``building``."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO calibration_runs (kind, line_id, spool_id, slot, nozzle_diameter, nozzle_type,"
+                " material, variable, plan_json, process, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (kind, line_id, spool_id, slot, nozzle_diameter, nozzle_type, material, variable,
+                 json.dumps(dict(plan)), process, now.isoformat()),
+            )
+            return _run(conn.execute("SELECT * FROM calibration_runs WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def run(self, run_id: int) -> CalibrationRun | None:
+        row = self._conn().execute("SELECT * FROM calibration_runs WHERE id = ?", (run_id,)).fetchone()
+        return _run(row) if row else None
+
+    def runs(self, limit: int = 20, open_only: bool = False) -> list[CalibrationRun]:
+        """Runs, newest first."""
+        where = " WHERE status IN ('building', 'ready')" if open_only else ""
+        rows = self._conn().execute(f"SELECT * FROM calibration_runs{where} ORDER BY id DESC LIMIT ?", (limit,))
+        return [_run(r) for r in rows]
+
+    def set_run_status(
+        self,
+        run_id: int,
+        status: str,
+        *,
+        now: datetime,
+        error: str | None = None,
+        only_from: Collection[str] | None = None,
+    ) -> bool:
+        """Move a run to ``status`` (a closing one sets ``closed_at``). With ``only_from`` only a run in
+        one of those statuses moves. True when it moved."""
+        closed = now.isoformat() if status in self._CLOSED_RUN else None
+        sql = "UPDATE calibration_runs SET status = ?, error = ?, closed_at = ? WHERE id = ?"
+        args: list[Any] = [status, error, closed, run_id]
+        if only_from is not None:
+            sql += f" AND status IN ({', '.join('?' * len(only_from))})"
+            args += list(only_from)
+        with self._tx() as conn:
+            return conn.execute(sql, args).rowcount == 1
+
+    def fail_runs(self, status: str, error: str, now: datetime) -> list[int]:
+        """Fail every run in ``status`` (a service start: builds interrupted by the stop). Their ids."""
+        with self._tx() as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM calibration_runs WHERE status = ?", (status,))]
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'failed', error = ?, closed_at = ? WHERE status = ?",
+                (error, now.isoformat(), status),
+            )
+            return ids
+
+    def add_run_job(self, run_id: int, job_id: int, value: float | None) -> None:
+        with self._tx() as conn:
+            conn.execute("INSERT INTO calibration_run_jobs (run_id, job_id, value) VALUES (?, ?, ?)",
+                         (run_id, job_id, value))
+
+    def run_jobs(self, run_id: int) -> list[RunJob]:
+        rows = self._conn().execute(
+            "SELECT * FROM calibration_run_jobs WHERE run_id = ? ORDER BY job_id", (run_id,))
+        return [RunJob(r["run_id"], r["job_id"], r["value"]) for r in rows]
+
+    def set_run_material(self, run_id: int, material: str) -> None:
+        """The run's material as the PC matched it (a fit coupon's printer.toml key)."""
+        with self._tx() as conn:
+            conn.execute("UPDATE calibration_runs SET material = ? WHERE id = ?", (material, run_id))
+
+    def run_for_job(self, job_id: int) -> tuple[CalibrationRun, float | None] | None:
+        """The run a job belongs to and the value it tests, None for a job of no run."""
+        row = self._conn().execute(
+            "SELECT r.*, j.value AS job_value FROM calibration_run_jobs j"
+            " JOIN calibration_runs r ON r.id = j.run_id WHERE j.job_id = ?", (job_id,)).fetchone()
+        return (_run(row), row["job_value"]) if row else None
+
+    def _ready_run(self, conn: sqlite3.Connection, run_id: int) -> CalibrationRun:
+        row = conn.execute("SELECT * FROM calibration_runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no calibration run {run_id}")
+        run = _run(row)
+        if run.status != "ready":
+            raise ValueError(f"run {run_id} is {run.status}, only a ready run can be closed")
+        return run
+
+    def close_run_with_calibration(
+        self, run_id: int, winner: float, calibration: Mapping[str, Any], notes: str | None,
+        measured_on: date, now: datetime,
+    ) -> Calibration:
+        """In one transaction: the winner's calibration (``add_calibration`` fields) and the run done."""
+        with self._tx() as conn:
+            self._ready_run(conn, run_id)
+            cal = self.add_calibration(**calibration, measured_on=measured_on, notes=notes, now=now)
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'done', winner = ?, calibration_id = ?, closed_at = ?"
+                " WHERE id = ?", (winner, cal.id, now.isoformat(), run_id))
+            return cal
+
+    def close_run_with_fit(
+        self, run_id: int, winner: float, measured_on: date, notes: str | None, now: datetime
+    ) -> FitResult:
+        """In one transaction: the fit result of the run's material, nozzle and feature (the previous
+        active one of that key turns inactive) and the run done."""
+        with self._tx() as conn:
+            run = self._ready_run(conn, run_id)
+            feature = str(run.plan.get("feature") or "")
+            key = (run.material, run.nozzle_diameter, feature)
+            conn.execute(
+                "UPDATE fit_results SET active = 0 WHERE material = ? COLLATE NOCASE AND nozzle_diameter = ? AND feature = ?"
+                " AND active = 1", key)
+            cur = conn.execute(
+                "INSERT INTO fit_results (material, nozzle_diameter, feature, value, run_id, measured_on, notes,"
+                " active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (*key, winner, run_id, measured_on.isoformat(), notes, now.isoformat()))
+            fit_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'done', winner = ?, fit_id = ?, closed_at = ? WHERE id = ?",
+                (winner, fit_id, now.isoformat(), run_id))
+            return _fit(conn.execute("SELECT * FROM fit_results WHERE id = ?", (fit_id,)).fetchone())
+
+    def fit_results(self, material: str | None = None, active_only: bool = True) -> list[FitResult]:
+        """Fit results, newest first, of one material (case-insensitive) and only the active ones."""
+        where, args = [], []
+        if material is not None:
+            where.append("material = ? COLLATE NOCASE")
+            args.append(material)
+        if active_only:
+            where.append("active = 1")
+        sql = "SELECT * FROM fit_results" + (" WHERE " + " AND ".join(where) if where else "")
+        return [_fit(r) for r in self._conn().execute(sql + " ORDER BY id DESC", args)]
 
     def set_calibration_active(self, id: int, active: bool) -> None:
         """Switch a calibration on or off. Switching one on switches off the active one of its key."""

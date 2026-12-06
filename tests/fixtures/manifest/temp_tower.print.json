@@ -1,0 +1,93 @@
+{
+ "calibration": {
+  "sections": [
+   {
+    "value": 250,
+    "z_from_mm": 0.0,
+    "z_to_mm": 11.0
+   },
+   {
+    "value": 245,
+    "z_from_mm": 11.0,
+    "z_to_mm": 21.0
+   },
+   {
+    "value": 240,
+    "z_from_mm": 21.0,
+    "z_to_mm": 31.0
+   },
+   {
+    "value": 235,
+    "z_from_mm": 31.0,
+    "z_to_mm": 41.0
+   },
+   {
+    "value": 230,
+    "z_from_mm": 41.0,
+    "z_to_mm": 51.0
+   },
+   {
+    "value": 225,
+    "z_from_mm": 51.0,
+    "z_to_mm": 61.0
+   },
+   {
+    "value": 220,
+    "z_from_mm": 61.0,
+    "z_to_mm": 71.0
+   }
+  ],
+  "test": "temp_tower",
+  "variable": "nozzle_temperature"
+ },
+ "checks": {
+  "base_warn": false,
+  "bodies_above_bed": 0,
+  "failed": false,
+  "islands": 0,
+  "overhang_warn": false,
+  "supports_suggested": false
+ },
+ "estimate": {
+  "grams": 14.2
+ },
+ "file": "temp-tower.3mf",
+ "file_sha256": "7c60f0ea3da6b845423df529ad2c441b06d7bf514bc5ffeeefd822de536d5d5b",
+ "hints": {
+  "goal": [
+   "speed",
+   "cheap"
+  ],
+  "goal_reason": "calibration piece"
+ },
+ "kind": "part",
+ "name": "temp-tower",
+ "plates": [
+  {
+   "index": 1,
+   "objects": [
+    {
+     "bbox_mm": [
+      45.0,
+      10.0,
+      71.0
+     ],
+     "name": "temp-tower",
+     "volume_mm3": 9800.0
+    }
+   ]
+  }
+ ],
+ "print_ready": true,
+ "profile": {
+  "material": "PETG",
+  "nozzle_mm": 0.4
+ },
+ "schema": 1,
+ "source": {
+  "git_commit": "abc1234",
+  "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "original_sha256": null,
+  "overrides": {}
+ }
+}

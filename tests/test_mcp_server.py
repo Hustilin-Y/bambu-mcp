@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -88,6 +88,11 @@ TOOL_NAMES = {
     "calibrations",
     "calibration_set_active",
     "calibration_resolve",
+    "calibration_run_create",
+    "calibration_runs",
+    "calibration_run_pick",
+    "calibration_run_cancel",
+    "fit_results",
     "attach_scan",
     "scans",
     "print_passport",
@@ -123,6 +128,8 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "scans",
     "print_passport",
     "calibration_resolve",
+    "calibration_runs",
+    "fit_results",
     "studio_presets_scan",
     "check_plate",
     "price_links",
@@ -347,6 +354,7 @@ IDEMPOTENT_WRITES = {
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
     "reset_settings", "pause_print", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
+    "calibration_run_cancel",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 # Tools that reach beyond the owner's printer, PC, database and chat: they fetch public shop pages.
@@ -2556,3 +2564,102 @@ def test_create_job_reads_the_role_facts_off_the_event_loop(tmp_path, monkeypatc
     harness.store.close()
     assert created["role_map_note"] is None
     assert seen == [False]
+
+
+# -- calibration runs (filament KB stage 5B) -----------------------------------------
+
+
+def _run(h, kind="retraction", values=(0.2, 0.4, 0.6), status="ready", variable="filament_retraction_length",
+         material="PETG", plan=None):
+    spool = h.store.add_spool("SUNLU", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    h.store.update_spool(spool, line_id="sunlu-petg")
+    run = h.store.add_run(kind=kind, line_id="sunlu-petg", spool_id=spool, slot=1, nozzle_diameter="0.4",
+                          nozzle_type="standard", material=material, variable=variable,
+                          plan=plan or {"values": list(values)}, process="0.20mm Standard @BBL P2S",
+                          now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    jobs = []
+    for v in values if kind == "retraction" else (None,):
+        job_id = h.store.add_job(f"cal-{v}", "part", "{}", "0" * 64, datetime(2026, 12, 6, tzinfo=timezone.utc))
+        h.store.add_run_job(run.id, job_id, v)
+        jobs.append(job_id)
+    if status != "building":
+        h.store.set_run_status(run.id, status, now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    return run.id, jobs
+
+
+def test_calibration_run_pick_writes_the_calibration_and_closes_the_run(h):
+    run_id, _jobs = _run(h)
+    out = h.call("calibration_run_pick", run_id=run_id, value=0.4)
+    record = out["record"]
+    assert record["values"] == {"filament_retraction_length": 0.4} and record["active"] is True
+    assert record["test"].startswith(f"retraction run #{run_id}") and "0.20mm Standard @BBL P2S" in record["test"]
+    assert out["run"]["status"] == "done" and out["run"]["winner"] == 0.4
+    assert out["run"]["record"]["id"] == record["id"]
+    assert out["unprinted"] == [0.2, 0.4, 0.6] and "Не печатались: 0.2, 0.4, 0.6" in out["text"]
+    assert "—" not in out["text"] and ";" not in out["text"]
+    (cal,) = h.call("calibrations", line_id="sunlu-petg")["calibrations"]
+    assert cal["id"] == record["id"]
+
+
+def test_calibration_run_pick_refuses_a_value_off_the_plan_and_a_closed_run(h):
+    run_id, _ = _run(h)
+    text = _err(h.call_raw("calibration_run_pick", run_id=run_id, value=0.7))
+    assert "0.7" in text and "0.2, 0.4, 0.6" in text
+    assert h.store.run(run_id).status == "ready"
+    h.store.set_run_status(run_id, "cancelled", now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    assert "отменён" in _err(h.call_raw("calibration_run_pick", run_id=run_id, value=0.4))
+    assert "нет" in _err(h.call_raw("calibration_run_pick", run_id=999, value=0.4))
+
+
+def test_calibration_run_pick_of_a_fit_stores_the_raw_value_and_names_the_key(h):
+    run_id, _ = _run(h, kind="fit", values=(0.0, 0.05, 0.1), variable="press_fit_mm",
+                     plan={"values": [0.0, 0.05, 0.1], "feature": "press"})
+    out = h.call("calibration_run_pick", run_id=run_id, value=0.05)
+    assert out["record"]["value"] == 0.05 and out["record"]["feature"] == "press"
+    assert out["record"]["material"] == "PETG" and out["record"]["active"] is True
+    assert "press_fit_mm для PETG" in out["text"] and "clearance_add_mm" in out["text"]
+    (fit,) = h.call("fit_results", material="petg")["fit_results"]
+    assert fit["id"] == out["record"]["id"]
+    assert h.call("calibrations")["calibrations"] == []
+
+
+def test_calibration_run_cancel_twice_is_fine(h):
+    run_id, _ = _run(h)
+
+    def cancel(rid):
+        run = h.store.run(rid)
+        if run is None:
+            raise KeyError(rid)
+        if run.status != "cancelled":
+            if not run.open:
+                raise ValueError(f"прогон #{rid} уже закрыт ({run.status}), отменять нечего")
+            h.store.set_run_status(rid, "cancelled", now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+        return h.store.run(rid)
+
+    h.service.cancel_calibration_run = cancel
+    assert h.call("calibration_run_cancel", run_id=run_id)["status"] == "cancelled"
+    assert h.call("calibration_run_cancel", run_id=run_id)["status"] == "cancelled"
+    assert "нет" in _err(h.call_raw("calibration_run_cancel", run_id=999))
+
+
+def test_calibration_run_create_and_list(h):
+    calls = []
+
+    def start(kind, slot, **kw):
+        calls.append((kind, slot, kw))
+        if kind == "nope":
+            raise ValueError("kind: один из temp_tower, retraction, fit, а не 'nope'")
+        run_id, _ = _run(h, status="building")
+        return h.store.run(run_id)
+
+    h.service.start_calibration_run = start
+    out = h.call("calibration_run_create", kind="retraction", slot=1, values=[0.2, 0.4, 0.6])
+    assert out["status"] == "building" and out["plan"] == {"values": [0.2, 0.4, 0.6]}
+    assert [j["value"] for j in out["jobs"]] == [0.2, 0.4, 0.6]
+    assert all(j["printed"] is False for j in out["jobs"])
+    assert calls[0][2]["values"] == [0.2, 0.4, 0.6] and calls[0][2]["variable"] == "length"
+    assert "kind" in _err(h.call_raw("calibration_run_create", kind="nope", slot=1))
+    (listed,) = h.call("calibration_runs", open_only=True)["runs"]
+    assert listed["id"] == out["id"]
+    assert h.call("calibration_runs", run_id=out["id"])["runs"][0]["id"] == out["id"]
+    assert "нет" in _err(h.call_raw("calibration_runs", run_id=999))

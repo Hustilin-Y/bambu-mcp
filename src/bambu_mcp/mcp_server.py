@@ -46,6 +46,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bambu_mcp import camera as camera_module
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
+from bambu_mcp.calibration_runs import calibration_test_text, planned
+from bambu_mcp.calibration_service import pinned_value
 from bambu_mcp.catalogue.local import catalogue_for, local_line
 from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
@@ -99,7 +101,19 @@ from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, 
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
 from bambu_mcp.store.db import Store
-from bambu_mcp.store.models import Amortization, Calibration, Job, Plate, PrintRow, Scan, Spool, Tariff, Weighing
+from bambu_mcp.store.models import (
+    Amortization,
+    Calibration,
+    CalibrationRun,
+    FitResult,
+    Job,
+    Plate,
+    PrintRow,
+    Scan,
+    Spool,
+    Tariff,
+    Weighing,
+)
 from bambu_mcp.weighing import WeighRefused, weigh
 from bambu_profiles import PrinterProfile, load_profile
 from bambu_profiles.filament_keys import check_values
@@ -371,6 +385,24 @@ def _calibration(c: Calibration) -> dict[str, Any]:
         "active": c.active,
         "created_at": c.created_at.isoformat(),
     }
+
+
+def _fit_result(f: FitResult) -> dict[str, Any]:
+    return {
+        "id": f.id,
+        "material": f.material,
+        "nozzle_diameter": f.nozzle_diameter,
+        "feature": f.feature,
+        "value": f.value,
+        "run_id": f.run_id,
+        "measured_on": f.measured_on.isoformat(),
+        "notes": f.notes,
+        "active": f.active,
+        "created_at": f.created_at.isoformat(),
+    }
+
+
+RUN_STATUS_RU = {"building": "ещё собирается", "done": "уже закрыт", "cancelled": "отменён", "failed": "не удался"}
 
 
 def _resolution(r: Resolution, nozzle: str) -> dict[str, Any]:
@@ -2044,6 +2076,145 @@ def build_mcp(
         with _tool_errors():
             store.set_calibration_active(calibration_id, active)
         return _calibration(next(c for c in store.calibrations(active_only=False) if c.id == calibration_id))
+
+    # -- calibration runs (filament KB stage 5B) -------------------------------
+
+    def run_or_error(run_id: int) -> CalibrationRun:
+        run = store.run(run_id)
+        if run is None:
+            raise ToolError(f"прогона #{run_id} нет")
+        return run
+
+    def run_view(run: CalibrationRun) -> dict[str, Any]:
+        jobs = []
+        for rj in store.run_jobs(run.id):
+            job = store.job(rj.job_id)
+            jobs.append({"job_id": rj.job_id, "value": rj.value, "status": job.status if job else None,
+                         "printed": store.job_printed(rj.job_id)})
+        record: dict[str, Any] | None = None
+        if run.calibration_id is not None:
+            found = next((c for c in store.calibrations(run.line_id, active_only=False)
+                          if c.id == run.calibration_id), None)
+            record = _calibration(found) if found else None
+        elif run.fit_id is not None:
+            found_fit = next((f for f in store.fit_results(run.material, active_only=False)
+                              if f.id == run.fit_id), None)
+            record = _fit_result(found_fit) if found_fit else None
+        return {
+            "id": run.id, "kind": run.kind, "line_id": run.line_id, "spool_id": run.spool_id, "slot": run.slot,
+            "nozzle_diameter": run.nozzle_diameter, "nozzle_type": run.nozzle_type, "material": run.material,
+            "variable": run.variable, "plan": run.plan, "process": run.process, "status": run.status,
+            "error": run.error, "winner": run.winner, "record": record, "jobs": jobs,
+            "created_at": run.created_at.isoformat(),
+            "closed_at": run.closed_at.isoformat() if run.closed_at else None,
+        }
+
+    @mcp.tool(annotations=WRITE)
+    async def calibration_run_create(
+        kind: str,
+        slot: int,
+        start: float | None = None,
+        stop: float | None = None,
+        step: float | None = None,
+        values: list[float] | None = None,
+        feature: str | None = None,
+        material: str | None = None,
+        variable: str = "length",
+    ) -> dict[str, Any]:
+        """Start a calibration run for the spool in `slot` (its catalogue line must be linked).
+
+        kind: temp_tower (one tower, hottest block at the bottom, start/stop/step in °C, by default the
+        line's nozzle range, step 5), retraction (one job per value, `values` in mm or a start/stop/step
+        range, variable length or speed) or fit (one cad-workshop coupon, `feature` hole, press, slide,
+        magnet or thread, range in mm, `material` a printer.toml [materials.*] key, the line's material
+        by default). Returns at once with status building: the PC builds the models and slices each
+        job in the background, then the owner gets a Telegram message (ready or failed). Run jobs are
+        sliced with the default process and no goal, variant or settings. Nothing is printed: each job
+        is printed with prepare_print as usual, and only from the run's spool in its slot.
+        """
+        try:
+            run = service.start_calibration_run(kind, slot, start=start, stop=stop, step=step, values=values,
+                                                feature=feature, material=material, variable=variable)
+        except JobBusy as exc:
+            raise ToolError(str(exc)) from None
+        except (ValueError, KeyError) as exc:
+            raise ToolError(str(exc.args[0]) if exc.args else str(exc)) from None
+        return run_view(run)
+
+    @mcp.tool(annotations=READ)
+    async def calibration_runs(run_id: int | None = None, open_only: bool = False) -> dict[str, Any]:
+        """Calibration runs, newest first (or the one `run_id`): the plan, the status (building, ready,
+        done, cancelled, failed) and its error, each job with the value it tests, its status and
+        whether it was printed, the winner and the calibration or fit record it made."""
+        if run_id is not None:
+            return {"runs": [run_view(run_or_error(run_id))]}
+        return {"runs": [run_view(r) for r in store.runs(open_only=open_only)]}
+
+    @mcp.tool(annotations=WRITE)
+    async def calibration_run_pick(
+        run_id: int,
+        value: float,
+        scope: str = "line",
+        scope_key: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Record the winner of a ready run and close it as done. `value` must be one of the run's
+        planned values. temp_tower and retraction: an active calibration of the line (scope line by
+        default, or colour, batch, spool with scope_key) with the run in its `test`. fit: the raw
+        winning clearance in fit_results for the run's material, nozzle and feature, the previous
+        one of that key turns inactive. `text` is the Russian answer for the owner and names the
+        values that were never printed.
+        """
+        run = run_or_error(run_id)
+        if run.status != "ready":
+            raise ToolError(f"прогон #{run.id} {RUN_STATUS_RU.get(run.status, run.status)}, выбрать победителя нельзя")
+        try:
+            winner = pinned_value(run, value)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        now = datetime.now(timezone.utc)
+        unprinted = sorted({v for j in store.run_jobs(run.id) if not store.job_printed(j.job_id)
+                            for v in ([j.value] if j.value is not None else planned(run))})
+        if run.kind == "fit":
+            try:
+                fit = store.close_run_with_fit(run.id, float(winner), datetime.now(tz).date(), notes, now)
+            except (KeyError, ValueError) as exc:
+                raise ToolError(str(exc.args[0]) if exc.args else str(exc)) from None
+            record: dict[str, Any] = _fit_result(fit)
+            text = (f"Прогон #{run.id}: победитель {winner:g} мм. В cad-workshop: {run.variable} для "
+                    f"{run.material}, правило clearance_add_mm там же.")
+        else:
+            fields = checked_calibration(run.line_id, run.nozzle_diameter, {run.variable: winner},
+                                         calibration_test_text(run), scope, scope_key, run.nozzle_type, None)
+            measured = fields.pop("measured_on")
+            try:
+                cal = store.close_run_with_calibration(run.id, float(winner), fields, notes, measured, now)
+            except (KeyError, ValueError) as exc:
+                raise ToolError(str(exc.args[0]) if exc.args else str(exc)) from None
+            record = _calibration(cal)
+            text = f"Прогон #{run.id}: победитель {winner:g}, записан в калибровку #{cal.id} линии {run.line_id}."
+        if unprinted:
+            text += " Не печатались: " + ", ".join(f"{v:g}" for v in unprinted) + "."
+        return {"run": run_view(run_or_error(run.id)), "record": record, "unprinted": unprinted, "text": text}
+
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    async def calibration_run_cancel(run_id: int) -> dict[str, Any]:
+        """Cancel a building or ready run: a building run stops after the current step, its jobs are
+        refused at print. Cancelling a cancelled run changes nothing, a done or failed one is refused."""
+        try:
+            run = service.cancel_calibration_run(run_id)
+        except KeyError:
+            raise ToolError(f"прогона #{run_id} нет") from None
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        return run_view(run)
+
+    @mcp.tool(annotations=READ)
+    async def fit_results(material: str | None = None, include_inactive: bool = False) -> dict[str, Any]:
+        """Fit coupon winners, newest first: the raw clearance in mm per printer.toml material, nozzle
+        and feature (hole, press, slide, magnet, thread), the active ones or with include_inactive
+        the history too. cad-workshop applies its clearance_add_mm rule on top for a non-PLA material."""
+        return {"fit_results": [_fit_result(f) for f in store.fit_results(material, active_only=not include_inactive)]}
 
     @mcp.tool(annotations=READ)
     async def calibration_resolve(
