@@ -12,8 +12,10 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from bambu_mcp.compiler import IRON_MIN_MM2
 from bambu_mcp.manifest import GOAL_KEYS, Manifest, is_goal
 from bambu_mcp.proposal import job_hints
+from bambu_mcp.rolemap import RoleFacts
 from bambu_mcp.store.models import Job
 from slice_agent.runner import Overrides
 
@@ -341,6 +343,10 @@ def job_goal(job: Job, manifest: Manifest) -> tuple[str, str | None, str, str | 
 MAX_VARIANTS = 6  # slices per run, the baseline included
 
 
+def _irons(settings: Mapping) -> bool:
+    return settings.get("ironing_type", "no ironing") != "no ironing"
+
+
 def _fixed_by(explicit: Mapping, keys: list[str]) -> bool:
     return all(k in explicit for k in keys)
 
@@ -353,6 +359,7 @@ def candidates(
     nozzle: str,
     *,
     baseline: Mapping | None = None,
+    facts: RoleFacts | None = None,
 ) -> list[dict[str, object]]:
     """The settings an evaluation run slices: the baseline first, then the goal's grid.
 
@@ -363,7 +370,9 @@ def candidates(
     in every variant. The goal's base point is one of the grid points, so it is sliced too.
     A point that breaks the goal's rules or the manifest's checks (unless explicit keys are
     what breaks them), that fails the whitelist for ``nozzle``, or that repeats an earlier one
-    is dropped. At most ``MAX_VARIANTS``.
+    is dropped. With the part's role ``facts`` (its roles on), a point that irons is dropped too
+    unless the cosmetic flat top is at least ``IRON_MIN_MM2`` (or the owner asked for ironing):
+    there is nothing to iron. Without ``facts`` the grid is the goal's. At most ``MAX_VARIANTS``.
     """
     target = GOALS[goal]
     first = {**(base if baseline is None else baseline), **explicit}
@@ -381,6 +390,9 @@ def candidates(
         if (checks or {}).get("supports_suggested") and not settings.get("enable_support"):
             if "enable_support" not in explicit:
                 continue
+        bare_top = facts is not None and facts.cosmetic_top_mm2 < IRON_MIN_MM2
+        if bare_top and _irons(settings) and "ironing_type" not in explicit:
+            continue
         key = json.dumps(settings, sort_keys=True)
         if key in seen:
             continue

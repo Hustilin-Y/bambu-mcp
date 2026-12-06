@@ -6613,3 +6613,93 @@ def test_no_offer_unless_the_lint_has_exactly_one_plate(tmp_path):
     assert service_module._small_offer(job, manifest, {}) is None
     assert service_module._small_offer(job, manifest, None) is None
     store.close()
+
+
+# -- role-aware evaluation and the roles choice (Task 11) -------------------------------------
+
+
+def _set_fact(service, job, key, value):
+    from bambu_mcp.rolemap import FACTS_FILE
+
+    path = jobs_module.job_dir(service._settings, job.id) / FACTS_FILE
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    facts[key] = value
+    path.write_text(json.dumps(facts), encoding="utf-8")
+
+
+async def test_each_variant_carries_its_role_plan(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.evaluate(job.id, goal="strength")
+    requests = service._slicer.requests
+    assert len(requests) > 2
+    walls = [dict(r.overrides)["wall_loops"] for r in requests]
+    assert {w < 4 for w in walls} == {True, False}  # the run has both kinds
+    for r, w in zip(requests, walls, strict=True):
+        assert r.compile is not None and r.compile["paint"]["enforce"] == [[10, 12]]
+        # The zone modifier adds 4 walls: pointless on a variant that has them already.
+        assert bool(r.compile["modifiers"]) is (w < 4), w
+    # The baseline is the balanced slice with balanced role settings, the strength variants take none.
+    assert dict(requests[0].overrides)["outer_wall_acceleration"] == 2000
+    assert all("outer_wall_acceleration" not in dict(r.overrides) for r in requests[1:])
+    stored = json.loads(store.job(job.id).variants_json)["variants"]
+    assert all("outer_wall_acceleration" not in v["settings"] for v in stored)  # role keys stay out
+    store.close()
+
+
+async def test_evaluation_with_roles_off_sends_todays_variants(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.evaluate(job.id, goal="quality")
+    requests = service._slicer.requests
+    assert all(r.compile is None for r in requests)
+    assert all("outer_wall_acceleration" not in dict(r.overrides) for r in requests)
+    assert any(dict(r.overrides).get("ironing_type") == "top" for r in requests)  # today's grid
+    store.close()
+
+
+async def test_evaluation_grid_drops_ironing_without_a_cosmetic_top(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_fact(service, job, "cosmetic_top_mm2", 0.0)
+    _set_fact(service, job, "cosmetic_topmost_mm2", 0.0)
+    await service.evaluate(job.id, goal="quality")
+    assert all(dict(r.overrides).get("ironing_type", "no ironing") == "no ironing" for r in service._slicer.requests)
+    store.close()
+
+
+async def test_evaluate_stores_the_roles_choice_first(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": None, "copies": 2, "tower": None}))
+    await service.evaluate(job.id, goal="strength", roles=True)
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    assert all(r.compile is not None and r.compile["paint"]["enforce"] for r in service._slicer.requests)
+    store.close()
+
+
+async def test_slice_job_stores_the_roles_choice(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id, roles=False)
+    assert json.loads(store.job(job.id).compile_json) == {"roles": False, "copies": None, "tower": None}
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    await service.slice_job(job.id, roles=True, small=Small(copies=2))
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 2 and sent["compile"]["paint"]["enforce"] == [[10, 12]]
+    await service.slice_job(job.id)  # None keeps both choices
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    with pytest.raises(ValueError, match="roles"):
+        await service.slice_job(job.id, roles="yes")  # type: ignore[arg-type]
+    store.close()
+
+
+async def test_copies_refused_for_a_multi_filament_role_part(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path, filaments=MULTI)
+    for small in (Small(copies=2), Small(tower=True)):
+        with pytest.raises(ValueError, match="one filament"):
+            await service.slice_job(job.id, small=small)
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    store.close()

@@ -440,6 +440,9 @@ class SlicePlan:
     # What the part compiler adds (``Service._role_plan``): its overrides go over ``settings`` in the
     # request only, so ``settings`` (stored as ``settings_json``) never holds a role key. None: nothing.
     role_plan: RolePlan | None = None
+    # The keys of the layers above role defaults (the owner's, the locked layer, the variant, the goal's
+    # base point): a role key never replaces them. An evaluation adds each variant's own keys to them.
+    fixed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -2074,6 +2077,7 @@ class Service:
         goal: object = None,
         slots: Mapping[int, int] | None = None,
         small: Small | None = None,
+        roles: bool | None = None,
     ) -> Job:
         """Wake the PC, slice the job, store the result and queue the summary (or the failure).
 
@@ -2087,9 +2091,11 @@ class Service:
         the job ``slice_failed`` and tells the owner. ``small`` is the owner's small-part choice
         (copies on the plate, a cooling tower), stored with the job (``compile_json``): None keeps
         the stored one, ``Small()`` clears it. Only a part whose manifest names a role map takes one
-        (``ValueError`` otherwise, and for copies outside 1..MAX_COPIES).
+        (``ValueError`` otherwise, for copies outside 1..MAX_COPIES and for a part printed with several
+        filaments). ``roles`` is the owner's choice to apply the part's roles, stored with the job
+        (``compile_json``): None keeps the stored one (none stored: ``roles_default``).
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small, roles)
         await self._slice_claimed(job, plan)
         return self._job(job.id)
 
@@ -2103,12 +2109,13 @@ class Service:
         goal: object = None,
         slots: Mapping[int, int] | None = None,
         small: Small | None = None,
+        roles: bool | None = None,
     ) -> SliceStart:
         """``slice_job`` in the background: the job is claimed before this returns.
 
         The slot warning is returned at once, so a caller that skipped the proposal sees it.
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small, roles)
         task = asyncio.create_task(self._slice_claimed(job, plan), name=f"bambu-slice-{job.id}")
         self._slice_tasks.add(task)
         task.add_done_callback(self._slice_tasks.discard)
@@ -2130,13 +2137,12 @@ class Service:
         goal: object = None,
         slots: Mapping[int, int] | None = None,
         small: Small | None = None,
+        roles: bool | None = None,
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
-        compile_fields: dict[str, Any] = {}
-        if small is not None:
-            compile_fields["compile_json"] = _with_small(job, small)
-            job = replace(job, **compile_fields)  # the plan reads the choice from the job
+        compile_fields = _compile_fields(job, small, roles)
+        job = replace(job, **compile_fields)  # the plan reads the choices from the job
         plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
         chosen = {**_chosen_fields(slot, owner_goal, _merged_slots(job, slots)), **compile_fields}
         if explicit:
@@ -2229,7 +2235,7 @@ class Service:
             raise ValueError("this job uses one filament: pass slot, not slots")
         if multi:
             plan = self._multi_plan(job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now)
-            return replace(plan, role_plan=role_plan)
+            return replace(plan, role_plan=role_plan, fixed=frozenset(fixed))
         number = slot if slot is not None else job.slot
         forced = slot_position(number, self._settings.profile.max_slot_number) if number is not None else None
         choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced)
@@ -2251,6 +2257,7 @@ class Service:
             usable=tuple(usable_slots(trays, spools)),
             goal=goal_now,
             role_plan=role_plan,
+            fixed=frozenset(fixed),
         )
         return self._resolved(plan, self._known_bases)
 
@@ -2959,21 +2966,29 @@ class Service:
             return f"Уже подбираю варианты для «{name}»"
         return f"Уже режу «{name}»"
 
-    async def evaluate(self, job_id: int, goal: object = None, explicit: Mapping | None = None) -> str:
+    async def evaluate(
+        self, job_id: int, goal: object = None, explicit: Mapping | None = None, *, roles: bool | None = None
+    ) -> str:
         """``start_evaluate`` and wait for the run: returns the proposal text.
 
         Raises what ``start_evaluate`` raises, and ``EvaluationFailed`` when the baseline did
         not slice (the owner is told, nothing is stored). A cancelled caller never
         interrupts the run.
         """
-        text, error = await asyncio.shield(self.start_evaluate(job_id, goal, explicit))
+        text, error = await asyncio.shield(self.start_evaluate(job_id, goal, explicit, roles=roles))
         if error is not None:
             raise EvaluationFailed(error)
         assert text is not None
         return text
 
     def start_evaluate(
-        self, job_id: int, goal: object = None, explicit: Mapping | None = None, slot: int | None = None
+        self,
+        job_id: int,
+        goal: object = None,
+        explicit: Mapping | None = None,
+        slot: int | None = None,
+        *,
+        roles: bool | None = None,
     ) -> asyncio.Task:
         """Claim the job and run its evaluation in the background. The task gives
         (proposal text, None) or (None, the English reason of a failed run).
@@ -2986,9 +3001,11 @@ class Service:
         layer. A ``sliced`` job loses its result (ruling R5: the PC file is overwritten) and
         its pending start confirmations expire. Raises ``KeyError`` (unknown job),
         ``ValueError`` (a kit, an unknown goal, settings that do not resolve) or ``JobBusy``
-        (slicing or evaluating already) before anything changes.
+        (slicing or evaluating already) before anything changes. ``roles`` (as in ``slice_job``) is
+        stored with the job first: with the part's roles on, each variant slices with its own role
+        plan and the grid drops ironing a part without a cosmetic flat top does not need.
         """
-        run = self._claim_eval(job_id, goal, None, explicit, slot)
+        run = self._claim_eval(job_id, goal, None, explicit, slot, roles)
         return self._spawn_eval(run)
 
     def _spawn_eval(self, run: _EvalRun) -> asyncio.Task:
@@ -2999,7 +3016,7 @@ class Service:
 
     def _claim_eval(
         self, job_id: int, goal: object, message_id: str | None, explicit: Mapping | None = None,
-        slot: int | None = None,
+        slot: int | None = None, roles: bool | None = None,
     ) -> _EvalRun:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
@@ -3007,6 +3024,8 @@ class Service:
             raise ValueError(f"job {job.id} is a kit: the evaluation runs for parts only")
         if job.status not in CLAIMABLE:
             raise JobBusy(f"job {job.id} is being sliced or evaluated already")
+        compile_fields = _compile_fields(job, None, roles)
+        job = replace(job, **compile_fields)  # the plans and the variants read the choice from the job
         fixed = {**_explicit(job), **(explicit or {})}
         before_text, before_buttons = self._proposal(job, self._plan(job, None, DEFAULT_NAMED_SET))
         plan = self._plan(job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False)
@@ -3016,7 +3035,10 @@ class Service:
         primary, nozzle = plan.goal[0], plan.nozzle
         # The part's locked layer holds in every variant, as the owner's words do (but is not stored as theirs).
         held = {**layer_lock(plan.manifest), **fixed}
-        settings = candidates(primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
+        facts = self._role_facts(job, plan.manifest)
+        settings = candidates(
+            primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings, facts=facts
+        )
         try:
             target = base_variant(primary, held, plan.settings, nozzle)
         except ValueError:
@@ -3037,6 +3059,7 @@ class Service:
             "status": "slicing",  # the busy guard of slicing: presses and tools wait for the run
             "variants_json": json.dumps(marker, ensure_ascii=False),
             "error": None,
+            **compile_fields,
         }
         if explicit:
             fields["explicit_json"] = json.dumps(fixed)
@@ -3096,8 +3119,7 @@ class Service:
             progress["done"] = n - 1
             if entries:
                 progress["variants"] = [_progress_entry(e) for e in entries]
-            # The role plan was made for the run's own settings: the variants slice without it for now.
-            variant_plan = replace(plan, settings=settings, role_plan=None)
+            variant_plan = replace(plan, settings=settings, role_plan=self._variant_role_plan(job, plan, settings, n))
             try:
                 outcome = await self._slice_once(job, variant_plan, slicer, data)
             except _SliceFailed as exc:
@@ -3108,6 +3130,27 @@ class Service:
                 continue
             entries.append(self._variant_entry(n, settings, plan, outcome))
         return entries
+
+    def _variant_role_plan(
+        self, job: Job, plan: SlicePlan, settings: Mapping[str, object], n: int
+    ) -> RolePlan | None:
+        """The role plan of variant ``n`` of an evaluation run (the run's plan made for ``settings``).
+
+        The variant's own keys (those it sets apart from the goal's settings) join the run's fixed
+        keys, so a role never replaces what the grid tries. The baseline (``n`` 1) is the balanced
+        slice: balanced role settings, the goal's for the rest. None as in ``_role_plan``.
+        """
+        own = {k for k, v in settings.items() if k not in plan.settings or plan.settings[k] != v}
+        goal = DEFAULT_GOAL if n == 1 else plan.goal[0]
+        return self._role_plan(job, plan.manifest, settings, {*plan.fixed, *own}, goal)
+
+    def _role_facts(self, job: Job, manifest: Manifest) -> rolemap.RoleFacts | None:
+        """The part's role facts when a slice applies its roles, else None (a kit, a readymade part,
+        roles off, a role map that does not load)."""
+        if manifest.kind == "kit" or manifest.roles is None or not roles_on(job, self._settings):
+            return None
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id))
+        return loaded[1] if loaded is not None else None
 
     def _variant_entry(self, n: int, settings: dict, plan: SlicePlan, outcome: SliceOutcome) -> dict[str, Any]:
         plates = [dict(p) for p in outcome.plates]
@@ -5195,12 +5238,39 @@ def _with_small(job: Job, small: Small) -> str:
         manifest = parse_manifest(json.loads(job.manifest_json))
         if manifest.kind == "kit" or manifest.roles is None:
             raise ValueError("copies and a cooling tower apply to a cad-workshop part (a manifest with a role map)")
+        if needs_mapping(manifest):
+            raise ValueError("copies and a cooling tower apply to a part printed with one filament")
     stored = _loads_dict(job.compile_json) or {}
     return json.dumps({
         "roles": stored.get("roles") if isinstance(stored.get("roles"), bool) else None,
         "copies": small.copies if small.copies > 1 else None,
         "tower": True if small.tower else None,
     })
+
+
+def _with_roles(job: Job, roles: bool) -> str:
+    """``job``'s ``compile_json`` with the owner's roles choice, the small-part choice kept.
+    ``ValueError`` for a choice that is not a bool."""
+    if not isinstance(roles, bool):
+        raise ValueError(f"roles must be true or false, got {roles!r}")
+    small = _small_choice(job)
+    return json.dumps({
+        "roles": roles,
+        "copies": small.copies if small.copies > 1 else None,
+        "tower": True if small.tower else None,
+    })
+
+
+def _compile_fields(job: Job, small: Small | None, roles: bool | None) -> dict[str, Any]:
+    """The job fields that store the owner's roles and small-part choices (None: keep), {} when none
+    is made. Raises what ``_with_roles`` and ``_with_small`` raise."""
+    if roles is None and small is None:
+        return {}
+    if roles is not None:
+        job = replace(job, compile_json=_with_roles(job, roles))
+    if small is not None:
+        job = replace(job, compile_json=_with_small(job, small))
+    return {"compile_json": job.compile_json}
 
 
 def _small_press(action: str) -> Small | None:

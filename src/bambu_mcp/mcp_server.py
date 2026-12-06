@@ -47,6 +47,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from bambu_mcp import camera as camera_module
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for, local_line
+from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings, country_timezone, with_country
 from bambu_mcp.cost import CurrencyMismatch, plastic_cost, tariff_reminder_enabled
 from bambu_mcp.drying import DryRefused
@@ -198,7 +199,7 @@ class StatusSource(Protocol):
     def check_low_stock(self) -> list[int]: ...
 
     def start_evaluate(
-        self, job_id: int, goal: object = None, explicit: Mapping | None = None
+        self, job_id: int, goal: object = None, explicit: Mapping | None = None, *, roles: bool | None = None
     ) -> asyncio.Task: ...
 
     async def choose_variant(self, job_id: int, n: int) -> str: ...
@@ -213,6 +214,8 @@ class StatusSource(Protocol):
         named_set: str = ...,
         slot: int | None = None,
         goal: object = None,
+        small: Small | None = None,
+        roles: bool | None = None,
     ) -> SliceStart: ...
 
     def set_tray(
@@ -696,9 +699,18 @@ def _job_status(store: Store, job: Job, tz: ZoneInfo) -> dict[str, Any]:
         "nozzle": result.get("nozzle") or _stored_nozzle(job),
         "plates": _job_plates(result),
         "lint": result.get("lint"),
+        "compile": _loads(job.compile_json),
+        "compiler_lines": _compiler_lines(result),
         "warning": _slot_warning(result),
         "error": job.error,
     }
+
+
+def _compiler_lines(result: Mapping) -> list[str] | None:
+    """What the part compiler applied to the last slice (``result.compiler.lines``), None: no record."""
+    compiler = result.get("compiler")
+    lines = compiler.get("lines") if isinstance(compiler, dict) else None
+    return [line for line in lines if isinstance(line, str)] if isinstance(lines, list) else None
 
 
 def _job_variants(job: Job | None) -> dict[str, Any]:
@@ -1576,6 +1588,9 @@ def build_mcp(
         slot: int | None = None,
         goal: str | list[str] | None = None,
         slots: dict[str, int] | None = None,
+        roles: bool | None = None,
+        copies: int | None = None,
+        tower: bool | None = None,
     ) -> dict[str, Any]:
         """Start slicing a job on the owner's PC (woken if needed). Returns at once, never prints.
 
@@ -1592,6 +1607,15 @@ def build_mcp(
         `settings`. Follow it with job_status; the
         summary also goes to Telegram. `warning` is the AMS slot warning (a material mismatch,
         Russian) or null: tell the owner. `slots` as in propose_job, for a multi-colour job.
+
+        `roles` (only when the owner asks) turns the part's role rules on or off: seam paint, extra
+        walls around holes and threads, smoother outer walls on visible faces. Only a cad-workshop
+        part with a role map has them. Stored with the job, null keeps the stored choice (none: off
+        by default). `copies` (1..4) and `tower` (a cooling tower) are the owner's small-part choice,
+        for a part whose layers slow down for cooling (the summary offers them). Naming either
+        replaces the stored choice (the other one resets: 1 copy, no tower), `copies` 1 with `tower`
+        false clears it. Refused for a part without a role map and for a multi-colour part.
+        job_status shows the choices under `compile` and what was applied under `compiler_lines`.
         """
         job = job_or_error(job_id)
         explicit, named = explicit_settings(settings, _job_nozzle(job), profile)
@@ -1605,6 +1629,10 @@ def build_mcp(
             options["slots"] = by_filament
         if goal is not None:
             options["goal"] = goal
+        if roles is not None:
+            options["roles"] = roles
+        if copies is not None or tower is not None:
+            options["small"] = Small(copies=1 if copies is None else copies, tower=bool(tower))
         try:
             # The Telegram button's path: claimed now, sliced in a background task, so a
             # cancelled tool call never interrupts the slice.
@@ -1619,7 +1647,10 @@ def build_mcp(
 
     @mcp.tool(annotations=WRITE)
     async def evaluate_job(
-        job_id: int, goal: str | list[str] | None = None, settings: dict[str, Any] | None = None
+        job_id: int,
+        goal: str | list[str] | None = None,
+        settings: dict[str, Any] | None = None,
+        roles: bool | None = None,
     ) -> dict[str, Any]:
         """Find the best settings for a part's goal: wake the PC and slice up to 6 variants, one
         after another (the balanced settings first, then the goal's candidates, its base point
@@ -1631,7 +1662,9 @@ def build_mcp(
         proposal with the table ("2️⃣ ✅ <settings> · ⏱ <min> мин · ⚖️ <g> г · 💰 <cost> · 💪
         <x>×", the chosen variant marked ✅, strength against the first, balanced variant, "?"
         when the agent did not measure it) goes to Telegram with one button per variant
-        ("1️⃣", "✅ 2️⃣", ...). Kits are refused.
+        ("1️⃣", "✅ 2️⃣", ...). Kits are refused. `roles` (as in slice_job, only when the owner
+        asks) is stored with the job first: with a part's roles on, every variant slices with its
+        role rules, and the grid skips ironing when the part has no visible flat top.
 
         The run takes minutes. Within 90 s this returns `status` "done" with the same text,
         `chosen` (the ✅ variant) and `variants`. Otherwise `status` "evaluating": the run goes
@@ -1644,7 +1677,7 @@ def build_mcp(
         explicit, _named = explicit_settings(settings, _job_nozzle(job), profile)  # a set is expanded into it
         _check_goal(goal)
         try:
-            task = service.start_evaluate(job_id, goal, explicit or None)
+            task = service.start_evaluate(job_id, goal, explicit or None, roles=roles)
         except JobBusy:
             raise ToolError(f"job {job_id} is being sliced or evaluated already") from None
         except KeyError:
@@ -1709,7 +1742,8 @@ def build_mcp(
         `done` with its variants and table lines, or `failed` with `error` and `failed_at`),
         plate type, nozzle, per-plate minutes, grams
         and cost (in its currency), the sliced file name, the slot warning (material mismatch)
-        and the last error."""
+        and the last error. `compile` is the owner's part compiler choice (roles, copies, tower: null
+        when not made) and `compiler_lines` what the compiler applied to the last slice (Russian)."""
         return _job_status(store, job_or_error(job_id), tz)
 
     @mcp.tool(annotations=READ)
