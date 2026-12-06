@@ -39,7 +39,7 @@ from bambu_mcp import mcp_server
 from bambu_mcp import rolemap
 from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
-from bambu_mcp.compiler import RolePlan, Small, plan_roles
+from bambu_mcp.compiler import MAX_COPIES, RolePlan, Small, plan_roles
 from bambu_mcp.config import Secrets, Settings, with_country
 from bambu_mcp.prices import track as price_track
 from bambu_mcp.prices.fetch import new_client as new_prices_client
@@ -114,7 +114,10 @@ from bambu_mcp.messages import (
     render_stop_confirmation,
     render_variants,
     goal_warning,
+    SMALL_COPIES,
     slot_buttons,
+    small_part_buttons,
+    small_part_line,
     spool_buttons,
     spool_question,
     start_buttons,
@@ -2069,6 +2072,7 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
     ) -> Job:
         """Wake the PC, slice the job, store the result and queue the summary (or the failure).
 
@@ -2079,9 +2083,12 @@ class Service:
         is the owner's goal, stored with the job: its base point is under ``explicit``. Raises
         ``KeyError`` (unknown job), ``ValueError`` (settings outside the whitelist, or
         ``SlotUnusable``) or ``JobBusy`` before anything changes. Every later failure ends
-        the job ``slice_failed`` and tells the owner.
+        the job ``slice_failed`` and tells the owner. ``small`` is the owner's small-part choice
+        (copies on the plate, a cooling tower), stored with the job (``compile_json``): None keeps
+        the stored one, ``Small()`` clears it. Only a part whose manifest names a role map takes one
+        (``ValueError`` otherwise, and for copies outside 1..MAX_COPIES).
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small)
         await self._slice_claimed(job, plan)
         return self._job(job.id)
 
@@ -2094,12 +2101,13 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
     ) -> SliceStart:
         """``slice_job`` in the background: the job is claimed before this returns.
 
         The slot warning is returned at once, so a caller that skipped the proposal sees it.
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small)
         task = asyncio.create_task(self._slice_claimed(job, plan), name=f"bambu-slice-{job.id}")
         self._slice_tasks.add(task)
         task.add_done_callback(self._slice_tasks.discard)
@@ -2120,11 +2128,16 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
+        compile_fields: dict[str, Any] = {}
+        if small is not None:
+            compile_fields["compile_json"] = _with_small(job, small)
+            job = replace(job, **compile_fields)  # the plan reads the choice from the job
         plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
-        chosen = _chosen_fields(slot, owner_goal, _merged_slots(job, slots))
+        chosen = {**_chosen_fields(slot, owner_goal, _merged_slots(job, slots)), **compile_fields}
         if explicit:
             # The owner's words stay their own layer (ruling R2): an evaluation keeps them fixed.
             chosen["explicit_json"] = json.dumps({**_explicit(job), **explicit})
@@ -2660,6 +2673,11 @@ class Service:
         broken = goal_warning(plan.goal[0], plan.settings)
         if broken:
             text = f"{text}\n{broken}"
+        buttons = print_buttons(job.id)
+        offer = _small_offer(job, plan.manifest, outcome.lint)
+        if offer is not None:
+            text = f"{text}\n{small_part_line(offer)}"
+            buttons += small_part_buttons(job.id)
         choice = plan.choice
         result = {
             "plates": plates,
@@ -2714,9 +2732,9 @@ class Service:
                 if split:
                     caption = f"{job_name(job.name)}: пластина {first}"
                     self._enqueue(SLICED_KIND, caption, picture_key)
-                    self._enqueue(SLICED_TEXT_KIND, text, key, buttons=print_buttons(job.id))
+                    self._enqueue(SLICED_TEXT_KIND, text, key, buttons=buttons)
                 else:
-                    self._enqueue(SLICED_KIND, text, key, buttons=print_buttons(job.id))
+                    self._enqueue(SLICED_KIND, text, key, buttons=buttons)
         except BaseException:
             if folder is not None:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -2880,10 +2898,14 @@ class Service:
             self._enqueue("job_proposal", text, _job_key(job.id, "proposal"), buttons=buttons)
 
     def _on_job_press(self, press: Press) -> str | None:
-        """``job:<id>:slice`` starts the slice once, ``job:<id>:change`` asks for the changes."""
+        """``job:<id>:slice`` starts the slice once, ``job:<id>:change`` asks for the changes.
+
+        ``job:<id>:copies:<n>`` and ``job:<id>:tower`` (the small-part offer) store the owner's choice
+        with the job and slice it again with it."""
         _kind, _sep, rest = press.button_id.partition(":")
         raw_id, sep, action = rest.partition(":")
-        if not sep or action not in ("slice", "change"):
+        small = _small_press(action)
+        if not sep or (action not in ("slice", "change") and small is None):
             return None
         try:
             job_id = int(raw_id)
@@ -2899,7 +2921,7 @@ class Service:
         if job.status == "slicing":
             return self._busy_text(job)
         try:
-            self.start_slice(job.id)
+            self.start_slice(job.id, small=small)
         except JobBusy:
             return self._busy_text(job)
         except ValueError as exc:
@@ -2908,6 +2930,9 @@ class Service:
         except Exception:
             log.exception("job %d: slice press failed", job.id)
             return f"Не получилось начать нарезку «{name}»: внутренняя ошибка сервиса"
+        if small is not None:
+            what = f"{small.copies} копии на пластине" if small.copies > 1 else "башня для охлаждения"
+            return f"✂️ Режу «{name}» заново: {what}. Пришлю результат"
         return f"✂️ Режу «{name}», пришлю результат"
 
     # -- jobs: the evaluation run («Подобрать») ------------------------------------
@@ -5125,7 +5150,8 @@ def _last_color(history: list[Job], name: str) -> str | None:
 
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
-OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали"
+OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали, копии или башню"
+SMALL_SHARE = 0.3  # the summary offers copies or a tower when this share of the layers is slowed for cooling
 
 
 def roles_on(job: Job, settings: Settings) -> bool:
@@ -5142,6 +5168,55 @@ def _small_choice(job: Job) -> Small:
     if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
         copies = 1
     return Small(copies=copies, tower=chosen.get("tower") is True)
+
+
+def _with_small(job: Job, small: Small) -> str:
+    """``job``'s ``compile_json`` with the owner's small-part choice: copies and tower replaced, the roles
+    choice kept. ``Small()`` clears both. ``ValueError`` for a job the part compiler never touches (a kit,
+    a part whose manifest names no role map) or copies outside 1..MAX_COPIES."""
+    if isinstance(small.copies, bool) or not isinstance(small.copies, int) or not 1 <= small.copies <= MAX_COPIES:
+        raise ValueError(f"copies must be 1..{MAX_COPIES}")
+    if small != Small():
+        manifest = parse_manifest(json.loads(job.manifest_json))
+        if manifest.kind == "kit" or manifest.roles is None:
+            raise ValueError("copies and a cooling tower apply to a cad-workshop part (a manifest with a role map)")
+    stored = _loads_dict(job.compile_json) or {}
+    return json.dumps({
+        "roles": stored.get("roles") if isinstance(stored.get("roles"), bool) else None,
+        "copies": small.copies if small.copies > 1 else None,
+        "tower": True if small.tower else None,
+    })
+
+
+def _small_press(action: str) -> Small | None:
+    """The choice of a small-part offer button's action (``copies:<n>``, ``tower``), None for any other."""
+    if action == "tower":
+        return Small(tower=True)
+    kind, sep, raw = action.partition(":")
+    if kind != "copies" or not sep or raw not in {str(n) for n in SMALL_COPIES}:
+        return None
+    return Small(copies=int(raw))
+
+
+def _small_offer(job: Job, manifest: Manifest, lint: Mapping | None) -> Mapping | None:
+    """The plate's lint entry when the summary offers copies or a tower, else None.
+
+    Only for a part the compiler can change (its manifest names a role map), printed with one filament,
+    with no copies or tower chosen yet, whose share of cooling-slowed layers is at least SMALL_SHARE.
+    A choice is the owner's press: nothing is applied unasked."""
+    if manifest.kind == "kit" or manifest.roles is None or needs_mapping(manifest):
+        return None
+    if _small_choice(job) != Small() or not isinstance(lint, Mapping) or len(lint) != 1:
+        return None
+    found = next(iter(lint.values()))
+    if not isinstance(found, Mapping):
+        return None
+    layers, cooling = found.get("layers"), found.get("cooling_layers")
+    if isinstance(layers, bool) or isinstance(cooling, bool) or not isinstance(layers, int) or layers <= 0:
+        return None
+    if not isinstance(cooling, int) or cooling < 0:
+        return None
+    return found if cooling / layers >= SMALL_SHARE else None
 
 
 def _part_height(manifest: Manifest) -> float:

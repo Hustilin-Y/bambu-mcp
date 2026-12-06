@@ -974,6 +974,26 @@ def print_buttons(job_id: int) -> list[list[Button]]:
     return [[Button(f"job:{job_id}:print", PRINT_BUTTON_TEXT)]]
 
 
+SMALL_COPIES = (2, 4)
+TOWER_BUTTON_TEXT = "Башня"
+
+
+def small_part_line(found: Mapping) -> str:
+    """The slice summary's offer for a small part: the share of its layers the slicer slowed for cooling.
+    ``found`` is the plate's lint entry (``layers`` > 0, ``cooling_layers``)."""
+    share = round(100 * found["cooling_layers"] / found["layers"])
+    return (
+        f"🐢 Мелкая деталь: {share} % слоёв замедлены для охлаждения. "
+        "Копии на пластине или башня рядом дадут слою остыть, пока печатается другое"
+    )
+
+
+def small_part_buttons(job_id: int) -> list[list[Button]]:
+    """The offer's row: ``job:<id>:copies:2``, ``job:<id>:copies:4``, ``job:<id>:tower``."""
+    return [[*(Button(f"job:{job_id}:copies:{n}", f"{n} копии") for n in SMALL_COPIES),
+             Button(f"job:{job_id}:tower", TOWER_BUTTON_TEXT)]]
+
+
 def plate_question(name: str | None) -> str:
     return f"Какую пластину «{job_name(name)}» печатать?"
 

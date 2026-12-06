@@ -527,3 +527,15 @@ def test_compiler_line():
     assert compiler_line(unread) == "🧩 Компилятор: фаска по низу (1), роли детали не прочитаны"
     for text in (compiler_line(off), compiler_line(unread)):
         assert "—" not in text and ";" not in text
+
+
+def test_small_part_line_and_buttons():
+    from bambu_mcp.messages import small_part_buttons, small_part_line
+
+    line = small_part_line({"layers": 100, "cooling_layers": 64})
+    assert "Мелкая деталь: 64 % слоёв замедлены для охлаждения" in line
+    assert "—" not in line and ";" not in line
+    assert small_part_line({"layers": 3, "cooling_layers": 1}).count("33 %") == 1
+    (row,) = small_part_buttons(7)
+    assert [(b.id, b.text) for b in row] == [("job:7:copies:2", "2 копии"), ("job:7:copies:4", "4 копии"),
+                                             ("job:7:tower", "Башня")]

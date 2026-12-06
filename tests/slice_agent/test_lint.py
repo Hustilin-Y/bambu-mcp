@@ -2,6 +2,8 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from slice_agent import app as app_mod
 from slice_agent.lint import lint_plate
 
@@ -196,3 +198,64 @@ def test_a_failing_linter_never_fails_the_slice(tmp_path, monkeypatch, caplog):
     r = client.post("/slice", files=files(), headers=AUTH)
     assert r.status_code == 200 and r.json()["lint"] is None
     assert "RuntimeError" in caplog.text and "secret detail" not in caplog.text
+
+
+# -- cooling slowdown -------------------------------------------------------------------------------
+
+COOLING = {"filament_diameter": ["1.75"], "filament_max_volumetric_speed": ["21"], "slow_down_layer_time": ["8"],
+           "outer_wall_speed": ["200"], "outer_wall_line_width": "0.42", "layer_height": "0.2"}
+_Z_F = 600  # the layer change's Z move: 0.2 mm at 10 mm/s
+
+
+def timed(layers_: list[tuple[float, float]]) -> str:
+    """One layer per (outer wall speed mm/s, layer time s): a Z move, then the outer wall out and back,
+    long enough for the layer to take that time."""
+    out = ["G90", "M83", "G1 X0 Y0 F9000"]
+    for n, (speed, seconds) in enumerate(layers_, start=1):
+        z = round(0.2 * n, 3)
+        half = (seconds - 0.2 / (_Z_F / 60)) * speed / 2
+        out += ["; CHANGE_LAYER", f"; Z_HEIGHT: {z}", f"G1 Z{z} F{_Z_F}", "; FEATURE: Outer wall",
+                f"G1 X{half:.4f} Y0 E0.1 F{speed * 60:g}", "G1 X0 Y0 E0.1"]
+    return "\n".join(out) + "\n"
+
+
+def test_cooling_layers_are_counted(tmp_path):
+    # expected outer speed min(200, 21 / (0.42 * 0.2) = 250) = 200 mm/s, slow_down_layer_time 8 s
+    gcode = timed([(200, 3.0)] * 2 + [(20, 8.1)] * 18)
+    found = lint_plate(build(tmp_path, gcode, settings=COOLING), 1)
+    assert found["layers"] == 20
+    assert found["cooling_layers"] == 18
+    assert found["layer_time_s"] == pytest.approx(8.1, abs=0.05)
+
+
+def test_a_large_part_has_no_cooling_layers(tmp_path):
+    found = lint_plate(build(tmp_path, timed([(200, 30.0)] * 10), settings=COOLING), 1)
+    assert found["cooling_layers"] == 0 and found["layer_time_s"] == pytest.approx(30.0, abs=0.05)
+
+
+def test_a_slow_wall_on_a_short_layer_is_not_cooling(tmp_path):
+    # the layer ends before slow_down_layer_time (under 0.95 x 8 s): the slicer did not stretch it
+    found = lint_plate(build(tmp_path, timed([(20, 7.5)] * 10), settings=COOLING), 1)
+    assert found["cooling_layers"] == 0
+
+
+def test_flow_limit_lowers_the_expected_speed(tmp_path):
+    # limit 4.2 -> 4.2 / 0.084 = 50 mm/s expected: walls at 50 mm/s are not slowed
+    settings = {**COOLING, "filament_max_volumetric_speed": ["4.2"]}
+    found = lint_plate(build(tmp_path, timed([(50, 8.1)] * 10), settings=settings), 1)
+    assert found["cooling_layers"] == 0
+
+
+def test_cooling_uses_the_plates_filament(tmp_path):
+    settings = {**COOLING, "filament_diameter": ["1.75", "1.75"], "filament_max_volumetric_speed": ["21", "21"],
+                "slow_down_layer_time": ["30", "8"]}
+    found = lint_plate(build(tmp_path, timed([(20, 8.1)] * 10), settings=settings, filament_id="2"), 1)
+    assert found["cooling_layers"] == 9  # the first layer is left out
+
+
+@pytest.mark.parametrize("missing", ["slow_down_layer_time", "outer_wall_speed", "outer_wall_line_width",
+                                     "layer_height", "filament_max_volumetric_speed"])
+def test_missing_settings_count_no_cooling(tmp_path, missing):
+    settings = {k: v for k, v in COOLING.items() if k != missing}
+    found = lint_plate(build(tmp_path, timed([(20, 8.1)] * 10), settings=settings), 1)
+    assert found["cooling_layers"] == 0 and found["layer_time_s"] == pytest.approx(8.1, abs=0.05)

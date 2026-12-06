@@ -296,6 +296,9 @@ def _features(raw: object) -> dict[str, float] | None:
 
 _LINT_COUNTS = ("layers", "slowed_layers", "over_flow_moves")
 _LINT_SPEEDS = ("outer_wall_mm_s", "flow_limit_mm3_s", "max_flow_mm3_s")
+# Sent by an agent with the cooling count only: an older agent's plate lacks them and stays usable.
+_LINT_OPTIONAL_COUNTS = ("cooling_layers",)
+_LINT_OPTIONAL_SPEEDS = ("layer_time_s",)
 LINT_MAX_RANGES = 10
 LINT_MAX_PLATES = 64
 LINT_MAX_COUNT = 10_000_000
@@ -306,12 +309,12 @@ def _lint_plate(raw: object) -> dict | None:
     if not isinstance(raw, dict):
         return None
     out: dict = {}
-    for key in _LINT_COUNTS:
+    for key in (*_LINT_COUNTS, *(k for k in _LINT_OPTIONAL_COUNTS if k in raw)):
         v = raw.get(key)
         if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= LINT_MAX_COUNT:
             return None
         out[key] = v
-    for key in _LINT_SPEEDS:
+    for key in (*_LINT_SPEEDS, *(k for k in _LINT_OPTIONAL_SPEEDS if k in raw)):
         v = raw.get(key)
         if v is None:  # the agent sends null on purpose: no outer wall, no limit, no closed flow window
             out[key] = None

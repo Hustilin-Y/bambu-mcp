@@ -231,7 +231,8 @@ async def test_slice_client_against_the_agent(tmp_path):
             sha256=hashlib.sha256(sliced).hexdigest(),
             toolpath="lamp-arm-7-p1.toolpath.bin",  # named always, built when fetched
             lint={"1": {"layers": 0, "slowed_layers": 0, "over_flow_moves": 0, "outer_wall_mm_s": None,
-                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": []}},  # the nulls stay
+                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": [],
+                        "cooling_layers": 0, "layer_time_s": None}},  # the nulls stay
         )
         assert await client.fetch_png(outcome.file, 1) == PNG + b"\x01"
         assert await client.fetch_png(outcome.file, 2) is None
@@ -1089,6 +1090,30 @@ async def test_huge_or_nonfinite_lint_never_fails_the_slice(plate_json):
     resp = httpx.Response(200, content=_raw_body('{"1": ' + plate_json + "}"),
                           headers={"content-type": "application/json"})
     outcome = await Agent(resp).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+async def test_outcome_keeps_the_cooling_fields():
+    plate = {**LINT_PLATE, "cooling_layers": 12, "layer_time_s": 8.1}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+    plate = {**LINT_PLATE, "cooling_layers": 0, "layer_time_s": None}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+
+
+async def test_an_older_agent_lint_has_no_cooling_fields():
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": LINT_PLATE}})).client().slice(
+        request(), UPLOAD)
+    assert "cooling_layers" not in outcome.lint["1"] and "layer_time_s" not in outcome.lint["1"]
+
+
+@pytest.mark.parametrize("bad", [{"cooling_layers": -1}, {"cooling_layers": 1.5}, {"cooling_layers": True},
+                                 {"cooling_layers": None}, {"layer_time_s": "8"}, {"layer_time_s": -1.0},
+                                 {"layer_time_s": True}])
+async def test_bad_cooling_fields_drop_the_plate(bad):
+    lint = {"1": {**LINT_PLATE, "cooling_layers": 3, "layer_time_s": 8.0, **bad}}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
     assert outcome.status == "ok" and outcome.lint is None
 
 

@@ -6,6 +6,12 @@ extruding path of one role (a role change, travel, retract or layer change start
 single short move is rounding noise in X/Y/E. `over_flow_moves` counts those windows over 1.05 x the limit
 and `max_flow_mm3_s` is the highest window.
 
+Cooling: a layer's time is the sum of length / F over its moves, travel included (F modal). A layer is
+slowed for cooling when it takes at least COOLING_TIME_SHARE x the filament's `slow_down_layer_time` and its
+outer wall runs under SLOW_BELOW x the speed the settings ask for (`outer_wall_speed`, capped by the flow
+limit over the outer wall's line width x layer height). The first layers left out of the slowdowns are
+left out here too. `layer_time_s` is the median layer time. Settings missing: no cooling layers.
+
 `lint_plate` streams `Metadata/plate_<n>.gcode` once, with the same bounds as the feature scan in
 slice_agent.output (MAX_GCODE_BYTES, MAX_GCODE_LINE, over-long lines skipped) and layers found as in
 slice_agent.toolpath (layer markers, Z from `; Z_HEIGHT:` or the first Z move after the marker).
@@ -20,6 +26,7 @@ import math
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 from slice_agent.output import (
@@ -42,6 +49,8 @@ FLOW_OVER = 1.05  # a move is over when its flow is above this multiple of the l
 MAX_RANGES = 10
 FLOW_WINDOW_MM = 1.0  # flow is measured over this much path of one role: single moves are rounding noise
 MAX_DISTINCT_F = 1000  # per layer: further new F values are not counted (a median of the rest is close enough)
+MAX_LAYER_TIME_S = 1e6  # a longer median layer time is junk G-code: reported as unknown (the server's cap too)
+COOLING_TIME_SHARE = 0.95  # a cooling-slowed layer is stretched to slow_down_layer_time: allow rounding
 _OUTER_WALL = b"outer wall"  # not "overhang wall": the slicer slows those on purpose
 
 
@@ -90,6 +99,8 @@ class _Linter:
         self.layer_z = 0.0
         self.layer_z_list: list[float] = []
         self.layer_speeds: list[float | None] = []
+        self.layer_time = 0.0
+        self.layer_times: list[float] = []
         self.over = 0
         self.max_flow: float | None = None
         self.role = b""
@@ -98,7 +109,9 @@ class _Linter:
     def end_layer(self) -> None:
         if self.in_layer:
             self.layer_speeds.append(_median_f(self.counts) / 60 if self.counts else None)
+            self.layer_times.append(self.layer_time)
         self.counts = {}
+        self.layer_time = 0.0
 
     def comment(self, text: bytes) -> None:
         stripped = text.strip()
@@ -129,7 +142,7 @@ class _Linter:
                 vals[word[:1].upper()] = n
         if b"F" in vals and vals[b"F"] > 0:
             self.f, self.has_f = vals[b"F"], True
-        x, y = self.x, self.y
+        x, y, pz = self.x, self.y, self.z
         if b"X" in vals:
             x = x + vals[b"X"] if self.rel_xy else vals[b"X"]
         if b"Y" in vals:
@@ -145,13 +158,17 @@ class _Linter:
             self.e += delta
         px, py = self.x, self.y
         self.x, self.y = x, y
-        if not (self.in_layer and self.has_f and delta > 0 and (b"X" in vals or b"Y" in vals)):
-            self.w_len = self.w_vol = self.w_time = 0.0  # a travel, a retract or an unretract ends the window
-            return
         if cmd in (b"G2", b"G3") and (b"I" in vals or b"J" in vals):
             length = _arc_length(px, py, x, y, vals.get(b"I", 0.0), vals.get(b"J", 0.0), cmd == b"G2")
         else:
             length = math.hypot(x - px, y - py)
+        if self.in_layer and self.has_f:
+            path = math.hypot(length, self.z - pz)
+            if math.isfinite(path):
+                self.layer_time += path / (self.f / 60)
+        if not (self.in_layer and self.has_f and delta > 0 and (b"X" in vals or b"Y" in vals)):
+            self.w_len = self.w_vol = self.w_time = 0.0  # a travel, a retract or an unretract ends the window
+            return
         if length <= 1e-9:
             return
         if self.outer:
@@ -241,24 +258,50 @@ def _setting(settings: dict, key: str, index: int, upper: float) -> float | None
     return _positive(value, upper)
 
 
-def _flow_inputs(z: zipfile.ZipFile, plate: int) -> tuple[float | None, float | None, int]:
-    """(filament cross-section in mm2, volumetric limit in mm3/s, layers printed slower on purpose).
+@dataclass(frozen=True)
+class _Inputs:
+    area: float | None = None  # filament cross-section, mm2
+    limit: float | None = None  # volumetric limit, mm3/s
+    skip: int = 1  # layers printed slower on purpose
+    cool_time: float | None = None  # the filament's slow_down_layer_time, s
+    wall_speed: float | None = None  # the outer wall speed the settings ask for, mm/s (capped by the flow limit)
 
-    The first two are None when the settings lack them. The last is at least 1 (the first layer runs at
-    initial_layer_speed) and `slow_down_layers` when the settings give more."""
+
+def _flow_inputs(z: zipfile.ZipFile, plate: int) -> _Inputs:
+    """What the plate's settings say. `area` and `limit` are None when the settings lack them, `cool_time`
+    and `wall_speed` too (then no layer counts as slowed for cooling). `skip` is at least 1 (the first
+    layer runs at initial_layer_speed) and `slow_down_layers` when the settings give more."""
     try:
         raw = _read(z, PROJECT_SETTINGS, MAX_XML_BYTES)
         settings = json.loads(raw) if raw else None
     except (OutputError, ValueError, RecursionError):
-        return None, None, 1
+        return _Inputs()
     if not isinstance(settings, dict):
-        return None, None, 1
+        return _Inputs()
     index = _filament_index(z, plate)
     diameter = _setting(settings, "filament_diameter", index, 5.0)
     limit = _setting(settings, "filament_max_volumetric_speed", index, 1000.0)
     area = math.pi * (diameter / 2) ** 2 if diameter is not None else None
     ramp = _setting(settings, "slow_down_layers", 0, 1000.0)
-    return area, limit, max(1, int(ramp)) if ramp is not None else 1
+    wall = _setting(settings, "outer_wall_speed", 0, 10000.0)
+    width = _setting(settings, "outer_wall_line_width", 0, 10.0)
+    height = _setting(settings, "layer_height", 0, 10.0)
+    wall_speed = None
+    if wall is not None and width is not None and height is not None and limit is not None:
+        wall_speed = min(wall, limit / (width * height))
+    return _Inputs(area, limit, max(1, int(ramp)) if ramp is not None else 1,
+                   _setting(settings, "slow_down_layer_time", index, 1000.0), wall_speed)
+
+
+def _cooling(speeds: list[float | None], times: list[float], inputs: _Inputs) -> tuple[int, float | None]:
+    """Layers slowed for cooling and the median layer time, the first `skip` layers left out."""
+    speeds, times = speeds[inputs.skip:], times[inputs.skip:]
+    median = _median(times) if times else None
+    if inputs.cool_time is None or inputs.wall_speed is None:
+        return 0, median
+    floor, slow = COOLING_TIME_SHARE * inputs.cool_time, SLOW_BELOW * inputs.wall_speed
+    count = sum(1 for s, t in zip(speeds, times, strict=True) if s is not None and t >= floor and s < slow)
+    return count, median
 
 
 def _slowed(speeds: list[float | None], zs: list[float],
@@ -299,20 +342,23 @@ def lint_plate(sliced: Path, plate: int) -> dict | None:
                 return None
             if info.file_size > MAX_GCODE_BYTES:
                 return None
-            area, limit, skip = _flow_inputs(z, plate)
-            linter = _Linter(area, limit)
+            inputs = _flow_inputs(z, plate)
+            linter = _Linter(inputs.area, inputs.limit)
             with z.open(info) as f:
                 if not linter.read(f):
                     return None
     except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error):
         return None
-    median, slowed, ranges = _slowed(linter.layer_speeds, linter.layer_z_list, skip)
+    median, slowed, ranges = _slowed(linter.layer_speeds, linter.layer_z_list, inputs.skip)
+    cooling, layer_time = _cooling(linter.layer_speeds, linter.layer_times, inputs)
     return {
         "layers": len(linter.layer_speeds),
         "outer_wall_mm_s": None if median is None else round(median, 2),
         "slowed_layers": slowed,
         "slowed_ranges_mm": ranges,
-        "flow_limit_mm3_s": limit,
+        "flow_limit_mm3_s": inputs.limit,
         "max_flow_mm3_s": None if linter.max_flow is None else round(linter.max_flow, 2),
         "over_flow_moves": linter.over,
+        "cooling_layers": cooling,
+        "layer_time_s": round(layer_time, 2) if layer_time is not None and layer_time <= MAX_LAYER_TIME_S else None,
     }

@@ -157,7 +157,8 @@ def test_slice_happy_path_names_output(tmp_path):
         "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),  # recorded at slicing, checked at print
         "toolpath": "example-bracket-7-p1.toolpath.bin",  # built when the server asks for it
         "lint": {"1": {"layers": 0, "outer_wall_mm_s": None, "slowed_layers": 0, "slowed_ranges_mm": [],
-                       "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "over_flow_moves": 0}},
+                       "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "over_flow_moves": 0,
+                       "cooling_layers": 0, "layer_time_s": None}},
     }
     (call,) = slicer.calls
     assert call["out_name"] == "example-bracket-7-p1"
