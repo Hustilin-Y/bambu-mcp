@@ -2,6 +2,24 @@
 
 Open checks and deferred work, newest first. Each item names where its details live. Remove an item when it is done, in the same PR as the change that closes it. Planned stages and their order: `docs/roadmap.md`.
 
+## Owner checks pass (order readiness A8, 2026-12-07)
+
+One pass over the `docs/*-check.md` lists against what `bambu.db` shows was used from 2026-11-24 to
+2026-12-06: 62 jobs, 65 prints (58 through jobs, 7 external), 10 spools (7 linked to a KB line, 5 dried).
+A list not named below stays as it was.
+
+- Accepted by daily use: `miniapp-phase1` to `phase4`, `miniapp-ux-step1` to `step5`,
+  `miniapp-spool-inventory`, `print-tab-v2-step2` to `step5`, `print-tab-stock-v3`, `print-tab-visual`,
+  `filament-kb-stage1`, `filament-kb-stage4`, `foreign-prints`, `miniapp-toolpaths`.
+- Run with calibration (order readiness block B), not deferred: `filament-kb-stage2` and
+  `filament-kb-stage5` (no calibration and no run stored yet, the temperature tower is first),
+  `print-quality-stage0` and `stage1` (no scan yet), `print-quality-stage2` (three spools unlinked).
+- Deferred until after the first orders: `prices-check` (no links yet), the part compiler (1 job of 62).
+- Not accepted, deferred to the end of the plan: `plate-check-check`. 7 of 11 checks were
+  `unsure (light_off)`. The fix turns the chamber light on before the frame, and a scratched plate must not
+  read as occupied (roadmap, Print safety P1).
+- The fit question comes back for parts with fits only (roadmap, Orders F): `fit_results` is empty.
+
 ## Print tab: 3D stage for prints started elsewhere (visual step PR 4, built 2026-12-03, not deployed)
 
 Plan: `docs/superpowers/plans/2026-12-03-print-tab-visual.md`, Task 13. Live check: F1 to F6 in
