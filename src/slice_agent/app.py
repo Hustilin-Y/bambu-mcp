@@ -21,7 +21,8 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   compiled copy the CLI slices (seam paint, modifiers, copies, a tower), 422 with its reason when invalid.
   Optional `layer_temps` (a part with one filament only): [{z_from_mm, temp}, ...] ascending, each an
   `M104 S<temp>` at the first layer whose bottom is at or above z_from_mm (slice_agent.layer_temps), 422
-  when invalid. It composes with `compile`: the per-layer G-code goes into the compiled copy.
+  when invalid. The agent hands them to the CLI as a `--load-custom-gcodes` JSON file, so they
+  compose with `compile` (the CLI slices the compiled copy with them).
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
