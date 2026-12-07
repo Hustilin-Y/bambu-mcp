@@ -1,8 +1,0 @@
-### Added
-- Filament prices: shop and hotline.ua product links per KB line and colour, a daily check on workshop reading schema.org `Offer` / `AggregateOffer`, `product:price:*` meta or microdata, price history (400 days), the best current price per kilogram next to the price paid. Pages behind bot protection are never bypassed: they take a manual price.
-- MCP tools `price_links`, `add_price_link`, `remove_price_link`, `check_prices`, `record_price`, `price_history`. Endpoints `/v1/prices`, `/v1/price-links*`, the router view `prices` and actions `pricelink`, `pricelinkdel`, `pricecheck`, `priceset`.
-- The tab: a «Цены» sub-tab in the spool card and a «−N %» badge in the «Склад» list when a shop sells the same line cheaper than you paid.
-- `[prices]` settings: run hour, spacing, caps, User-Agent, optional Telegram note on a price drop (`drop_alert_pct`, off by default).
-- A hotline.ua product link also keeps the page's per-shop list (shop, price, delivery, a link through hotline) from its newest good check of 30 days: `offers` in `/v1/prices` and `price_links`, a fold-out list under the link in «Цены», cheapest first.
-- Price drop notes stay off unless `drop_alert_pct` is set above 0. When on, one note per drop: a further note needs another `drop_alert_pct` % fall, a rise back, or 30 days.
-- Guards on what a page can do: pages are parsed one at a time, an ld+json block over 256 KB is skipped, a price under 1 or over 1 000 000 is not read, a UAH price under 50 per kg is stored with a «подозрительная цена» mark and never used for the best price, the badge or a note, and a page that fails to parse is stored as an `error` check. One log line per check with the shop's host name and the status.
