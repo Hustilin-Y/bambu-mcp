@@ -406,9 +406,8 @@ def run_slice(
     return SliceRun(code or 0, err, _tail_file(log))
 
 
-def write_layered_copy(
+def write_layer_temps(
     cfg: AgentConfig,
-    src: Path,
     dst: Path,
     items: Sequence[tuple[float, int]],
     *,
@@ -417,11 +416,11 @@ def write_layered_copy(
     overrides: Overrides,
     **_rest: object,
 ) -> None:
-    """``src`` with the per-layer temperatures, at the layer heights of the job's process."""
+    """The ``--load-custom-gcodes`` file for the per-layer temperatures, at the job's layer heights."""
     process = nozzle_process_set(cfg, process_set, nozzle)
     data = json.loads((cfg.profiles_dir / f"process-{process}.json").read_text(encoding="utf-8-sig"))
     first, layer = layer_temps_module.process_heights(data, overrides.values)
-    layer_temps_module.inject(src, dst, items, first, layer)
+    layer_temps_module.write_json(dst, items, first, layer)
 
 
 def slice_isolated(
@@ -439,9 +438,9 @@ def slice_isolated(
 
     With a compile ``directive`` the CLI slices the compiled copy of ``input_3mf`` (``COMPILED_NAME`` in
     the work dir); a directive that does not fit the part is a failed run with its text as the error.
-    With ``layer_temps`` ((z_from_mm, temp), ...) the CLI slices a further copy (``LAYERED_NAME``): the
-    compiled copy, else the upload, with the per-layer ``M104`` G-code added (slice_agent.layer_temps).
-    The compiler rebuilds the archive and never writes that member, so the two compose in this order.
+    With ``layer_temps`` ((z_from_mm, temp), ...) the CLI also gets ``--load-custom-gcodes`` with the
+    per-layer ``M104`` events (``JSON_NAME`` in the work dir, slice_agent.layer_temps); the input it
+    slices (the compiled copy, else the upload) is unchanged.
     Returns (run, final_path). The work dir (plate gcode, result.json, log) is always removed.
     """
     from slice_agent.compile import (  # compile imports runner
@@ -454,10 +453,9 @@ def slice_isolated(
     source = build_kwargs.get("input_3mf")
     if directive is not None:
         build_kwargs = {**build_kwargs, "input_3mf": work / COMPILED_NAME}
-    layered_from = build_kwargs.get("input_3mf")
-    if layer_temps:
-        build_kwargs = {**build_kwargs, "input_3mf": work / layer_temps_module.LAYERED_NAME}
     cmd = build_command(cfg, out_name=out_name, out_dir=work, **build_kwargs)  # validates out_name first
+    if layer_temps:  # before the input, which stays the last argument
+        cmd = [*cmd[:-1], "--load-custom-gcodes", str(work / layer_temps_module.JSON_NAME), cmd[-1]]
     try:
         if work.exists():
             shutil.rmtree(work)  # a leftover from a crashed run; failure propagates (OSError)
@@ -484,8 +482,7 @@ def slice_isolated(
                 return SliceRun(1, str(e)), None
         if layer_temps:
             try:
-                write_layered_copy(cfg, Path(layered_from), work / layer_temps_module.LAYERED_NAME, layer_temps,
-                                   **build_kwargs)
+                write_layer_temps(cfg, work / layer_temps_module.JSON_NAME, layer_temps, **build_kwargs)
             except (OSError, ValueError) as e:
                 return SliceRun(1, f"layer temperatures: {e}"), None
         run = run_slice(cmd, work, timeout_s, popen, killer)

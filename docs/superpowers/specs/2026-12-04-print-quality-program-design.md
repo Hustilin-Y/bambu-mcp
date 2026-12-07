@@ -110,8 +110,8 @@ with manual override** (owner's choice): rules guess, `model.py` corrects where 
 **Where Bambu specifics live** (builder's call, follows the KB decision "CAD repo stays
 slicer-agnostic"). cad-workshop is the compiler's front end: it emits geometry plus a neutral role
 map. bambu-mcp's slice-agent is the back end: it turns roles into Bambu 3MF features (seam paint,
-modifier parts, per-object settings) in its own work copy before calling the CLI, exactly as KB
-stage 5 does with `custom_gcode_per_layer.xml`. Geometry rules (chamfers, teardrop holes, fit
+modifier parts, per-object settings) in its own work copy before calling the CLI, the way KB
+stage 5 passes per-layer G-code (a `--load-custom-gcodes` file). Geometry rules (chamfers, teardrop holes, fit
 sizes) are geometry, so they stay in cad-workshop.
 
 **G-code.** Read, never rewrite. Reading gives a linter (stage 1 and 4). Inserts the slicer
@@ -277,7 +277,7 @@ bambu-mcp (back end, slice-agent work copy):
 ### Later (agreed, not scheduled)
 
 - Auto pauses for inserts (nuts, magnets, bearings): the compiler knows the layer where a pocket
-  closes, the slice-agent writes the pause into `custom_gcode_per_layer.xml`. Owner: second stage.
+  closes, the slice-agent passes the pause in its `--load-custom-gcodes` file. Owner: second stage.
 - Variable layer height on curved tops (`layer_height_profile` in the work copy).
 - Nozzles 0.2 and 0.6: the owner will buy them, the KB is already keyed by nozzle.
 - AMS flush volumes per colour pair: open, depends on how often the owner prints multicolour.

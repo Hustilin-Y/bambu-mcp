@@ -693,11 +693,14 @@ class StudioStub:
     def __init__(self):
         self.argv = None
         self.compiled = None
+        self.custom_gcodes = None
 
     def __call__(self, argv, **kw):
         self.argv = argv
         last = Path(argv[-1])
         self.compiled = last.read_bytes() if last.is_file() else None
+        if "--load-custom-gcodes" in argv:
+            self.custom_gcodes = json.loads(Path(argv[argv.index("--load-custom-gcodes") + 1]).read_text())
         out_dir = Path(argv[argv.index("--outputdir") + 1])
         write_sliced(out_dir / argv[argv.index("--export-3mf") + 1])
         (out_dir / "result.json").write_text(json.dumps({"return_code": 0, "error_string": "success"}))
@@ -771,7 +774,7 @@ def test_bad_layer_temps_422(tmp_path):
     assert slicer.calls == []
 
 
-def test_a_tower_job_slices_the_layered_copy(tmp_path):
+def test_a_tower_job_hands_the_cli_its_layer_temps(tmp_path):
     stub = StudioStub()
     slicer = functools.partial(slice_isolated, popen=stub, killer=lambda proc: None)
     cfg, _, _, client = harness(tmp_path, slicer=slicer)
@@ -783,7 +786,6 @@ def test_a_tower_job_slices_the_layered_copy(tmp_path):
         z.writestr("3D/3dmodel.model", "<model/>")
     r = client.post("/slice", files=files(job(layer_temps=LAYERS), upload=upload.getvalue()), headers=AUTH)
     assert r.status_code == 200, r.text
-    assert stub.argv[-1].endswith("layered.3mf")
-    with zipfile.ZipFile(io.BytesIO(stub.compiled)) as z:
-        xml = z.read("Metadata/custom_gcode_per_layer.xml").decode()
-    assert 'top_z="11.2"' in xml and 'gcode="M104 S240"' in xml
+    assert stub.argv[-1].endswith(".3mf") and "layered" not in stub.argv[-1]
+    events = [(g["print_z"], g["extra"]) for g in stub.custom_gcodes["gcodes"]]
+    assert events == [(11.2, "M104 S245"), (21.2, "M104 S240")]
