@@ -9,6 +9,8 @@ access code, a token or a server path.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import time
 from collections.abc import Callable
@@ -20,7 +22,7 @@ from starlette.routing import Route
 
 from bambu_mcp.app_drying import ams_entries, drying_routes
 from bambu_mcp.config import Settings
-from bambu_mcp.foreign import note_text
+from bambu_mcp.foreign import FOREIGN_DIR, note_text, toolpath_file
 from bambu_mcp.messages import BUTTONS, control_buttons, start_buttons, stop_buttons
 from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.camera import CameraBusy
@@ -31,6 +33,7 @@ from bambu_mcp.proposal import slot_number
 from bambu_mcp.evaluation import GOALS
 from bambu_mcp.jobs import JobBusy, JobError
 from bambu_mcp.proposal import SlotUnusable
+from bambu_mcp.plate_refs import PlateRefRefused
 from bambu_mcp.service import sliced_on_server
 from bambu_mcp.spool_card import BadgeReader
 from bambu_mcp.store.db import Store
@@ -42,6 +45,8 @@ HISTORY_SHOWN = 12
 HISTORY_CUT = 5
 NOTES_SHOWN = 5
 PLATES_MAX = 50
+MODELS_SHOWN = 300  # catalog entries the tab reads at once, newest first (print tab v2 step 5)
+MODELS_BYTES = 192 * 1024  # and their JSON at most: under the chat's 256 KB data answer
 
 
 def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -> dict[str, Any]:
@@ -51,7 +56,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
     state = service.state
     code, symbol = store.currency()
     snapshot: dict[str, Any] = {
-        "status": _status_extras(_status(state, service.link_status), state, service),
+        "status": _status_extras(_status(state, service.link_status), state, service, store, settings),
         "printer": _printer(settings),
         "slots": _slots(state, store, settings, service),
         "ams": ams_entries(service, settings),
@@ -154,20 +159,106 @@ def _slot(number: int | str, tray: Any, spool: Spool | None, ask: bool,
             "color_name": spool.color_name,
             "color_hex": spool.color_hex,
             "remaining_g": round(spool.remaining_g),
+            "net_g": round(spool.net_g),
             "badges": badges(spool),
         },
     }
 
 
-def _status_extras(status: dict[str, Any], state: Any, service: Any) -> dict[str, Any]:
-    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts."""
+def _status_extras(status: dict[str, Any], state: Any, service: Any, store: Store,
+                   settings: Settings | None = None) -> dict[str, Any]:
+    """What the tab's hero needs beyond the MCP status: the slot feeding now, the plate, HMS texts, the
+    read-only telemetry, the job the running print came from, and a print started elsewhere's toolpaths."""
     tray = getattr(state, "tray_now", None)
     status["slot_in_use"] = tray + 1 if isinstance(tray, int) and 0 <= tray <= 15 else "external" if tray == 254 else None
     status["plate"] = getattr(state, "plate", None)
     text = getattr(service, "hms_text", None)
     for entry in status.get("hms") or []:
         entry["text"] = text(entry["code"]) if callable(text) else None
+    status["telemetry"] = _telemetry(state)
+    status["stage"] = _stage(state)
+    row = _running_print(state, store)
+    status["job_id"] = row.job_id if row else None
+    status["job_plate"] = row.plate if row else None
+    if row is not None and row.job_id is None and settings is not None:
+        status.update(_foreign_paths(toolpath_file(settings.data_dir / FOREIGN_DIR, row.id), row.id))
     return status
+
+
+def _foreign_paths(path: Path, print_id: int) -> dict[str, Any]:
+    """A print started elsewhere with toolpaths built: which print (the route's id, never a path), the file's
+    version (mtime in ms), its size in KB and the plate it holds. Empty without them, so the keys are absent."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            size = os.fstat(f.fileno())
+    except OSError:
+        return {}
+    if len(head) < 12 or head[:4] != b"CWTP":
+        return {}
+    return {"toolpath_print": print_id, "toolpath": round(size.st_mtime * 1000),
+            "toolpath_kb": math.ceil(size.st_size / 1024), "toolpath_plate": int.from_bytes(head[10:12], "little")}
+
+
+# stg_cur, the printer's step within a print, in the owner's words (the tab's stage waits while it prepares). The
+# codes are the community list of Bambu printers' stages (ha-bambulab, pybambu/const.py CURRENT_STAGE_IDS, no
+# official source); the P2S reported 11 at the start (tests/fixtures/p2s/running_layer0.json). 0 is printing,
+# -1 and 255 idle. Any other code is «Подготовка».
+STAGE_TEXTS: dict[int, str] = {
+    0: "Печать", 1: "Калибровка стола", 2: "Нагрев стола", 3: "Компенсация вибраций", 4: "Смена пластика",
+    5: "Пауза", 6: "Кончился пластик", 7: "Нагрев сопла", 8: "Калибровка экструзии", 9: "Сканирование стола",
+    10: "Проверка первого слоя", 11: "Определение пластины", 12: "Калибровка лидара", 13: "Парковка головы",
+    14: "Очистка сопла", 15: "Проверка температуры сопла", 16: "Пауза", 17: "Пауза: крышка",
+    18: "Калибровка лидара", 19: "Калибровка потока", 20: "Пауза: температура сопла",
+    21: "Пауза: температура стола", 22: "Выгрузка пластика", 23: "Пауза: пропуск шагов", 24: "Загрузка пластика",
+    25: "Калибровка моторов", 26: "Пауза: AMS не отвечает", 27: "Пауза: вентилятор", 28: "Пауза: камера",
+    29: "Охлаждение камеры", 30: "Пауза из G-code", 31: "Калибровка моторов", 32: "Пауза: пластик на сопле",
+    33: "Пауза: резак", 34: "Пауза: первый слой", 35: "Пауза: засор сопла", 40: "Калибровка стола",
+    47: "Калибровка стола", 48: "Калибровка стола", 49: "Нагрев камеры", 54: "Нагрев стола",
+    58: "Прогрев", 64: "Подготовка сопла", 69: "Охлаждение сопла", 70: "Парковка головы",
+    74: "Проверка стола", 76: "Прочистка сопла", 77: "Подготовка AMS", 82: "Стабилизация стола",
+}
+IDLE_STAGES = (-1, 255)
+
+
+def _stage(state: Any) -> dict[str, Any] | None:
+    """{code, text} of the printer's step, None until it says or while idle."""
+    code = getattr(state, "stage", None)
+    if not isinstance(code, int) or isinstance(code, bool) or code in IDLE_STAGES:
+        return None
+    return {"code": code, "text": STAGE_TEXTS.get(code, "Подготовка")}
+
+
+def _telemetry(state: Any) -> dict[str, Any]:
+    """Nozzle, bed and chamber in whole °C, fans in percent, the speed level: None where the printer has not said."""
+    def degrees(name: str) -> int | None:
+        value = getattr(state, name, None)
+        return round(value) if isinstance(value, int | float) else None
+
+    def plain(name: str) -> int | None:
+        value = getattr(state, name, None)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return {
+        "nozzle": degrees("nozzle_temp"), "nozzle_target": degrees("nozzle_target"),
+        "bed": degrees("bed_temp"), "bed_target": degrees("bed_target"), "chamber": degrees("chamber_temp"),
+        "fan_part": plain("fan_part"), "fan_aux": plain("fan_aux"), "fan_chamber": plain("fan_chamber"),
+        "speed_level": plain("speed_level"), "speed_percent": plain("speed_percent"),
+    }
+
+
+def _running_print(state: Any, store: Store) -> PrintRow | None:
+    """The open journal row of the print the state names, None without one. A print started elsewhere
+    has a row whose job_id is None."""
+    want = _identity_key((getattr(state, "subtask_name", None), getattr(state, "task_id", None),
+                          getattr(state, "gcode_start_time", None)))
+    if want == ("", "", ""):
+        return None
+    return next((r for r in store.open_prints() if _identity_key(r.identity) == want), None)
+
+
+def _identity_key(identity: tuple) -> tuple[str, ...]:
+    return tuple(str(part or "") for part in identity)
 
 
 def _tasks(service: Any) -> dict[str, Any]:
@@ -192,6 +283,14 @@ def _variants_shown(job: Job) -> list[dict[str, Any]] | None:
 
 def _num(value: object, digits: int) -> float | None:
     return round(float(value), digits) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _toolpath_kb(folder: Path) -> int | None:
+    """The kept toolpaths' size in KB rounded up, None without them: the tab's stage loads small ones itself."""
+    try:
+        return math.ceil((folder / TOOLPATH_FILE).stat().st_size / 1024)
+    except OSError:
+        return None
 
 
 def _toolpath_version(folder: Path) -> int | None:
@@ -228,6 +327,7 @@ def _job(job: Job, settings: Settings, service: Any = None) -> dict[str, Any]:
             "model_id": f"j-{job.id}" if model_path.is_file() else None,
             "on_server": sliced_on_server(settings, job), "slot": job.slot,
             "toolpath": toolpath,
+            "toolpath_kb": _toolpath_kb(folder) if toolpath is not None else None,
             "toolpath_failed": bool(job.sliced_file) and toolpath is None and (folder / TOOLPATH_FAILED).is_file(),
             "goal": _loads(job.goal_json).get("primary"),
             "progress": progress(job.id) if callable(progress := getattr(service, "eval_progress", None)) else None,
@@ -338,6 +438,16 @@ def _cut(snapshot: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
+def models_page(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The catalog as the tab reads it: the newest ``MODELS_SHOWN`` entries, cut further from the oldest
+    until their JSON fits ``MODELS_BYTES``. ``total`` counts them all, so the tab can say what it left out."""
+    shown = list(entries[:MODELS_SHOWN])
+    size = len(json.dumps(shown, ensure_ascii=False).encode())
+    while shown and size > MODELS_BYTES:
+        size -= len(json.dumps(shown.pop(), ensure_ascii=False).encode()) + 2  # the entry and its ", "
+    return {"models": shown, "total": len(entries)}
+
+
 def _loads(text: str | None) -> dict[str, Any]:
     try:
         value = json.loads(text) if text else None
@@ -347,6 +457,9 @@ def _loads(text: str | None) -> dict[str, Any]:
 
 
 # -- endpoints -------------------------------------------------------------------------
+
+
+PLATE_TYPE_MAX = 64
 
 
 def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera: Any = None) -> list[Route]:
@@ -405,7 +518,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         if not _MODEL_ID.fullmatch(model):
             return _refused(404, "нет такой модели")
         try:
-            job_id = service.start_model_job(model)
+            job_id = await service.start_model_job(model)
         except KeyError:
             return _refused(404, "нет такой модели, обнови список")
         except JobError as exc:
@@ -454,6 +567,30 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return _job_refusal(exc)
         return JSONResponse({"pending": True}, status_code=202)
 
+    async def plate_reference(request: Request) -> Response:
+        """Record a fresh frame of the empty bed as the plate type's reference (the tab's «Стол пуст, запомнить»)."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        plate_type = body.get("plate_type") if isinstance(body, dict) else 0
+        if plate_type is not None and not (isinstance(plate_type, str) and 1 <= len(plate_type) <= PLATE_TYPE_MAX):
+            return JSONResponse({"error": "plate_type must be a plate type name or null"}, status_code=422)
+        try:
+            answer = await service.remember_empty_plate(plate_type)
+        except PlateRefRefused as exc:
+            return JSONResponse({"error": " ".join(f"{line[:1].upper()}{line[1:]}." for line in exc.lines)},
+                                status_code=409)
+        return JSONResponse(answer)
+
+    async def plate_frame(request: Request) -> Response:
+        """The frame a pending start question's plate verdict was made on, by the question's message id."""
+        message_id = request.path_params["message_id"]
+        frame = service.start_frame(message_id) if message_id.isdigit() else None
+        if not frame:
+            return JSONResponse({"error": "снимка проверки стола нет"}, status_code=404)
+        return Response(frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     async def snapshot_to_telegram(_request: Request) -> Response:
         if not service.send_snapshot():
             return JSONResponse({"error": "снимок уже в очереди"}, status_code=409)
@@ -464,7 +601,7 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
         return found if found is not None else Catalog(settings, store)
 
     async def models_list(_request: Request) -> Response:
-        return JSONResponse({"models": catalog().entries()})
+        return JSONResponse(models_page(catalog().entries()))
 
     async def model_file(request: Request) -> Response:
         kind = request.path_params["kind"]
@@ -498,18 +635,33 @@ def app_routes(service: Any, store: Store, settings: Settings, mcp: Any, camera:
             return JSONResponse({"error": "траекторий нет, нарежь заново"}, status_code=404)
         return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
+    async def foreign_toolpath(request: Request) -> Response:
+        """A print started elsewhere's toolpaths, by its journal id: only that print's file, only while it is one
+        started elsewhere. Read here, never built here: the service built it when the print started."""
+        print_id = request.path_params["print_id"]
+        row = store.print_by_id(print_id) if print_id > 0 else None
+        path = toolpath_file(settings.data_dir / FOREIGN_DIR, print_id) if row is not None and row.job_id is None else None
+        if path is None or not path.is_file():
+            return JSONResponse({"error": "траекторий этой печати нет"}, status_code=404)
+        return Response(path.read_bytes(), media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+
     from bambu_mcp.app_catalogue import catalogue_routes
+    from bambu_mcp.app_prices import price_routes
     from bambu_mcp.app_spools import spool_routes
 
     return [
         *spool_routes(service, store, settings),
         *catalogue_routes(store),
+        *price_routes(service, store),
         *drying_routes(service, settings),
         Route("/v1/models", models_list, methods=["GET"]),
         Route("/v1/models/{model}/{kind}", model_file, methods=["GET"]),
         Route("/v1/camera.jpg", camera_jpeg, methods=["GET"]),
+        Route("/v1/plate-frame/{message_id}.jpg", plate_frame, methods=["GET"]),
+        Route("/v1/plate-reference", plate_reference, methods=["POST"]),
         Route("/v1/jobs/{job_id:int}/plates/{plate:int}.png", plate_png, methods=["GET"]),
         Route("/v1/jobs/{job_id:int}/toolpath.bin", toolpath, methods=["GET"]),
+        Route("/v1/prints/{print_id:int}/toolpath.bin", foreign_toolpath, methods=["GET"]),
         Route("/v1/snapshot", snapshot, methods=["GET"]),
         Route("/v1/capabilities", capabilities, methods=["GET"]),
         Route("/v1/pause", pause, methods=["POST"]),

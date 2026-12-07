@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -24,7 +24,7 @@ from bambu_mcp.journal import Journal
 from bambu_mcp.mcp_server import build_app
 from bambu_mcp.notify import LogNotifier, Press
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
-from bambu_mcp.printer.state import Hms, PrinterState, Tray
+from bambu_mcp.printer.state import AmsDryer, Hms, NozzleKind, PrinterState, Tray
 from bambu_mcp.service import ControlRefused, PrepareResult, PrintRefused, Service, StopRequest
 from bambu_mcp.slicer import SliceClient, SliceOutcome
 from bambu_mcp.store.db import Store
@@ -55,6 +55,7 @@ TOOL_NAMES = {
     "set_spool_weight",
     "catalogue_lines",
     "catalogue_line",
+    "spool_links",
     "add_catalogue_line",
     "remove_catalogue_line",
     "weigh_spool",
@@ -80,20 +81,39 @@ TOOL_NAMES = {
     "load_spool",
     "prepare_print",
     "pause_print",
+    "set_bed_temp",
     "request_stop",
     "dry_ams",
     "stop_drying",
     "mark_dried",
     "calibration_add",
+    "record_wizard",
     "calibrations",
     "calibration_set_active",
     "calibration_resolve",
+    "calibration_run_create",
+    "calibration_runs",
+    "calibration_run_pick",
+    "calibration_run_cancel",
+    "fit_results",
+    "attach_scan",
+    "scans",
+    "print_passport",
     "studio_presets_scan",
     "studio_preset_import",
     "export_presets",
+    "remember_empty_plate",
+    "check_plate",
+    "price_links",
+    "add_price_link",
+    "remove_price_link",
+    "check_prices",
+    "record_price",
+    "price_history",
 }
 DESTRUCTIVE_TOOLS = {
-    "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+    "prepare_print", "pause_print", "set_bed_temp", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+    "remove_price_link",
 }
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
@@ -101,6 +121,7 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "camera_snapshot",
     "print_history",
     "spools",
+    "spool_links",
     "plates",
     "job_status",
     "jobs",
@@ -108,8 +129,15 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "catalogue_line",
     "spool_weighings",
     "calibrations",
+    "scans",
+    "print_passport",
     "calibration_resolve",
+    "calibration_runs",
+    "fit_results",
     "studio_presets_scan",
+    "check_plate",
+    "price_links",
+    "price_history",
 }
 
 
@@ -177,7 +205,30 @@ class FakeService:
         self.calls.append(("prepare_print", job_id, plate))
         if self.control_error is not None:
             raise self.control_error
-        return PrepareResult("a" * 32, "🖨 Печатать «bracket»?", ["Цвет слота другой"])
+        return PrepareResult("a" * 32, "🖨 Печатать «bracket»?", ["Цвет слота другой"], self.plate_result)
+
+    plate_result = {"status": "occupied", "reason": None, "score": 40.0, "floor": 2.0, "shift": [0, 0],
+                    "blocks": [[9, 5]], "reference_at": 1.0}
+    plate_error: Exception | None = None
+    plate_frame: bytes | None = None
+
+    async def remember_empty_plate(self, plate_type=None) -> dict:
+        self.calls.append(("remember_empty_plate", plate_type))
+        if self.plate_error is not None:
+            raise self.plate_error
+        return {"plate_type": plate_type or "Textured PEI Plate", "taken_at": 5.0, "replaced": False}
+
+    async def check_plate(self, plate_type):
+        from bambu_mcp.plate_check import PlateVerdict
+
+        self.calls.append(("check_plate", plate_type))
+        return PlateVerdict("occupied", None, 40.0, 2.0, (0, 0), ((9, 5),)), self.plate_frame
+
+    async def set_bed_temp(self, target: int) -> dict:
+        self.calls.append(("set_bed_temp", target))
+        if self.control_error is not None:
+            raise self.control_error
+        return {"target_c": target, "bed_c": 30.0, "state": "FINISH"}
 
     async def pause_print(self) -> dict:
         self.calls.append(("pause_print",))
@@ -311,10 +362,13 @@ def test_lists_exact_tool_names(h):
 IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
-    "reset_settings", "pause_print", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
+    "reset_settings", "pause_print", "set_bed_temp", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
+    "calibration_run_cancel",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+# Tools that reach beyond the owner's printer, PC, database and chat: they fetch public shop pages.
+OPEN_WORLD = {"add_price_link", "check_prices"}
 
 
 def test_every_tool_declares_all_four_hints(h):
@@ -322,8 +376,8 @@ def test_every_tool_declares_all_four_hints(h):
         name, hints = tool["name"], tool["annotations"]
         for key in HINT_KEYS:
             assert isinstance(hints.get(key), bool), f"{name}: {key}"
-        # Only the owner's printer, PC, database and Telegram chat: a closed domain.
-        assert hints["openWorldHint"] is False, name
+        # The owner's printer, PC, database and Telegram chat are a closed domain, shop pages are not.
+        assert hints["openWorldHint"] is (name in OPEN_WORLD), name
         if hints["readOnlyHint"]:
             assert hints["destructiveHint"] is False, name
             assert hints["idempotentHint"] is True, name
@@ -353,6 +407,43 @@ def test_prepare_print_returns_the_confirmation_and_starts_nothing(h):
     assert h.service.calls == [("prepare_print", 5, 2)]
 
 
+def test_prepare_print_returns_plate_verdict(h):
+    result = h.call("prepare_print", job_id=5)
+    assert result["plate"]["status"] == "occupied" and result["plate"]["blocks"] == [[9, 5]]
+
+
+def test_remember_empty_plate_tool(h):
+    assert h.call("remember_empty_plate")["plate_type"] == "Textured PEI Plate"
+    assert h.call("remember_empty_plate", plate_type="Cool Plate")["plate_type"] == "Cool Plate"
+    assert h.service.calls[-2:] == [("remember_empty_plate", None), ("remember_empty_plate", "Cool Plate")]
+
+
+def test_remember_empty_plate_refused_is_tool_error(h):
+    from bambu_mcp.service import PlateRefRefused
+
+    h.service.plate_error = PlateRefRefused(["принтер печатает"], "printer is RUNNING, not idle")
+    result = h.call_raw("remember_empty_plate")
+    assert result["isError"] is True and "not idle" in result["content"][0]["text"]
+
+
+def test_check_plate_tool_returns_verdict_and_image(h):
+    from plate_frames import plate
+
+    h.service.plate_frame = plate(size=(320, 180))
+    result = h.call_raw("check_plate")
+    assert not result.get("isError")
+    text, image = result["content"]
+    assert json.loads(text["text"])["status"] == "occupied"
+    assert image["type"] == "image" and base64.b64decode(image["data"])[:2] == b"\xff\xd8"
+    assert h.service.calls[-1] == ("check_plate", None)
+
+
+def test_check_plate_tool_without_a_frame_has_no_image(h):
+    h.service.plate_frame = None
+    result = h.call_raw("check_plate")
+    assert [c["type"] for c in result["content"]] == ["text"]
+
+
 def test_upload_to_printer_tool_starts_nothing(h):
     result = h.call("upload_to_printer", job_id=5)
     assert result["file"] == "bracket-5-p1.gcode.3mf"
@@ -370,6 +461,15 @@ def test_pause_and_request_stop_tools(h):
     assert stop["confirm_id"] == "b" * 32 and "Остановить" in stop["text"]
     assert "nothing" in stop["note"].lower() and "Telegram" in stop["note"]
     assert h.service.calls == [("pause_print",), ("request_stop",)]
+
+
+def test_set_bed_temp_tool(h):
+    sent = h.call("set_bed_temp", target=55)
+    assert sent == {"sent": "bed_temp", "target_c": 55, "bed_c": 30.0, "state": "FINISH"}
+    assert h.service.calls == [("set_bed_temp", 55)]
+    h.service.control_error = ControlRefused("the printer is RUNNING: the print's G-code sets the bed")
+    refused = h.call_raw("set_bed_temp", target=55)
+    assert refused.get("isError") is True and "RUNNING" in refused["content"][0]["text"]
 
 
 @pytest.mark.parametrize(
@@ -401,6 +501,9 @@ def test_printer_status_has_no_secrets(h):
     assert status["percent"] == 42
     assert status["job_name"] == "bracket"
     assert [e["code"] for e in status["hms"]] == ["0300_0100_0001_0001"]
+    assert status["nozzle_kind"] is None
+    h.service.state = replace(h.service.state, nozzle_kind=NozzleKind("hardened", "standard"))
+    assert h.call("printer_status")["nozzle_kind"] == {"material": "hardened", "flow": "standard"}
     raw = json.dumps(result)
     for secret in (ACCESS_CODE, SERIAL, SECRETS.host, "pc-token-abc", "notify-token-xyz"):
         assert secret not in raw
@@ -416,7 +519,19 @@ def test_ams_status_shows_mapped_spools(h):
     assert trays[0]["spool"]["color_name"] == "Red"
     assert trays[0]["remain_pct"] == 80
     assert trays[1]["spool"] is None
+    assert [t["cali_idx"] for t in trays] == [None, None]
     assert h.call("map_slot", ams=0, slot=0, spool_id=None)["spool"] is None
+
+
+def test_ams_status_shows_cali_idx_and_humidity(h):
+    h.service.state = replace(
+        h.service.state,
+        trays=(Tray(0, 0, "PLA", "FF0000FF", 80, cali_idx=7), Tray(0, 1, "PETG", None, None, cali_idx=-1)),
+        dryers=(AmsDryer(0, "off", None, None, None, None, (), humidity_pct=13.0),),
+    )
+    result = h.call("ams_status")
+    assert [t["cali_idx"] for t in result["trays"]] == [7, -1]
+    assert result["dryers"][0]["humidity_pct"] == 13.0
 
 
 def test_camera_snapshot_returns_jpeg_image(h):
@@ -475,6 +590,9 @@ def test_catalogue_line_full_and_unknown(h):
     line = h.call("catalogue_line", line_id="sunlu-petg")
     assert line["brand"] == "SUNLU" and line["nozzle_c"] == [240, 260] and line["notes"]
     assert line["tips"] and all(isinstance(t, str) for t in line["tips"])
+    assert (line["effect"], line["colour_effects"], line["effect_factor"], line["abrasive"]) == (None, {}, 1.0, False)
+    cf = h.call("catalogue_line", line_id="sunlu-pla-cf")
+    assert (cf["effect"], cf["effect_factor"], cf["abrasive"]) == ("cf", 0.7, True)
     missing = h.call_raw("catalogue_line", line_id="nope")
     assert missing["isError"] is True and "nope" in missing["content"][0]["text"]
 
@@ -1136,10 +1254,13 @@ class CountingWaker:
 class JobHarness(Harness):
     """The MCP app on a real ``Service`` (fake slicer and waker, no printer link)."""
 
-    def __init__(self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None) -> None:
+    def __init__(
+        self, tmp_path, *, jobs_root: Path | None = None, ready_root: Path | None = None,
+        scans_root: Path | None = None,
+    ) -> None:
         self.settings = Settings(
             data_dir=tmp_path, power_w={"PLA": 200.0, "PETG": 230.0}, jobs_root_allowed=jobs_root,
-            ready_3mf_root=ready_root,
+            ready_3mf_root=ready_root, scans_root=scans_root,
         )
         self.store = Store(tmp_path / "bambu.db")
         self.store.migrate()
@@ -1219,7 +1340,8 @@ def test_create_job_from_a_path_inside_the_root(tmp_path):
         refused = harness.error("create_job", manifest_path=str(outside))
     jobs = harness.store.jobs(10)
     harness.store.close()
-    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new"}
+    assert created == {"job_id": jobs[0].id, "name": "lamp-arm", "kind": "part", "status": "new",
+                       "role_map_note": None}
     assert len(jobs) == 1
     assert "absolute" in relative
     assert "outside the allowed jobs root" in refused
@@ -1437,6 +1559,16 @@ def test_job_status_without_a_mismatch_has_no_warning(jh):
     assert jh.call("job_status", job_id=job_id)["warning"] is None
 
 
+def test_job_status_shows_the_lint_or_null(jh):
+    job_id = jh.add_job()
+    jh.call("slice_job", job_id=job_id)
+    jh.wait_status(job_id, "sliced")
+    assert jh.call("job_status", job_id=job_id)["lint"] is None
+    result = json.loads(jh.store.job(job_id).result_json)
+    jh.store.update_job(job_id, result_json=json.dumps({**result, "lint": {"1": {"layers": 4}}}))
+    assert jh.call("job_status", job_id=job_id)["lint"] == {"1": {"layers": 4}}
+
+
 # -- the owner's slot choice (Task 12) --------------------------------------------------
 
 
@@ -1584,7 +1716,7 @@ def test_evaluate_job_tool_returns_table(jh):
     kit = create_job_from_bytes(jh.store, jh.settings, json.dumps(raw).encode("utf-8"), THREE_MF).id
     assert "parts only" in jh.error("evaluate_job", job_id=kit)
     tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
-    assert set(tools["evaluate_job"]["inputSchema"]["properties"]) == {"job_id", "goal", "settings"}
+    assert set(tools["evaluate_job"]["inputSchema"]["properties"]) == {"job_id", "goal", "settings", "roles"}
     assert set(tools["choose_variant"]["inputSchema"]["properties"]) == {"job_id", "n"}
 
 
@@ -2089,6 +2221,70 @@ def test_calibration_resolve_shows_layers_and_sources(h):
     assert "nozzle_diameter" in _err(h.call_raw("calibration_resolve", spool_id=spool["id"]))
 
 
+def test_record_wizard_flow_ratio_line_scope(h):
+    spool = _line_spool(h)
+    got = h.call("record_wizard", spool_id=spool["id"], flow_ratio=0.97, max_volumetric_speed=18,
+                 nozzle_diameter="0.4", measured_on="2026-12-05", notes="pass 2")
+    cal = got["calibration"]
+    assert (cal["line_id"], cal["scope"], cal["scope_key"], cal["nozzle_type"]) == ("sunlu-petg", "line", "", "standard")
+    assert cal["values"] == {"filament_flow_ratio": 0.97, "filament_max_volumetric_speed": 18}
+    assert cal["test"] == "Studio wizard: flow ratio, max volumetric speed"
+    assert (cal["measured_on"], cal["notes"], cal["active"]) == ("2026-12-05", "pass 2", True)
+    assert got["preset_name"] == "BMCP SUNLU PETG @P2S 0.4"
+    assert h.call("calibrations", line_id="sunlu-petg")["calibrations"][0]["id"] == cal["id"]
+    k = h.call("record_wizard", spool_id=spool["id"], pressure_advance=0.03, scope="spool", nozzle_diameter=0.4)
+    assert k["calibration"]["test"] == "Studio wizard: flow dynamics"
+    assert k["calibration"]["scope_key"] == str(spool["id"])
+    assert k["preset_name"] == f"BMCP SUNLU PETG #{spool['id']} @P2S 0.4"
+
+
+def test_record_wizard_takes_the_printer_nozzle_when_not_named(h):
+    spool = _line_spool(h)
+    h.service.state = replace(h.service.state, nozzle_diameter="0.4")
+    got = h.call("record_wizard", spool_id=spool["id"], flow_ratio=0.97)
+    assert got["calibration"]["nozzle_diameter"] == "0.4"
+
+
+def test_record_wizard_without_reported_nozzle_asks_for_it(h):
+    spool = _line_spool(h)
+    h.service.state = replace(h.service.state, nozzle_diameter=None)
+    assert "pass nozzle_diameter" in _err(h.call_raw("record_wizard", spool_id=spool["id"], flow_ratio=0.97))
+
+
+def test_record_wizard_refuses_unlinked_spool(h):
+    unlinked = h.call("add_spool", brand="X", material="PLA", net_g=1000, color_name="X", color_hex="#000000",
+                      price_uah=1.0)
+    err = _err(h.call_raw("record_wizard", spool_id=unlinked["id"], flow_ratio=0.97, nozzle_diameter="0.4"))
+    assert f"spool {unlinked['id']} has no catalogue line" in err and "spool_links" in err and "line_id" in err
+    assert "no spool 999" in _err(h.call_raw("record_wizard", spool_id=999, flow_ratio=0.97, nozzle_diameter="0.4"))
+    assert h.call("calibrations", include_inactive=True)["calibrations"] == []
+
+
+def test_record_wizard_colour_scope_needs_slug(h):
+    plain = _line_spool(h)
+    err = _err(h.call_raw("record_wizard", spool_id=plain["id"], flow_ratio=0.97, scope="colour",
+                          nozzle_diameter="0.4"))
+    assert "update_spool(colour_slug=...)" in err
+    err = _err(h.call_raw("record_wizard", spool_id=plain["id"], flow_ratio=0.97, scope="batch",
+                          nozzle_diameter="0.4"))
+    assert "update_spool(batch=...)" in err
+    full = _line_spool(h, colour_slug="black", batch="B7")
+    by_colour = h.call("record_wizard", spool_id=full["id"], flow_ratio=0.97, scope="colour", nozzle_diameter="0.4")
+    assert by_colour["calibration"]["scope_key"] == "black"
+    by_batch = h.call("record_wizard", spool_id=full["id"], flow_ratio=0.96, scope="batch", nozzle_diameter="0.4")
+    assert by_batch["calibration"]["scope_key"] == "B7"
+    assert "scope" in _err(h.call_raw("record_wizard", spool_id=full["id"], flow_ratio=0.97, scope="roll",
+                                      nozzle_diameter="0.4"))
+
+
+def test_record_wizard_out_of_range_refused(h):
+    spool = _line_spool(h)
+    assert "filament_flow_ratio" in _err(h.call_raw("record_wizard", spool_id=spool["id"], flow_ratio=1.5,
+                                                    nozzle_diameter="0.4"))
+    assert "at least one" in _err(h.call_raw("record_wizard", spool_id=spool["id"], nozzle_diameter="0.4"))
+    assert h.call("calibrations", include_inactive=True)["calibrations"] == []
+
+
 def test_studio_presets_scan_lists_the_agent_answer(h):
     h.service.slicer.presets = [{"name": "Elegoo PLA Black P2S", "inherits": "Generic PLA @BBL P2S",
                                  "account": "1234", "values": {"filament_flow_ratio": 1.0189},
@@ -2266,3 +2462,326 @@ def test_update_spool_clear_refusals_save_nothing(h):
     assert "bought_on" in _err(h.call_raw("update_spool", spool_id=spool["id"], bought_on="2999-01-01",
                                           batch="B2"))
     assert h.call("spools")["spools"][0]["batch"] == "B1"
+
+
+def test_attach_scan_and_scans_tools(tmp_path):
+    from banding_images import png, wall
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (root / "wall.png").write_bytes(png(wall(), dpi=25.4 * 25))
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+    print_id = harness.store.open_print(("coupon", "t1", "g1"), datetime(2026, 12, 4), "external")
+    with harness.client:
+        done = harness.call("attach_scan", print_id=print_id, path=str(root / "wall.png"), layer_height_mm=0.2)
+        listed = harness.call("scans", print_id=print_id)
+        no_height = harness.error("attach_scan", print_id=print_id, path=str(root / "wall.png"))
+        missing = harness.error("scans", print_id=999)
+    harness.store.close()
+    assert done["analysed"] is True and done["report"]["kind"] == "clean"
+    assert "чисто" in done["text"] and "DPI" in done["text"]
+    assert [s["scan_id"] for s in listed["scans"]] == [done["scan_id"]]
+    assert listed["scans"][0]["text"] == done["text"]
+    assert "layer_height_mm" in no_height
+    assert "999" in missing
+    assert (tmp_path / "data" / "scans" / f"{done['scan_id']}.png").exists()
+
+
+def test_attach_scans_analyse_one_at_a_time(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from bambu_mcp import mcp_server
+
+    root = tmp_path / "scans_in"
+    root.mkdir()
+    (tmp_path / "data").mkdir()
+    state = {"running": 0, "peak": 0}
+    guard = threading.Lock()
+
+    def slow_attach(*args, **kwargs):
+        with guard:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+        time.sleep(0.15)
+        with guard:
+            state["running"] -= 1
+        raise mcp_server.ScanError("stub")
+
+    monkeypatch.setattr(mcp_server, "attach_scan_file", slow_attach)
+    harness = JobHarness(tmp_path / "data", scans_root=root)
+
+    with harness.client:
+        first = threading.Thread(target=harness.call_raw, args=("attach_scan",), kwargs={"print_id": 1, "path": "x"})
+        first.start()
+        harness.call_raw("attach_scan", print_id=1, path="x")
+        first.join()
+    harness.store.close()
+    assert state["peak"] == 1
+
+
+def test_attach_scan_off_without_root(tmp_path):
+    harness = JobHarness(tmp_path)
+    with harness.client:
+        text = harness.error("attach_scan", print_id=1, path=str(tmp_path / "x.png"))
+    harness.store.close()
+    assert "scans_root" in text
+
+
+def test_print_passport_tool(tmp_path):
+    harness = JobHarness(tmp_path)
+    print_id = harness.store.open_print(("studio-thing", "t1", "g1"), datetime(2026, 12, 5), "external")
+    with harness.client:
+        got = harness.call("print_passport", print_id=print_id)
+        missing = harness.error("print_passport", print_id=999)
+    harness.store.close()
+    assert got["print"]["id"] == print_id and got["model"] is None and got["k"] == "не отслеживается до KB stage 3"
+    assert "999" in missing
+
+
+# -- roles, copies and tower (Task 11) -------------------------------------------------------
+
+
+def add_role_job(jh: JobHarness, tmp_path: Path, *, sidecar: bool = True, **changes) -> int:
+    from roles_fixtures import part
+
+    folder = tmp_path / "cad"
+    folder.mkdir(exist_ok=True)
+    path, roles, manifest = part(folder)
+    manifest.update({"roles": "box.roles.json", **changes})
+    return create_job_from_bytes(
+        jh.store, jh.settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles if sidecar else None
+    ).id
+
+
+def test_job_status_says_whether_the_role_map_was_kept(jh, tmp_path):
+    kept = jh.call("job_status", job_id=add_role_job(jh, tmp_path))
+    assert (kept["role_map"], kept["role_map_note"]) == ("kept", None)
+    unread = jh.call("job_status", job_id=add_role_job(jh, tmp_path, sidecar=False))
+    assert unread["role_map"] == "unread"
+    assert unread["role_map_note"] == "role map box.roles.json not kept: the role map was not sent"
+    plain = jh.call("job_status", job_id=jh.add_job())
+    assert (plain["role_map"], plain["role_map_note"]) == (None, None)
+    tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
+    assert "role_map" in tools["job_status"]["description"]
+
+
+def test_create_job_result_carries_the_role_map_note(tmp_path):
+    from roles_fixtures import part
+
+    root = tmp_path / "builds"
+    (root / "box").mkdir(parents=True)
+    _path, _roles, manifest = part(root / "box")  # the sidecar is not written next to the manifest
+    manifest.update({"roles": "box.roles.json"})
+    (root / "box" / "box.print.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", jobs_root=root)
+    with harness.client:
+        created = harness.call("create_job", manifest_path=str(root / "box" / "box.print.json"))
+    harness.store.close()
+    assert created["role_map_note"].startswith("role map box.roles.json not kept: ")
+
+
+def test_mcp_slice_job_roles_flag_is_stored(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    assert jh.call("job_status", job_id=job_id)["compile"] is None
+    assert jh.call("slice_job", job_id=job_id, roles=True)["status"] == "slicing"
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": None, "tower": None}
+    assert jh.slicer.requests[-1].compile["paint"]["enforce"] == [[10, 12]]
+    status = jh.call("job_status", job_id=job_id)
+    assert status["compile"] == {"roles": True, "copies": None, "tower": None}
+    assert status["compiler_lines"][0] == "шов в канале"
+
+    assert jh.error("slice_job", job_id=job_id, copies=9) == "copies must be 1..4"
+    assert jh.store.job(job_id).status == "sliced"  # refused before anything changed
+    jh.call("slice_job", job_id=job_id, copies=2)
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    assert jh.slicer.requests[-1].compile["copies"] == 2
+    jh.call("slice_job", job_id=job_id, tower=True)  # one named: the other is reset
+    jh.wait_status(job_id, "sliced")
+    assert json.loads(jh.store.job(job_id).compile_json) == {"roles": True, "copies": None, "tower": True}
+
+    readymade = jh.add_job(hints={})
+    assert "cad-workshop part" in jh.error("slice_job", job_id=readymade, copies=2)
+    multi = add_role_job(jh, tmp_path, filaments=[
+        {"index": 1, "material": "PETG", "color": "#FFFFFF"}, {"index": 2, "material": "PETG", "color": "#000000"},
+    ])
+    assert "one filament" in jh.error("slice_job", job_id=multi, tower=True)
+    assert jh.store.job(multi).compile_json is None
+    tools = {t["name"]: t for t in jh.rpc("tools/list")["tools"]}
+    assert {"roles", "copies", "tower"} <= set(tools["slice_job"]["inputSchema"]["properties"])
+    for name in ("slice_job", "evaluate_job"):
+        assert "roles" in tools[name]["description"]
+
+
+def test_mcp_evaluate_job_roles_flag(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    result = jh.call("evaluate_job", job_id=job_id, roles=True)
+    assert result["status"] == "done"
+    assert json.loads(jh.store.job(job_id).compile_json)["roles"] is True
+    assert jh.slicer.requests and all(r.compile is not None for r in jh.slicer.requests)
+
+
+def test_mcp_roles_default_leaves_the_choice_unmade(jh, tmp_path):
+    job_id = add_role_job(jh, tmp_path)
+    jh.call("slice_job", job_id=job_id)
+    jh.wait_status(job_id, "sliced")
+    assert jh.store.job(job_id).compile_json is None  # roles_default (false) applies
+    assert jh.slicer.requests[-1].compile is None
+
+
+def test_create_job_reads_the_role_facts_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+
+    from roles_fixtures import part
+
+    from bambu_mcp import rolemap
+
+    seen: list[bool] = []
+    real = rolemap.role_facts
+
+    def recording(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen.append(True)
+        except RuntimeError:
+            seen.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rolemap, "role_facts", recording)
+    root = tmp_path / "builds"
+    (root / "box").mkdir(parents=True)
+    _path, sidecar, manifest = part(root / "box")
+    manifest.update({"roles": "box.roles.json"})
+    (root / "box" / "box.roles.json").write_bytes(sidecar)
+    (root / "box" / "box.print.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", jobs_root=root)
+    with harness.client:
+        created = harness.call("create_job", manifest_path=str(root / "box" / "box.print.json"))
+    harness.store.close()
+    assert created["role_map_note"] is None
+    assert seen == [False]
+
+
+# -- calibration runs (filament KB stage 5B) -----------------------------------------
+
+
+def _run(h, kind="retraction", values=(0.2, 0.4, 0.6), status="ready", variable="filament_retraction_length",
+         material="PETG", plan=None):
+    spool = h.store.add_spool("SUNLU", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    h.store.update_spool(spool, line_id="sunlu-petg")
+    run = h.store.add_run(kind=kind, line_id="sunlu-petg", spool_id=spool, slot=1, nozzle_diameter="0.4",
+                          nozzle_type="standard", material=material, variable=variable,
+                          plan=plan or {"values": list(values)}, process="0.20mm Standard @BBL P2S",
+                          now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    jobs = []
+    for v in values if kind == "retraction" else (None,):
+        job_id = h.store.add_job(f"cal-{v}", "part", "{}", "0" * 64, datetime(2026, 12, 6, tzinfo=timezone.utc))
+        h.store.add_run_job(run.id, job_id, v)
+        jobs.append(job_id)
+    if status != "building":
+        h.store.set_run_status(run.id, status, now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    return run.id, jobs
+
+
+def test_calibration_run_pick_writes_the_calibration_and_closes_the_run(h):
+    run_id, _jobs = _run(h)
+    out = h.call("calibration_run_pick", run_id=run_id, value=0.4)
+    record = out["record"]
+    assert record["values"] == {"filament_retraction_length": 0.4} and record["active"] is True
+    assert record["test"].startswith(f"retraction run #{run_id}") and "0.20mm Standard @BBL P2S" in record["test"]
+    assert out["run"]["status"] == "done" and out["run"]["winner"] == 0.4
+    assert out["run"]["record"]["id"] == record["id"]
+    assert out["unprinted"] == [0.2, 0.4, 0.6] and "Не печатались: 0.2, 0.4, 0.6" in out["text"]
+    assert "—" not in out["text"] and ";" not in out["text"]
+    (cal,) = h.call("calibrations", line_id="sunlu-petg")["calibrations"]
+    assert cal["id"] == record["id"]
+
+
+def test_calibration_run_pick_refuses_a_value_off_the_plan_and_a_closed_run(h):
+    run_id, _ = _run(h)
+    text = _err(h.call_raw("calibration_run_pick", run_id=run_id, value=0.7))
+    assert "0.7" in text and "0.2, 0.4, 0.6" in text
+    assert h.store.run(run_id).status == "ready"
+    h.store.set_run_status(run_id, "cancelled", now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+    assert "отменён" in _err(h.call_raw("calibration_run_pick", run_id=run_id, value=0.4))
+    assert "нет" in _err(h.call_raw("calibration_run_pick", run_id=999, value=0.4))
+
+
+def test_calibration_run_pick_of_a_fit_stores_the_raw_value_and_names_the_key(h):
+    run_id, _ = _run(h, kind="fit", values=(0.0, 0.05, 0.1), variable="press_fit_mm",
+                     plan={"values": [0.0, 0.05, 0.1], "feature": "press"})
+    out = h.call("calibration_run_pick", run_id=run_id, value=0.05)
+    assert out["record"]["value"] == 0.05 and out["record"]["feature"] == "press"
+    assert out["record"]["material"] == "PETG" and out["record"]["active"] is True
+    assert "press_fit_mm для PETG" in out["text"] and "clearance_add_mm" in out["text"]
+    (fit,) = h.call("fit_results", material="petg")["fit_results"]
+    assert fit["id"] == out["record"]["id"]
+    assert h.call("calibrations")["calibrations"] == []
+
+
+def test_calibration_run_cancel_twice_is_fine(h):
+    run_id, _ = _run(h)
+
+    def cancel(rid):
+        run = h.store.run(rid)
+        if run is None:
+            raise KeyError(rid)
+        if run.status != "cancelled":
+            if not run.open:
+                raise ValueError(f"прогон #{rid} уже закрыт ({run.status}), отменять нечего")
+            h.store.set_run_status(rid, "cancelled", now=datetime(2026, 12, 6, tzinfo=timezone.utc))
+        return h.store.run(rid)
+
+    h.service.cancel_calibration_run = cancel
+    assert h.call("calibration_run_cancel", run_id=run_id)["status"] == "cancelled"
+    assert h.call("calibration_run_cancel", run_id=run_id)["status"] == "cancelled"
+    assert "нет" in _err(h.call_raw("calibration_run_cancel", run_id=999))
+
+
+def test_calibration_run_create_and_list(h):
+    calls = []
+
+    def start(kind, slot, **kw):
+        calls.append((kind, slot, kw))
+        if kind == "nope":
+            raise ValueError("kind: один из temp_tower, retraction, fit, а не 'nope'")
+        run_id, _ = _run(h, status="building")
+        return h.store.run(run_id)
+
+    h.service.start_calibration_run = start
+    out = h.call("calibration_run_create", kind="retraction", slot=1, values=[0.2, 0.4, 0.6])
+    assert out["status"] == "building" and out["plan"] == {"values": [0.2, 0.4, 0.6]}
+    assert [j["value"] for j in out["jobs"]] == [0.2, 0.4, 0.6]
+    assert all(j["printed"] is False for j in out["jobs"])
+    assert calls[0][2]["values"] == [0.2, 0.4, 0.6] and calls[0][2]["variable"] == "length"
+    assert "kind" in _err(h.call_raw("calibration_run_create", kind="nope", slot=1))
+    (listed,) = h.call("calibration_runs", open_only=True)["runs"]
+    assert listed["id"] == out["id"]
+    assert h.call("calibration_runs", run_id=out["id"])["runs"][0]["id"] == out["id"]
+    assert "нет" in _err(h.call_raw("calibration_runs", run_id=999))
+
+
+def test_spool_links_lists_only_unlinked_active_spools(h):
+    cols = {"color_hex": "#FF0000", "price_uah": 600, "net_g": 1000}
+    h.call("add_spool", line_id="sunlu-petg", spool_kind="plastic", color_name="Blue", **cols)
+    unlinked = h.call("add_spool", brand="Sunlu", material="PETG", color_name="Grey", **cols)
+    retired = h.call("add_spool", brand="Sunlu", material="PETG", color_name="Old", **cols)
+    h.call("update_spool", spool_id=retired["id"], active=False)
+    odd = h.call("add_spool", brand="555", material="PETG", color_name="Black", **cols)
+    result = h.call("spool_links")
+    assert result["linked"] == 1
+    by_id = {e["spool"]["id"]: e for e in result["unlinked"]}
+    assert set(by_id) == {unlinked["id"], odd["id"]}
+    assert any(c["line_id"] == "sunlu-petg" for c in by_id[unlinked["id"]]["candidates"])
+    assert "hint" not in by_id[unlinked["id"]]
+    assert by_id[odd["id"]]["candidates"] == []
+    assert "add_catalogue_line" in by_id[odd["id"]]["hint"] and "555" in by_id[odd["id"]]["hint"]
+    assert {sp.id: sp.line_id for sp in h.store.spools(active_only=False)}[unlinked["id"]] is None  # read only
+    known_brand = h.call("add_spool", brand="Sunlu", material="PVA", color_name="Red", **cols)
+    hint = {e["spool"]["id"]: e for e in h.call("spool_links")["unlinked"]}[known_brand["id"]]["hint"]
+    assert hint == "У Sunlu в каталоге нет линейки из PVA. Можно создать свою через add_catalogue_line."

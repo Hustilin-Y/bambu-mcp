@@ -23,9 +23,9 @@ import secrets as _secrets
 import shutil
 import signal
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -36,9 +36,15 @@ from bambu_mcp import models as models_module
 from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
-from bambu_mcp.catalogue import Catalogue, Line, effective_hygroscopic, load_builtin
+from bambu_mcp import rolemap
+from bambu_mcp.calibration_runs import guard_lines, tower_job_temps
+from bambu_mcp.calibration_service import RUN_JOB_FIXED, RunDriver, kind_text, value_text
+from bambu_mcp.catalogue import Catalogue, Line, load_builtin
 from bambu_mcp.catalogue.local import catalogue_for
+from bambu_mcp.compiler import MAX_COPIES, RolePlan, Small, plan_roles
 from bambu_mcp.config import Secrets, Settings, with_country
+from bambu_mcp.prices import track as price_track
+from bambu_mcp.prices.fetch import new_client as new_prices_client
 from bambu_mcp.cost import (
     CostBreakdown,
     CurrencyMismatch,
@@ -62,7 +68,7 @@ from bambu_mcp.evaluation import (
     strength_proxy,
 )
 from bambu_mcp.filament_resolve import Resolution, resolve
-from bambu_mcp.foreign import Plan, file_picker, plate_plan
+from bambu_mcp.foreign import FOREIGN_DIR, Plan, file_picker, foreign_toolpaths, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
 from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
@@ -82,7 +88,9 @@ from bambu_mcp.messages import (
     UNLOAD_DONE_TEXT,
     UNLOAD_STALE_TEXT,
     drying_reminder,
+    currency_label,
     low_stock_notice,
+    price_drop_notice,
     unload_buttons,
     eval_buttons,
     fit_question,
@@ -95,6 +103,7 @@ from bambu_mcp.messages import (
     md_literal,
     plate_buttons,
     plate_question,
+    plate_tip,
     post_print_buttons,
     print_buttons,
     reset_buttons,
@@ -108,7 +117,11 @@ from bambu_mcp.messages import (
     render_stop_confirmation,
     render_variants,
     goal_warning,
+    SMALL_COPIES,
     slot_buttons,
+    single_part_buttons,
+    small_part_buttons,
+    small_part_line,
     spool_buttons,
     spool_question,
     start_buttons,
@@ -130,8 +143,12 @@ from bambu_mcp.printer.link import (
     LinkStatus,
     PrinterLink,
     PrinterNotConnected,
+    print_flags_sent,
 )
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply
+from bambu_mcp.plate_check import PlateVerdict, judge, too_dark
+from bambu_mcp.plate_refs import PlateRefRefused, PlateRefs
+from bambu_mcp.scans import locked
+from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply, nozzle_hardened
 from bambu_mcp.printgate import (
     ControlRefused,
     PrintFileError,
@@ -176,6 +193,15 @@ from bambu_mcp.slicer import (
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
+from bambu_mcp.effects import effect_of
+from bambu_mcp.material_checks import (
+    abrasive_problem,
+    dry_due_days,
+    drying_note,
+    printer_k_note,
+    strength_note,
+    stronger_spool,
+)
 from bambu_mcp.materials import dry_settings
 
 log = logging.getLogger(__name__)
@@ -184,7 +210,6 @@ DEFAULT_ENV = "/srv/bambu/.env"
 DB_NAME = "bambu.db"
 SNAPSHOT_NAME = "snapshot.jpg"
 LOCAL_KEY_META = "control_local"
-FOREIGN_DIR = "foreign"  # under data_dir: the file of a print started elsewhere, while it is read
 FOREIGN_FETCH_TIMEOUT_S = 300.0
 SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY, EventKind.FINISHED, EventKind.FAILED})
 SNAP_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY})  # their message has "📷 Снимок сейчас"
@@ -196,6 +221,8 @@ TARIFF_CHECK_INTERVAL_S = 24 * 3600
 DRY_REMIND_CHECK_INTERVAL_S = 10 * 60
 LOW_STOCK_BASELINE_META_KEY = "low_stock_baseline"  # set once the spools already low were stamped silently
 LOW_STOCK_CHECK_INTERVAL_S = 10 * 60  # the safety net: the hooks after a booking or a weighing do the work
+PRICES_META_KEY = "prices_run_on"  # ISO date (owner's time) of the last daily price run
+PRICES_TICK_S = 3600  # the price loop wakes at least this often, so clock and timezone changes count
 DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
 MAX_BUTTONS = 24  # service-notify limit per message
@@ -234,6 +261,10 @@ _WAKE_TEXTS = {
     "not_configured": "ПК выключен, а шлюз для пробуждения не настроен",
 }
 ATTACHMENTS_DIR = "outbox-files"  # data_dir/<this>/<sha256 of the dedupe key>/<file>
+ATTACHMENT_KINDS = frozenset({"job_sliced", "print_confirm"})  # outbox kinds that may carry stored files
+PLATE_FRAME_NAME = "plate.jpg"  # the bed frame under a start question the check did not judge empty
+PLATE_FRAMES_DIR = "plate_frames"  # data_dir/<this>/<confirmation id>.jpg: the frame each verdict was made on
+PLATE_FRAMES_KEEP_S = 3600.0  # older ones are swept at the next start question (a question lives 10 minutes)
 # Printing (phase 3).
 PRINT_CACHE_DIR = "print-cache"  # data_dir/<this>/<sliced file>, fetched from the PC
 BUILD_POLL_S = 3.0  # a PC build's status is read this often
@@ -346,6 +377,8 @@ class Link(Protocol):
 
     def pause(self) -> None: ...
 
+    def set_bed_temp(self, target: int) -> dict: ...
+
     def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict: ...
 
     def dry_stop(self, ams: int) -> dict: ...
@@ -418,6 +451,12 @@ class SlicePlan:
     # The generated preset of each linked spool (filament_resolve), None for an unlinked one:
     # one entry for a single-filament job with a spool, else aligned with ``presets``.
     resolutions: tuple[Resolution | None, ...] = ()
+    # What the part compiler adds (``Service._role_plan``): its overrides go over ``settings`` in the
+    # request only, so ``settings`` (stored as ``settings_json``) never holds a role key. None: nothing.
+    role_plan: RolePlan | None = None
+    # The keys of the layers above role defaults (the owner's, the locked layer, the variant, the goal's
+    # base point): a role key never replaces them. An evaluation adds each variant's own keys to them.
+    fixed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -443,6 +482,7 @@ class PrepareResult:
     confirm_id: str
     text: str
     warnings: list[str]
+    plate: dict[str, Any] | None = None  # the empty-plate check's verdict, None when the check is off
 
 
 @dataclass(frozen=True)
@@ -515,6 +555,8 @@ class _StartWatch:
     task_id: str
     event: asyncio.Event
     announced: bool = False  # the STARTED event message (with the stop button) was queued
+    flags: str | None = None  # JSON of the print_flags sent, for the print's passport
+    plate: int | None = None  # the kit plate we sent, None for a part
 
 
 LinkFactory = Callable[[Callable[[dict], None], Callable[[LinkStatus], None]], Link]
@@ -529,18 +571,6 @@ def notify_dedupe(key: str) -> str:
     if len(key) <= DEDUPE_MAX:
         return key
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-
-def dry_due_days(spool: Spool, line: Line | None, settings: Settings, today: date) -> tuple[bool, int | None]:
-    """(due, days since the last drying or None when unknown): the daily drying reminder's rule for
-    one spool. Due when its level (the line's, else the material's: composites take the base
-    polymer's) is high or medium and the last drying is older than that level's limit or unknown."""
-    days = (today - date.fromisoformat(spool.last_dried_on)).days if spool.last_dried_on else None
-    if line is None:  # no line: the material's default level
-        line = Line(id="", brand=spool.brand, name="", material=spool.material.strip().upper())
-    limits = {"high": settings.dry_remind_days_high, "medium": settings.dry_remind_days_medium}
-    limit = limits.get(effective_hygroscopic(line))
-    return limit is not None and (days is None or days > limit), days
 
 
 def default_plate_type(store: Store, profile: Any) -> str:
@@ -597,6 +627,8 @@ class Service:
         report_wait_s: float = REPORT_WAIT_S,
         upload_timeout_s: float = UPLOAD_TIMEOUT_S,
         restore_wait_s: float = RESTORE_WAIT_S,
+        prices_client: httpx.AsyncClient | None = None,
+        prices_resolver: Any = None,
     ) -> None:
         self._secrets = secrets
         self._settings = settings
@@ -646,6 +678,7 @@ class Service:
         self._snap_minute: int | None = None  # the minute of the last camera frame queued on request
         self._plan_tasks: set[asyncio.Task] = set()  # file lookups of prints started elsewhere
         self._plan_reading: set[int] = set()  # journal rows whose file is being read now
+        self._paths_for: int | None = None  # the journal row whose toolpaths were last built or tried (once each)
         self._watch_s = watch_s
         self._report_wait_s = report_wait_s
         self._upload_timeout_s = upload_timeout_s
@@ -661,12 +694,19 @@ class Service:
         self.catalog = models_module.Catalog(settings, store)  # the Mini App's 3D models
         self._models_wake = asyncio.Event()  # set: the models loop syncs now, not in 10 minutes
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
+        self._model_job_lock = asyncio.Lock()  # one start_model_job at a time
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
         # A print without a usable task id (the printer screen reports "0"): its control key, kept
         # in meta so its buttons keep working after a restart. (identity, key) or None.
         self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
+        # Shop prices: the one client comes from _amain (prices.fetch.new_client), None: nothing is fetched.
+        self.runs = RunDriver(self)  # calibration runs (filament KB stage 5B)
+        self.prices = price_track.PriceTracker(
+            store, settings.prices, prices_client, clock=clock,
+            **({"resolver": prices_resolver} if prices_resolver is not None else {}),
+        )
 
     # -- public ----------------------------------------------------------------
 
@@ -924,6 +964,10 @@ class Service:
         except Exception:
             log.exception("checking for interrupted slices failed")
         try:
+            self._fail_interrupted_runs()
+        except Exception:
+            log.exception("checking for interrupted calibration runs failed")
+        try:
             self._sweep_attachments()
         except Exception:
             log.exception("removing unused message attachments failed")
@@ -941,6 +985,8 @@ class Service:
             asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
+        if self.prices.available:
+            tasks.append(asyncio.create_task(self._prices_loop(), name="bambu-prices"))
         link.start()
         self._link = link
         try:
@@ -953,6 +999,7 @@ class Service:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self.prices.aclose()
             self._loop = None
             self._outbox_wake = None
 
@@ -1081,7 +1128,7 @@ class Service:
         if row.snapshot:
             image = await self._snapshot_for(row.id)
             files = [(SNAPSHOT_NAME, image)] if image else None
-        if row.kind == SLICED_KIND:
+        if row.kind in ATTACHMENT_KINDS:
             files = [*(files or []), *self._attachments(row.dedupe)] or None
         text, buttons, expires_in = row.text, _rows_buttons(row.buttons), None
         if row.expires_at is not None:
@@ -1248,27 +1295,34 @@ class Service:
             raise ValueError("слайсер на ПК не настроен")
         self._begin_task(model_id, "build", self._build(model_id, model_id[2:], slicer))
 
+    async def _wait_build(self, slicer: Any, build_id: str) -> dict | None:
+        """Poll a PC build until it ends: its last status (state ``running`` when it did not end in
+        BUILD_WAIT_S), None when the agent no longer knows it. ``FetchError`` after BUILD_MISSES
+        failed reads in a row."""
+        status, misses = None, 0
+        for _ in range(int(BUILD_WAIT_S / BUILD_POLL_S)):
+            await self._sleep(BUILD_POLL_S)
+            try:
+                status = await slicer.build_status(build_id)
+            except FetchError:
+                misses += 1  # a blip: the build goes on on the PC
+                if misses >= BUILD_MISSES:
+                    raise
+                continue
+            misses = 0
+            if status is None or status["state"] != "running":
+                return status
+        return status if status is not None else {"state": "running"}
+
     async def _build(self, model_id: str, key: str, slicer: Any) -> None:
         try:
             await self._wake_pc(slicer)
             build_id = await slicer.start_build(key)
-            status, misses = None, 0
-            for _ in range(int(BUILD_WAIT_S / BUILD_POLL_S)):
-                await self._sleep(BUILD_POLL_S)
-                try:
-                    status = await slicer.build_status(build_id)
-                except FetchError:
-                    misses += 1  # a blip: the build goes on on the PC
-                    if misses >= BUILD_MISSES:
-                        raise
-                    continue
-                misses = 0
-                if status is None:
-                    self._end_task(model_id, "failed", error="сборка пропала на ПК (slice-agent перезапускался?)")
-                    return
-                if status["state"] != "running":
-                    break
-            if status is None or status["state"] == "running":
+            status = await self._wait_build(slicer, build_id)
+            if status is None:
+                self._end_task(model_id, "failed", error="сборка пропала на ПК (slice-agent перезапускался?)")
+                return
+            if status["state"] == "running":
                 self._end_task(model_id, "failed", error="сборка не закончилась за 11 минут")
             elif status["state"] == "done":
                 await self.sync_models()  # printable in the catalog before the tab hears "done"
@@ -1289,10 +1343,17 @@ class Service:
             log.exception("building PC model %s failed", key)
             self._end_task(model_id, "failed", error="внутренняя ошибка сервиса")
 
-    def start_model_job(self, model_id: str) -> int | None:
+    async def start_model_job(self, model_id: str) -> int | None:
         """A job from a printable model (14.5): an unfinished job with the same 3MF at once, a server
         model's new job at once, a PC model's in the background (None: see ``model_tasks``).
-        ``KeyError`` (unknown model), ``ValueError`` (not printable), ``JobError`` (intake refused)."""
+        ``KeyError`` (unknown model), ``ValueError`` (not printable), ``JobError`` (intake refused).
+
+        A server model's intake runs in a worker thread (the role facts pass is slow), one press at a
+        time, so a second press finds the first one's job."""
+        async with self._model_job_lock:
+            return await self._start_model_job(model_id)
+
+    async def _start_model_job(self, model_id: str) -> int | None:
         entry = self._model_entry(model_id)
         if not entry["printable"]:
             raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
@@ -1303,7 +1364,9 @@ class Service:
             root = self._settings.models_root or self._settings.jobs_root_allowed
             if root is None or entry["manifest"] is None:
                 raise ValueError("модель ещё не готова к печати: сначала собери её для печати")
-            job = jobs_module.create_job_from_path(self._store, self._settings, entry["manifest"], root)
+            job = await asyncio.to_thread(
+                jobs_module.create_job_from_path, self._store, self._settings, entry["manifest"], root
+            )
             return job.id
         task = self._model_tasks.get(model_id)
         if task is not None and task["kind"] == "job" and task["state"] == "running":
@@ -1323,6 +1386,22 @@ class Service:
                 return job.id
         return None
 
+    @staticmethod
+    async def _pc_roles(key: str, manifest: bytes, slicer: Any) -> bytes | None:
+        """The role map sidecar of a PC model whose manifest names one. Never fails the job: an agent
+        without it, or one that cannot be asked, gives a plain job (intake notes the missing role map)."""
+        try:
+            named = json.loads(manifest).get("roles")
+        except (ValueError, AttributeError, RecursionError):
+            return None
+        if not named:
+            return None
+        try:
+            return await slicer.fetch_model_roles(key)
+        except FetchError as exc:
+            log.info("role map of PC model %s not fetched: %s", key, exc)
+            return None
+
     async def _pc_job(self, model_id: str, key: str, slicer: Any) -> None:
         incoming = jobs_module.incoming_dir(self._settings)
         path = incoming / f".pc-{_secrets.token_hex(8)}.3mf"
@@ -1330,8 +1409,9 @@ class Service:
             await self._wake_pc(slicer)
             manifest = await slicer.fetch_model_manifest(key)
             await slicer.fetch_model_3mf(key, path)  # streamed to disk
+            roles = await self._pc_roles(key, manifest, slicer)
             job = await asyncio.to_thread(
-                jobs_module.create_job_from_files, self._store, self._settings, manifest, path
+                jobs_module.create_job_from_files, self._store, self._settings, manifest, path, roles
             )
             preview = self.catalog.file(model_id, "preview.bin")
             if preview is not None:
@@ -1362,6 +1442,65 @@ class Service:
             except Exception:
                 log.exception("tariff reminder check failed")
             await asyncio.sleep(TARIFF_CHECK_INTERVAL_S)
+
+    # -- shop prices -------------------------------------------------------------
+
+    def prices_due(self, now: datetime) -> bool:
+        """The daily price run is due: at or after ``[prices] hour`` (owner's time), not yet run today.
+        A service that was down at that hour runs it when it is back the same day."""
+        local = now.astimezone(self._tz)
+        return (local.hour >= self._settings.prices.hour
+                and self._store.get_meta(PRICES_META_KEY) != local.date().isoformat())
+
+    def prices_wait_s(self, now: datetime) -> float:
+        """Seconds until the next daily run's hour, at most PRICES_TICK_S, at least 1."""
+        local = now.astimezone(self._tz)
+        at = local.replace(hour=self._settings.prices.hour, minute=0, second=0, microsecond=0)
+        if at <= local:
+            at = (local + timedelta(days=1)).replace(hour=self._settings.prices.hour, minute=0, second=0,
+                                                     microsecond=0)
+        return min(max((at - local).total_seconds(), 1.0), PRICES_TICK_S)
+
+    async def run_prices(self) -> list[price_track.Drop]:
+        """The daily run: check the due links, then queue a note per drop when ``drop_alert_pct`` is
+        above 0. The day is marked first: a run that fails is not repeated in a loop."""
+        today = self._clock().astimezone(self._tz).date().isoformat()
+        self._store.set_meta(PRICES_META_KEY, today)
+        checks = await self.prices.run_once()
+        found = price_track.drops(self._store, checks, self._settings.prices)
+        if not found:
+            return []
+        code, symbol = self._store.currency()
+        label = currency_label(price_track.UAH, symbol, code)
+        for drop in found:
+            text = price_drop_notice(
+                drop.line_title, drop.colour, drop.link.host, price_track.major(drop.check.price_minor) or 0.0,
+                price_track.major(drop.per_kg), price_track.major(drop.was), drop.link.url, symbol=label,
+                paid_per_kg=price_track.major(drop.paid_per_kg),
+            )
+            with self._store.transaction():
+                self._enqueue("price-drop", text, drop.dedupe)
+                price_track.mark_noted(self._store, drop)
+        return found
+
+    async def _prices_loop(self) -> None:
+        while True:
+            try:
+                if self.prices_due(self._clock()):
+                    await self.run_prices()
+            except Exception:
+                log.exception("daily price check failed")
+            try:
+                wait = self.prices_wait_s(self._clock())
+            except Exception:
+                log.exception("daily price check: next run time failed")
+                wait = PRICES_TICK_S
+            await self._sleep(wait)
+
+    async def check_prices_now(self, link_id: int | None = None) -> list[Any]:
+        """The owner's «Проверить сейчас»: one link, or every fetched link the limit allows. At most
+        once per link per 10 minutes: ``PriceRefused`` (Russian text) for one link that can't run now."""
+        return await self.prices.check_now(link_id)
 
     async def _drying_reminder_loop(self) -> None:
         while True:
@@ -1421,7 +1560,7 @@ class Service:
     def _drop(self, row: OutboxRow) -> None:
         self._store.outbox_delete(row.id)
         self._head_image = None
-        if row.kind == SLICED_KIND:
+        if row.kind in ATTACHMENT_KINDS:
             shutil.rmtree(self._attachments_dir(row.dedupe), ignore_errors=True)
 
     def _attachments_dir(self, dedupe: str) -> Path:
@@ -1578,7 +1717,7 @@ class Service:
         prev = self._state
         new = apply(prev, report)
         self._log_tray(report, new.gcode_state)  # before the no-change return: an ams delta may change nothing else
-        if new is prev:  # gcode_line, version and other non-state messages
+        if new is prev:  # gcode_line and other non-state messages (the version reply passes once the firmware changes)
             return
         at = self._clock()
         self._state = new
@@ -1700,6 +1839,8 @@ class Service:
                     first_seen = self._job_seen[1]
                 slot = None if event.lost else self._slot
                 print_id = self._journal.on_event(event, slot=slot, first_seen=first_seen)
+                if print_id is not None and event.kind is EventKind.STARTED:
+                    self._record_passport(print_id, event)
                 # A print started elsewhere: its file's grams, read at the start, or at the end
                 # when the start was missed (a restart mid-print).
                 if print_id is not None and not event.lost and (
@@ -1749,6 +1890,66 @@ class Service:
             self._ask_post_print(event, print_id)
         self.check_low_stock()  # after the event text: the booking above may have taken a spool under its threshold
 
+    def _record_passport(self, print_id: int, event: Event) -> None:
+        """The print passport's start data: the printer's firmware, and the flags sent when this print is ours.
+        Advisory: a failure is logged and the print goes on."""
+        watch = self._watch
+        try:
+            fields: dict[str, Any] = {}
+            if self._state.firmware is not None:
+                fields["firmware"] = self._state.firmware
+            if watch is not None and watch.flags is not None and watch.task_id == event.state.task_id:
+                fields["start_flags"] = watch.flags
+            if fields:
+                self._store.set_print_fields(print_id, **fields)
+        except Exception:
+            log.exception("print %d: recording the passport start data failed", print_id)
+        try:
+            sent = watch.plate if watch is not None and watch.task_id == event.state.task_id else None
+            snapshot = self._slice_snapshot(print_id, sent)
+            if snapshot is not None:
+                self._store.set_print_fields(print_id, slice_json=json.dumps(snapshot, ensure_ascii=False))
+        except Exception:
+            log.exception("print %d: recording the passport slice snapshot failed", print_id)
+
+    def _slice_snapshot(self, print_id: int, sent_plate: int | None = None) -> dict[str, Any] | None:
+        """The printed slice as the job's result holds it now (the print starts from that very slice), for the
+        printed plate only. None for a print without a job or without a readable result."""
+        row = self._store.print_by_id(print_id)
+        job = self._store.job(row.job_id) if row is not None and row.job_id is not None else None
+        if row is None or job is None:
+            return None
+        try:
+            result = json.loads(job.result_json) if job.result_json else None
+        except ValueError:
+            return None
+        if not isinstance(result, dict):
+            return None
+
+        def stored(text: str | None) -> Any:
+            try:
+                return json.loads(text) if text else None
+            except ValueError:
+                return None
+
+        # A kit print whose plate the printer did not report has no known plate: the journal fills it at the end.
+        plate = (row.plate or sent_plate) if job.kind == "kit" else 1
+        lint = result.get("lint")
+        return {
+            "slicer_version": result.get("slicer_version"),
+            "process_set": result.get("process_set"),
+            "named_set": result.get("named_set"),
+            "nozzle": result.get("nozzle"),
+            "plate_type": result.get("plate_type"),
+            "settings": stored(job.settings_json),
+            "explicit": stored(job.explicit_json),
+            "filament_presets": result.get("filament_presets"),
+            "lint": lint.get(str(plate)) if plate is not None and isinstance(lint, dict) else None,
+            "compiler": result.get("compiler"),
+            "file_sha256": job.file_sha256,
+            "plate": plate,
+        }
+
     def _halfway_wanted(self, state: PrinterState) -> bool:
         """The 50% message: on unless ``halfway_message = false``, and not for a print with fewer
         than ``halfway_min_left`` minutes to go (its "finished" comes soon anyway)."""
@@ -1790,37 +1991,63 @@ class Service:
         assert settings.ca_file is not None  # _ftps_problem
         folder = settings.data_dir / FOREIGN_DIR
         dest = folder / f"print-{print_id}.3mf"
+        fetched = False
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            fetch = asyncio.to_thread(
-                self._fetcher,
-                secrets.host,
-                secrets.serial,
-                secrets.access_code,
-                settings.ca_file,
-                file_picker(name, gcode_file),
-                dest,
-            )
-            await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
-            plan = await asyncio.to_thread(plate_plan, dest, plate)
-        except StorageReadError as exc:
-            plan = Plan(None, exc.code)
-        except Exception as exc:  # the message may echo the printer's secrets: its type only
-            log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
-            plan = Plan(None, "ftps_failed")
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                fetch = asyncio.to_thread(
+                    self._fetcher,
+                    secrets.host,
+                    secrets.serial,
+                    secrets.access_code,
+                    settings.ca_file,
+                    file_picker(name, gcode_file),
+                    dest,
+                )
+                await asyncio.wait_for(fetch, FOREIGN_FETCH_TIMEOUT_S)
+                fetched = True
+                plan = await asyncio.to_thread(plate_plan, dest, plate)
+            except StorageReadError as exc:
+                plan = Plan(None, exc.code)
+            except Exception as exc:  # the message may echo the printer's secrets: its type only
+                log.warning("reading a foreign print's file failed: %s", type(exc).__name__)
+                plan = Plan(None, "ftps_failed")
+            log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+            try:
+                self._journal.set_plan(print_id, plan)
+            except Exception:
+                log.exception("recording a foreign print's grams failed")
+            self.check_low_stock()  # the plan may have booked grams
+            if fetched:
+                await self._build_foreign_paths(print_id, dest, folder)
         finally:
             with contextlib.suppress(OSError):
                 dest.unlink(missing_ok=True)
-        log.info("print %d: file grams %s", print_id, "read" if plan.grams is not None else plan.note)
+
+    async def _build_foreign_paths(self, print_id: int, sliced: Path, folder: Path) -> None:
+        """The tab's 3D stage for a print started elsewhere: its toolpaths from the file just read for the grams
+        (never fetched again, never on a tab request), once per print, in a thread, only while it still runs (a
+        file read at the end, after a restart, is not drawn). A failure is logged once and leaves the stage on
+        the camera frame."""
+        if self._paths_for == print_id or self._state.gcode_state not in ACTIVE_STATES:
+            return
+        self._paths_for = print_id
         try:
-            self._journal.set_plan(print_id, plan)
-        except Exception:
-            log.exception("recording a foreign print's grams failed")
-        self.check_low_stock()  # the plan may have booked grams
+            info = await asyncio.to_thread(foreign_toolpaths, sliced, folder, print_id)
+        except Exception as exc:  # a broken file: its type only, like the grams
+            log.warning("print %d: toolpaths failed: %s", print_id, type(exc).__name__)
+            return
+        if info is None:
+            log.warning("print %d: toolpaths not written (file too big, too many segments, too slow or empty)", print_id)
+        else:
+            log.info("print %d: toolpaths of %d segments%s", print_id, info["segments"],
+                     ", thinned" if info["simplified"] else "")
 
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
-        if event.kind is EventKind.FINISHED:  # a failed or stopped print has no part to fit
+        # A failed or stopped print has no part to fit. Off by default: presses on fit buttons sent
+        # earlier still land in the journal.
+        if event.kind is EventKind.FINISHED and self._settings.ask_fit:
             self._enqueue(
                 "fit",
                 fit_question(name),
@@ -1873,6 +2100,8 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
+        roles: bool | None = None,
     ) -> Job:
         """Wake the PC, slice the job, store the result and queue the summary (or the failure).
 
@@ -1883,9 +2112,14 @@ class Service:
         is the owner's goal, stored with the job: its base point is under ``explicit``. Raises
         ``KeyError`` (unknown job), ``ValueError`` (settings outside the whitelist, or
         ``SlotUnusable``) or ``JobBusy`` before anything changes. Every later failure ends
-        the job ``slice_failed`` and tells the owner.
+        the job ``slice_failed`` and tells the owner. ``small`` is the owner's small-part choice
+        (copies on the plate, a cooling tower), stored with the job (``compile_json``): None keeps
+        the stored one, ``Small()`` clears it. Only a part whose manifest names a role map takes one
+        (``ValueError`` otherwise, for copies outside 1..MAX_COPIES and for a part printed with several
+        filaments). ``roles`` is the owner's choice to apply the part's roles, stored with the job
+        (``compile_json``): None keeps the stored one (none stored: ``roles_default``).
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small, roles)
         await self._slice_claimed(job, plan)
         return self._job(job.id)
 
@@ -1898,12 +2132,14 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
+        roles: bool | None = None,
     ) -> SliceStart:
         """``slice_job`` in the background: the job is claimed before this returns.
 
         The slot warning is returned at once, so a caller that skipped the proposal sees it.
         """
-        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots)
+        job, plan = self._claim(job_id, explicit, named_set, slot, goal, slots, small, roles)
         task = asyncio.create_task(self._slice_claimed(job, plan), name=f"bambu-slice-{job.id}")
         self._slice_tasks.add(task)
         task.add_done_callback(self._slice_tasks.discard)
@@ -1924,11 +2160,17 @@ class Service:
         slot: int | None = None,
         goal: object = None,
         slots: Mapping[int, int] | None = None,
+        small: Small | None = None,
+        roles: bool | None = None,
     ) -> tuple[Job, SlicePlan]:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
+        if (small is not None or roles is not None) and self._store.run_for_job(job.id) is not None:
+            raise ValueError(RUN_JOB_FIXED)
+        compile_fields = _compile_fields(job, small, roles, self._settings)
+        job = replace(job, **compile_fields)  # the plan reads the choices from the job
         plan = self._plan(job, explicit, named_set, slot, owner_goal, slots=slots)
-        chosen = _chosen_fields(slot, owner_goal, _merged_slots(job, slots))
+        chosen = {**_chosen_fields(slot, owner_goal, _merged_slots(job, slots)), **compile_fields}
         if explicit:
             # The owner's words stay their own layer (ruling R2): an evaluation keeps them fixed.
             chosen["explicit_json"] = json.dumps({**_explicit(job), **explicit})
@@ -1971,8 +2213,17 @@ class Service:
         manifest = parse_manifest(json.loads(job.manifest_json))  # checked at intake
         nozzle = f"{manifest.nozzle_mm:g}"
         history = self._store.jobs(JOB_HISTORY)
-        if goal is not None:
-            goal_now: tuple[str, str | None, str, str | None] = (goal[0], goal[1], "owner", None)
+        # A calibration run's job (spec 2026-12-01 section 7 item 12): the default named set, no goal,
+        # variant or last job, no owner settings, the run's slot. Only the part's locked layer holds.
+        pin = self._run_pin(job, explicit, goal, slot)
+        if pin is not None:
+            slot, named_set, use_variant, base_goal = pin.slot, DEFAULT_NAMED_SET, False, None
+        goal_now: tuple[str, str | None, str, str | None]
+        if pin is not None:
+            goal_now = (DEFAULT_GOAL, None, "fallback", None)
+            variant = None
+        elif goal is not None:
+            goal_now = (goal[0], goal[1], "owner", None)
             variant = None
         else:
             goal_now = job_goal(job, manifest)
@@ -1983,23 +2234,31 @@ class Service:
         base = None
         if goal_now[2] != "fallback":
             base = goal_base(base_goal, None) if base_goal else goal_base(goal_now[0], goal_now[1])
+        point = base or {}  # the goal's own base point, before the last job joins it
         # The last job is another job of the part: the job's own earlier slice is never a layer
         # (a goal change must not slice the old settings again).
-        last = last_settings(history, job.name, exclude_id=job.id)
+        last = last_settings(history, job.name, exclude_id=job.id) if pin is None else None
         if base is not None and last is not None and _last_primary(history, job.name, job.id) == base_key:
             base = {**base, **last}  # R4: the same goal keeps what the last job (or its variant) chose
+        owner = {**_explicit(job), **(explicit or {})}
+        locked = layer_lock(manifest)
         settings = resolve_settings(
-            {**_explicit(job), **(explicit or {})},
+            owner,
             last,
-            job_hints(manifest),
+            job_hints(manifest) if pin is None else {},
             named_set,
             goal_base=base,
             variant=variant,
             checks=manifest.checks,
             nozzle=nozzle,
-            locked=layer_lock(manifest),
+            locked=locked,
         )
+        # Precedence: the owner's words > the goal > role defaults. A role key never replaces these layers.
+        fixed = {*owner, *locked, *(variant or {}), *point}
+        role_plan = self._role_plan(job, manifest, settings, fixed, base_key) if pin is None else None
         wanted, _reason = job_material(manifest)
+        if pin is not None:
+            wanted = pin.material  # the run's spool material: no mismatch warning from the CAD default
         trays = self._state.trays
         spools: dict[tuple[int, int], Spool] = {}
         for tray in trays:
@@ -2012,12 +2271,12 @@ class Service:
         if not multi and slots:
             raise ValueError("this job uses one filament: pass slot, not slots")
         if multi:
-            return self._multi_plan(
-                job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now
-            )
+            plan = self._multi_plan(job, manifest, settings, trays, spools, slots, nozzle, named_set, goal_now)
+            return replace(plan, role_plan=role_plan, fixed=frozenset(fixed))
         number = slot if slot is not None else job.slot
         forced = slot_position(number, self._settings.profile.max_slot_number) if number is not None else None
-        choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced)
+        refused = self._refused_slots(spools, nozzle)
+        choice = pick_slot(trays, spools, wanted, _last_color(history, job.name), forced=forced, refused=refused)
         where = (choice.ams, choice.slot)
         spool = spools.get(where) if choice.ams is not None else None
         tray = next((t for t in trays if (t.ams, t.slot) == where), None)
@@ -2033,10 +2292,69 @@ class Service:
             nozzle=nozzle,
             named_set=named_set,
             filament=(spool.filament_preset or None) if spool else None,
-            usable=tuple(usable_slots(trays, spools)),
+            usable=tuple(usable_slots(trays, spools, refused)),
             goal=goal_now,
+            role_plan=role_plan,
+            fixed=frozenset(fixed),
         )
         return self._resolved(plan, self._known_bases)
+
+    def _refused_slots(self, spools: Mapping[tuple[int, int], Spool], nozzle: str) -> dict[tuple[int, int], str]:
+        """{(ams, slot): reason} for the spools whose effect the nozzle cannot take (abrasive on a
+        0.2 or a not hardened nozzle). An automatic slot pick passes over them."""
+        lines = catalogue_for(self._store).lines
+        hardened = nozzle_hardened(self._state, self._settings.profile, nozzle)
+        out: dict[tuple[int, int], str] = {}
+        for where, spool in spools.items():
+            effect, _source = effect_of(lines.get(spool.line_id) if spool.line_id else None, spool.colour_slug or None)
+            reason = abrasive_problem(effect, nozzle, hardened, spool_id=spool.id)
+            if reason:
+                out[where] = reason
+        return out
+
+    def _role_plan(
+        self, job: Job, manifest: Manifest, settings: Mapping[str, object], fixed: Collection[str], goal: str
+    ) -> RolePlan | None:
+        """What the part compiler adds to a slice of ``job`` made with ``settings``: role overrides
+        (none for a key in ``fixed``), the slice-agent directive and the summary fragments.
+
+        None when it adds nothing: a kit, a part whose manifest names no role map (a readymade job),
+        and a part with its roles off (or its role map not kept) and no small-part choice.
+        ``goal`` is the primary goal key ("fallback" counts as balanced).
+        """
+        if manifest.kind == "kit" or manifest.roles is None:
+            return None
+        small = _small_choice(job)
+        on = roles_on(job, self._settings)
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id)) if on else None
+        if loaded is None and small == Small():
+            return None
+        rm, facts = loaded if loaded is not None else (None, None)
+        height = facts.height_mm if facts is not None else _known_height(self._settings, job, manifest)
+        return plan_roles(
+            rm, facts, goal=goal, settings=settings, fixed=fixed, file_sha256=job.file_sha256,
+            height_mm=height, small=small,
+        )
+
+    def _compiler_record(self, job: Job, plan: SlicePlan) -> dict[str, Any] | None:
+        """The job result's ``compiler``: what the part compiler applied to this slice, and why the
+        part's roles were not (``roles`` off, ``role_map`` "unread"). None for a job it never concerns."""
+        manifest, role_plan = plan.manifest, plan.role_plan
+        named = manifest.kind != "kit" and manifest.roles is not None
+        if not (named or manifest.rules or role_plan is not None):
+            return None
+        role_map = None
+        if named:
+            kept = rolemap.load(jobs_module.job_dir(self._settings, job.id)) is not None
+            role_map = "kept" if kept else "unread"
+        return {
+            "roles": named and roles_on(job, self._settings),
+            "role_map": role_map,
+            "overrides": dict(role_plan.overrides) if role_plan is not None else {},
+            "directive": role_plan.directive if role_plan is not None else None,
+            "lines": list(role_plan.lines) if role_plan is not None else [],
+            "rules": {rule: dict(counts) for rule, counts in manifest.rules.items()},
+        }
 
     def _multi_plan(
         self,
@@ -2060,7 +2378,8 @@ class Service:
         if unknown:
             raise ValueError(f"the job has no filament {unknown[0]} (it uses {sorted(known)})")
         forced = {i: slot_position(n, max_slot) for i, n in wanted_slots.items()}
-        choices = pick_slots(trays, spools, filaments, forced)
+        refused = self._refused_slots(spools, nozzle)
+        choices = pick_slots(trays, spools, filaments, forced, refused)
         by_filament = {
             i: spools.get((c.ams, c.slot)) if c.ams is not None else None for i, c in choices.items()
         }
@@ -2098,7 +2417,7 @@ class Service:
             nozzle=nozzle,
             named_set=named_set,
             filament=(first_spool.filament_preset or None) if first_spool else None,
-            usable=tuple(usable_slots(trays, spools)),
+            usable=tuple(usable_slots(trays, spools, refused)),
             goal=goal_now,
             choices=choices,
             presets=tuple(presets),
@@ -2221,7 +2540,81 @@ class Service:
         except Exception:
             log.exception("job %d: the proposal's tips failed, sent without them", job.id)
             tips = []
-        return _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips)
+        try:
+            tips += self._plate_tips(job, plan)
+        except Exception:
+            log.exception("job %d: the proposal's plate tip failed, sent without it", job.id)
+        try:
+            material = self._material_lines(plan)
+        except Exception:
+            log.exception("job %d: the proposal's material lines failed, sent without them", job.id)
+            material = []
+        text, buttons = _proposal(job, plan, cost, symbol, code=code, stale=stale, tips=tips, material=material)
+        found = self._store.run_for_job(job.id)
+        if found is not None:
+            text += f"\nКалибровка: прогон #{found[0].id}, {kind_text(found[0])} {value_text(*found)}".rstrip()
+        return text, buttons
+
+    def _material_lines(self, plan: SlicePlan) -> list[str]:
+        """The proposal's material lines, per filament: a weak effect on a part that has to be strong,
+        drying and the AMS humidity, the printer's own K for the slot. A multi-colour job prefixes
+        each with «Цвет N: ». An abrasive spool on a forced slot is in the slot's warning already."""
+        lines = catalogue_for(self._store).lines
+        today = self._clock().astimezone(self._tz).date()
+        warn = self._settings.effect_warn_factor
+        hardened = nozzle_hardened(self._state, self._settings.profile, plan.nozzle)
+
+        def line_of(spool: Spool) -> Line | None:
+            return lines.get(spool.line_id) if spool.line_id else None
+
+        # A stronger spool is offered only when the nozzle can take it.
+        candidates = []
+        for s in self._store.spools():
+            effect = effect_of(line_of(s), s.colour_slug or None)[0]
+            if abrasive_problem(effect, plan.nozzle, hardened, spool_id=s.id) is None:
+                candidates.append((s, effect))
+        loads = job_hints(plan.manifest).get("loads") is True
+        if plan.choices:
+            # The manifest has no grams per filament: any stronger spool with some left will do.
+            items = [
+                (f"Цвет {i}: ", plan.choices[i], plan.spools_by_filament.get(i),
+                 plan.resolutions[i - 1] if i <= len(plan.resolutions) else None, 0.0)
+                for i in sorted(plan.choices)
+            ]
+        else:
+            grams = sum(p.estimate_g for p in plan.manifest.plates)
+            items = [("", plan.choice, plan.spool, plan.resolutions[0] if plan.resolutions else None, grams)]
+        out: list[str] = []
+        for prefix, choice, spool, resolution, grams in items:
+            notes: list[str | None] = []
+            if spool is not None:
+                line = line_of(spool)
+                own, source = effect_of(line, spool.colour_slug or None)
+                # stronger_spool reads the chosen spool's factor from the candidates.
+                pool = candidates if any(s.id == spool.id for s, _e in candidates) else [*candidates, (spool, own)]
+                stronger = stronger_spool(spool, pool, grams, warn)
+                notes.append(
+                    strength_note(spool, own, source, goal=plan.goal[0], loads=loads, stronger=stronger, warn_factor=warn)
+                )
+                dryer = self._dryer(choice.ams) if choice.ams is not None else None
+                humidity = dryer.humidity_pct if dryer is not None else None
+                notes.append(drying_note(spool, line, self._settings, today, humidity))
+            tray = next((t for t in self._state.trays if (t.ams, t.slot) == (choice.ams, choice.slot)), None)
+            pa = resolution.values.get("pressure_advance") if resolution is not None else None
+            notes.append(printer_k_note(tray.cali_idx if tray is not None else None, pa.value if pa is not None else None))
+            # The fixed words carry no Markdown character: escaping the whole line escapes the owner's text.
+            out += [prefix + md_literal(n) for n in notes if n]
+        return out
+
+    def _plate_tips(self, job: Job, plan: SlicePlan) -> list[str]:
+        """The smooth-plate tip of a part whose bottom is seen, whether its roles are on or off."""
+        if plan.manifest.kind == "kit" or plan.manifest.roles is None:
+            return []
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id))
+        facts = loaded[1] if loaded is not None else None
+        explicit = {*_explicit(job), *job_hints(plan.manifest)}
+        tip = plate_tip(facts, plan.plate_type, self._store.plates(), explicit)
+        return [tip] if tip else []
 
     def _print_material(self, target: _PrintTarget, info: PrintFileInfo) -> str:
         """The material whose power draw prices the plate: the slot spool's, else the file's."""
@@ -2328,8 +2721,9 @@ class Service:
         return data
 
     async def _slice_once(self, job: Job, plan: SlicePlan, slicer: Slicer, data: bytes) -> SliceOutcome:
-        """One ``/slice`` with ``plan.settings`` (one retry when the agent is busy): an ``ok``
-        outcome with a file, else ``_SliceFailed``."""
+        """One ``/slice`` with ``plan.settings`` and the role plan's overrides and directive (one
+        retry when the agent is busy): an ``ok`` outcome with a file, else ``_SliceFailed``."""
+        role_plan = plan.role_plan
         request = SliceRequest(
             job_id=job.id,
             name=slug(job.name),
@@ -2339,12 +2733,14 @@ class Service:
             process_set=PROCESS_SET,
             filament=plan.filament,
             plate_type=plan.plate_type,
-            overrides=plan.settings,
+            overrides={**plan.settings, **role_plan.overrides} if role_plan is not None else plan.settings,
             filaments=plan.presets,
             colors=plan.colors,
             filament_overrides=tuple(None if r is None else r.overrides() for r in plan.resolutions),
             filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
+            compile=role_plan.directive if role_plan is not None else None,
         )
+        request = self._run_request(job, plan, request)
         log.info("job %d: slicing as %s", job.id, request.out_file)
         outcome = await slicer.slice(request, data)
         if outcome.status == "busy":
@@ -2364,6 +2760,14 @@ class Service:
             if request.has_copy and re.search(r"unknown job field: filament_(?:overrides|names)", detail):
                 slicer.forget_bases()  # asked again once the agent is updated
                 raise _SliceFailed(detail, OLD_AGENT_KB_TEXT)
+            if request.compile is not None and re.search(r"unknown job field: compile\b", detail):
+                raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
+            if request.layer_temps and re.search(r"unknown job field: layer_temps", detail):
+                raise _SliceFailed(detail, OLD_AGENT_LAYERS_TEXT)
+            # An agent older than the role keys refuses them as overrides, with or without a directive.
+            unknown = re.search(r"unknown override: (\w+)", detail)
+            if role_plan is not None and unknown and unknown.group(1) in role_plan.overrides:
+                raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
             if request.has_copy and re.search(r"unknown filament", detail):
                 slicer.forget_bases()  # the cached list named a base the agent no longer resolves
             raise _SliceFailed(detail, md_literal(detail))
@@ -2395,6 +2799,7 @@ class Service:
         except Exception:
             log.exception("job %d: plate picture failed, sending the text alone", job.id)
             png = None
+        compiler = self._compiler_record(job, plan)
         text = render_sliced(
             job,
             plates,
@@ -2403,10 +2808,20 @@ class Service:
             slot_choice=plan.choice,
             plate_type=plan.plate_type,
             symbol=self._store.currency()[1],
+            lint=outcome.lint,
+            compiler=compiler,
         )
         broken = goal_warning(plan.goal[0], plan.settings)
         if broken:
             text = f"{text}\n{broken}"
+        buttons = print_buttons(job.id)
+        offer = _small_offer(job, plan.manifest, outcome.lint)
+        if offer is not None:
+            tower = _known_height(self._settings, job, plan.manifest) > 0  # a tower needs the part's height
+            text = f"{text}\n{small_part_line(offer, tower=tower)}"
+            buttons += small_part_buttons(job.id, tower=tower)
+        elif _small_choice(job) != Small():
+            buttons += single_part_buttons(job.id)
         choice = plan.choice
         result = {
             "plates": plates,
@@ -2426,6 +2841,9 @@ class Service:
             "process_set": PROCESS_SET,
             "named_set": plan.named_set,
             "filament": plan.filament,
+            "filament_presets": _presets_record(plan),
+            "lint": outcome.lint,  # None: an older agent or nothing usable
+            "compiler": compiler,  # None: the part compiler does not concern this job
             "slicer_version": outcome.slicer_version,
             "file_sha256": outcome.sha256,  # None from an older agent: the print asks for a re-slice
             "sliced_at": now.astimezone(UTC).isoformat(),
@@ -2458,9 +2876,9 @@ class Service:
                 if split:
                     caption = f"{job_name(job.name)}: пластина {first}"
                     self._enqueue(SLICED_KIND, caption, picture_key)
-                    self._enqueue(SLICED_TEXT_KIND, text, key, buttons=print_buttons(job.id))
+                    self._enqueue(SLICED_TEXT_KIND, text, key, buttons=buttons)
                 else:
-                    self._enqueue(SLICED_KIND, text, key, buttons=print_buttons(job.id))
+                    self._enqueue(SLICED_KIND, text, key, buttons=buttons)
         except BaseException:
             if folder is not None:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -2481,6 +2899,59 @@ class Service:
                     )
         except Exception:
             log.exception("marking job %d failed did not work", job.id)
+
+    def _fail_interrupted_runs(self) -> None:
+        """Calibration runs left ``building`` by a stop: their background task went with it."""
+        for run_id in self.runs.fail_interrupted():
+            log.warning("calibration run %d failed: interrupted by a service stop", run_id)
+
+    # -- calibration runs (filament KB stage 5B) ---------------------------------------------------
+
+    def start_calibration_run(self, kind: str, slot: int, **kw: Any) -> Any:
+        """Start a calibration run for the spool in ``slot`` (``RunDriver.start``)."""
+        return self.runs.start(kind, slot, **kw)
+
+    def cancel_calibration_run(self, run_id: int) -> Any:
+        return self.runs.cancel(run_id)
+
+    def _run_pin(self, job: Job, explicit: Mapping | None, goal: object, slot: int | None) -> Any:
+        """The open or closed run a job belongs to (its slice is pinned), None for any other job.
+        ``ValueError`` when the caller asks a run job for settings, a goal or another slot."""
+        found = self._store.run_for_job(job.id)
+        if found is None:
+            return None
+        run = found[0]
+        if explicit or goal is not None or _explicit(job):
+            raise ValueError(RUN_JOB_FIXED)
+        if slot is not None and slot != run.slot:
+            raise ValueError(f"задание калибровочного прогона #{run.id} печатается из слота {run.slot}")
+        return run
+
+    def _refuse_run_job(self, job: Job) -> None:
+        found = self._store.run_for_job(job.id)
+        if found is not None:
+            raise ValueError(f"{RUN_JOB_FIXED}: прогон #{found[0].id}, без оценки и вариантов")
+
+    def _run_request(self, job: Job, plan: SlicePlan, request: SliceRequest) -> SliceRequest:
+        """A run job's slice: the value under test as a filament override on the resolved preset (named
+        `<preset> cal<run>`), a tower's per-layer temperatures. A fit coupon slices as it is."""
+        found = self._store.run_for_job(job.id)
+        if found is None:
+            return request
+        run, value = found
+        values: dict[str, float | int] = {}
+        layers: tuple[tuple[float, int], ...] = ()
+        if run.kind == "retraction" and value is not None:
+            values = {run.variable: int(value) if run.variable == "filament_retraction_speed" else value}
+        elif run.kind == "temp_tower" and plan.manifest.calibration is not None:
+            first, layers = tower_job_temps(plan.manifest.calibration)
+            values = {"nozzle_temperature": first, "nozzle_temperature_initial_layer": first}
+        if not values:
+            return request
+        res = plan.resolutions[0] if plan.resolutions else None
+        overrides = {**(res.overrides() if res is not None else {}), **values}
+        name = f"{res.preset_name} cal{run.id}" if res is not None else None
+        return replace(request, filament_overrides=(overrides,), filament_names=(name,), layer_temps=layers)
 
     def _fail_interrupted_jobs(self) -> None:
         """Jobs left ``slicing`` by a stop that could not mark them: no slice runs for them now."""
@@ -2624,10 +3095,15 @@ class Service:
             self._enqueue("job_proposal", text, _job_key(job.id, "proposal"), buttons=buttons)
 
     def _on_job_press(self, press: Press) -> str | None:
-        """``job:<id>:slice`` starts the slice once, ``job:<id>:change`` asks for the changes."""
+        """``job:<id>:slice`` starts the slice once, ``job:<id>:change`` asks for the changes.
+
+        ``job:<id>:copies:<n>`` and ``job:<id>:tower`` (the small-part offer) store the owner's choice
+        with the job and slice it again with it, ``job:<id>:single`` clears that choice and slices one
+        part again (ignored when no choice is stored)."""
         _kind, _sep, rest = press.button_id.partition(":")
         raw_id, sep, action = rest.partition(":")
-        if not sep or action not in ("slice", "change"):
+        small = _small_press(action)
+        if not sep or (action not in ("slice", "change") and small is None):
             return None
         try:
             job_id = int(raw_id)
@@ -2639,11 +3115,13 @@ class Service:
             return None
         if action == "change":
             return CHANGE_TEXT
+        if action == "single" and _small_choice(job) == Small():
+            return None
         name = job_name(job.name)
         if job.status == "slicing":
             return self._busy_text(job)
         try:
-            self.start_slice(job.id)
+            self.start_slice(job.id, small=small)
         except JobBusy:
             return self._busy_text(job)
         except ValueError as exc:
@@ -2652,6 +3130,14 @@ class Service:
         except Exception:
             log.exception("job %d: slice press failed", job.id)
             return f"Не получилось начать нарезку «{name}»: внутренняя ошибка сервиса"
+        if small is not None:
+            if small == Small():
+                what = "одна деталь, без копий и башни"
+            elif small.copies > 1:
+                what = f"{small.copies} копии на пластине"
+            else:
+                what = "башня для охлаждения"
+            return f"✂️ Режу «{name}» заново: {what}. Пришлю результат"
         return f"✂️ Режу «{name}», пришлю результат"
 
     # -- jobs: the evaluation run («Подобрать») ------------------------------------
@@ -2663,21 +3149,29 @@ class Service:
             return f"Уже подбираю варианты для «{name}»"
         return f"Уже режу «{name}»"
 
-    async def evaluate(self, job_id: int, goal: object = None, explicit: Mapping | None = None) -> str:
+    async def evaluate(
+        self, job_id: int, goal: object = None, explicit: Mapping | None = None, *, roles: bool | None = None
+    ) -> str:
         """``start_evaluate`` and wait for the run: returns the proposal text.
 
         Raises what ``start_evaluate`` raises, and ``EvaluationFailed`` when the baseline did
         not slice (the owner is told, nothing is stored). A cancelled caller never
         interrupts the run.
         """
-        text, error = await asyncio.shield(self.start_evaluate(job_id, goal, explicit))
+        text, error = await asyncio.shield(self.start_evaluate(job_id, goal, explicit, roles=roles))
         if error is not None:
             raise EvaluationFailed(error)
         assert text is not None
         return text
 
     def start_evaluate(
-        self, job_id: int, goal: object = None, explicit: Mapping | None = None, slot: int | None = None
+        self,
+        job_id: int,
+        goal: object = None,
+        explicit: Mapping | None = None,
+        slot: int | None = None,
+        *,
+        roles: bool | None = None,
     ) -> asyncio.Task:
         """Claim the job and run its evaluation in the background. The task gives
         (proposal text, None) or (None, the English reason of a failed run).
@@ -2690,9 +3184,11 @@ class Service:
         layer. A ``sliced`` job loses its result (ruling R5: the PC file is overwritten) and
         its pending start confirmations expire. Raises ``KeyError`` (unknown job),
         ``ValueError`` (a kit, an unknown goal, settings that do not resolve) or ``JobBusy``
-        (slicing or evaluating already) before anything changes.
+        (slicing or evaluating already) before anything changes. ``roles`` (as in ``slice_job``) is
+        stored with the job first: with the part's roles on, each variant slices with its own role
+        plan and the grid drops ironing a part without a cosmetic flat top does not need.
         """
-        run = self._claim_eval(job_id, goal, None, explicit, slot)
+        run = self._claim_eval(job_id, goal, None, explicit, slot, roles)
         return self._spawn_eval(run)
 
     def _spawn_eval(self, run: _EvalRun) -> asyncio.Task:
@@ -2703,14 +3199,17 @@ class Service:
 
     def _claim_eval(
         self, job_id: int, goal: object, message_id: str | None, explicit: Mapping | None = None,
-        slot: int | None = None,
+        slot: int | None = None, roles: bool | None = None,
     ) -> _EvalRun:
         owner_goal = parse_goal(goal) if goal is not None else None
         job = self._job(job_id)
+        self._refuse_run_job(job)
         if job.kind != "part":
             raise ValueError(f"job {job.id} is a kit: the evaluation runs for parts only")
         if job.status not in CLAIMABLE:
             raise JobBusy(f"job {job.id} is being sliced or evaluated already")
+        compile_fields = _compile_fields(job, None, roles, self._settings)
+        job = replace(job, **compile_fields)  # the plans and the variants read the choice from the job
         fixed = {**_explicit(job), **(explicit or {})}
         before_text, before_buttons = self._proposal(job, self._plan(job, None, DEFAULT_NAMED_SET))
         plan = self._plan(job, fixed, DEFAULT_NAMED_SET, slot, owner_goal, use_variant=False)
@@ -2720,7 +3219,10 @@ class Service:
         primary, nozzle = plan.goal[0], plan.nozzle
         # The part's locked layer holds in every variant, as the owner's words do (but is not stored as theirs).
         held = {**layer_lock(plan.manifest), **fixed}
-        settings = candidates(primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings)
+        facts = self._role_facts(job, plan.manifest)
+        settings = candidates(
+            primary, held, plan.settings, plan.manifest.checks, nozzle, baseline=balanced.settings, facts=facts
+        )
         try:
             target = base_variant(primary, held, plan.settings, nozzle)
         except ValueError:
@@ -2741,6 +3243,7 @@ class Service:
             "status": "slicing",  # the busy guard of slicing: presses and tools wait for the run
             "variants_json": json.dumps(marker, ensure_ascii=False),
             "error": None,
+            **compile_fields,
         }
         if explicit:
             fields["explicit_json"] = json.dumps(fixed)
@@ -2800,7 +3303,7 @@ class Service:
             progress["done"] = n - 1
             if entries:
                 progress["variants"] = [_progress_entry(e) for e in entries]
-            variant_plan = replace(plan, settings=settings)
+            variant_plan = replace(plan, settings=settings, role_plan=self._variant_role_plan(job, plan, settings, n))
             try:
                 outcome = await self._slice_once(job, variant_plan, slicer, data)
             except _SliceFailed as exc:
@@ -2811,6 +3314,27 @@ class Service:
                 continue
             entries.append(self._variant_entry(n, settings, plan, outcome))
         return entries
+
+    def _variant_role_plan(
+        self, job: Job, plan: SlicePlan, settings: Mapping[str, object], n: int
+    ) -> RolePlan | None:
+        """The role plan of variant ``n`` of an evaluation run (the run's plan made for ``settings``).
+
+        The variant's own keys (those it sets apart from the goal's settings) join the run's fixed
+        keys, so a role never replaces what the grid tries. The baseline (``n`` 1) is the balanced
+        slice: balanced role settings, the goal's for the rest. None as in ``_role_plan``.
+        """
+        own = {k for k, v in settings.items() if k not in plan.settings or plan.settings[k] != v}
+        goal = DEFAULT_GOAL if n == 1 else plan.goal[0]
+        return self._role_plan(job, plan.manifest, settings, {*plan.fixed, *own}, goal)
+
+    def _role_facts(self, job: Job, manifest: Manifest) -> rolemap.RoleFacts | None:
+        """The part's role facts when a slice applies its roles, else None (a kit, a readymade part,
+        roles off, a role map that does not load)."""
+        if manifest.kind == "kit" or manifest.roles is None or not roles_on(job, self._settings):
+            return None
+        loaded = rolemap.load(jobs_module.job_dir(self._settings, job.id))
+        return loaded[1] if loaded is not None else None
 
     def _variant_entry(self, n: int, settings: dict, plan: SlicePlan, outcome: SliceOutcome) -> dict[str, Any]:
         plates = [dict(p) for p in outcome.plates]
@@ -3100,6 +3624,7 @@ class Service:
         return None if progress is None else {**progress, "variants": list(progress["variants"])}
 
     def _choose(self, job: Job, n: int) -> tuple[str, list[list[Button]]]:
+        self._refuse_run_job(job)
         data = _variants(job)
         if data is None:
             raise ValueError(f"job {job.id} has no evaluation: run evaluate_job first")
@@ -3159,6 +3684,9 @@ class Service:
         """
         checked = await self._fetch_and_check(job_id, plate)
         target, info, file_sha = checked.target, checked.info, checked.sha256
+        # After the pre-flight (a refused start never touches the camera). Advisory: never raises.
+        verdict, frame = await self.check_plate(target.plate_type)
+        checked_at = self._clock().timestamp()
         try:
             cost = self._predict(info.grams, info.minutes, target.spool, self._print_material(target, info))
         except Exception:
@@ -3175,12 +3703,18 @@ class Service:
             cost=cost,
             symbol=self._store.currency()[1],
             filaments=self._filament_lines(target),
+            plate_verdict=verdict,
         )
         try:
             facts = self._start_facts(target, info, cost, plate)
         except Exception:
             log.exception("job %d: the tab's checklist failed, sent without it", target.job.id)
             facts = None
+        if facts is not None and verdict is not None:
+            facts["plate_check"] = {
+                **verdict.to_dict(), "plate_type": target.plate_type, "checked_at": checked_at,
+                "frame": frame is not None,
+            }
         with self._store.transaction():
             confirmation = self._store.add_confirmation(
                 None,
@@ -3194,6 +3728,9 @@ class Service:
                 ),
                 now=self._clock().timestamp(),
             )
+            if frame is not None:
+                self._keep_plate_frame(confirmation.id, f"start|{_id_tag(confirmation.id)}", frame,
+                                       telegram=verdict is not None and verdict.status != "empty")
             self._enqueue(
                 "print_confirm",
                 text,
@@ -3203,7 +3740,103 @@ class Service:
                 ref=f"confirm:{confirmation.id}",
             )
         log.info("job %d plate %d: start confirmation sent", target.job.id, plate)
-        return PrepareResult(confirmation.id, text, list(checked.warnings))
+        return PrepareResult(confirmation.id, text, list(checked.warnings), verdict.to_dict() if verdict else None)
+
+    # -- the empty-plate check (plan 2026-12-04-plate-check) -----------------------------------------
+
+    async def check_plate(self, plate_type: str | None = None) -> tuple[PlateVerdict | None, bytes | None]:
+        """A fresh bed frame against the reference of ``plate_type``'s empty plate (default: the default plate's).
+
+        ``(None, None)`` when the check is off. Advisory: never raises, any failure is ``unsure``. It
+        never starts or blocks a print, only the owner's press on the question does.
+        """
+        cfg = self._settings.plate_check
+        if not cfg.enabled:
+            return None, None
+        plate_type = plate_type or self._default_plate_type()
+        try:
+            frame = await asyncio.wait_for(self._snapshot(), cfg.timeout_s)
+        except TimeoutError:
+            log.warning("plate check: no camera frame within %.1f s", cfg.timeout_s)
+            frame = None
+        try:
+            ref = PlateRefs.for_settings(self._settings).load(plate_type)
+            verdict = await asyncio.to_thread(
+                locked, judge, frame, ref[0] if ref else None, cfg,
+                reference_at=ref[1] if ref else None, light_on=self._state.chamber_light,
+            )
+        except Exception:
+            log.exception("plate check failed, the question says so")
+            verdict = PlateVerdict("unsure", "error", None, None, None)
+        log.info(
+            "plate check %s: %s%s score %s floor %s shift %s", plate_type, verdict.status,
+            f" ({verdict.reason})" if verdict.reason else "", verdict.score, verdict.floor, verdict.shift,
+        )
+        return verdict, frame
+
+    def _keep_plate_frame(self, confirm_id: str, dedupe: str, frame: bytes, *, telegram: bool) -> None:
+        """Keep the verdict's frame for the tab and, unless the plate was judged empty, under the question.
+        A failure loses only the picture: the question goes out anyway."""
+        folder = Path(self._settings.data_dir) / PLATE_FRAMES_DIR
+        now = self._clock().timestamp()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("*.jpg"):
+                if now - old.stat().st_mtime > PLATE_FRAMES_KEEP_S:
+                    old.unlink(missing_ok=True)
+            (folder / f"{confirm_id}.jpg").write_bytes(frame)
+            if telegram:
+                attachments = self._attachments_dir(notify_dedupe(dedupe))
+                attachments.mkdir(parents=True, exist_ok=True)
+                (attachments / PLATE_FRAME_NAME).write_bytes(frame)
+        except OSError:
+            log.exception("keeping the plate frame failed, the question goes without it")
+
+    def start_frame(self, message_id: str) -> bytes | None:
+        """The frame the verdict of a pending start question was made on, by the question's message id."""
+        now = self._clock().timestamp()
+        for confirmation in self._store.pending_confirmations(now):
+            if confirmation.kind != "start":
+                continue
+            sent = self._store.sent_message(f"confirm:{confirmation.id}")
+            if sent is None or sent.message_id != message_id:
+                continue
+            path = Path(self._settings.data_dir) / PLATE_FRAMES_DIR / f"{confirmation.id}.jpg"
+            try:
+                return path.read_bytes()
+            except OSError:
+                return None
+        return None
+
+    async def remember_empty_plate(self, plate_type: str | None = None) -> dict[str, Any]:
+        """Record a fresh camera frame as the reference of the empty ``plate_type`` (default: the default
+        plate's), replacing the previous one. Only while the printer is idle. Starts nothing."""
+        profile = self._settings.profile
+        plate_type = plate_type or self._default_plate_type()
+        if plate_type not in profile.plate_types:
+            raise PlateRefRefused(
+                [f"нет такой пластины: {md_literal(plate_type)}"], f"unknown plate type {plate_type!r}")
+        if self._start_lock.locked():
+            raise PlateRefRefused([STARTING_TEXT], "a print start is running")
+        if not self.state_fresh:
+            raise PlateRefRefused(["нет свежих данных от принтера"], "no fresh printer report")
+        if self._state.gcode_state not in profile.idle_states:
+            raise PlateRefRefused(
+                ["принтер печатает или занят, эталон пишется только на свободном принтере"],
+                f"printer is {self._state.gcode_state}, not idle")
+        frame = await self._snapshot()
+        if not frame:
+            raise PlateRefRefused(["камера не ответила, попробуй ещё раз"], "no camera frame")
+        try:
+            dark = await asyncio.to_thread(too_dark, frame, self._settings.plate_check)
+        except Exception:  # noqa: BLE001 - an unreadable frame
+            raise PlateRefRefused(["снимок не читается, попробуй ещё раз"], "unreadable camera frame") from None
+        if dark:
+            raise PlateRefRefused(["на снимке слишком темно, включи свет в камере"], "the frame is too dark")
+        now = self._clock().timestamp()
+        replaced = await asyncio.to_thread(PlateRefs.for_settings(self._settings).save, plate_type, frame, now)
+        log.info("empty-plate reference for %s %s", plate_type, "replaced" if replaced else "recorded")
+        return {"plate_type": plate_type, "taken_at": now, "replaced": replaced}
 
     async def upload_to_printer(self, job_id: int, plate: int = 1) -> dict[str, Any]:
         """Copy a sliced plate to the printer's storage after a start's own checks. Starts nothing.
@@ -3273,10 +3906,11 @@ class Service:
             choices=dict(target.choices) or None,
             spools_by_filament=dict(target.spools_by_filament) or None,
         )
-        if check.blocking:
+        blocking = [*check.blocking, *self._run_guard(target)]
+        if blocking:
             if manual_unload_needed(self.last_feed, target.choice):
                 self._ask_unload()
-            raise PrintRefused(check.blocking)
+            raise PrintRefused(blocking)
         return _CheckedFile(target, info, path, file_sha, tuple(check.warnings))
 
     async def _fetch_sliced(self, slicer: Slicer, name: str, cache: Path, path: Path) -> str:
@@ -3516,7 +4150,8 @@ class Service:
             self._report_waiters.discard(waiter)
 
     async def _on_print_press(self, press: Press) -> None:
-        """``job:<id>:print`` prepares plate 1 of a part, or asks a kit's plate first.
+        """``job:<id>:print`` prepares plate 1 of a part or of a one-plate kit, or asks which plate first
+        when a kit has more than one.
 
         ``job:<id>:print:<n>`` prepares plate ``n``. The sliced summary is never edited: the
         confirmation, or the reason there is none, comes as a new message.
@@ -3536,12 +4171,14 @@ class Service:
                 )
             except (ValueError, RecursionError, AttributeError, TypeError):
                 plates = []
-            if plates:
+            if len(plates) > 1:
                 self._enqueue(
                     "print_plate", plate_question(job.name), _job_key(job.id, "print-plate"),
                     buttons=plate_buttons(job.id, plates),
                 )
                 return
+            if plates:
+                plate = plates[0]  # one plate: nothing to choose
         if job.id in self._preparing:
             log.info("job %d: a print is being prepared already, press ignored", job.id)
             return
@@ -3739,7 +4376,7 @@ class Service:
             raise _StartRefused("not_connected", [NOT_CONNECTED_TEXT])
         assert target.choice.ams is not None and target.choice.slot is not None  # pre-flight passed
         task_id = self._new_task_id()
-        watch = _StartWatch(task_id, asyncio.Event())
+        watch = _StartWatch(task_id, asyncio.Event(), flags=self._start_flags_json(), plate=target.plate if target.job.kind == "kit" else None)
         self._watch = watch
         try:
             # The one send. Never repeated: the confirmation is used, whatever follows.
@@ -3771,6 +4408,14 @@ class Service:
             log.exception("watching the print start failed")
             raise _StartSent() from None
 
+    def _start_flags_json(self) -> str | None:
+        """The print_flags ``project_file`` carries, as JSON. None when they cannot be read: never stops a start."""
+        try:
+            return json.dumps(print_flags_sent(self._settings.profile), sort_keys=True)
+        except Exception:
+            log.exception("reading the print flags for the passport failed")
+            return None
+
     def _preflight_or_refuse(self, target: _PrintTarget, info: PrintFileInfo, file_sha: str) -> None:
         check = preflight(
             self._state,
@@ -3788,10 +4433,18 @@ class Service:
             choices=dict(target.choices) or None,
             spools_by_filament=dict(target.spools_by_filament) or None,
         )
-        if check.blocking:
+        blocking = [*check.blocking, *self._run_guard(target)]
+        if blocking:
             if manual_unload_needed(self.last_feed, target.choice):
                 self._ask_unload()
-            raise _StartRefused("preflight", check.blocking)
+            raise _StartRefused("preflight", blocking)
+
+    def _run_guard(self, target: _PrintTarget) -> list[str]:
+        """A calibration run job prints only from a ready run, with the run's spool in the slot."""
+        found = self._store.run_for_job(target.job.id)
+        if found is None:
+            return []
+        return guard_lines(found[0], target.spool)
 
     def _new_task_id(self) -> str:
         """A fresh numeric task id: epoch seconds as in phase 0, never one seen or sent before."""
@@ -3945,6 +4598,30 @@ class Service:
             raise ControlRefused("the printer link is not connected, nothing was sent") from None
         log.info("pause sent")
         return {"task_id": state.task_id, "job_name": state.subtask_name}
+
+    async def set_bed_temp(self, target: int) -> dict[str, Any]:
+        """Set the bed target (0 turns the heater off) while no print runs. Sent once.
+
+        The printer holds it until it is changed or a print's own G-code sets another. Raises
+        ``ControlRefused`` (English) when nothing was sent: a print is under way (its G-code owns
+        the bed), the link is down, or the value is out of range.
+        """
+        if not self.state_fresh:
+            await self._refresh_state()
+        link = self._control_link()
+        state = self._state
+        if state.gcode_state in ACTIVE_STATES:
+            raise ControlRefused(
+                f"the printer is {state.gcode_state}: the print's G-code sets the bed, nothing was sent"
+            )
+        try:
+            link.set_bed_temp(target)
+        except ValueError as exc:
+            raise ControlRefused(f"{exc}, nothing was sent") from None
+        except PrinterNotConnected:
+            raise ControlRefused("the printer link is not connected, nothing was sent") from None
+        log.info("bed target %d C sent", target)
+        return {"target_c": target, "bed_c": state.bed_temp, "state": state.gcode_state}
 
     async def request_stop(self) -> StopRequest:
         """Send the stop confirmation for the current print to Telegram. Stops nothing itself.
@@ -4445,6 +5122,21 @@ def _slots_record(plan: SlicePlan) -> dict[str, Any]:
     }
 
 
+def _presets_record(plan: SlicePlan) -> list[dict[str, Any]]:
+    """The slice result's ``filament_presets``: per filament the generated preset's name and the sha256 of
+    its base and overrides, both None for a filament without a linked spool (it slices on its own preset)."""
+    count = len(plan.presets) if plan.choices else 1
+    out: list[dict[str, Any]] = []
+    for index in range(1, count + 1):
+        res = plan.resolutions[index - 1] if index <= len(plan.resolutions) else None
+        if res is None:
+            out.append({"index": index, "name": None, "values_sha256": None})
+            continue
+        canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+        out.append({"index": index, "name": res.preset_name, "values_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()})
+    return out
+
+
 def _target_slots(target: _PrintTarget) -> dict[int, int] | None:
     """{filament index: owner's slot number} a multi-colour confirmation is bound to."""
     if not target.choices:
@@ -4572,12 +5264,14 @@ def _proposal(
     code: str | None = None,
     stale: bool = False,
     tips: Sequence[str] = (),
+    material: Sequence[str] = (),
 ) -> tuple[str, list[list[Button]]]:
     """The proposal's text and buttons: slice and change, the slot rows, the goal rows and,
     for a part, «Подобрать», then the variant row after an evaluation. At most
     ``MAX_BUTTONS``: the slot rows give way, and the goal rows to the variant row.
     ``stale``: the cost's time is from a slice made with other settings. ``tips``: one
-    owner tip per filament, each a «Совет:» line after the source lines."""
+    owner tip per filament, each a «Совет:» line after the source lines. ``material``: the
+    material lines (``Service._material_lines``), after the warnings."""
     explicit = _explicit(job)
     text = render_proposal(
         job, plan.settings, plan.choice, plan.plate_type, None, cost, symbol=symbol, goal=plan.goal,
@@ -4590,6 +5284,7 @@ def _proposal(
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
+    text = "\n".join([text, *material])
     choice = plan.choice
     chosen = None
     if choice.ams is not None and choice.slot is not None:
@@ -4734,6 +5429,127 @@ def _last_color(history: list[Job], name: str) -> str | None:
 
 OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает многоцветную нарезку"
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
+OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали, копии или башню"
+OLD_AGENT_LAYERS_TEXT = "обнови slice-agent на ПК: он не умеет температуры по слоям для башни"
+TOWER_NO_HEIGHT_TEXT = "высота детали неизвестна, башню для охлаждения не построить"
+SMALL_SHARE = 0.3  # the summary offers copies or a tower when this share of the layers is slowed for cooling
+
+
+def roles_on(job: Job, settings: Settings) -> bool:
+    """Whether a slice of ``job`` applies its part roles: the owner's choice stored with the job
+    (``compile_json["roles"]``) when made, else ``roles_default``."""
+    chosen = (_loads_dict(job.compile_json) or {}).get("roles")
+    return chosen if isinstance(chosen, bool) else settings.roles_default
+
+
+def _small_choice(job: Job) -> Small:
+    """The owner's small-part choice stored with the job (``compile_json``), none made: ``Small()``."""
+    chosen = _loads_dict(job.compile_json) or {}
+    copies = chosen.get("copies")
+    if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
+        copies = 1
+    return Small(copies=copies, tower=chosen.get("tower") is True)
+
+
+def _with_small(job: Job, small: Small, settings: Settings) -> str:
+    """``job``'s ``compile_json`` with the owner's small-part choice: copies and tower replaced, the roles
+    choice kept. ``Small()`` clears both. ``ValueError`` for a job the part compiler never touches (a kit,
+    a part whose manifest names no role map), copies outside 1..MAX_COPIES or a tower for a part of
+    unknown height (``TOWER_NO_HEIGHT_TEXT``)."""
+    if isinstance(small.copies, bool) or not isinstance(small.copies, int) or not 1 <= small.copies <= MAX_COPIES:
+        raise ValueError(f"copies must be 1..{MAX_COPIES}")
+    if small != Small():
+        manifest = parse_manifest(json.loads(job.manifest_json))
+        if manifest.kind == "kit" or manifest.roles is None:
+            raise ValueError("copies and a cooling tower apply to a cad-workshop part (a manifest with a role map)")
+        if needs_mapping(manifest):
+            raise ValueError("copies and a cooling tower apply to a part printed with one filament")
+        if small.tower and _known_height(settings, job, manifest) <= 0:
+            raise ValueError(TOWER_NO_HEIGHT_TEXT)
+    stored = _loads_dict(job.compile_json) or {}
+    return json.dumps({
+        "roles": stored.get("roles") if isinstance(stored.get("roles"), bool) else None,
+        "copies": small.copies if small.copies > 1 else None,
+        "tower": True if small.tower else None,
+    })
+
+
+def _with_roles(job: Job, roles: bool) -> str:
+    """``job``'s ``compile_json`` with the owner's roles choice, the small-part choice kept.
+    ``ValueError`` for a choice that is not a bool."""
+    if not isinstance(roles, bool):
+        raise ValueError(f"roles must be true or false, got {roles!r}")  # noqa: TRY004 -- callers map ValueError to a refusal
+    small = _small_choice(job)
+    return json.dumps({
+        "roles": roles,
+        "copies": small.copies if small.copies > 1 else None,
+        "tower": True if small.tower else None,
+    })
+
+
+def _compile_fields(job: Job, small: Small | None, roles: bool | None, settings: Settings) -> dict[str, Any]:
+    """The job fields that store the owner's roles and small-part choices (None: keep), {} when none
+    is made. Raises what ``_with_roles`` and ``_with_small`` raise."""
+    if roles is None and small is None:
+        return {}
+    if roles is not None:
+        job = replace(job, compile_json=_with_roles(job, roles))
+    if small is not None:
+        job = replace(job, compile_json=_with_small(job, small, settings))
+    return {"compile_json": job.compile_json}
+
+
+def _small_press(action: str) -> Small | None:
+    """The choice of a small-part offer button's action (``copies:<n>``, ``tower``, ``single``: none),
+    None for any other."""
+    if action == "tower":
+        return Small(tower=True)
+    if action == "single":
+        return Small()
+    kind, sep, raw = action.partition(":")
+    if kind != "copies" or not sep or raw not in {str(n) for n in SMALL_COPIES}:
+        return None
+    return Small(copies=int(raw))
+
+
+def _small_offer(job: Job, manifest: Manifest, lint: Mapping | None) -> Mapping | None:
+    """The plate's lint entry when the summary offers copies or a tower, else None.
+
+    Only for a part the compiler can change (its manifest names a role map), printed with one filament,
+    with no copies or tower chosen yet, whose share of cooling-slowed layers is at least SMALL_SHARE.
+    A choice is the owner's press: nothing is applied unasked."""
+    if manifest.kind == "kit" or manifest.roles is None or needs_mapping(manifest):
+        return None
+    if _small_choice(job) != Small() or not isinstance(lint, Mapping) or len(lint) != 1:
+        return None
+    found = next(iter(lint.values()))
+    if not isinstance(found, Mapping):
+        return None
+    layers, cooling = found.get("layers"), found.get("cooling_layers")
+    if isinstance(layers, bool) or isinstance(cooling, bool) or not isinstance(layers, int) or layers <= 0:
+        return None
+    if not isinstance(cooling, int) or cooling < 0:
+        return None
+    return found if cooling / layers >= SMALL_SHARE else None
+
+
+def _known_height(settings: Settings, job: Job, manifest: Manifest) -> float:
+    """The part's height: the role facts kept at intake (whether roles are on or not), else the
+    manifest's ``bbox_mm``. 0 when neither says: no cooling tower then."""
+    kept = rolemap.load(jobs_module.job_dir(settings, job.id))
+    return kept[1].height_mm if kept is not None else _part_height(manifest)
+
+
+def _part_height(manifest: Manifest) -> float:
+    """The part's height from its manifest objects (``bbox_mm`` z), 0 when none says."""
+    heights = [
+        float(box[2])
+        for plate in manifest.plates
+        for obj in plate.objects
+        if isinstance(box := obj.get("bbox_mm"), list) and len(box) == 3
+        and isinstance(box[2], int | float) and not isinstance(box[2], bool)
+    ]
+    return max(heights, default=0.0)
 
 
 def _preset_problem(plan: SlicePlan) -> tuple[str, str] | None:
@@ -4818,6 +5634,8 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
     settings = with_country(settings, store.country())  # its timezone, unless config.toml has one
     notifier = build_notifier(secrets, settings)
     http = httpx.AsyncClient(trust_env=False)  # LAN only: no proxies from the environment
+    # Shop pages: a client of their own, never the LAN one (no keep-alive, no proxies, no redirects).
+    prices_http = new_prices_client(settings.prices) if settings.prices.enabled else None
     slicer, waker = build_slicer(secrets, settings, http)
     service = Service(
         secrets,
@@ -4828,6 +5646,7 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
         functools.partial(camera_module.snapshot, secrets, settings),
         slicer=slicer,
         waker=waker,
+        prices_client=prices_http,
     )
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -4843,6 +5662,8 @@ async def _amain(secrets: Secrets, settings: Settings) -> None:
         if isinstance(notifier, ServiceNotifyClient):
             await notifier.aclose()
         await http.aclose()
+        if prices_http is not None:
+            await prices_http.aclose()
         store.close()
 
 

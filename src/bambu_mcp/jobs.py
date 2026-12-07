@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,21 +27,22 @@ from pathlib import Path
 
 from python_multipart.multipart import MultipartParser, parse_options_header
 
+from bambu_mcp import rolemap
 from bambu_mcp.config import Settings
 from bambu_mcp.manifest import (
     MAX_MANIFEST_BYTES,
     Manifest,
     ManifestError,
     load_manifest,
+    parse_manifest,
     verify_file,
 )
 from bambu_mcp.readymade import (
     DENSITY,
     ReadyError,
     ascii_name,
-    clean_3mf,
     manifest_for,
-    read_3mf,
+    read_and_clean_3mf,
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job
@@ -53,6 +55,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MANIFEST_NAME = "manifest.json"
 JOBS_DIR = "jobs"
 INCOMING = ".incoming"
+ROLES_NOTE_FILE = "roles-note.txt"  # one line: why a role map the manifest names was not kept
 STALE_INCOMING_S = 3600  # older staging entries belong to no upload in progress
 
 
@@ -103,6 +106,28 @@ def job_dir(settings: Settings, job_id: int) -> Path:
     return jobs_root(settings) / str(int(job_id))
 
 
+def roles_note(settings: Settings, job_id: int) -> str | None:
+    """The one line of the job's ``roles-note.txt``: why the role map its manifest names was not kept.
+    None without one."""
+    try:
+        text = (job_dir(settings, job_id) / ROLES_NOTE_FILE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text.strip() or None
+
+
+def role_map_state(settings: Settings, job: Job) -> str | None:
+    """The job's role map for a client: ``kept`` or ``unread`` for a part whose manifest names one, None
+    for any other job (a kit's roles never apply). ``unread``: not kept at intake, or its files no longer load."""
+    try:
+        manifest = parse_manifest(json.loads(job.manifest_json))
+    except (ValueError, RecursionError):
+        return None
+    if manifest.kind == "kit" or manifest.roles is None:
+        return None
+    return "kept" if rolemap.load(job_dir(settings, job.id)) is not None else "unread"
+
+
 def load_job_manifest(settings: Settings, job: Job) -> Manifest:
     return load_manifest(job_dir(settings, job.id) / MANIFEST_NAME)
 
@@ -123,8 +148,54 @@ def _clear_stale(incoming: Path, now: float) -> None:
                 entry.unlink(missing_ok=True)
 
 
+def _keep_roles(staging: Path, manifest: Manifest, read_roles: Callable[[Manifest], bytes] | None) -> None:
+    """Keep the manifest's role map sidecar and the facts from the staged 3MF in ``staging``.
+
+    A role map problem never refuses the job: it stays a plain job and ``roles-note.txt`` says why.
+    """
+    if manifest.roles is None:
+        return
+    try:
+        if read_roles is None:
+            raise JobError("the role map was not sent")
+        sidecar = read_roles(manifest)
+        rm = rolemap.parse_sidecar(sidecar, manifest)
+        facts = rolemap.role_facts(staging / manifest.file, rm)
+        rolemap.save(staging, sidecar, facts)
+    except Exception as exc:  # noqa: BLE001 -- zipfile and zlib raise more than ValueError. A role map never fails the job.
+        reason = str(exc) if isinstance(exc, (JobError, rolemap.RoleMapError)) else type(exc).__name__
+        for name in (rolemap.ROLES_FILE, rolemap.FACTS_FILE):
+            for leftover in (staging / name, staging / (name + ".tmp")):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
+        note = f"role map {manifest.roles} not kept: {reason}".replace("\n", " ")
+        with contextlib.suppress(OSError):
+            (staging / ROLES_NOTE_FILE).write_text(note + "\n", encoding="utf-8")
+        log.info("%s (%s)", note, manifest.name)
+
+
+# One intake at a time, whichever thread runs it: the role facts pass is slow, so callers on the event
+# loop run intake in a worker thread (asyncio.to_thread) and this lock keeps intakes from interleaving.
+_INTAKE_LOCK = threading.Lock()
+
+
 def _create(
-    store: Store, settings: Settings, manifest_bytes: bytes, read_file: Callable[[Manifest], bytes]
+    store: Store,
+    settings: Settings,
+    manifest_bytes: bytes,
+    read_file: Callable[[Manifest], bytes],
+    read_roles: Callable[[Manifest], bytes] | None = None,
+) -> Job:
+    with _INTAKE_LOCK:
+        return _create_locked(store, settings, manifest_bytes, read_file, read_roles)
+
+
+def _create_locked(
+    store: Store,
+    settings: Settings,
+    manifest_bytes: bytes,
+    read_file: Callable[[Manifest], bytes],
+    read_roles: Callable[[Manifest], bytes] | None,
 ) -> Job:
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise JobTooLarge(f"manifest is too large (max {_size(MAX_MANIFEST_BYTES)})")
@@ -150,6 +221,7 @@ def _create(
         except ManifestError as exc:
             raise JobError(str(exc)) from None
         (staging / manifest.file).write_bytes(file_bytes)
+        _keep_roles(staging, manifest, read_roles)
 
         with store.transaction():
             job_id = store.add_job(
@@ -178,15 +250,27 @@ def _create(
 
 
 def create_job_from_bytes(
-    store: Store, settings: Settings, manifest_bytes: bytes, file_bytes: bytes
+    store: Store, settings: Settings, manifest_bytes: bytes, file_bytes: bytes, roles: bytes | None = None
 ) -> Job:
-    """A job from an uploaded manifest and 3MF. Raises ``JobError`` (safe message)."""
-    return _create(store, settings, manifest_bytes, lambda _m: file_bytes)
+    """A job from an uploaded manifest and 3MF (and the role map sidecar when sent).
+    Raises ``JobError`` (safe message)."""
+    return _create(store, settings, manifest_bytes, lambda _m: file_bytes, lambda _m: _sent(roles))
 
 
-def create_job_from_files(store: Store, settings: Settings, manifest_bytes: bytes, file_path: Path) -> Job:
+def create_job_from_files(
+    store: Store, settings: Settings, manifest_bytes: bytes, file_path: Path, roles: bytes | None = None
+) -> Job:
     """A job from a manifest and a 3MF already on disk (a PC model streamed by the service)."""
-    return _create(store, settings, manifest_bytes, lambda m: _read_capped(Path(file_path), MAX_FILE_BYTES, m.file))
+    return _create(
+        store, settings, manifest_bytes,
+        lambda m: _read_capped(Path(file_path), MAX_FILE_BYTES, m.file), lambda _m: _sent(roles),
+    )
+
+
+def _sent(roles: bytes | None) -> bytes:
+    if roles is None:
+        raise JobError("the role map was not sent")
+    return roles
 
 
 def _read_capped(path: Path, cap: int, what: str) -> bytes:
@@ -232,7 +316,11 @@ def create_job_from_path(
         file_path = _inside(manifest_file.parent / m.file, root, m.file)
         return _read_capped(file_path, MAX_FILE_BYTES, m.file)
 
-    job = _create(store, settings, manifest_bytes, read_file)
+    def read_roles(m: Manifest) -> bytes:
+        assert m.roles is not None
+        return _read_capped(_inside(manifest_file.parent / m.roles, root, m.roles), rolemap.SIDECAR_MAX_BYTES, m.roles)
+
+    job = _create(store, settings, manifest_bytes, read_file, read_roles)
     _keep_preview(settings, job, manifest_file.parent, root)
     return job
 
@@ -259,16 +347,19 @@ def _keep_preview(settings: Settings, job: Job, folder: Path, root: Path) -> Non
 
 
 class JobUpload:
-    """Streaming parser for ``POST /jobs``: parts ``manifest`` and ``file``, each exactly once.
+    """Streaming parser for ``POST /jobs``: parts ``manifest`` and ``file``, each exactly once, and an optional ``roles`` (the role map sidecar).
 
     ``manifest`` goes into a capped buffer, ``file`` straight to a temp file in
     ``dest``. Client file names are ignored. Raises ``JobTooLarge`` past a cap and
     ``JobError`` for anything else wrong with the body.
     """
 
-    def __init__(self, boundary: bytes, dest: Path, max_file: int, max_manifest: int) -> None:
-        self.dest, self.max_file, self.max_manifest = dest, max_file, max_manifest
+    def __init__(
+        self, boundary: bytes, dest: Path, max_file: int, max_manifest: int, max_roles: int = rolemap.SIDECAR_MAX_BYTES
+    ) -> None:
+        self.dest, self.max_file, self.max_manifest, self.max_roles = dest, max_file, max_manifest, max_roles
         self.manifest: bytearray | None = None
+        self.roles: bytearray | None = None
         self.path: Path | None = None
         self.size = 0
         self.ended = False
@@ -310,8 +401,8 @@ class JobUpload:
     def _headers_finished(self) -> None:
         kind, options = parse_options_header(self._disposition)
         name = options.get(b"name")
-        if kind != b"form-data" or name not in (b"manifest", b"file"):
-            raise JobError("only the parts `manifest` and `file` are accepted")
+        if kind != b"form-data" or name not in (b"manifest", b"file", b"roles"):
+            raise JobError("only the parts `manifest`, `file` and `roles` are accepted")
         if name == b"file":
             if self.path is not None:
                 raise JobError("more than one `file` part")
@@ -319,6 +410,11 @@ class JobUpload:
             self.path = Path(path)
             self._fh = os.fdopen(fd, "wb")
             self._part = "file"
+        elif name == b"roles":
+            if self.roles is not None:
+                raise JobError("more than one `roles` part")
+            self.roles = bytearray()
+            self._part = "roles"
         else:
             if self.manifest is not None:
                 raise JobError("more than one `manifest` part")
@@ -332,6 +428,10 @@ class JobUpload:
             if self.size > self.max_file:
                 raise JobTooLarge(f"file is too large (max {_size(self.max_file)})")
             self._fh.write(chunk)
+        elif self._part == "roles":
+            if len(self.roles) + len(chunk) > self.max_roles:
+                raise JobTooLarge(f"roles is too large (max {_size(self.max_roles)})")
+            self.roles.extend(chunk)
         elif self._part == "manifest":
             if len(self.manifest) + len(chunk) > self.max_manifest:
                 raise JobTooLarge(f"manifest is too large (max {_size(self.max_manifest)})")
@@ -379,8 +479,7 @@ class JobUpload:
 def ready_job_parts(data: bytes, original_name: str, name: str | None = None) -> tuple[bytes, bytes]:
     """(manifest bytes, cleaned 3MF) for a ready 3MF. ``JobError`` with the Russian reason."""
     try:
-        info = read_3mf(data)
-        clean = clean_3mf(data)
+        info, clean = read_and_clean_3mf(data)
     except ReadyError as exc:
         raise JobError(exc.text) from None
     title = name or Path(original_name).stem

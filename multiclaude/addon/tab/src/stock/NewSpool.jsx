@@ -1,11 +1,11 @@
 import { useState } from "preact/hooks";
 import { Button } from "../ui/Button.jsx";
-import { Card } from "../ui/Card.jsx";
+import { Sheet } from "../ui/Sheet.jsx";
 import { SpoolFields } from "./Form.jsx";
 import { addedNumber, changedValues, firstMaterial, newSpoolDefaults } from "./stock.js";
 
-/* «+ Новая катушка»: the form starts on the newest spool's material with that material's defaults, a material
- * picked later brings its own. After «Добавить» the big «№N» to write on the spool. */
+/* «+ Новая катушка» in a sheet: the form starts on the newest spool's material with that material's defaults, a
+ * material picked later brings its own. After «Добавить» the big «№N» to write on the spool, «Готово» closes. */
 export function NewSpool({ inv, symbol, run, onDone }) {
   const [draft, setDraft] = useState(() => newSpoolDefaults(inv, firstMaterial(inv)));
   const [number, setNumber] = useState(null);
@@ -31,22 +31,22 @@ export function NewSpool({ inv, symbol, run, onDone }) {
     if (made) setNumber(made); else onDone();
   }
 
-  if (number) {
-    return (
-      <Card class="bt-done">
-        <div class="bt-number">№{number}</div>
-        <p>Напиши №{number} на катушке.</p>
-        <Button onClick={onDone}>Готово</Button>
-      </Card>
-    );
-  }
   return (
-    <Card class="bt-stock">
-      <div class="bt-title">Новая катушка</div>
-      <SpoolFields draft={draft} set={set} materials={inv?.materials} symbol={symbol} onMaterial={pickMaterial} />
-      <div class="bt-actions">
-        <Button disabled={busy} onClick={add}>Добавить</Button>
-      </div>
-    </Card>
+    <Sheet open title="Новая катушка" onClose={onDone}>
+      {number ? (
+        <div class="bt-sheet-body bt-done">
+          <div class="bt-number">№{number}</div>
+          <p>Напиши №{number} на катушке.</p>
+          <Button onClick={onDone}>Готово</Button>
+        </div>
+      ) : (
+        <div class="bt-sheet-body">
+          <fieldset class="bt-fieldset bt-stock" disabled={busy} aria-label="Новая катушка">
+            <SpoolFields draft={draft} set={set} materials={inv?.materials} symbol={symbol} onMaterial={pickMaterial} />
+          </fieldset>
+          <Button disabled={busy} onClick={add}>Добавить</Button>
+        </div>
+      )}
+    </Sheet>
   );
 }

@@ -14,6 +14,7 @@ CANCEL_ERROR = 50348044
 HALFWAY_PERCENT = 50
 _START_FROM = frozenset({"IDLE", "FINISH", "FAILED", "UNKNOWN"})
 _ACTIVE = frozenset({"PREPARE", "RUNNING", "PAUSE"})
+_ENDED = frozenset({"FINISH", "FAILED"})
 
 
 class EventKind(StrEnum):
@@ -70,6 +71,7 @@ class EventDetector:
         self._plate_cool_c = plate_cool_c
         self._last_known: PrinterState | None = None  # last state that was not UNKNOWN
         self._deferred_start = False  # a start whose job identity may still be the old job's
+        self._ended_identity: tuple[str, str, str] | None = None  # the job that last ended
 
     def feed(self, prev: PrinterState, new: PrinterState, at: datetime) -> list[Event]:
         # An unrecognised gcode_state is not a state change: compare with the last known one.
@@ -98,9 +100,15 @@ class EventDetector:
         new_identity = event_identity(new)
         identity_changed = new_identity != event_identity(before_state)
 
+        # The job that ended: its identity on the first FINISH/FAILED report. A later report in that
+        # state may already carry the next job's task id (2026-12-06), which is not the ended job.
+        if now in _ENDED and (before not in _ENDED or self._ended_identity is None):
+            self._ended_identity = new_identity
+        ended = self._ended_identity if self._ended_identity is not None else event_identity(before_state)
+
         start = False
         if changed and now in ("PREPARE", "RUNNING") and before in _START_FROM and has_job:
-            if before in ("FINISH", "FAILED") and not identity_changed:
+            if before in _ENDED and new_identity == ended:
                 # The printer may report RUNNING one report before the new job's name and
                 # task id: wait one report rather than announce the old job again.
                 self._deferred_start = True

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, tzinfo
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ from bambu_mcp.evaluation import GOALS, broken_rules
 from bambu_mcp.events import Event, EventKind
 from bambu_mcp.manifest import Manifest, PlateInfo, parse_manifest
 from bambu_mcp.notify import Button
+from bambu_mcp.plate_check import PlateVerdict
 from bambu_mcp.printer.hms import HmsTexts, describe, hms_code
 from bambu_mcp.proposal import (
     EXTERNAL_LABEL,
@@ -25,8 +26,9 @@ from bambu_mcp.proposal import (
     slot_number,
     slot_words,
 )
+from bambu_mcp.rolemap import RoleFacts
 from bambu_mcp.store.db import DEFAULT_CURRENCY
-from bambu_mcp.store.models import Job, Spool, Tariff
+from bambu_mcp.store.models import Job, Plate, Spool, Tariff
 
 DEFAULT_TZ = ZoneInfo("Europe/Kyiv")  # the service passes settings.timezone
 DEFAULT_SYMBOL = DEFAULT_CURRENCY[1]  # the service passes the store's currency symbol
@@ -278,6 +280,26 @@ def low_stock_notice(spool: Spool, symbol: str, code: str | None = None) -> str:
     return text
 
 
+def price_drop_notice(line_title: str, colour: str | None, host: str, price: float, per_kg: float | None,
+                      was: float | None, url: str, *, symbol: str, paid_per_kg: float | None = None) -> str:
+    """A shop price under its 30-day low or under the price paid: «📉 PLA+ ELEGOO, чёрный: 784 <symbol>
+    в hotline.ua (784 <symbol>/кг), за 30 дней было от 850 <symbol>.», then a link «Открыть» to the page.
+    Amounts in UAH, ``symbol`` is how the store spells it."""
+    unit = md_literal(symbol)
+    name = md_literal(line_title) + (f", {md_literal(colour)}" if colour else "")
+    text = f"📉 {name}: {_number(price)} {unit} в {md_literal(host)}"
+    if per_kg is not None:
+        text += f" ({_number(per_kg)} {unit}/кг)"
+    if was is not None:
+        text += f", за 30 дней было от {_number(was)} {unit}."
+    elif paid_per_kg is not None:
+        text += f", ты платил {_number(paid_per_kg)} {unit}/кг."
+    else:
+        text += "."
+    target = url.replace("(", "%28").replace(")", "%29")
+    return f"{text}\n[Открыть]({target})"
+
+
 def _duration(minutes: int) -> str:
     hours, mins = divmod(max(minutes, 0), 60)
     return f"{hours} ч {mins:02d} мин" if hours else f"{mins} мин"
@@ -403,6 +425,27 @@ def filament_lines(choices: Mapping[int, SlotChoice], colours: Mapping[int, str]
     return lines
 
 
+SMOOTH_PLATES = ("Smooth PEI Plate", "Cool Plate", "High Temp Plate", "Engineering Plate")
+BED_COSMETIC_MIN_MM2 = 100.0  # a visible bottom smaller than this is not worth a tip
+_PLATE_KEY = "curr_bed_type"
+
+
+def plate_tip(
+    facts: RoleFacts | None, plate_type: str, plates: Sequence[Plate], explicit: Collection[str]
+) -> str | None:
+    """A tip when the part's bottom is cosmetic and the plate would texture it: the owner's first smooth
+    plate (default first, then by id), else a warning about the textured one. None without facts, with a
+    small bottom, on a smooth plate already, or when the owner named the plate (``explicit`` keys)."""
+    if facts is None or facts.cosmetic_bed_mm2 < BED_COSMETIC_MIN_MM2:
+        return None
+    if plate_type in SMOOTH_PLATES or _PLATE_KEY in explicit:
+        return None
+    smooth = sorted((p for p in plates if p.bed_type in SMOOTH_PLATES), key=lambda p: (not p.is_default, p.id))
+    if smooth:
+        return f"Низ детали виден: на пластине «{smooth[0].name}» он выйдет гладким."
+    return "Низ детали виден: на текстурной пластине он выйдет с текстурой."
+
+
 def tip_lines(tips: Sequence[str]) -> list[str]:
     """«Совет: <tip>» per tip, escaped like the other proposal lines."""
     return [f"Совет: {md_literal(tip)}" for tip in tips]
@@ -455,6 +498,7 @@ def explicit_line(explicit: Mapping) -> str | None:
         "wall_loops", "sparse_infill_density", "sparse_infill_pattern", "enable_support", "brim_type",
         "layer_height", "wall_generator", "top_shell_layers", "bottom_shell_layers", "outer_wall_speed",
         "seam_position", "ironing_type",
+        "outer_wall_acceleration", "seam_slope_type",
     }
     if "enable_support" in explicit and explicit.get("enable_support"):
         covered.add("support_type")
@@ -473,7 +517,7 @@ VARIANTS_TITLE = f"{EMOJI['variants']} Варианты:"
 # Settings a table line names only when they differ from the run's baseline.
 _SHORT_EXTRA_KEYS = (
     "layer_height", "wall_generator", "top_shell_layers", "bottom_shell_layers", "outer_wall_speed",
-    "seam_position", "ironing_type",
+    "seam_position", "ironing_type", "outer_wall_acceleration", "seam_slope_type",
 )
 
 
@@ -590,6 +634,7 @@ _HINT_WORDS = {
     "material_reason": "причина материала",
     "goal": "цель",
     "goal_reason": "причина цели",
+    "loads": "нагрузка",
 }
 _BRIM_WORDS = {"no_brim": "без каймы", "auto_brim": "кайма авто", "outer_only": "кайма снаружи"}
 _SEAM_WORDS = {"back": "шов сзади", "aligned": "шов по линии", "nearest": "шов ближайший", "random": "шов случайный"}
@@ -654,6 +699,10 @@ def _setting_parts(settings: Mapping) -> list[str]:
     if "ironing_type" in settings:
         ironing = str(settings["ironing_type"])
         parts.append(_IRONING_WORDS.get(ironing, f"разглаживание {md_literal(ironing)}"))
+    if "outer_wall_acceleration" in settings:
+        parts.append(f"ускорение внешней стенки {md_literal(str(settings['outer_wall_acceleration']))}")
+    if "seam_slope_type" in settings:
+        parts.append("без скошенного шва" if settings["seam_slope_type"] == "none" else "скошенный шов")
     return parts
 
 
@@ -822,6 +871,71 @@ def _result_text(minutes: float, grams: float) -> str:
     return f"{_about(_duration(round(minutes)))}, {_grams(grams)}"
 
 
+def lint_lines(lint: Mapping | None, *, named: bool = False) -> list[str]:
+    """The G-code linter's findings as ⚠️ lines, plate by plate. ``lint`` is the job result's ``lint``
+    (plate key as a string). Nothing for a missing plate, an older agent or a clean plate.
+    ``named``: a kit, each line says which plate it is about."""
+    lines: list[str] = []
+    if not isinstance(lint, Mapping):
+        return lines
+    for key in sorted(lint, key=lambda k: int(k) if str(k).isdecimal() else 0):
+        found = lint[key]
+        if not isinstance(found, Mapping):
+            continue
+        prefix = f"Пластина {key}: " if named else ""
+        if (found.get("slowed_layers") or 0) > 0:
+            ranges = ", ".join(f"{_number(a)}–{_number(b)}" for a, b in found.get("slowed_ranges_mm", ()))
+            where = f" ({ranges} мм)" if ranges else ""
+            layers = found["layers"]
+            lines.append(
+                f"⚠️ {prefix}{found['slowed_layers']} из {layers} {_plural(layers, 'слоя', 'слоёв', 'слоёв')} печатаются медленнее ради "
+                f"охлаждения{where}: на стенке может проступить полоса"
+            )
+        if (found.get("over_flow_moves") or 0) > 0 and found.get("flow_limit_mm3_s") is not None:
+            moves = found["over_flow_moves"]
+            lines.append(
+                f"⚠️ {prefix}{moves} {_plural(moves, 'движение', 'движения', 'движений')} быстрее предела расхода "
+                f"{_number(found['flow_limit_mm3_s'])} мм³/с: подача может не успевать"
+            )
+    return lines
+
+
+RULE_LABELS = {
+    "bed_chamfer": "фаска по низу ({n})",
+    "teardrop": "каплевидные отверстия ({n})",
+    "sacrificial_bridge": "жертвенный мостик ({n})",
+    "overhang_chamfer": "фаски вместо скруглений ({n})",
+}
+ROLES_OFF_TEXT = "роли детали не применены (выключены)"
+ROLES_UNREAD_TEXT = "роли детали не прочитаны"
+
+
+def _rule_text(rule: str, counts: object) -> str:
+    n = sum(v for v in counts.values() if isinstance(v, int)) if isinstance(counts, Mapping) else 0
+    label = RULE_LABELS.get(rule)
+    return label.format(n=n) if label else f"{md_literal(rule)} ({n})"
+
+
+def compiler_line(compiler: Mapping | None) -> str | None:
+    """The slice summary's line on what the part compiler did: its fragments (the role plan's lines,
+    then the CAD side's geometry rules), and why a part's roles were not applied. None with nothing to say.
+
+    ``compiler`` is the job result's ``compiler`` record: ``lines``, ``rules`` ({rule: {unit: n}}),
+    ``roles`` (on or off for this slice) and ``role_map`` ("kept", "unread", None: the manifest names none).
+    """
+    if not isinstance(compiler, Mapping):
+        return None
+    fragments = [str(line) for line in compiler.get("lines") or ()]
+    rules = compiler.get("rules")
+    if isinstance(rules, Mapping):
+        fragments += [_rule_text(str(rule), counts) for rule, counts in rules.items()]
+    if compiler.get("role_map") == "unread":
+        fragments.append(ROLES_UNREAD_TEXT)
+    elif compiler.get("role_map") == "kept" and compiler.get("roles") is False:
+        fragments.append(ROLES_OFF_TEXT)
+    return f"🧩 Компилятор: {', '.join(fragments)}" if fragments else None
+
+
 def render_sliced(
     job: Job,
     plate_results: Sequence[Mapping],
@@ -831,6 +945,8 @@ def render_sliced(
     slot_choice: SlotChoice,
     plate_type: str,
     symbol: str = DEFAULT_SYMBOL,
+    lint: Mapping | None = None,
+    compiler: Mapping | None = None,
 ) -> str:
     """The slice summary, plain text.
 
@@ -838,7 +954,8 @@ def render_sliced(
     {filament: g}}``), ``costs`` one per plate in the same order, priced as if the print
     started now. A kit lists each plate with its total, then the cost lines of the sum.
     The slot's warning (a material mismatch) ends the text, as in the proposal: a job
-    sliced without a proposal shows it only here.
+    sliced without a proposal shows it only here. The linter's ⚠️ lines (``lint``, see ``lint_lines``)
+    follow it. The part compiler's line (``compiler_line``) comes before those warnings.
     """
     if not plate_results or len(plate_results) != len(costs):
         raise ValueError("render_sliced needs one cost per plate result")
@@ -848,18 +965,21 @@ def render_sliced(
         (int(p["index"]), float(p["minutes"]), sum(float(g) for g in p["grams"].values()), c)
         for p, c in zip(plate_results, costs, strict=True)
     ]
-    warning = [slot_choice.warning] if slot_choice.warning else []
+    line = compiler_line(compiler)
+    tail = [line] if line else []
+    tail += [slot_choice.warning] if slot_choice.warning else []
+    tail += lint_lines(lint, named=manifest.kind == "kit")
     if manifest.kind != "kit":
         _index, minutes, grams, cost = rows[0]
         cost_lines = render_cost(cost, symbol, start_now=True)
-        return "\n".join([f"{head} {_result_text(minutes, grams)}", *cost_lines, *warning])
+        return "\n".join([f"{head} {_result_text(minutes, grams)}", *cost_lines, *tail])
     lines = [head]
     for i, m, g, c in rows:
         money = f", {_about(money_text(c.total.amount, symbol))}" if isinstance(c, CostBreakdown) else ""
         lines.append(f"Пластина {i}: {_result_text(m, g)}{money}")
     lines.append(f"Всего: {_result_text(sum(r[1] for r in rows), sum(r[2] for r in rows))}")
     lines += render_cost(sum_costs(costs), symbol, start_now=True)
-    return "\n".join([*lines, *warning])
+    return "\n".join([*lines, *tail])
 
 
 # -- printing (phase 3) ----------------------------------------------------------------
@@ -875,6 +995,31 @@ _PLATES_PER_ROW = 4
 def print_buttons(job_id: int) -> list[list[Button]]:
     """The sliced summary's button: ``job:<id>:print``."""
     return [[Button(f"job:{job_id}:print", PRINT_BUTTON_TEXT)]]
+
+
+SMALL_COPIES = (2, 4)  # the button and reply text "{n} копии" is right only for 2..4 (5+: "копий")
+TOWER_BUTTON_TEXT = "Башня"
+SINGLE_BUTTON_TEXT = "Одна деталь"
+
+
+def small_part_line(found: Mapping, *, tower: bool = True) -> str:
+    """The slice summary's offer for a small part: the share of its layers the slicer slowed for cooling.
+    ``found`` is the plate's lint entry (``layers`` > 0, ``cooling_layers``). ``tower`` False: the
+    part's height is unknown, so only copies are offered."""
+    share = round(100 * found["cooling_layers"] / found["layers"])
+    what = "Копии на пластине или башня рядом дадут" if tower else "Копии на пластине дадут"
+    return f"🐢 Мелкая деталь: {share} % слоёв замедлены для охлаждения. {what} слою остыть, пока печатается другое"
+
+
+def small_part_buttons(job_id: int, *, tower: bool = True) -> list[list[Button]]:
+    """The offer's row: ``job:<id>:copies:2``, ``job:<id>:copies:4`` and, with ``tower``, ``job:<id>:tower``."""
+    copies = [Button(f"job:{job_id}:copies:{n}", f"{n} копии") for n in SMALL_COPIES]
+    return [[*copies, Button(f"job:{job_id}:tower", TOWER_BUTTON_TEXT)] if tower else copies]
+
+
+def single_part_buttons(job_id: int) -> list[list[Button]]:
+    """The way back from a copies or tower choice: ``job:<id>:single`` slices one part again."""
+    return [[Button(f"job:{job_id}:single", SINGLE_BUTTON_TEXT)]]
 
 
 def plate_question(name: str | None) -> str:
@@ -941,11 +1086,13 @@ def render_start_confirmation(
     cost: CostBreakdown | CurrencyMismatch | None = None,
     symbol: str = DEFAULT_SYMBOL,
     filaments: Sequence[str] = (),
+    plate_verdict: PlateVerdict | None = None,
 ) -> str:
     """The question the start button answers. ``plate`` None for a part (always plate 1).
     ``filaments``: a multi-colour start's «Цвет N → слот» lines (``filament_lines``).
 
     ``cost``: the plate's predicted cost, priced as if the print started now.
+    ``plate_verdict``: the empty-plate check's verdict, None when the check is off.
     """
     where = f", пластина {plate}" if plate is not None else ""
     size = f"{_about(_duration(round(minutes)))}, {_grams(grams)}"
@@ -957,9 +1104,42 @@ def render_start_confirmation(
         *(render_cost(cost, symbol, start_now=True) if cost is not None else ()),
         f"На столе должна лежать {md_literal(plate_type)}",
         *(f"⚠️ {w}" for w in warnings),
-        "Проверь, что стол чистый и пустой. Кнопка действует 10 минут.",
+        render_plate_verdict(plate_verdict, plate_type),
     ]
     return "\n".join(lines)
+
+
+CAPTION_MAX = 1024  # Telegram's limit for a photo caption: a question with the bed frame must fit
+_BUTTON_LIFE = "Кнопка действует 10 минут."
+PLATE_EMPTY_TEXT = "Стол пуст ✓ (по снимку)"
+PLATE_OCCUPIED_TEXT = "⚠️ На столе что-то есть"
+PLATE_UNSURE_TEXT = "Проверить стол не удалось"
+_PLATE_WHY = {
+    "dark": "слишком темно",
+    "light_off": "свет в камере выключен",
+    "light": "свет сильно другой, чем на эталоне",
+    "mismatch": "снимок не похож на эталон",
+    "shifted": "стол стоит не так, как на эталоне",
+    "doubt": "результат неуверенный",
+    "error": "ошибка проверки",
+}
+
+
+def render_plate_verdict(verdict: PlateVerdict | None, plate_type: str) -> str:
+    """The start question's last line: the empty-plate check's verdict. Advisory, the press still starts."""
+    if verdict is None:
+        return f"Проверь, что стол чистый и пустой. {_BUTTON_LIFE}"
+    if verdict.status == "empty":
+        return f"{PLATE_EMPTY_TEXT}. {_BUTTON_LIFE}"
+    if verdict.status == "occupied":
+        return f"{PLATE_OCCUPIED_TEXT}, глянь на снимок. Если стол пуст, просто нажми «Печатать». {_BUTTON_LIFE}"
+    if verdict.reason == "camera":
+        return f"{PLATE_UNSURE_TEXT}: камера не ответила. Посмотри на стол сам. {_BUTTON_LIFE}"
+    if verdict.reason == "no_reference":
+        why = f"нет снимка пустого стола для {md_literal(plate_type.removesuffix(_PLATE_SUFFIX))}"
+    else:
+        why = _PLATE_WHY.get(verdict.reason or "error", _PLATE_WHY["error"])
+    return f"{PLATE_UNSURE_TEXT}: {why}. Глянь на снимок. {_BUTTON_LIFE}"
 
 
 def render_print_refused(name: str | None, lines: Sequence[str], *, started: bool) -> str:

@@ -1,11 +1,15 @@
 """slice-agent entry point and HTTP API.
 
-Subcommands: `flatten` (write the flattened presets) and `serve` (HTTP API on cfg.listen).
+Subcommands: `flatten` (write the flattened presets), `serve` (HTTP API on cfg.listen) and
+`compile <in.3mf> <directive.json> <out.3mf>` (write a part's compiled copy, slice_agent.compile).
 
 API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - POST /slice: multipart with a `file` part (3MF, max 50 MB) and a `job` part (JSON, max 64 KB).
-  200: {file, plates, slicer_version, sha256, toolpath}, sha256 of the sliced file (lower-case hex),
-  toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null. Each plate:
+  200: {file, plates, slicer_version, sha256, toolpath, lint}, sha256 of the sliced file (lower-case hex),
+  toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null, lint the G-code linter's
+  findings (slice_agent.lint) as {"<plate>": {layers, outer_wall_mm_s, slowed_layers, slowed_ranges_mm,
+  flow_limit_mm3_s, max_flow_mm3_s, over_flow_moves}} for each requested plate it could read, or null
+  when none (a linter failure never fails the slice). Each plate:
   {index, minutes, grams, features?, layer_height?}, features = extruded mm³ per role (output.FEATURES),
   left out when the gcode could not be measured, layer_height in mm, left out when unknown.
   `filament`/`filaments` name a configured preset or any filament preset ending with the printer's
@@ -13,6 +17,11 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   (an object, or for `filaments` a list of objects or nulls) and `filament_names` (a string, or a list
   of strings or nulls) give a filament registry values (bambu_profiles.filament_keys) and a preset
   name, 400 {"error": "bad filament override: <key>..."} when invalid, before any slicing.
+  Optional `compile` (a part only, slice_agent.compile): the directive that turns the upload into the
+  compiled copy the CLI slices (seam paint, modifiers, copies, a tower), 422 with its reason when invalid.
+  Optional `layer_temps` (a part with one filament only): [{z_from_mm, temp}, ...] ascending, each an
+  `M104 S<temp>` at the first layer whose bottom is at or above z_from_mm (slice_agent.layer_temps), 422
+  when invalid. It composes with `compile`: the per-layer G-code goes into the compiled copy.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
@@ -26,6 +35,10 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
   (and again when the sliced file is newer). 404 when there is nothing to draw, 409 while a slice runs.
+- POST /calibration-builds: JSON {"kind": "model", "folder": "temp-tower"|"retraction", "set": {...}} or
+  {"kind": "coupon", "feature", "material", "nozzle", "from"?, "to"?, "step"?} (slice_agent.build
+  calibration_command whitelist). 202 {build_id}, 400 {"error": "bad_request", detail}, 409 busy. A done
+  build's GET /builds/{id} names the model it wrote in `model`.
 - GET /health: {"ok": true}.
 Nothing from a request reaches a path or the CLI except validated names and whitelisted overrides.
 """
@@ -59,13 +72,15 @@ from starlette.routing import Route
 
 from bambu_mcp.manifest import NAME_RE
 from bambu_profiles.filament_keys import FilamentKeyError, check_values
-from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, run_process
+from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, calibration_command, run_process
 from slice_agent.models import ModelFile, read_manifest, scan_models
+from slice_agent.compile import Directive, parse_directive, write_work_copy
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
+from slice_agent.lint import lint_plate
 from slice_agent.output import OutputError, PlateResult, check_output, read_output, read_plate_png
 from slice_agent.profiles import UnknownFilament, filament_bases, filament_tray_info, flatten_all
-from slice_agent import studio_presets
+from slice_agent import layer_temps, studio_presets
 from slice_agent.runner import (
     OUT_SUFFIX,
     Overrides,
@@ -80,6 +95,7 @@ from slice_agent.toolpath import build_toolpaths
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_JOB_BYTES = 64 * 1024
 MAX_PLATES = 50
+SIDECAR_MAX_BYTES = 2 * 1024 * 1024  # rolemap.SIDECAR_MAX_BYTES, the server's cap on a role map
 MODEL_FILE_MAX = 20 * 1024 * 1024  # bambu-service's job intake cap (jobs.MAX_FILE_BYTES)
 MAX_JOB_ID = 10**12
 MAX_NAME = 60  # keeps sliced_dir\.work-<out>\<out>.gcode.3mf well under MAX_PATH
@@ -88,13 +104,15 @@ ZIP_MAGIC = b"PK\x03\x04"
 _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
-_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names"}
+_KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile",
+          "layer_temps"}
 _FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
 TOOLPATH_SUFFIX = ".toolpath.bin"
 TOOLPATH_RE = re.compile(_OUT_RE + re.escape(TOOLPATH_SUFFIX))
 TOOLPATH_DEADLINE_S = 150  # bambu-service waits 200 s for the answer (slicer.TOOLPATH_TIMEOUT)
+LINT_DEADLINE_S = 60  # all plates of one /slice answer: past it the rest are skipped, the service reads them as unknown
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +153,9 @@ class Job:
     # One entry per sliced filament (None: the plain base), both empty when no filament has one.
     filament_overrides: tuple[dict | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
+    directive: Directive | None = None  # the part's compile directive, None: the upload is sliced as is
+    # A temperature tower's (z_from_mm, temp) per section above the first (slice_agent.layer_temps).
+    layer_temps: tuple[tuple[float, int], ...] = ()
 
     @property
     def out_name(self) -> str:
@@ -243,12 +264,21 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     if not isinstance(colors, list) or not all(isinstance(c, str) for c in colors):
         raise BadRequest("colors must be a list of #RRGGBB")
     filament_overrides, filament_names = _filament_fields(data, len(filaments) if len(filaments) > 1 else 1)
+    raw_directive = data.get("compile")
+    if raw_directive is not None and kit:
+        raise BadRequest("compile is for a part, not a kit")
+    raw_layers = data.get("layer_temps")
+    if raw_layers is not None and (kit or len(filaments) > 1):
+        raise BadRequest("layer_temps is for a part with one filament, not a kit")
     try:
+        layers = () if raw_layers is None else layer_temps.parse(raw_layers)
+        directive = None if raw_directive is None else parse_directive(raw_directive)
         overrides = Overrides.parse(raw_overrides, names["nozzle"], cfg.profile)
         job = Job(
             job_id, name, kit, tuple(plates), overrides=overrides,
             filaments=tuple(filaments), colors=tuple(colors),
-            filament_overrides=filament_overrides, filament_names=filament_names, **names,
+            filament_overrides=filament_overrides, filament_names=filament_names, directive=directive,
+            layer_temps=layers, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
@@ -614,6 +644,23 @@ class SliceAgent:
                 dest.unlink(missing_ok=True)
             return None
 
+    def _lint(self, sliced: Path, plates: tuple[int, ...]) -> dict | None:
+        """Linter findings per requested plate, None when there are none. Never raises."""
+        found = {}
+        started = time.monotonic()
+        for done, plate in enumerate(plates):
+            if time.monotonic() - started > LINT_DEADLINE_S:
+                log.warning("lint %s: over %d s, %d plate(s) skipped", sliced.name, LINT_DEADLINE_S, len(plates) - done)
+                break
+            try:
+                result = lint_plate(sliced, plate)
+            except Exception as e:  # noqa: BLE001 - a lint is advice, never a reason to fail the slice
+                log.warning("lint %s plate %s failed: %s", sliced.name, plate, type(e).__name__)
+                continue
+            if result is not None:
+                found[str(plate)] = result
+        return found or None
+
     def _slice_sync(self, job: Job, upload: Path) -> tuple[int, dict]:
         stale = self.cfg.sliced_dir / f"{job.out_name}{TOOLPATH_SUFFIX}"
         with contextlib.suppress(OSError):  # held open on Windows: the newer sliced file rebuilds it anyway
@@ -630,6 +677,8 @@ class SliceAgent:
             overrides=job.overrides,
             **({"filaments": job.filaments, "colors": job.colors} if len(job.filaments) > 1 else {}),
             **job.filament_kwargs(),
+            **({"directive": job.directive} if job.directive is not None else {}),
+            **({"layer_temps": job.layer_temps} if job.layer_temps else {}),
         )
         if final is None:
             if run.error_string and run.error_string.lower() != "success":
@@ -657,6 +706,7 @@ class SliceAgent:
         except OSError as e:
             final.unlink(missing_ok=True)
             return 500, self._failed(f"cannot hash the sliced file: {type(e).__name__}", run.log_tail)
+        body["lint"] = self._lint(final, job.plates)
         body["toolpath"] = stale.name  # built when bambu-service asks: a slice or a variant never waits for it
         return 200, body
 
@@ -731,6 +781,29 @@ class SliceAgent:
             return _error(409, "busy", detail="another build is running")
         return JSONResponse({"build_id": build_id}, status_code=202)
 
+    async def calibration_build(self, request: Request) -> Response:
+        """A whitelisted calibration build (filament KB stage 5B). 202 with its build id, 400 with the
+        refused part, 409 while another build runs, 404 without a models folder."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        if self.cfg.models_dir is None:
+            return _error(404, "not_found")
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return _error(400, "bad_request", detail="body must be JSON")
+        try:
+            argv, out_dir = await anyio.to_thread.run_sync(
+                calibration_command, body, self.cfg.models_dir, self.cfg.uv_path
+            )
+        except ValueError as e:
+            return _error(400, "bad_request", detail=_detail(self.redact(str(e))))
+        try:
+            build_id = self.builds.start_calibration(argv, out_dir)
+        except BuildBusy:
+            return _error(409, "busy", detail="another build is running")
+        return JSONResponse({"build_id": build_id}, status_code=202)
+
     async def build_status(self, request: Request) -> Response:
         if not self.authorized(request):
             return self.unauthorized()
@@ -765,6 +838,26 @@ class SliceAgent:
         if path.stat().st_size > MODEL_FILE_MAX:
             return _error(413, "too_large")
         return FileResponse(path, media_type="application/octet-stream")
+
+    async def model_roles(self, request: Request) -> Response:
+        """The role map sidecar a model's manifest names in ``roles``, only from the model's own ``out/``."""
+        if not self.authorized(request):
+            return self.unauthorized()
+        model = await self._model(request)
+        data = None if model is None or model.manifest is None else read_manifest(model.manifest)
+        named = None if data is None else data.get("roles")
+        if not isinstance(named, str) or not named:
+            return _error(404, "not_found")
+        out = model.preview.parent
+        try:
+            path = (out / named).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return _error(404, "not_found")
+        if path.parent != out or not path.is_file():
+            return _error(404, "not_found")
+        if path.stat().st_size > SIDECAR_MAX_BYTES:
+            return _error(413, "too_large")
+        return FileResponse(path, media_type="application/json")
 
     async def model_file(self, request: Request) -> Response:
         if not self.authorized(request):
@@ -830,7 +923,9 @@ def create_app(
             Route("/models/{id}/build", agent.build, methods=["POST"]),
             Route("/models/{id}/manifest", agent.model_manifest, methods=["GET"]),
             Route("/models/{id}/file", agent.model_3mf, methods=["GET"]),
+            Route("/models/{id}/roles", agent.model_roles, methods=["GET"]),
             Route("/builds/{build_id}", agent.build_status, methods=["GET"]),
+            Route("/calibration-builds", agent.calibration_build, methods=["POST"]),
             Route("/models/{id}/{kind}", agent.model_file, methods=["GET"]),
         ],
         lifespan=lifespan,
@@ -878,11 +973,31 @@ def flatten(cfg: AgentConfig) -> int:
     return 0
 
 
+def compile_part(src: str, directive: str, dest: str) -> int:
+    """Write the compiled copy of a part 3MF, for the owner's check in the Studio GUI."""
+    try:
+        raw = json.loads(Path(directive).read_text(encoding="utf-8"))
+        write_work_copy(Path(src), parse_directive(raw), Path(dest))
+    except (OSError, ValueError) as e:  # DirectiveError and bad JSON are ValueErrors
+        print(f"compile failed: {e}", file=sys.stderr)
+        return 1
+    print(f"wrote {dest}")
+    return 0
+
+
+_USAGE = "usage: slice-agent flatten | serve | compile <in.3mf> <directive.json> <out.3mf>"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == "compile":
+        if len(args) != 4:
+            print(_USAGE, file=sys.stderr)
+            return 2
+        return compile_part(*args[1:])
     commands = {"flatten": flatten, "serve": serve}
     if len(args) != 1 or args[0] not in commands:
-        print("usage: slice-agent flatten | serve", file=sys.stderr)
+        print(_USAGE, file=sys.stderr)
         return 2
     return commands[args[0]](load_config())
 

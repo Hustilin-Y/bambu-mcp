@@ -29,6 +29,8 @@ MAX_PLATES = 50
 MAX_OBJECTS = 200
 MAX_NUMBER = 1e9
 NAME_RE = re.compile(r"[A-Za-z0-9._ -]{1,100}")
+ROLES_SUFFIX = ".roles.json"
+MAX_RULES = 20
 
 
 class ManifestError(ValueError):
@@ -70,6 +72,7 @@ HINT_VALIDATORS = {
     "material_reason": (lambda v: isinstance(v, str) and len(v) <= 200, "a string of at most 200 characters"),
     "goal": (is_goal, "one of " + ", ".join(GOAL_KEYS) + ", or a list of two different ones"),
     "goal_reason": (lambda v: isinstance(v, str) and len(v) <= 200, "a string of at most 200 characters"),
+    "loads": (lambda v: isinstance(v, bool), "true or false"),  # the part carries a load: weak effects are warned about
 }
 
 
@@ -114,6 +117,41 @@ class Manifest:
     # layer (magnet pockets, bridges one layer thick). A non-empty `layer_locked` keeps it.
     layer_mm: float | None = None
     layer_locked: tuple[str, ...] = ()
+    # The role map sidecar's bare file name (CAD Workshop writes it next to the 3MF), and the
+    # geometry rules it applied: {rule: {counter: n}}. Both optional, absent in older builds.
+    roles: str | None = None
+    rules: dict[str, dict[str, int]] = field(default_factory=dict)
+    # The calibration print's block (filament KB stage 5): the variable under test and its values.
+    calibration: CalibrationInfo | None = None
+
+
+# -- the calibration block (filament KB stage 5, cad-workshop cadlib/calibration.py) -----------------
+
+CAL_TESTS = ("temp_tower", "retraction", "fit")
+# The cad-workshop printer.toml keys a calibration run's fit coupon may set (the run's whitelist).
+# A fit block naming another key (cad-workshop's `shaft_press_mm`) still parses, no run takes it.
+FIT_KEYS = ("hole_clearance_mm", "press_fit_mm", "slide_fit_mm", "magnet_fit_mm", "thread_clearance_mm")
+TOWER_VARIABLES = ("nozzle_temperature",)
+RETRACTION_VARIABLES = ("filament_retraction_length", "filament_retraction_speed")
+MAX_SECTIONS = 20
+MAX_SAMPLES = 30
+MAX_FIT_MM = 2.0
+MAX_LABEL = 20
+_FIT_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,60}_mm")
+_SHAPES = {"temp_tower": "sections", "retraction": "value", "fit": "samples"}
+_Z_EPS = 1e-6
+
+
+@dataclass(frozen=True)
+class CalibrationInfo:
+    """``sections``: (z_from_mm, z_to_mm, value) bottom-up for a tower, ``value``: one retraction
+    print, ``samples``: (label, value) of a fit coupon. Exactly one is set, as ``test`` says."""
+
+    test: str
+    variable: str
+    sections: tuple[tuple[float, float, int | float], ...] = ()
+    value: float | int | None = None
+    samples: tuple[tuple[str, float], ...] = ()
 
 
 MAX_FILAMENTS = 16
@@ -205,6 +243,39 @@ def is_multi(m: Manifest, plate: int | None = None) -> bool:
     return len(used_filaments(m, plate)) > 1
 
 
+def _roles(value: object) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not NAME_RE.fullmatch(value)
+        or value.startswith(".")
+        or not value.endswith(ROLES_SUFFIX)
+    ):
+        raise ManifestError(
+            f"manifest roles must be a bare file name ending in {ROLES_SUFFIX}, not starting with a dot"
+        )
+    return value
+
+
+def _rules(value: object) -> dict[str, dict[str, int]]:
+    """Tolerant: keep a rule only when it is an object of positive int counts, at most MAX_RULES."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for key, counts in value.items():
+        if len(out) >= MAX_RULES:
+            break
+        if (
+            isinstance(key, str)
+            and isinstance(counts, dict)
+            and counts
+            and all(isinstance(k, str) and _is_int(n) and n > 0 for k, n in counts.items())
+        ):
+            out[key] = dict(counts)
+    return out
+
+
 def _need(data: Mapping, key: str, where: str = "manifest") -> Any:
     if key not in data or data[key] is None:
         raise ManifestError(f"{where}: missing required field '{key}'")
@@ -286,6 +357,80 @@ def _plate(
         grams = top_grams
     conflicts = _hint_conflicts(data["hint_conflicts"], where) if "hint_conflicts" in data else ()
     return PlateInfo(index, tuple(dict(o) for o in objects), checks, hints, grams, conflicts)
+
+
+def _registry_value(variable: str, value: object, where: str) -> int | float:
+    from bambu_profiles.filament_keys import FilamentKeyError, check_values
+
+    try:
+        return check_values({variable: value})[variable]
+    except FilamentKeyError as e:
+        raise ManifestError(f"calibration {where}: {e}") from None
+
+
+def _tower_sections(raw: object, variable: str) -> tuple[tuple[float, float, int | float], ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_SECTIONS:
+        raise ManifestError(f"calibration sections must be a list of 1..{MAX_SECTIONS} sections")
+    out: list[tuple[float, float, int | float]] = []
+    z = 0.0
+    for i, s in enumerate(raw):
+        where = f"sections[{i}]"
+        data = _obj(s, f"calibration {where}")
+        lo, hi = _need(data, "z_from_mm", f"calibration {where}"), _need(data, "z_to_mm", f"calibration {where}")
+        if not (_is_num(lo) and _is_num(hi)):
+            raise ManifestError(f"calibration {where}: heights must be numbers")
+        if abs(lo - z) > _Z_EPS:
+            want = "start at 0" if i == 0 else "be contiguous"
+            raise ManifestError(f"calibration {where}: sections must {want}, this one starts at {lo:g}")
+        if not hi > lo + _Z_EPS:
+            raise ManifestError(f"calibration {where}: z_to_mm {hi:g} must be above z_from_mm {lo:g}")
+        value = _registry_value(variable, _need(data, "value", f"calibration {where}"), where)
+        out.append((round(float(lo), 3), round(float(hi), 3), value))
+        z = hi
+    return tuple(out)
+
+
+def _fit_samples(raw: object) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_SAMPLES:
+        raise ManifestError(f"calibration samples must be a list of 1..{MAX_SAMPLES} samples")
+    out: list[tuple[str, float]] = []
+    for i, s in enumerate(raw):
+        where = f"calibration samples[{i}]"
+        data = _obj(s, where)
+        label = _need(data, "label", where)
+        if not isinstance(label, str) or not label.strip() or len(label) > MAX_LABEL or not label.isprintable():
+            raise ManifestError(f"{where}: label must be the printed text, 1..{MAX_LABEL} characters")
+        value = _need(data, "value", where)
+        if not _is_num(value) or not 0 <= value <= MAX_FIT_MM:
+            raise ManifestError(f"{where}: value must be a number of mm in 0..{MAX_FIT_MM:g}")
+        out.append((label.strip(), float(value)))
+    return tuple(out)
+
+
+def _calibration(raw: object) -> CalibrationInfo | None:
+    """The optional ``calibration`` block, checked against the filament key registry."""
+    if raw is None:
+        return None
+    data = _obj(raw, "manifest calibration")
+    test = _need(data, "test", "calibration")
+    if test not in CAL_TESTS:
+        raise ManifestError(f"calibration test must be one of {', '.join(CAL_TESTS)}, got {test!r}")
+    variable = _need(data, "variable", "calibration")
+    allowed = {"temp_tower": TOWER_VARIABLES, "retraction": RETRACTION_VARIABLES}.get(test)
+    if not isinstance(variable, str) or (
+        variable not in allowed if allowed is not None else not _FIT_KEY_RE.fullmatch(variable)
+    ):
+        what = ", ".join(allowed) if allowed is not None else "a printer.toml key ending in _mm"
+        raise ManifestError(f"calibration variable of a {test} must be {what}, got {variable!r}")
+    shape = _SHAPES[test]
+    given = {k for k in _SHAPES.values() if data.get(k) is not None}
+    if given != {shape}:
+        raise ManifestError(f"calibration {test} takes only {shape}")
+    if test == "temp_tower":
+        return CalibrationInfo(test, variable, sections=_tower_sections(data["sections"], variable))
+    if test == "retraction":
+        return CalibrationInfo(test, variable, value=_registry_value(variable, data["value"], "value"))
+    return CalibrationInfo(test, variable, samples=_fit_samples(data["samples"]))
 
 
 def _merge_checks(plates: list) -> dict:
@@ -376,6 +521,8 @@ def parse_manifest(data: object) -> Manifest:
         print_ready=True, material=material, nozzle_mm=float(nozzle),
         plates=tuple(plates), checks=checks, hints=hints, estimate_g=grams, source=dict(source),
         filaments=filaments, layer_mm=layer_mm, layer_locked=layer_locked,
+        roles=_roles(root.get("roles")), rules=_rules(root.get("rules")),
+        calibration=_calibration(root.get("calibration")),
     )
 
 

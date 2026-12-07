@@ -50,15 +50,12 @@ class FakeClient:
             raise bambu_client.ServiceDown("ConnectionRefusedError")
         return self.snap
 
-    def models(self):
-        if self.down:
-            raise bambu_client.ServiceDown("x")
-        return {"models": self.model_list}
-
     def get_json(self, path):
         self.reads.append(path)
         if self.down:
             raise bambu_client.ServiceDown("x")
+        if path == "/v1/models" and path not in self.json_answers:
+            return {"models": list(self.model_list), "total": len(self.model_list)}
         return self.json_answers.get(path, {})
 
     def capabilities(self):
@@ -96,8 +93,9 @@ MEMBER = SimpleNamespace(name="bob", entry={"role": "member"}, chat_id=101)
 
 
 @pytest.fixture
-def mc(monkeypatch):
-    """A fake multiclaude: chat on, service-notify's press_from_app recorded, logs kept."""
+def mc(monkeypatch, tmp_path):
+    """A fake multiclaude: chat on, service-notify's press_from_app recorded, logs kept. No logo file
+    unless a test writes one at mc.logo."""
     chat = FakeChat()
     pressed, logs = [], []
     reason = {"value": None}
@@ -133,9 +131,11 @@ def mc(monkeypatch):
     bambu = importlib.reload(bambu)
     fake = FakeClient()
     monkeypatch.setattr(bambu, "make_client", lambda: fake)
+    logo = tmp_path / "tab-logo.png"
+    monkeypatch.setattr(bambu, "LOGO", logo)  # never the real ~/.config/bambu one
     frames_due = bambu._frames_due
     monkeypatch.setattr(bambu, "_frames_due", lambda *a: [])  # camera frames: only in the tests that turn them on
-    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put,
+    return SimpleNamespace(bambu=bambu, chat=chat, client=fake, pressed=pressed, logs=logs, reason=reason, put=put, logo=logo,
                            frames_on=lambda: monkeypatch.setattr(bambu, "_frames_due", frames_due))
 
 
@@ -148,6 +148,11 @@ def tick_and_wait(mc, now=None, users=(OWNER, MEMBER)):
     deadline = time.time() + 3
     while mc.bambu.reading() and time.time() < deadline:
         time.sleep(0.01)
+
+
+def catalog(mc):
+    """The tab's catalog read (print tab v2 step 5): a view, never pushed."""
+    return mc.bambu.chat_tab_action(OWNER, "view", {"name": "models"})
 
 
 def states(mc, name="alice"):
@@ -357,11 +362,18 @@ def test_files_kept_newest_first_and_bounded(mc):
 # -- 3D models (phase 3) ------------------------------------------------------------------
 
 
-def test_models_lists_into_the_state(mc):
+def test_models_view_answers_the_catalog_and_pushes_nothing(mc):
     mc.chat.open = {"alice"}
-    assert mc.bambu.chat_tab_action(OWNER, "models", {})["text"]
-    models = states(mc)[-1]["models"]
-    assert len(models) == 80 and models[0]["id"] == "s-0000000000000000"
+    answer = catalog(mc)
+    assert answer["text"] == "ok" and answer["data"]["total"] == 100
+    assert answer["data"]["models"][0]["id"] == "s-0000000000000000"
+    assert mc.client.reads == ["/v1/models"]
+    assert states(mc) == []
+
+
+def test_models_action_is_gone(mc):
+    assert mc.bambu.chat_tab_action(OWNER, "models", {}) == {"error": "Вкладка попросила 'models', такого действия нет."}
+    assert mc.client.reads == []
 
 
 def test_model_puts_its_preview(mc):
@@ -384,19 +396,18 @@ def test_model_refusals(mc):
 
 
 
-def test_state_with_many_long_models_stays_under_the_limit(mc):
-    """Review fix: models and files count in the 64 KB budget, models are cut first."""
-    import json as _json
+def test_state_has_no_models_and_keeps_jobs(mc):
+    """The catalog no longer shares the 64 KB state: the snapshot's jobs are not cut for it."""
     mc.chat.open = {"alice"}
     mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
     mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
                              "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
-    tick_and_wait(mc)
-    mc.bambu.chat_tab_action(OWNER, "models", {})
-    state = states(mc)[-1]
-    assert state["snapshot"] is not None
-    assert len(_json.dumps(state, ensure_ascii=False).encode()) <= bambu_client.STATE_MAX
-    assert len(state["models"]) >= 20 and state["models"][0]["id"] == "s-0000000000000000"
+    tick_and_wait(mc, now=0)
+    before = len(states(mc)[-1]["snapshot"]["jobs"])
+    catalog(mc)
+    tick_and_wait(mc, now=10**10)
+    assert all("models" not in state for state in states(mc))
+    assert len(states(mc)[-1]["snapshot"]["jobs"]) == before
 
 
 # -- from a model to a print (design 14.7) ------------------------------------------------------
@@ -519,10 +530,7 @@ def test_thumbs_survive_the_state_cut(mc):
     import json as _json
     mc.chat.open = {"alice"}
     mc.client.snap = {**SNAPSHOT, "jobs": [{"id": i, "name": "j" * 300} for i in range(120)]}
-    mc.client.model_list = [{"id": f"s-{i:016x}", "name": "модель" * 20, "folder": "папка/" * 33, "source": "server",
-                             "built_at": 1000 - i, "has_png": True, "synced_at": None} for i in range(100)]
     tick_and_wait(mc)
-    mc.bambu.chat_tab_action(OWNER, "models", {})
     names = [f"plate:{i}:1" for i in range(1, 13)]
     _png(mc, *names)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": ",".join(names)})
@@ -693,14 +701,14 @@ def test_a_rebuilt_model_loses_its_picture(mc, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
     mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 900, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
     _thumbs_done(mc)
     assert f"model:{M1}" in states(mc)[-1]["thumbs"]
-    mc.bambu.chat_tab_action(OWNER, "models", {})  # same build: kept
+    catalog(mc)  # same build: kept
     assert f"model:{M1}" in states(mc)[-1]["thumbs"]
     mc.client.model_list = [{"id": M1, "name": "a", "source": "server", "built_at": 1500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
 
 
@@ -709,22 +717,22 @@ def test_a_rebuild_is_seen_whatever_the_pc_clock_says(mc, monkeypatch):
     clock = [10_000.0]  # the server's clock, ahead of the PC's
     monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
     mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M1}"})
     _thumbs_done(mc)
     mc.client.model_list = [{"id": M1, "name": "a", "source": "pc", "built_at": 600, "has_png": True}]  # still before "at"
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     assert f"model:{M1}" not in states(mc)[-1]["thumbs"]
 
 
 def test_a_missing_model_picture_is_asked_again_after_a_rebuild(mc):
     mc.chat.open = {"alice"}
     mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 500, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})  # no PNG yet: failed
     _thumbs_done(mc)
     mc.client.model_list = [{"id": M2, "name": "b", "source": "pc", "built_at": 600, "has_png": True}]
-    mc.bambu.chat_tab_action(OWNER, "models", {})
+    catalog(mc)
     mc.client.files[f"/v1/models/{M2}/png"] = (b"\x89PNGb", "image/png")
     mc.bambu.chat_tab_action(OWNER, "thumbs", {"names": f"model:{M2}"})
     _thumbs_done(mc)
@@ -750,3 +758,169 @@ def test_toolpath_refusals(mc):
     mc.client.files["/v1/jobs/8/toolpath.bin"] = bambu_client.FileRefused(404, "траекторий нет, нарежь заново")
     assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"job_id": "8"}) == {"error": "траекторий нет, нарежь заново"}
     assert mc.put["calls"] == []
+
+
+def test_toolpath_of_a_print_started_elsewhere(mc):
+    """Addressed by the journal's print id: the service's route, never a path on the server."""
+    mc.chat.open = {"alice"}
+    mc.client.files["/v1/prints/12/toolpath.bin"] = (b"CWTP", "application/octet-stream")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": "12"}) == {"text": "Траектории готовы."}
+    assert mc.client.gets[-1] == "/v1/prints/12/toolpath.bin"
+    assert states(mc)[-1]["files"][0]["name"] == "toolpath:p12"
+    for bad in ("", "x", "-1", "0", "../12", "12/../../etc"):
+        assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": bad}) == {"error": "Не понял, какая печать."}
+    mc.client.files["/v1/prints/13/toolpath.bin"] = bambu_client.FileRefused(404, "траекторий этой печати нет")
+    assert mc.bambu.chat_tab_action(OWNER, "toolpath", {"print_id": "13"}) == {"error": "траекторий этой печати нет"}
+    assert mc.client.posts == []  # a read: nothing sent to the printer
+
+
+# -- the tab's private logo (plan 2026-12-03-print-tab-visual, Task 3) ---------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+
+
+def test_a_logo_file_is_put_once_and_named_in_the_state(mc):
+    import os
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)  # no camera frames in the way
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    assert mc.put["calls"][-1] == ("alice", "bambu", PNG, "image/png")
+    state = states(mc)[-1]
+    assert state["logo"]["key"] == "K" * 32 and state["logo"]["at"] > 0
+    assert all(f["name"] != "logo" for f in state["files"])  # never one of the pictures that change
+    calls = len(mc.put["calls"])
+    _read_now(mc)
+    assert len(mc.put["calls"]) == calls
+    mc.logo.write_bytes(PNG + b"new")  # replaced: another size and time
+    os.utime(mc.logo, (2_000_000_000, 2_000_000_000))
+    _read_now(mc)
+    assert mc.put["calls"][-1][2] == PNG + b"new"
+
+
+def test_no_logo_file_means_no_logo_and_the_read_goes_on(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    _read_now(mc)
+    state = states(mc)[-1]
+    assert "logo" not in state and state["snapshot"]["status"]["gcode_state"] == "IDLE"
+    assert mc.put["calls"] == [] and mc.logs == []
+
+
+@pytest.mark.parametrize("data", [b"just some text", b"<svg onload=alert(1)>", PNG + b"x" * (200 * 1024)])
+def test_a_bad_logo_file_shows_nothing_and_is_logged_once(mc, data):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(data)
+    _read_now(mc)
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1] and mc.put["calls"] == []
+    assert len(mc.logs) == 1
+
+
+def test_a_logo_the_relay_refuses_is_left_out(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    mc.put["key"] = None
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1]
+
+
+def test_a_removed_logo_file_leaves_the_state(mc):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    assert "logo" in states(mc)[-1]
+    mc.logo.unlink()
+    _read_now(mc)
+    assert "logo" not in states(mc)[-1]
+
+
+def test_an_old_logo_is_put_again_before_the_relay_drops_it(mc, monkeypatch):
+    mc.chat.open = {"alice"}
+    _idle(mc, pending=False)
+    mc.logo.write_bytes(PNG)
+    clock = [1000.0]
+    monkeypatch.setattr(mc.bambu.time, "time", lambda: clock[0])
+    _read_now(mc)
+    clock[0] += mc.bambu.THUMB_STALE_S + 1
+    _read_now(mc)
+    assert len(mc.put["calls"]) == 2
+
+
+def test_new_camera_frames_never_push_the_logo_out(mc):
+    mc.chat.open = {"alice"}
+    mc.logo.write_bytes(PNG)
+    _read_now(mc)
+    for _ in range(mc.bambu.FILES_KEPT + 1):
+        mc.bambu.chat_tab_action(OWNER, "camera", {})
+    assert states(mc)[-1]["logo"]["key"] == "K" * 32
+
+
+@pytest.mark.parametrize("head, kind", [
+    (PNG, "image/png"), (b"\xff\xd8\xff\xe0rest", "image/jpeg"), (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
+    (b"<svg xmlns=", None), (b"GIF89a", None), (b"", None),
+])
+def test_logo_type_by_its_first_bytes(mc, head, kind):
+    assert mc.bambu._logo_type(head) == kind
+
+
+# -- the empty-plate check (plan 2026-12-04-plate-check) ------------------------------------------
+
+
+def _judged(mc, frame=True):
+    pending = [{**SNAPSHOT["pending"][0], "facts": {"plate_check": {"status": "occupied", "frame": frame}}}]
+    mc.client.snap = {**SNAPSHOT, "status": {"gcode_state": "IDLE"}, "pending": pending}
+
+
+def test_a_judged_start_shows_the_verdict_frame(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc)
+    mc.client.files["/v1/plate-frame/901.jpg"] = (b"\xff\xd8judged", "image/jpeg")
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg"]
+    (frame,) = [f for f in states(mc)[-1]["files"] if f["name"] == "confirm:901"]
+    assert frame["checked"] is True
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg"]  # once per confirmation
+
+
+def test_a_missing_verdict_frame_falls_back_to_a_fresh_one(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc)  # the service says it has one, but answers 404
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/plate-frame/901.jpg", "/v1/camera.jpg"]
+    (frame,) = [f for f in states(mc)[-1]["files"] if f["name"] == "confirm:901"]
+    assert "checked" not in frame and mc.logs == []
+
+
+def test_no_verdict_frame_asks_only_the_camera(mc):
+    mc.chat.open = {"alice"}
+    _judged(mc, frame=False)
+    _read_now(mc)
+    assert mc.client.gets == ["/v1/camera.jpg"]
+
+
+def test_plateref_posts_the_plate_type(mc):
+    mc.client.answers["/v1/plate-reference"] = (200, {"plate_type": "Cool Plate", "taken_at": 1.0, "replaced": True})
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", {"plate_type": "Cool Plate"})
+    assert mc.client.posts[-1] == ("/v1/plate-reference", {"plate_type": "Cool Plate"})
+    assert answer == {"text": "Пустой стол запомнен. Следующая проверка сравнит с ним."}
+
+
+def test_plateref_refused_shows_the_service_error(mc):
+    mc.client.answers["/v1/plate-reference"] = (409, {"error": "Принтер печатает."})
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", {"plate_type": "Cool Plate"})
+    assert answer == {"error": "Принтер печатает."}
+
+
+@pytest.mark.parametrize("values", [{}, {"plate_type": ""}, {"plate_type": 5}, {"plate_type": "x" * 65}])
+def test_plateref_rejects_a_bad_plate_type(mc, values):
+    answer = mc.bambu.chat_tab_action(OWNER, "plateref", values)
+    assert answer == {"error": "Не понял, какая пластина."} and mc.client.posts == []
+
+
+def test_plateref_is_owner_only(mc):
+    assert mc.bambu.chat_tab_action(MEMBER, "plateref", {"plate_type": "Cool Plate"}) == {"error": "Только для владельца."}

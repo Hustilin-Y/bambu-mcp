@@ -269,3 +269,188 @@ def test_a_kit_folder_with_a_printable_kit_is_not_built(tmp_path):
         models = {m["name"]: m["id"] for m in client.get("/models", headers=AUTH).json()["models"]}
         refused = client.post(f"/models/{models['fish-ruler-b']}/build", headers=AUTH)
         assert refused.status_code == 409 and refused.json()["error"] == "printable"
+
+
+# -- calibration builds (filament KB stage 5B) -------------------------------------------------------
+
+from slice_agent.build import calibration_command  # noqa: E402
+from slice_agent.models import model_id  # noqa: E402
+
+PRINTER_TOML = """
+[printer]
+nozzle_mm = 0.4
+
+[nozzles."0.4"]
+min_wall_mm = 1.2
+
+[nozzles."0.6"]
+min_wall_mm = 1.8
+
+[materials.PLA]
+x = 1
+
+[materials.PETG]
+x = 1
+"""
+
+
+def _cad_root(tmp_path: Path) -> Path:
+    root = tmp_path / "cad"
+    root.mkdir()
+    (root / "printer.toml").write_text(PRINTER_TOML, encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(
+    "body, argv, out",
+    [
+        ({"kind": "model", "folder": "temp-tower", "set": {"START_C": 250, "STEP_C": 5, "BLOCKS": 7}},
+         ["build", "calibration/temp-tower", "--print-ready", "--set", "START_C=250", "--set", "STEP_C=5",
+          "--set", "BLOCKS=7"], "calibration/temp-tower/out"),
+        ({"kind": "model", "folder": "retraction", "set": {"VARIABLE": "length", "VALUE": 0.6}},
+         ["build", "calibration/retraction", "--print-ready", "--set", "VARIABLE=length", "--set", "VALUE=0.6"],
+         "calibration/retraction/out"),
+        ({"kind": "model", "folder": "retraction", "set": {"VARIABLE": "speed", "VALUE": 30}},
+         ["build", "calibration/retraction", "--print-ready", "--set", "VARIABLE=speed", "--set", "VALUE=30"],
+         "calibration/retraction/out"),
+        ({"kind": "coupon", "feature": "press", "material": "PETG", "nozzle": 0.4, "from": 0.0, "to": 0.25, "step": 0.05},
+         ["coupon", "press", "--print-ready", "--material", "PETG", "--nozzle", "0.4", "--from", "0", "--to", "0.25",
+          "--step", "0.05"], "calibration/coupons/out"),
+        ({"kind": "coupon", "feature": "hole", "material": "petg", "nozzle": 0.4},
+         ["coupon", "hole", "--print-ready", "--material", "PETG", "--nozzle", "0.4"], "calibration/coupons/out"),
+    ],
+)
+def test_calibration_command(tmp_path, body, argv, out):
+    root = _cad_root(tmp_path)
+    got, out_dir = calibration_command(body, root, "uv")
+    assert got == ["uv", "run", "cad.py", *argv]
+    assert out_dir == root / out
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ({"kind": "model", "folder": "temp-tower", "set": {"START_C": 250, "BASE_H": 2}}, "BASE_H"),
+        ({"kind": "model", "folder": "temp-tower", "set": {"BLOCKS": 13}}, "BLOCKS"),
+        ({"kind": "model", "folder": "temp-tower", "set": {"START_C": 250.5}}, "START_C"),
+        ({"kind": "model", "folder": "../parts", "set": {}}, "folder"),
+        ({"kind": "model", "folder": "retraction", "set": {"VARIABLE": "z_hop", "VALUE": 1}}, "VARIABLE"),
+        ({"kind": "model", "folder": "retraction", "set": {"VARIABLE": "length", "VALUE": 121}}, "VALUE"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA-CF", "nozzle": 0.4}, "PETG, PLA"),
+        ({"kind": "coupon", "feature": "shaft", "material": "PLA", "nozzle": 0.4}, "feature"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA", "nozzle": 0.8}, "nozzle"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA", "nozzle": 0.4, "step": 0}, "step"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA", "nozzle": 0.4, "from": 0.3, "to": 0.1}, "from"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA", "nozzle": 0.4, "to": 3}, "to"),
+        ({"kind": "coupon", "feature": "press", "material": "PLA", "nozzle": 0.4, "x": 1}, "x"),
+        ({"kind": "script", "argv": ["rm"]}, "kind"),
+        ("x", "object"),
+    ],
+)
+def test_calibration_command_refuses(tmp_path, body, match):
+    with pytest.raises(ValueError, match=match):
+        calibration_command(body, _cad_root(tmp_path), "uv")
+
+
+class CalRun:
+    """``run_process`` stand-in for a calibration build: writes the model's files into out_dir."""
+
+    def __init__(self, out_rel: str, name: str, *, write: bool = True, gate=None):
+        self.out_rel, self.name, self.write, self.gate = out_rel, name, write, gate
+        self.calls = []
+
+    def __call__(self, argv, cwd, timeout_s):
+        self.calls.append(list(argv))
+        if self.gate is not None:
+            assert self.gate.wait(10)
+        if self.write:
+            out = Path(cwd) / self.out_rel
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{self.name}.preview.bin").write_bytes(b"CWPV")
+            (out / f"{self.name}.3mf").write_bytes(b"PK")
+            (out / f"{self.name}.print.json").write_text(json.dumps({"file": f"{self.name}.3mf", "file_sha256": SHA}))
+        return 0, "ok\n"
+
+
+async def test_a_calibration_build_names_the_new_model(tmp_path):
+    root = _cad_root(tmp_path)
+    run = CalRun("calibration/coupons/out", "coupon-press-d5")
+    runner = BuildRunner(root, "uv", run=run)
+    argv, out_dir = calibration_command({"kind": "coupon", "feature": "press", "material": "pla", "nozzle": 0.4}, root, "uv")
+    status = await _finished(runner, runner.start_calibration(argv, out_dir))
+    assert status["state"] == "done"
+    assert status["material"] == "PLA"  # the printer.toml key the coupon was built in
+    assert status["model"] == model_id("calibration/coupons/out/coupon-press-d5.preview.bin")
+    assert any(m.id == status["model"] and m.manifest is not None for m in scan_models(root))
+
+
+async def test_a_calibration_build_with_a_stale_manifest_failed(tmp_path):
+    root = _cad_root(tmp_path)
+    out = root / "calibration/temp-tower/out"
+    out.mkdir(parents=True)
+    old = out / "temp-tower.print.json"
+    old.write_text("{}")
+    import os
+
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    runner = BuildRunner(root, "uv", run=CalRun("calibration/temp-tower/out", "temp-tower", write=False))
+    argv, out_dir = calibration_command({"kind": "model", "folder": "temp-tower", "set": {}}, root, "uv")
+    status = await _finished(runner, runner.start_calibration(argv, out_dir))
+    assert status["state"] == "failed" and status["detail"] == "no print manifest"
+    assert "model" not in status
+
+
+async def test_a_calibration_build_shares_the_one_slot(tmp_path):
+    root = _cad_root(tmp_path)
+    _model(root, "parts/bracket", "bracket")
+    gate = threading.Event()
+    runner = BuildRunner(root, "uv", run=CalRun("calibration/temp-tower/out", "temp-tower", gate=gate))
+    argv, out_dir = calibration_command({"kind": "model", "folder": "temp-tower", "set": {}}, root, "uv")
+    first = runner.start_calibration(argv, out_dir)
+    with pytest.raises(BuildBusy):
+        runner.start_calibration(argv, out_dir)
+    with pytest.raises(BuildBusy):
+        runner.start(_only(root))
+    gate.set()
+    await _finished(runner, first)
+
+
+def test_calibration_build_route(tmp_path):
+    root = _cad_root(tmp_path)
+    run = CalRun("calibration/retraction/out", "retraction")
+    with _client(tmp_path, root, run) as client:
+        body = {"kind": "model", "folder": "retraction", "set": {"VARIABLE": "length", "VALUE": 0.6}}
+        assert client.post("/calibration-builds", json=body).status_code == 401
+        started = client.post("/calibration-builds", json=body, headers=AUTH)
+        assert started.status_code == 202, started.text
+        build_id = started.json()["build_id"]
+        for _ in range(500):
+            status = client.get(f"/builds/{build_id}", headers=AUTH).json()
+            if status["state"] != "running":
+                break
+            time.sleep(0.01)
+        assert status["state"] == "done" and status["model"] == model_id("calibration/retraction/out/retraction.preview.bin")
+        assert run.calls[0][-4:] == ["--set", "VARIABLE=length", "--set", "VALUE=0.6"]
+        manifest = client.get(f"/models/{status['model']}/manifest", headers=AUTH)
+        assert manifest.status_code == 200
+        bad = client.post("/calibration-builds", json={**body, "folder": "../parts"}, headers=AUTH)
+        assert bad.status_code == 400 and bad.json()["error"] == "bad_request" and "folder" in bad.json()["detail"]
+        assert client.post("/calibration-builds", content=b"{x", headers=AUTH).status_code == 400
+
+
+def test_calibration_build_route_busy(tmp_path):
+    root = _cad_root(tmp_path)
+    gate = threading.Event()
+    with _client(tmp_path, root, CalRun("calibration/temp-tower/out", "temp-tower", gate=gate)) as client:
+        body = {"kind": "model", "folder": "temp-tower", "set": {"START_C": 250}}
+        assert client.post("/calibration-builds", json=body, headers=AUTH).status_code == 202
+        busy = client.post("/calibration-builds", json=body, headers=AUTH)
+        assert busy.status_code == 409 and busy.json()["error"] == "busy"
+        gate.set()
+
+
+def test_calibration_build_route_without_models_dir(tmp_path):
+    cfg = replace(make_cfg(tmp_path), models_dir=None)
+    with TestClient(create_app(cfg, pc_agent=PcAgent().client())) as client:
+        r = client.post("/calibration-builds", json={"kind": "model", "folder": "temp-tower", "set": {}}, headers=AUTH)
+        assert r.status_code == 404

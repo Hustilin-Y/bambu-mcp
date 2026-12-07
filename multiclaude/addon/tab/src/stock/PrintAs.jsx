@@ -6,8 +6,8 @@ import { printAsRows } from "./stock.js";
 export function PrintAs({ card }) {
   const p = printAsRows(card);
   return (
-    <section class="bt-section" aria-label="Печатать будет так">
-      <span class="bt-section-title">Печатать будет так</span>
+    <section class="bt-card bt-stock-block" aria-label="Печатать будет так">
+      <span class="bt-block-title">Печатать будет так</span>
       {p.preset ? <b class="bt-preset">{p.preset}</b> : null}
       {p.lead ? <p class="bt-note">{p.lead}</p> : null}
       {p.rows.length ? (

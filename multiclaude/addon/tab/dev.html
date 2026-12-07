@@ -1,7 +1,11 @@
 <!doctype html>
 <!-- Local preview of the tab (not shipped): `npx vite` in multiclaude/addon/tab, then open /dev.html.
      A fake host api stands in for the chat page: canned answers, a sample snapshot, a stock the «Склад» actions
-     change (view spools, spool, weigh), a light/dark theme toggle and a service outage toggle. -->
+     change (view spools, spool, weigh), a light/dark theme toggle, a service outage toggle, the printer's state
+     (running, paused, idle, error, down), the logo, a start confirmation and Telegram's back button. Pictures are
+     drawn here as SVG data URLs (host.file). The stage: the running job's toolpaths (a cone made here in the CWTP
+     format), its model (the same cone as a preview v1 file) or toolpaths too big to load at once, the layer
+     stepping up every 3 s while running. -->
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -10,12 +14,23 @@
   <style>
     body { margin: 0; padding: 12px; font: 16px/1.35 -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", Roboto, sans-serif;
       background: #efeff3; }
-    .dev-bar { display: flex; gap: 8px; margin-bottom: 12px; }
+    .dev-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
   </style>
 </head>
 <body>
   <div class="dev-bar"><button id="theme" type="button">Тема: светлая</button>
-    <button id="down" type="button">Сервис: работает</button></div>
+    <button id="down" type="button">Сервис: работает</button>
+    <select id="printer"><option>running</option><option>paused</option><option>idle</option><option>error</option><option>down</option></select>
+    <button id="logo" type="button">Логотип: есть</button>
+    <button id="confirm" type="button">Подтверждение: нет</button>
+    <button id="back" type="button">Назад (Telegram)</button>
+    <select id="catalog"><option value="some">каталог: обычный</option><option value="cut">каталог: обрезан</option>
+      <option value="empty">каталог: пустой</option></select>
+    <select id="stage"><option value="paths">сцена: траектории</option><option value="model">сцена: модель</option>
+      <option value="big">сцена: большие траектории</option><option value="none">сцена: нет 3D</option></select>
+    <select id="step"><option value="0">шаг: печать</option><option value="11">шаг: определение пластины</option>
+      <option value="2">шаг: нагрев стола</option><option value="4">шаг: смена пластика</option>
+      <option value="">шаг: старый сервис</option></select></div>
   <div id="root"></div>
   <script type="module">
     import { mount } from "/src/main.jsx";
@@ -26,8 +41,9 @@
       dark: { bg_color: "#17212b", text_color: "#f5f5f5", hint_color: "#708499", link_color: "#6ab3f3", button_color: "#5288c1",
         button_text_color: "#ffffff", secondary_bg_color: "#232e3c", destructive_text_color: "#ec3942" },
     };
+    if (new URLSearchParams(location.search).get("theme") === "dark") document.body.dataset.dark = "1";
     const handlers = { themeChanged: [] };
-    window.Telegram = { WebApp: { themeParams: THEMES.light,
+    window.Telegram = { WebApp: { themeParams: THEMES.light, colorScheme: "light",
       onEvent: (name, fn) => handlers[name]?.push(fn),
       offEvent: (name, fn) => { handlers[name] = (handlers[name] || []).filter((f) => f !== fn); } } };
     let dark = false;
@@ -53,30 +69,210 @@
       return node;
     }
 
+    const svg = (body, w = 320, h = 220) => `data:image/svg+xml,${encodeURIComponent(
+      `<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}'>${body}</svg>`)}`;
+    const PICTURES = {
+      cam: svg("<rect width='320' height='220' fill='#2b2f36'/><rect x='40' y='150' width='240' height='40' fill='#555b66'/>"
+        + "<rect x='130' y='95' width='60' height='55' fill='#d23b3b'/><text x='12' y='24' fill='#ddd' font-size='14' font-family='sans-serif'>камера</text>"),
+      bed: svg("<rect width='320' height='220' fill='#30343b'/><rect x='30' y='140' width='260' height='50' fill='#5a606b'/>"
+        + "<text x='12' y='24' fill='#ddd' font-size='14' font-family='sans-serif'>стол</text>"),
+      thumb7: svg("<rect width='120' height='120' fill='#e8eaee'/><path d='M30 85h60v-15H70V40H50v30H30z' fill='#d23b3b'/>", 120, 120),
+      thumb9: svg("<rect width='120' height='120' fill='#e8eaee'/><circle cx='60' cy='62' r='28' fill='#1e4fc8'/>", 120, 120),
+      logo: svg("<rect x='4' y='4' width='52' height='64' rx='10' fill='#2481cc'/><text x='30' y='46' fill='#fff' font-size='28' text-anchor='middle' font-family='sans-serif'>B</text>", 60, 72),
+    };
+    const LAYERS = 120;
+    const cone = (z) => 22 - z * 0.45;  // radius at height z, mm
+    function conePaths() {
+      const steps = 48;
+      const layers = [];
+      const segs = [];
+      for (let l = 0; l < LAYERS; l++) {
+        const z = 0.2 * (l + 1);
+        const counts = [0, 0, 0, 0, 0, 0, 0, 0];
+        for (const [feature, r] of [[0, cone(z)], [1, cone(z) - 0.45], [1, cone(z) - 0.9]]) {
+          for (let i = 0; i < steps; i++) {
+            const a0 = (2 * Math.PI * i) / steps;
+            const a1 = (2 * Math.PI * (i + 1)) / steps;
+            segs.push([128 + r * Math.cos(a0), 128 + r * Math.sin(a0), 128 + r * Math.cos(a1), 128 + r * Math.sin(a1)]);
+            counts[feature]++;
+          }
+        }
+        const inner = cone(z) - 1.4;  // a few infill lines, hidden on the stage
+        for (let k = -2; k <= 2; k++) {
+          const y = 128 + k * inner / 3;
+          const half = Math.sqrt(Math.max(0, inner * inner - (y - 128) ** 2));
+          segs.push([128 - half, y, 128 + half, y]);
+          counts[4]++;
+        }
+        if (l < 3 || l >= LAYERS - 3) {
+          for (let k = -6; k <= 6; k++) {
+            const x = 128 + k * inner / 7;
+            const half = Math.sqrt(Math.max(0, inner * inner - (x - 128) ** 2));
+            segs.push([x, 128 - half, x, 128 + half]);
+            counts[l < 3 ? 3 : 2]++;
+          }
+        }
+        layers.push({ z, number: l + 1, counts });
+      }
+      const size = 10 + 6 + LAYERS * 40 + segs.length * 8;
+      const view = new DataView(new ArrayBuffer(size));
+      [..."CWTP"].forEach((c, i) => view.setUint8(i, c.charCodeAt(0)));
+      view.setUint16(4, 2, true);
+      view.setUint16(6, 0, true);
+      view.setUint16(8, 1, true);
+      let o = 10;
+      view.setUint16(o, 1, true);
+      view.setUint32(o + 2, LAYERS, true);
+      o += 6;
+      for (const layer of layers) {
+        view.setFloat32(o, layer.z, true);
+        view.setUint32(o + 4, layer.number, true);
+        layer.counts.forEach((c, f) => view.setUint32(o + 8 + 4 * f, c, true));
+        o += 40;
+      }
+      for (const seg of segs) for (const v of seg) { view.setUint16(o, Math.round(v * 100), true); o += 2; }
+      return view.buffer;
+    }
+    function coneModel() {
+      const steps = 40;
+      const top = 0.2 * LAYERS;
+      const pos = [[128, 128, 0], [128, 128, top]];
+      for (let i = 0; i < steps; i++) {
+        const a = (2 * Math.PI * i) / steps;
+        pos.push([128 + cone(0) * Math.cos(a), 128 + cone(0) * Math.sin(a), 0]);
+        pos.push([128 + cone(top) * Math.cos(a), 128 + cone(top) * Math.sin(a), top]);
+      }
+      const idx = [];
+      for (let i = 0; i < steps; i++) {
+        const [b0, t0, b1, t1] = [2 + 2 * i, 3 + 2 * i, 2 + 2 * ((i + 1) % steps), 3 + 2 * ((i + 1) % steps)];
+        idx.push(b0, b1, t1, b0, t1, t0, 0, b1, b0, 1, t0, t1);
+      }
+      const lo = [128 - cone(0), 128 - cone(0), 0];
+      const hi = [128 + cone(0), 128 + cone(0), top];
+      const posBytes = pos.length * 6;
+      const pad = (4 - ((52 + posBytes) % 4)) % 4;
+      const idxBytes = idx.length * 2;
+      const view = new DataView(new ArrayBuffer(52 + posBytes + pad + idxBytes + ((4 - (idxBytes % 4)) % 4)));
+      [..."CWPV"].forEach((c, i) => view.setUint8(i, c.charCodeAt(0)));
+      view.setUint16(4, 1, true);
+      [...lo, ...hi].forEach((v, i) => view.setFloat32(8 + 4 * i, v, true));
+      view.setUint32(32, 1, true);
+      [230, 90, 60, 255].forEach((v, i) => view.setUint8(36 + i, v));
+      view.setUint16(40, 0, true);
+      view.setUint32(44, pos.length, true);
+      view.setUint32(48, idx.length, true);
+      let o = 52;
+      for (const p of pos) for (let k = 0; k < 3; k++) { view.setUint16(o, Math.round(((p[k] - lo[k]) / (hi[k] - lo[k])) * 65535), true); o += 2; }
+      o += pad;
+      for (const i of idx) { view.setUint16(o, i, true); o += 2; }
+      return view.buffer;
+    }
+    const BLOBS = { tp7: URL.createObjectURL(new Blob([conePaths()])), mdl7: URL.createObjectURL(new Blob([coneModel()])) };
+    let stageMode = "paths";
+    let layerNow = 50;
+    let stepNow = 0;  // stg_cur: 0 printing, 11 and 2 preparing (layer 0), 4 a filament change mid-print, null an older service
+    const STEP_TEXTS = { 0: "Печать", 2: "Нагрев стола", 4: "Смена пластика", 11: "Определение пластины" };
+    const asked = new Set();
     const now = Math.floor(Date.now() / 1000);
+    const TELEMETRY = { nozzle: 220.4, nozzle_target: 220, bed: 60.2, bed_target: 60, chamber: 34, fan_part: 90, fan_aux: 50,
+      fan_chamber: 30, speed_level: 2, speed_percent: 100 };
+    const STATUSES = {
+      running: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], slot_in_use: 1, telemetry: TELEMETRY },
+      paused: { gcode_state: "PAUSE", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], slot_in_use: 1, telemetry: { ...TELEMETRY, fan_part: 0 } },
+      idle: { gcode_state: "IDLE", hms: [], telemetry: { nozzle: 27, nozzle_target: 0, bed: 25, bed_target: 0, chamber: 24, fan_part: 0,
+        fan_aux: 0, speed_level: 2, speed_percent: 100 } },
+      error: { gcode_state: "FAILED", job_name: "bracket", hms: [{ code: "0300-1A00-0002-0001", severity: "serious",
+        text: "Сопло засорилось или нить не подаётся" }] },
+      down: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", job_id: 7, job_plate: 1, layer: 50, total_layers: 120,
+        remaining_min: 72, hms: [], telemetry: TELEMETRY },
+    };
+    let logoOn = true;
+    let confirmOn = false;
+    const PLATE_MODES = [null, "empty", "occupied", "unsure"];  // the plate check's verdict on the start
+    let plateMode = 0;
+    let printerState = "running";
     let state = {
       snapshot: {
-        status: { gcode_state: "RUNNING", percent: 42, job_name: "bracket", layer: 30, total_layers: 120, remaining_min: 72, hms: [] },
+        status: STATUSES.running,
         printer: { model: "P2S", stoppable_states: ["PAUSE", "PREPARE", "RUNNING"], ams_units: 1 },
+        ams: [{ unit: 1, status: "off", preset: { type: "PLA", temp: 55, hours: 8 } }],
         slots: [
           { slot: 1, tray_type: "PLA", color_rgba: "FF0000FF", present: true,
-            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#FF0000", remaining_g: 640, badges: ["dry_due"] } },
+            spool: { id: 3, material: "PLA", color_name: "красный", color_hex: "#D32F2F", remaining_g: 640, net_g: 1000, badges: ["dry_due"] } },
           { slot: 2, tray_type: "PETG", color_rgba: "1E4FC8FF", present: true,
-            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210, badges: ["low", "no_line"] } },
+            spool: { id: 12, material: "PETG", color_name: "синий", color_hex: "#1E4FC8", remaining_g: 210, net_g: 1000, badges: ["low", "no_line"] } },
+          { slot: 3, tray_type: "PLA", color_rgba: "FFFFFFFF", present: true, ask: true,
+            spool: { id: 14, material: "PLA", color_name: "белый", color_hex: "#F4F4F4", remaining_g: 1000, badges: [] } },
+          { slot: 4, tray_type: null, color_rgba: null, present: false, spool: null },
           { slot: "external", tray_type: null, color_rgba: null, spool: null },
         ],
-        jobs: [{ id: 7, name: "bracket", kind: "part", status: "sliced", model_id: null, slot: 1, goal: null, progress: null,
-          variants: null, on_server: true, plates: [{ index: 1, minutes: 72, grams: 14.2, cost: 31 }] }],
+        jobs: [
+          { id: 9, name: "cable clip", kind: "part", status: "new", model_id: null, slot: null, goal: null, progress: null,
+            variants: null, on_server: true, plates: [{ index: 1 }] },
+          { id: 7, name: "bracket", kind: "part", status: "sliced", model_id: "s-0000000000000007", slot: 1, goal: null, progress: null,
+            variants: null, on_server: true, toolpath: 2, toolpath_kb: 70, plates: [{ index: 1, minutes: 125, grams: 64, cost: 38.4 }] },
+          { id: 8, name: "knob", kind: "part", status: "sliced", model_id: null, slot: 2, goal: null, progress: null,
+            variants: null, on_server: false, plates: [{ index: 1, minutes: 40, grams: 12, cost: 7.2 }] },
+          { id: 10, name: "lid", kind: "part", status: "slicing", model_id: null, slot: null, goal: null, progress: null,
+            variants: null, on_server: true, plates: [{ index: 1 }] }],
         history: [{ id: 1, name: "hook", outcome: "finished", ended_at: now - 3600, minutes: 40, grams: 8, cost: 12 }],
         pending: [], notes: [], goals: [{ key: "balanced", label: "Обычно" }, { key: "speed", label: "Быстро" }],
         currency: { code: "UAH", symbol: "грн" }, tasks: {},
       },
-      files: [], thumbs: {}, models: null, down: null, updated: now,
+      files: [], thumbs: {}, down: null, updated: now,
     };
+    /* The state the router would push for the dev bar's choices. */
+    function build() {
+      const at = Math.floor(Date.now() / 1000);
+      const preparing = printerState === "running" && (stepNow === 11 || stepNow === 2);
+      const shown = preparing ? 0 : layerNow;
+      const status = { ...STATUSES[printerState], layer: STATUSES[printerState].layer ? shown : undefined,
+        percent: STATUSES[printerState].percent ? Math.round((shown / LAYERS) * 100) : undefined,
+        stage: stepNow == null || !STATUSES[printerState].layer ? null : { code: stepNow, text: STEP_TEXTS[stepNow] } };
+      const jobs = state.snapshot.jobs.map((j) => (j.id !== 7 ? j : { ...j,
+        toolpath: stageMode === "paths" || stageMode === "big" ? 2 : null, toolpath_kb: stageMode === "big" ? 3000 : 70,
+        model_id: stageMode === "none" ? null : j.model_id }));
+      const pending = [];
+      const files = [{ name: "camera", key: "cam", at: at - 40 }];
+      if (printerState === "paused") pending.push({ kind: "control", message_id: 501, text: "Пауза", labels: ["Продолжить"] });
+      if (confirmOn) {
+        pending.push({ kind: "start", message_id: 502, labels: ["Печатать", "Отмена"],
+          text: "Печать bracket, стол 1?\nПроверь стол и нажми «Печатать».",
+          facts: { name: "bracket", job_id: 7, plate: 1, slot: 2, material: "PETG", color: "синий", color_hex: "#1E4FC8",
+            grams: 64, spool_grams: 210, minutes: 125, cost: 38.4, on_server: true, plate_type: "Textured PEI",
+            ...(PLATE_MODES[plateMode] ? { plate_check: { status: PLATE_MODES[plateMode], plate_type: "Textured PEI Plate",
+              reason: PLATE_MODES[plateMode] === "unsure" ? "dark" : null, checked_at: at - 20, frame: true } } : {}) } });
+        files.push({ name: "confirm:502", key: "bed", at: at - 12, ...(PLATE_MODES[plateMode] ? { checked: true } : {}) });
+      }
+      if (asked.has("tp")) files.push({ name: "toolpath:7", key: "tp7", at });
+      if (asked.has("model")) files.push({ name: "model:s-0000000000000007", key: "mdl7", at });
+      return { ...state, snapshot: { ...state.snapshot, status, pending, jobs }, files,
+        thumbs: { "plate:7:1": { key: "thumb7", at }, "plate:8:1": { key: "thumb9", at },
+          ...Object.fromEntries([...modelThumbs].map((name) => [name, { key: `pic:${name}`, at }])) },
+        logo: logoOn ? { key: "logo", at } : null,
+        down: printerState === "down" ? "Нет связи с сервисом принтера (12:04)" : null };
+    }
+    const backs = [];
+    // The catalog as GET /v1/models answers it (print tab v2 step 5): newest first, capped, with the total.
     const MODELS = [
-      { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
+      { id: "s-0000000000000007", name: "bracket", folder: "parts/bracket", source: "server", built_at: now - 3600, has_png: true, synced_at: null, printable: true },
+      { id: "p-00000000000000bb", name: "Держатель джойстика на подлокотник, версия 2", folder: "remix/joystick", source: "pc", built_at: now - 5400, has_png: true, synced_at: now - 600, printable: false },
       { id: "p-00000000000000aa", name: "hook", folder: "parts/hook", source: "pc", built_at: now - 7200, has_png: false, synced_at: now - 600, printable: false },
+      { id: "s-0000000000000001", name: "lamp", folder: "parts/lamp", source: "server", built_at: now - 86400, has_png: false, synced_at: null, printable: true },
+      { id: "j-7", name: "bracket", folder: null, source: "job", built_at: now - 90000, has_png: false, synced_at: null, printable: false },
+      { id: "s-0000000000000002", name: "calibration cube", folder: "calibration", source: "server", built_at: now - 99000, has_png: true, synced_at: null, printable: true },
     ];
+    let catalogMode = "some";
+    const modelThumbs = new Set();
+    const catalogAnswer = () => (catalogMode === "empty" ? { models: [], total: 0 }
+      : catalogMode === "cut" ? { models: MODELS, total: 412 } : { models: MODELS, total: MODELS.length });
+    const modelPicture = (name) => {
+      const hue = [...name].reduce((h, c) => h + c.charCodeAt(0), 0) % 360;
+      return svg(`<rect width='160' height='160' fill='none'/><path d='M80 28l44 24v52l-44 24-44-24V52z' fill='hsl(${hue},60%,55%)'/>`
+        + "<path d='M36 52l44 24 44-24M80 76v52' stroke='#0003' stroke-width='3' fill='none'/>", 160, 160);
+    };
     /* The stock as GET /v1/spools?all=1 answers it; a write answers with the fresh list (retired ones too). */
     const MATERIALS = [{ key: "Generic PLA", label: "PLA", type: "PLA" }, { key: "Generic PETG", label: "PETG", type: "PETG" }];
     const STOCK = [
@@ -90,6 +286,12 @@
       { id: 14, brand: "SUNLU", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "белый", color_hex: "#FFFFFF",
         net_g: 1000, remaining_g: 1000, price: 600, active: true, slot: null, slots: [], tare_g: 160, tare_source: "catalogue",
         line_id: "gone-line", badges: ["no_line"], last_dried_on: null },
+      { id: 9, brand: "eSUN", material: "PLA", key: "Generic PLA", label: "PLA", color_name: "бежевый", color_hex: "#E8D5B0",
+        net_g: 1000, remaining_g: 920, price: 560, active: true, slot: 3, slots: [3], tare_g: 160, tare_source: "measured",
+        line_id: null, badges: ["no_line"], last_dried_on: null },
+      { id: 7, brand: "SUNLU", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "серый", color_hex: "#8E8E8E",
+        net_g: 1000, remaining_g: 90, price: 700, active: true, slot: 0, slots: [0], tare_g: 160, tare_source: "measured",
+        line_id: null, badges: ["low", "no_line"], last_dried_on: null },
       { id: 2, brand: "Kingroon", material: "PETG", key: "Generic PETG", label: "PETG", color_name: "чёрный", color_hex: "#161616",
         net_g: 1000, remaining_g: 40, price: 650, active: false, slot: null, slots: [], tare_g: 180, tare_source: "measured" },
     ];
@@ -110,6 +312,20 @@
       tips: ["Перед печатью посуши, если катушка открыта дольше двух дней.", "Стол без клея."], sources: ["https://example.com/pla-matte", "форум"] });
     const WEIGHINGS = { 3: [{ at: "2026-11-30T10:00:00Z", date: "2026-11-30", gross_g: 800, remaining_g: 640, drift_g: -12 },
       { at: "2026-11-01T10:00:00Z", date: "2026-11-01", gross_g: 1000, remaining_g: 840, drift_g: 3 }] };
+    // GET /v1/catalogue/lines/{id}/calibrations (tab step 7): a sample history for the first line, none for the rest.
+    function calibrationsOf(id) {
+      const cal = (cid, day, scope, key, label, rows, extra = {}) => ({ id: cid, scope, scope_key: key, scope_label: label,
+        nozzle: "0.4 мм, обычное", nozzle_diameter: "0.4", nozzle_type: "standard", printer_profile: "Bambu Lab P2S", test: "flow rate",
+        measured_on: day, notes: null, active: true, replaced_on: null, rows, ...extra });
+      const calibrations = id !== LINES[0].id ? [] : [
+        cal(4, "2026-11-21", "line", "", "вся линейка", [{ key: "filament_retraction_length", label: "ретракт", value: 0.8 }], { test: "retraction" }),
+        cal(3, "2026-11-20", "colour", "red", "цвет red", [{ key: "filament_flow_ratio", label: "поток", value: 0.97 }, { key: "pressure_advance", label: "K", value: 0.025 }]),
+        cal(2, "2026-11-18", "colour", "white", "цвет white", [{ key: "filament_flow_ratio", label: "поток", value: 0.99 }]),
+        cal(1, "2026-11-10", "colour", "red", "цвет red", [{ key: "filament_flow_ratio", label: "поток", value: 0.95 }], { active: false, replaced_on: "2026-11-20", notes: "старая катушка" }),
+        cal(0, "2026-11-05", "line", "", "вся линейка", [{ key: "nozzle_temperature", label: "сопло", value: 225 }], { active: false, test: "temp tower" }),
+      ];
+      return { line_id: id, calibrations };
+    }
     function cardOf(spool) {
       const line = LINES.find((l) => l.id === spool.line_id);
       const hand = `${spool.key || "Generic PLA"} @BBL P2S`;
@@ -127,6 +343,26 @@
       return { spool: { ...spool, low_stock_default: 150, filament_preset: hand }, print_as, line: line ? lineFull(line) : null,
         weighings: WEIGHINGS[spool.id] || [] };
     }
+    document.getElementById("catalog").onchange = (event) => { catalogMode = event.target.value; };
+    document.getElementById("printer").onchange = (event) => { printerState = event.target.value; push(build()); };
+    document.getElementById("stage").onchange = (event) => { stageMode = event.target.value; push(build()); };
+    document.getElementById("step").onchange = (event) => {
+      stepNow = event.target.value === "" ? null : Number(event.target.value);
+      push(build());
+    };
+    setInterval(() => { if (printerState === "running" && (stepNow === 0 || stepNow == null)) { layerNow = layerNow >= LAYERS ? 1 : layerNow + 2; push(build()); } }, 3000);
+    const logoButton = document.getElementById("logo");
+    logoButton.onclick = () => { logoOn = !logoOn; logoButton.textContent = `Логотип: ${logoOn ? "есть" : "нет"}`; push(build()); };
+    const confirmButton = document.getElementById("confirm");
+    confirmButton.onclick = () => {
+      // нет → старт без проверки стола → пуст → что-то есть → не удалось → нет
+      if (!confirmOn) [confirmOn, plateMode] = [true, 0];
+      else if (plateMode < PLATE_MODES.length - 1) plateMode += 1;
+      else [confirmOn, plateMode] = [false, 0];
+      confirmButton.textContent = `Подтверждение: ${confirmOn ? `старт${PLATE_MODES[plateMode] ? `, стол ${PLATE_MODES[plateMode]}` : ""}` : "нет"}`;
+      push(build());
+    };
+    document.getElementById("back").onclick = () => backs.at(-1)?.();
     let down = false;
     const downButton = document.getElementById("down");
     downButton.onclick = () => { down = !down; downButton.textContent = `Сервис: ${down ? "лежит" : "работает"}`; };
@@ -136,8 +372,10 @@
         if (values.name === "spools") return { text: "ok", data: inventory(values.all === true || values.all === "1") };
         if (values.name === "spool") return { text: "ok", data: cardOf(STOCK.find((x) => x.id === Number(values.id))) };
         if (values.name === "lines") return { text: "ok", data: { lines: LINES } };
+        if (values.name === "models") return { text: "ok", data: catalogAnswer() };
         const line = LINES.find((l) => l.id === values.id);
         if (values.name === "line" && line) return { text: "ok", data: lineFull(line) };
+        if (values.name === "calibrations" && line) return { text: "ok", data: calibrationsOf(line.id) };
         return { error: "Не понял, что показать." };
       }
       const id = Number(values.id);
@@ -167,7 +405,13 @@
     }
 
     function answer(action, values) {
-      if (action === "models") { push({ ...state, models: MODELS }); return { text: "ok" }; }
+      if (action === "thumbs") {
+        const names = String(values.names).split(",").filter((n) => n.startsWith("model:"));
+        if (names.length) setTimeout(() => { names.forEach((n) => modelThumbs.add(n)); push(build()); }, 300);
+        return { text: "ok" };
+      }
+      if (action === "toolpath") { asked.add("tp"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
+      if (action === "model") { asked.add("model"); setTimeout(() => push(build()), 200); return { text: "ok" }; }
       if (["view", "spool", "weigh"].includes(action)) return stockAction(action, values);
       if (action === "slot" && values.spool_id) {
         return { text: `Слот ${values.slot}: №${values.spool_id} сохранена.`, data: { tips: ["Если открыта дольше 48 часов, посуши перед печатью."] } };
@@ -189,10 +433,16 @@
         return Object.fromEntries(Object.entries({ text, error, data }).filter(([, v]) => v !== undefined));
       },
       toast(text) { console.log("toast", text); },
+      file: async (key) => {
+        await new Promise((r) => setTimeout(r, 150));
+        return PICTURES[key] || BLOBS[key] || (key.startsWith("pic:model:") ? modelPicture(key) : undefined);
+      },
+      back(fn) { backs.length = 0; if (fn) backs.push(fn); },
     };
     mount(document.getElementById("root"), api);
-    setTimeout(() => push(state), 400);  // the first push comes a little after the mount, as in the chat page
-    setInterval(() => push(state), 5000);  // polling
+    if (document.body.dataset.dark) themeButton.click();
+    setTimeout(() => push(build()), 400);  // the first push comes a little after the mount, as in the chat page
+    setInterval(() => push(build()), 5000);  // polling
   </script>
 </body>
 </html>

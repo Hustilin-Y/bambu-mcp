@@ -8,13 +8,18 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from bambu_mcp.store.models import (
+    PRICE_STATUSES,
     Calibration,
+    CalibrationRun,
+    FitResult,
+    RunJob,
     CONFIRMATION_TTL_S,
     JOB_STATUSES,
     Amortization,
@@ -22,8 +27,12 @@ from bambu_mcp.store.models import (
     Job,
     OutboxRow,
     Plate,
+    PriceCheck,
+    PriceLink,
+    PriceOffer,
     PrintRow,
     PrintSpool,
+    Scan,
     SentRef,
     Spool,
     Tariff,
@@ -32,7 +41,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 21
+_SCHEMA_VERSION = 25
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -206,6 +215,104 @@ _MIGRATIONS = {
     21: "ALTER TABLE spools ADD COLUMN last_dried_on TEXT;\n"
     "ALTER TABLE spools ADD COLUMN low_stock_g REAL;\n"
     "ALTER TABLE spools ADD COLUMN low_notified_at TEXT;",
+    # Shop prices: the owner's links per catalogue line (and colour), each check's result in minor
+    # units, and the per-shop offers of the latest hotline check of a link.
+    22: "CREATE TABLE price_links (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    line_id TEXT NOT NULL,\n"
+    "    colour_slug TEXT,\n"
+    "    url TEXT NOT NULL UNIQUE,\n"
+    "    host TEXT NOT NULL,\n"
+    "    net_g INTEGER,\n"
+    "    manual INTEGER NOT NULL DEFAULT 0,\n"
+    "    added_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TABLE price_checks (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    link_id INTEGER NOT NULL REFERENCES price_links(id) ON DELETE CASCADE,\n"
+    "    checked_at TEXT NOT NULL,\n"
+    "    status TEXT NOT NULL,\n"
+    "    price_minor INTEGER,\n"
+    "    high_minor INTEGER,\n"
+    "    currency TEXT,\n"
+    "    offers INTEGER,\n"
+    "    in_stock INTEGER,\n"
+    "    reason TEXT\n"
+    ");\n"
+    "CREATE INDEX price_checks_link ON price_checks(link_id, checked_at);\n"
+    "CREATE TABLE price_offers (\n"
+    "    check_id INTEGER REFERENCES price_checks(id) ON DELETE CASCADE,\n"
+    "    shop TEXT,\n"
+    "    website TEXT,\n"
+    "    price_minor INTEGER,\n"
+    "    url TEXT,\n"
+    "    shipping TEXT\n"
+    ");\n"
+    "CREATE INDEX price_offers_check ON price_offers(check_id);",
+    # Print quality program: scans of reference coupons (the file is `<id>.<ext>` under data/scans) and
+    # their analysis, and the print passport's columns on prints: the start flags, the firmware and a snapshot
+    # of the printed slice.
+    23: "CREATE TABLE scans (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    print_id INTEGER NOT NULL REFERENCES prints(id),\n"
+    "    coupon TEXT NOT NULL,\n"
+    "    file TEXT NOT NULL,\n"
+    "    sha256 TEXT NOT NULL,\n"
+    "    layer_height_mm REAL,\n"
+    "    report_json TEXT,\n"
+    "    created_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE INDEX scans_print ON scans (print_id);\n"
+    # The print passport: the print_flags sent with project_file (JSON), the printer firmware at the start
+    # and a JSON snapshot of the printed slice.
+    "ALTER TABLE prints ADD COLUMN start_flags TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN firmware TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN slice_json TEXT;",
+    # Part compiler: the owner's compiler choices of a job {"roles", "copies", "tower"}, NULL: none made.
+    24: "ALTER TABLE jobs ADD COLUMN compile_json TEXT;",
+    # Filament KB stage 5B: calibration runs (the recorded plan), the job of each tested value, and the
+    # winning clearance of fit coupons per material, nozzle and feature (history kept, one active).
+    25: "CREATE TABLE IF NOT EXISTS calibration_runs (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    kind TEXT NOT NULL CHECK (kind IN ('temp_tower','retraction','fit')),\n"
+    "    line_id TEXT NOT NULL,\n"
+    "    spool_id INTEGER NOT NULL,\n"
+    "    slot INTEGER NOT NULL,\n"
+    "    nozzle_diameter TEXT NOT NULL,\n"
+    "    nozzle_type TEXT NOT NULL,\n"
+    "    material TEXT NOT NULL,\n"
+    "    variable TEXT NOT NULL,\n"
+    "    plan_json TEXT NOT NULL,\n"
+    "    process TEXT NOT NULL,\n"
+    "    status TEXT NOT NULL DEFAULT 'building'"
+    " CHECK (status IN ('building','ready','done','cancelled','failed')),\n"
+    "    error TEXT,\n"
+    "    winner REAL,\n"
+    "    calibration_id INTEGER,\n"
+    "    fit_id INTEGER,\n"
+    "    created_at TEXT NOT NULL,\n"
+    "    closed_at TEXT\n"
+    ");\n"
+    "CREATE INDEX IF NOT EXISTS calibration_runs_status ON calibration_runs (status);\n"
+    "CREATE TABLE IF NOT EXISTS calibration_run_jobs (\n"
+    "    run_id INTEGER NOT NULL REFERENCES calibration_runs(id),\n"
+    "    job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id),\n"
+    "    value REAL,\n"
+    "    PRIMARY KEY (run_id, job_id)\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS fit_results (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    material TEXT NOT NULL,\n"
+    "    nozzle_diameter TEXT NOT NULL,\n"
+    "    feature TEXT NOT NULL,\n"
+    "    value REAL NOT NULL,\n"
+    "    run_id INTEGER REFERENCES calibration_runs(id),\n"
+    "    measured_on TEXT NOT NULL,\n"
+    "    notes TEXT,\n"
+    "    active INTEGER NOT NULL DEFAULT 1,\n"
+    "    created_at TEXT NOT NULL\n"
+    ");\n"
+    "CREATE INDEX IF NOT EXISTS fit_results_key ON fit_results (material, nozzle_diameter, feature, active);",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -239,6 +346,9 @@ _SPOOL_FIELDS = frozenset(
         "low_notified_at",
     }
 )
+_PRICE_CHECK_FIELDS = frozenset(
+    {"price_minor", "high_minor", "currency", "offers", "in_stock", "reason"}
+)
 _PRINT_FIELDS = frozenset(
     {
         "spool_id",
@@ -255,11 +365,14 @@ _PRINT_FIELDS = frozenset(
         "plan_g",
         "plan_note",
         "end_percent",
+        "start_flags",
+        "firmware",
+        "slice_json",
     }
 )
 _JOB_FIELDS = frozenset({
     "status", "settings_json", "result_json", "sliced_file", "error", "slot",
-    "goal_json", "variant_json", "variants_json", "explicit_json", "slots_json",
+    "goal_json", "variant_json", "variants_json", "explicit_json", "slots_json", "compile_json",
 })
 
 
@@ -316,6 +429,57 @@ def _calibration(row: sqlite3.Row) -> Calibration:
     )
 
 
+def _run(row: sqlite3.Row) -> CalibrationRun:
+    return CalibrationRun(
+        id=row["id"],
+        kind=row["kind"],
+        line_id=row["line_id"],
+        spool_id=row["spool_id"],
+        slot=row["slot"],
+        nozzle_diameter=row["nozzle_diameter"],
+        nozzle_type=row["nozzle_type"],
+        material=row["material"],
+        variable=row["variable"],
+        plan=json.loads(row["plan_json"]),
+        process=row["process"],
+        status=row["status"],
+        error=row["error"],
+        winner=row["winner"],
+        calibration_id=row["calibration_id"],
+        fit_id=row["fit_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        closed_at=datetime.fromisoformat(row["closed_at"]) if row["closed_at"] else None,
+    )
+
+
+def _fit(row: sqlite3.Row) -> FitResult:
+    return FitResult(
+        id=row["id"],
+        material=row["material"],
+        nozzle_diameter=row["nozzle_diameter"],
+        feature=row["feature"],
+        value=row["value"],
+        run_id=row["run_id"],
+        measured_on=date.fromisoformat(row["measured_on"]),
+        notes=row["notes"],
+        active=bool(row["active"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+def _scan(row: sqlite3.Row) -> Scan:
+    return Scan(
+        id=row["id"],
+        print_id=row["print_id"],
+        coupon=row["coupon"],
+        file=row["file"],
+        sha256=row["sha256"],
+        layer_height_mm=row["layer_height_mm"],
+        report_json=row["report_json"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
 def _weighing(row: sqlite3.Row) -> Weighing:
     return Weighing(
         id=row["id"],
@@ -327,6 +491,50 @@ def _weighing(row: sqlite3.Row) -> Weighing:
         book_g=row["book_g"],
         drift_g=row["drift_g"],
     )
+
+
+def _price_link(row: sqlite3.Row) -> PriceLink:
+    return PriceLink(
+        id=row["id"],
+        line_id=row["line_id"],
+        colour_slug=row["colour_slug"],
+        url=row["url"],
+        host=row["host"],
+        net_g=row["net_g"],
+        manual=bool(row["manual"]),
+        added_at=datetime.fromisoformat(row["added_at"]),
+    )
+
+
+def _price_check(row: sqlite3.Row) -> PriceCheck:
+    in_stock = row["in_stock"]
+    return PriceCheck(
+        id=row["id"],
+        link_id=row["link_id"],
+        checked_at=datetime.fromisoformat(row["checked_at"]),
+        status=row["status"],
+        price_minor=row["price_minor"],
+        high_minor=row["high_minor"],
+        currency=row["currency"],
+        offers=row["offers"],
+        in_stock=None if in_stock is None else bool(in_stock),
+        reason=row["reason"],
+    )
+
+
+def _utc_iso(at: datetime) -> str:
+    """A timestamp as UTC ISO text, so text order is time order. Naive datetimes are refused."""
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError(f"naive datetime {at!r}: pass an aware one")
+    return at.astimezone(timezone.utc).isoformat()
+
+
+def _price_host(url: str) -> str:
+    """The shop label of a link: the URL's host name, lower case, without a leading ``www.``."""
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        raise ValueError(f"no host in {url!r}")
+    return host.removeprefix("www.")
 
 
 def _tariff(row: sqlite3.Row) -> Tariff:
@@ -370,6 +578,9 @@ def _print(row: sqlite3.Row) -> PrintRow:
         plan_g=row["plan_g"],
         plan_note=row["plan_note"],
         end_percent=row["end_percent"],
+        start_flags=row["start_flags"],
+        firmware=row["firmware"],
+        slice_json=row["slice_json"],
     )
 
 
@@ -407,6 +618,7 @@ def _job(row: sqlite3.Row) -> Job:
         variants_json=row["variants_json"],
         explicit_json=row["explicit_json"],
         slots_json=row["slots_json"],
+        compile_json=row["compile_json"],
     )
 
 
@@ -711,6 +923,153 @@ class Store:
         rows = self._conn().execute(sql + " ORDER BY created_at DESC, id DESC", args)
         return [_calibration(r) for r in rows]
 
+    # -- calibration runs (filament KB stage 5B) -----------------------------
+
+    _OPEN_RUN = ("building", "ready")
+    _CLOSED_RUN = ("done", "cancelled", "failed")
+
+    def add_run(
+        self,
+        *,
+        kind: str,
+        line_id: str,
+        spool_id: int,
+        slot: int,
+        nozzle_diameter: str,
+        nozzle_type: str,
+        material: str,
+        variable: str,
+        plan: Mapping[str, Any],
+        process: str,
+        now: datetime,
+    ) -> CalibrationRun:
+        """A new run in status ``building``."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO calibration_runs (kind, line_id, spool_id, slot, nozzle_diameter, nozzle_type,"
+                " material, variable, plan_json, process, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (kind, line_id, spool_id, slot, nozzle_diameter, nozzle_type, material, variable,
+                 json.dumps(dict(plan)), process, now.isoformat()),
+            )
+            return _run(conn.execute("SELECT * FROM calibration_runs WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def run(self, run_id: int) -> CalibrationRun | None:
+        row = self._conn().execute("SELECT * FROM calibration_runs WHERE id = ?", (run_id,)).fetchone()
+        return _run(row) if row else None
+
+    def runs(self, limit: int = 20, open_only: bool = False) -> list[CalibrationRun]:
+        """Runs, newest first."""
+        where = " WHERE status IN ('building', 'ready')" if open_only else ""
+        rows = self._conn().execute(f"SELECT * FROM calibration_runs{where} ORDER BY id DESC LIMIT ?", (limit,))
+        return [_run(r) for r in rows]
+
+    def set_run_status(
+        self,
+        run_id: int,
+        status: str,
+        *,
+        now: datetime,
+        error: str | None = None,
+        only_from: Collection[str] | None = None,
+    ) -> bool:
+        """Move a run to ``status`` (a closing one sets ``closed_at``). With ``only_from`` only a run in
+        one of those statuses moves. True when it moved."""
+        closed = now.isoformat() if status in self._CLOSED_RUN else None
+        sql = "UPDATE calibration_runs SET status = ?, error = ?, closed_at = ? WHERE id = ?"
+        args: list[Any] = [status, error, closed, run_id]
+        if only_from is not None:
+            sql += f" AND status IN ({', '.join('?' * len(only_from))})"
+            args += list(only_from)
+        with self._tx() as conn:
+            return conn.execute(sql, args).rowcount == 1
+
+    def fail_runs(self, status: str, error: str, now: datetime) -> list[int]:
+        """Fail every run in ``status`` (a service start: builds interrupted by the stop). Their ids."""
+        with self._tx() as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM calibration_runs WHERE status = ?", (status,))]
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'failed', error = ?, closed_at = ? WHERE status = ?",
+                (error, now.isoformat(), status),
+            )
+            return ids
+
+    def add_run_job(self, run_id: int, job_id: int, value: float | None) -> None:
+        with self._tx() as conn:
+            conn.execute("INSERT INTO calibration_run_jobs (run_id, job_id, value) VALUES (?, ?, ?)",
+                         (run_id, job_id, value))
+
+    def run_jobs(self, run_id: int) -> list[RunJob]:
+        rows = self._conn().execute(
+            "SELECT * FROM calibration_run_jobs WHERE run_id = ? ORDER BY job_id", (run_id,))
+        return [RunJob(r["run_id"], r["job_id"], r["value"]) for r in rows]
+
+    def set_run_material(self, run_id: int, material: str) -> None:
+        """The run's material as the PC matched it (a fit coupon's printer.toml key)."""
+        with self._tx() as conn:
+            conn.execute("UPDATE calibration_runs SET material = ? WHERE id = ?", (material, run_id))
+
+    def run_for_job(self, job_id: int) -> tuple[CalibrationRun, float | None] | None:
+        """The run a job belongs to and the value it tests, None for a job of no run."""
+        row = self._conn().execute(
+            "SELECT r.*, j.value AS job_value FROM calibration_run_jobs j"
+            " JOIN calibration_runs r ON r.id = j.run_id WHERE j.job_id = ?", (job_id,)).fetchone()
+        return (_run(row), row["job_value"]) if row else None
+
+    def _ready_run(self, conn: sqlite3.Connection, run_id: int) -> CalibrationRun:
+        row = conn.execute("SELECT * FROM calibration_runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no calibration run {run_id}")
+        run = _run(row)
+        if run.status != "ready":
+            raise ValueError(f"run {run_id} is {run.status}, only a ready run can be closed")
+        return run
+
+    def close_run_with_calibration(
+        self, run_id: int, winner: float, calibration: Mapping[str, Any], notes: str | None,
+        measured_on: date, now: datetime,
+    ) -> Calibration:
+        """In one transaction: the winner's calibration (``add_calibration`` fields) and the run done."""
+        with self._tx() as conn:
+            self._ready_run(conn, run_id)
+            cal = self.add_calibration(**calibration, measured_on=measured_on, notes=notes, now=now)
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'done', winner = ?, calibration_id = ?, closed_at = ?"
+                " WHERE id = ?", (winner, cal.id, now.isoformat(), run_id))
+            return cal
+
+    def close_run_with_fit(
+        self, run_id: int, winner: float, measured_on: date, notes: str | None, now: datetime
+    ) -> FitResult:
+        """In one transaction: the fit result of the run's material, nozzle and feature (the previous
+        active one of that key turns inactive) and the run done."""
+        with self._tx() as conn:
+            run = self._ready_run(conn, run_id)
+            feature = str(run.plan.get("feature") or "")
+            key = (run.material, run.nozzle_diameter, feature)
+            conn.execute(
+                "UPDATE fit_results SET active = 0 WHERE material = ? COLLATE NOCASE AND nozzle_diameter = ? AND feature = ?"
+                " AND active = 1", key)
+            cur = conn.execute(
+                "INSERT INTO fit_results (material, nozzle_diameter, feature, value, run_id, measured_on, notes,"
+                " active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (*key, winner, run_id, measured_on.isoformat(), notes, now.isoformat()))
+            fit_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE calibration_runs SET status = 'done', winner = ?, fit_id = ?, closed_at = ? WHERE id = ?",
+                (winner, fit_id, now.isoformat(), run_id))
+            return _fit(conn.execute("SELECT * FROM fit_results WHERE id = ?", (fit_id,)).fetchone())
+
+    def fit_results(self, material: str | None = None, active_only: bool = True) -> list[FitResult]:
+        """Fit results, newest first, of one material (case-insensitive) and only the active ones."""
+        where, args = [], []
+        if material is not None:
+            where.append("material = ? COLLATE NOCASE")
+            args.append(material)
+        if active_only:
+            where.append("active = 1")
+        sql = "SELECT * FROM fit_results" + (" WHERE " + " AND ".join(where) if where else "")
+        return [_fit(r) for r in self._conn().execute(sql + " ORDER BY id DESC", args)]
+
     def set_calibration_active(self, id: int, active: bool) -> None:
         """Switch a calibration on or off. Switching one on switches off the active one of its key."""
         with self._tx() as conn:
@@ -746,6 +1105,133 @@ class Store:
                 " updated_at = excluded.updated_at",
                 (line_id, json.dumps(data, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
             )
+
+    # -- shop prices -------------------------------------------------------
+
+    def add_price_link(
+        self,
+        line_id: str,
+        url: str,
+        *,
+        colour_slug: str | None = None,
+        net_g: int | None = None,
+        manual: bool = False,
+        now: datetime | None = None,
+    ) -> PriceLink:
+        """Add a shop link to a catalogue line (any colour when ``colour_slug`` is None).
+
+        The URL is stored as given and must be unique (``sqlite3.IntegrityError`` otherwise).
+        The caller validates it (``prices.fetch.check_url``) before it gets here.
+        """
+        host = _price_host(url)
+        added = _utc_iso(now or datetime.now(timezone.utc))
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO price_links (line_id, colour_slug, url, host, net_g, manual, added_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (line_id, colour_slug, url, host, net_g, int(manual), added),
+            )
+            row = conn.execute("SELECT * FROM price_links WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _price_link(row)
+
+    def price_link(self, id: int) -> PriceLink | None:
+        row = self._conn().execute("SELECT * FROM price_links WHERE id = ?", (id,)).fetchone()
+        return _price_link(row) if row else None
+
+    def price_links(self, line_id: str | None = None) -> list[PriceLink]:
+        """Price links, oldest first, optionally of one line."""
+        if line_id is None:
+            rows = self._conn().execute("SELECT * FROM price_links ORDER BY id")
+        else:
+            rows = self._conn().execute("SELECT * FROM price_links WHERE line_id = ? ORDER BY id", (line_id,))
+        return [_price_link(r) for r in rows]
+
+    def delete_price_link(self, id: int) -> bool:
+        """Remove a link with its checks and offers. False when there was no such link."""
+        with self._tx() as conn:
+            check_ids = "SELECT id FROM price_checks WHERE link_id = ?"
+            conn.execute(f"DELETE FROM price_offers WHERE check_id IN ({check_ids})", (id,))
+            conn.execute("DELETE FROM price_checks WHERE link_id = ?", (id,))
+            return conn.execute("DELETE FROM price_links WHERE id = ?", (id,)).rowcount > 0
+
+    def add_price_check(
+        self, link_id: int, *, status: str, checked_at: datetime | None = None, **fields: Any
+    ) -> PriceCheck:
+        """Record one check of a link. ``fields``: price_minor, high_minor, currency, offers,
+        in_stock, reason. Prices are integers in minor units (kopecks)."""
+        if status not in PRICE_STATUSES:
+            raise ValueError(f"unknown price status {status!r}")
+        bad = set(fields) - _PRICE_CHECK_FIELDS
+        if bad:
+            raise ValueError(f"unknown price check fields: {sorted(bad)}")
+        for key in ("price_minor", "high_minor", "offers"):
+            value = fields.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise TypeError(f"{key} must be an int, got {value!r}")
+        if fields.get("in_stock") is not None:
+            fields["in_stock"] = int(bool(fields["in_stock"]))
+        at = _utc_iso(checked_at or datetime.now(timezone.utc))
+        cols = ["link_id", "checked_at", "status", *fields]
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM price_links WHERE id = ?", (link_id,)).fetchone() is None:
+                raise KeyError(f"no price link {link_id}")
+            cur = conn.execute(
+                f"INSERT INTO price_checks ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                (link_id, at, status, *fields.values()),
+            )
+            row = conn.execute("SELECT * FROM price_checks WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return _price_check(row)
+
+    def price_checks(self, link_id: int, since: datetime | None = None) -> list[PriceCheck]:
+        """A link's checks, oldest first, optionally only those at or after ``since``."""
+        sql = "SELECT * FROM price_checks WHERE link_id = ?"
+        args: list[Any] = [link_id]
+        if since is not None:
+            sql += " AND checked_at >= ?"
+            args.append(_utc_iso(since))
+        rows = self._conn().execute(sql + " ORDER BY checked_at, id", args)
+        return [_price_check(r) for r in rows]
+
+    def last_price_check(self, link_id: int) -> PriceCheck | None:
+        row = self._conn().execute(
+            "SELECT * FROM price_checks WHERE link_id = ? ORDER BY checked_at DESC, id DESC LIMIT 1",
+            (link_id,),
+        ).fetchone()
+        return _price_check(row) if row else None
+
+    def prune_price_checks(self, before: datetime) -> int:
+        """Delete checks older than ``before`` (and their offers). Returns how many checks went."""
+        with self._tx() as conn:
+            cutoff = _utc_iso(before)
+            old = "SELECT id FROM price_checks WHERE checked_at < ?"
+            conn.execute(f"DELETE FROM price_offers WHERE check_id IN ({old})", (cutoff,))
+            return conn.execute("DELETE FROM price_checks WHERE checked_at < ?", (cutoff,)).rowcount
+
+    def replace_price_offers(self, check_id: int, offers: Iterable[PriceOffer]) -> list[PriceOffer]:
+        """Store the per-shop offers of a check. Offers of the link's earlier checks are deleted:
+        only the latest list is kept, the history stays in ``price_checks``."""
+        offers = list(offers)
+        with self._tx() as conn:
+            row = conn.execute("SELECT link_id FROM price_checks WHERE id = ?", (check_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no price check {check_id}")
+            conn.execute(
+                "DELETE FROM price_offers WHERE check_id IN (SELECT id FROM price_checks WHERE link_id = ?)",
+                (row["link_id"],),
+            )
+            conn.executemany(
+                "INSERT INTO price_offers (check_id, shop, website, price_minor, url, shipping)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [(check_id, o.shop, o.website, o.price_minor, o.url, o.shipping) for o in offers],
+            )
+        return self.price_offers(check_id)
+
+    def price_offers(self, check_id: int) -> list[PriceOffer]:
+        """A check's per-shop offers, cheapest first."""
+        rows = self._conn().execute(
+            "SELECT * FROM price_offers WHERE check_id = ? ORDER BY price_minor, rowid", (check_id,)
+        )
+        return [PriceOffer(r["shop"], r["website"], r["price_minor"], r["url"], r["shipping"]) for r in rows]
 
     # -- AMS slots -------------------------------------------------------
 
@@ -1178,6 +1664,32 @@ class Store:
                 (name, kind, manifest_json, file_sha256, created_at.isoformat()),
             )
             return int(cur.lastrowid)
+
+    def add_scan(
+        self,
+        print_id: int,
+        coupon: str,
+        ext: str,
+        sha256: str,
+        layer_height_mm: float | None,
+        report_json: str | None,
+        created_at: datetime,
+    ) -> Scan:
+        """A scan row. Its file name is `<id>.<ext>`, known only once the row has an id."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO scans (print_id, coupon, file, sha256, layer_height_mm, report_json, created_at)"
+                " VALUES (?, ?, '', ?, ?, ?, ?)",
+                (print_id, coupon, sha256, layer_height_mm, report_json, created_at.isoformat()),
+            )
+            new_id = int(cur.lastrowid)
+            conn.execute("UPDATE scans SET file = ? WHERE id = ?", (f"{new_id}.{ext}", new_id))
+            return _scan(conn.execute("SELECT * FROM scans WHERE id = ?", (new_id,)).fetchone())
+
+    def scans_for_print(self, print_id: int) -> list[Scan]:
+        """Oldest first."""
+        rows = self._conn().execute("SELECT * FROM scans WHERE print_id = ? ORDER BY id", (print_id,))
+        return [_scan(r) for r in rows]
 
     def job(self, id: int) -> Job | None:
         row = self._conn().execute("SELECT * FROM jobs WHERE id = ?", (id,)).fetchone()

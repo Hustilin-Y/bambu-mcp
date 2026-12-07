@@ -27,6 +27,7 @@ from typing import Literal
 import httpx
 
 from bambu_mcp.evaluation import FEATURE_KEYS
+from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +198,12 @@ class SliceRequest:
     # Left out of the JSON when no entry has a copy, so an older agent slices unlinked spools.
     filament_overrides: tuple[Mapping[str, float | int] | None, ...] = ()
     filament_names: tuple[str | None, ...] = ()
+    # The part compiler's directive (bambu_mcp.compiler.plan_roles), left out of the JSON when None:
+    # a job without one is the same request an older agent knows.
+    compile: Mapping | None = None
+    # A temperature tower's (z_from_mm, temp) per section above the first (filament KB stage 5B),
+    # left out of the JSON when empty: a job without them is the request an older agent knows.
+    layer_temps: tuple[tuple[float, int], ...] = ()
 
     @property
     def has_copy(self) -> bool:
@@ -234,6 +241,12 @@ class SliceRequest:
                     else {}
                 ),
                 **self._copy_fields(),
+                **({"compile": dict(self.compile)} if self.compile is not None else {}),
+                **(
+                    {"layer_temps": [{"z_from_mm": z, "temp": t} for z, t in self.layer_temps]}
+                    if self.layer_temps
+                    else {}
+                ),
             }
         ).encode("utf-8")
 
@@ -259,6 +272,7 @@ class SliceOutcome:
     detail: str = ""
     sha256: str | None = None
     toolpath: str | None = None
+    lint: dict[str, dict] | None = None  # per plate (string key) the G-code linter's findings, None: none known
 
 
 def _cap(text: str) -> str:
@@ -269,8 +283,11 @@ def _cap(text: str) -> str:
 def _grams(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    value = float(value)
-    return value if math.isfinite(value) and value >= 0 else None
+    try:
+        value = float(value)  # a huge JSON int does not fit a float
+    except OverflowError:
+        return None
+    return value if value >= 0 and math.isfinite(value) else None
 
 
 def _features(raw: object) -> dict[str, float] | None:
@@ -283,6 +300,79 @@ def _features(raw: object) -> dict[str, float] | None:
         log.warning("slice-agent answered 200 with unusable features")
         return None
     return volumes  # type: ignore[return-value]
+
+
+_LINT_COUNTS = ("layers", "slowed_layers", "over_flow_moves")
+_LINT_SPEEDS = ("outer_wall_mm_s", "flow_limit_mm3_s", "max_flow_mm3_s")
+# Sent by an agent with the cooling count only: an older agent's plate lacks them and stays usable.
+_LINT_OPTIONAL_COUNTS = ("cooling_layers",)
+_LINT_OPTIONAL_SPEEDS = ("layer_time_s",)
+LINT_MAX_RANGES = 10
+LINT_MAX_PLATES = 64
+LINT_MAX_COUNT = 10_000_000
+
+
+def _lint_plate(raw: object) -> dict | None:
+    """One plate's linter answer, checked field by field, or None when anything is off."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {}
+    for key in (*_LINT_COUNTS, *(k for k in _LINT_OPTIONAL_COUNTS if k in raw)):
+        v = raw.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= LINT_MAX_COUNT:
+            return None
+        out[key] = v
+    for key in (*_LINT_SPEEDS, *(k for k in _LINT_OPTIONAL_SPEEDS if k in raw)):
+        v = raw.get(key)
+        if v is None:  # the agent sends null on purpose: no outer wall, no limit, no closed flow window
+            out[key] = None
+            continue
+        if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= v <= 1e6 or not math.isfinite(v):
+            return None
+        out[key] = v
+    ranges = raw.get("slowed_ranges_mm")
+    if not isinstance(ranges, list) or len(ranges) > LINT_MAX_RANGES:
+        return None
+    for r in ranges:
+        if (not isinstance(r, list) or len(r) != 2
+                or any(isinstance(x, bool) or not isinstance(x, int | float) or abs(x) > 1e6
+                       or not math.isfinite(x) for x in r)) or not 0 <= r[0] <= r[1]:
+            return None
+    out["slowed_ranges_mm"] = [list(r) for r in ranges]
+    return out
+
+
+def _lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
+    """The agent's linter findings by plate, or None when absent or unusable. A plate whose entry is
+    malformed is dropped on its own. Lint only informs the summary: it never fails a slice."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or len(raw) > LINT_MAX_PLATES:
+        log.warning("slice-agent answered 200 with unusable lint")
+        return None
+    plates: dict[str, dict] = {}
+    for key, value in raw.items():
+        if value is None:  # the agent could not read this plate's G-code
+            continue
+        if key not in {str(p) for p in wanted}:
+            log.warning("slice-agent answered 200 with lint for a plate that was not asked for")
+            continue
+        checked = _lint_plate(value)
+        if checked is None:
+            log.warning("slice-agent answered 200 with an unusable lint entry")
+            continue
+        plates[key] = checked
+    if raw and not plates and not all(v is None for v in raw.values()):
+        return None
+    return plates
+
+
+def _safe_lint(raw: object, wanted: tuple[int, ...]) -> dict[str, dict] | None:
+    try:
+        return _lint(raw, wanted)
+    except (TypeError, ValueError, OverflowError):
+        log.warning("slice-agent answered 200 with unusable lint")
+        return None
 
 
 def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
@@ -315,6 +405,8 @@ def _plates(raw: object, wanted: tuple[int, ...]) -> tuple[dict, ...] | None:
     return tuple(out)
 
 
+OLD_AGENT_CALIBRATION = "slice-agent has no calibration builds: update slice-agent on the PC"
+OLD_AGENT_CALIBRATION_TEXT = "обнови slice-agent на ПК: он не умеет калибровочные сборки"
 _OLD_AGENT_STUDIO = "slice-agent has no Studio preset routes: update slice-agent on the PC"
 OLD_AGENT_STUDIO_TEXT = "обнови slice-agent на ПК: он не знает пресеты Studio"
 
@@ -491,6 +583,7 @@ class SliceClient:
             slicer_version=version if isinstance(version, str) else None,
             sha256=sha256,
             toolpath=expected if toolpath == expected else None,
+            lint=_safe_lint(body.get("lint"), job.plates),
         )
 
     async def fetch_png(self, name: str, plate: int) -> bytes | None:
@@ -554,6 +647,27 @@ class SliceClient:
             raise FetchError(f"a manifest could not be fetched ({type(exc).__name__})",
                              "ПК не отдал файл для печати: нет связи") from None
 
+    async def fetch_model_roles(self, model: str) -> bytes | None:
+        """A printable PC model's role map sidecar (``GET /models/<id>/roles``), at most ``SIDECAR_MAX_BYTES``.
+        None when the agent has none for it or is older (HTTP 404)."""
+        if not _MODEL_ID_RE.fullmatch(model):
+            raise ValueError("not a model id")
+        try:
+            async with self._http.stream(
+                "GET", f"{self._url}/models/{model}/roles", headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            ) as resp:
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code != 200:
+                    raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a role map",
+                                     "ПК не отдал карту ролей")
+                return await _read_capped(resp, SIDECAR_MAX_BYTES)
+        except _TooLarge:
+            raise FetchError("a role map is too large", "карта ролей с ПК больше допустимого размера") from None
+        except httpx.HTTPError as exc:
+            raise FetchError(f"a role map could not be fetched ({type(exc).__name__})",
+                             "ПК не отдал карту ролей: нет связи") from None
+
     async def fetch_model_3mf(self, model: str, dest: Path, max_bytes: int = MODEL_3MF_MAX) -> None:
         """Stream a printable PC model's 3MF (``GET /models/<id>/file``) into dest, never whole in memory."""
         if not _MODEL_ID_RE.fullmatch(model):
@@ -582,6 +696,33 @@ class SliceClient:
         if resp.status_code == 409:
             raise FetchError("another build runs on the PC", "на ПК уже идёт сборка")
         raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build", "ПК не принял сборку")
+
+    async def start_calibration_build(self, body: Mapping[str, object]) -> str:
+        """Ask slice-agent for a calibration build (``POST /calibration-builds``, filament KB stage 5B).
+        Its build id. ``FetchError`` with the Russian reason when it refuses, is too old or does not answer."""
+        try:
+            resp = await self._http.post(
+                f"{self._url}/calibration-builds", json=dict(body), headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            )
+        except httpx.HTTPError as exc:
+            raise FetchError(f"the calibration build could not be asked for ({type(exc).__name__})",
+                             "ПК не ответил на сборку") from None
+        data = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
+        error = data.get("error") if isinstance(data, dict) else None
+        if resp.status_code == 202 and isinstance(data, dict) and isinstance(data.get("build_id"), str):
+            return data["build_id"]
+        if resp.status_code == 404 and error == "not_found":
+            raise FetchError("slice-agent has no cad-workshop models folder",
+                             "на ПК не настроена папка моделей cad-workshop (models_dir)")
+        if resp.status_code in (404, 405):
+            raise FetchError(OLD_AGENT_CALIBRATION, OLD_AGENT_CALIBRATION_TEXT)
+        if resp.status_code == 400:
+            detail = _error_detail(400, data)
+            raise FetchError(detail, f"ПК отказал в калибровочной сборке: {detail}")
+        if resp.status_code == 409:
+            raise FetchError("another build runs on the PC", "на ПК уже идёт другая сборка (вкладка или прошлый прогон)")
+        raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a calibration build",
+                         "ПК не принял калибровочную сборку")
 
     async def build_status(self, build_id: str) -> dict | None:
         """``GET /builds/<id>``: the build's status, None when the agent does not know it.

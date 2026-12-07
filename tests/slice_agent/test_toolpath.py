@@ -339,6 +339,14 @@ def test_too_many_segments_gives_none(tmp_path, monkeypatch):
     assert not dest.exists()
 
 
+def test_a_lower_segment_cap_is_the_callers(tmp_path):
+    src = sliced(tmp_path, {1: dense_plate(3, 20)})
+    dest = tmp_path / "t.bin"
+    assert build_toolpaths(src, dest, max_segments=50) is None
+    assert not dest.exists()
+    assert build_toolpaths(src, dest, max_segments=10_000) is not None
+
+
 def test_gcode_without_extrusion_gives_none(tmp_path):
     dest = tmp_path / "t.bin"
     assert build_toolpaths(sliced(tmp_path, {1: "G1 X0\n; CHANGE_LAYER\nG1 X5 Y5\n"}), dest) is None

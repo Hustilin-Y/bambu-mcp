@@ -1,7 +1,10 @@
 """`bambu-mcp upload <manifest>`: send a CAD Workshop job to the service.
 
 Reads the manifest and the 3MF next to it, checks the sha256 locally, posts both
-to ``<url>/jobs`` and prints the new job id. The bearer token comes only from the
+to ``<url>/jobs`` and prints the new job id. When the manifest names a role map
+(``roles``), the sidecar next to it goes along as the ``roles`` part: a missing or
+oversized one is a warning on stderr and the job is sent without it, and the service's
+``role_map_note`` (why it did not keep a role map) is printed on stderr. The bearer token comes only from the
 environment variable named by ``--token-env`` (never from argv). ``--url``
 defaults to ``service_url`` in the config file named by ``BAMBU_CONFIG``.
 On any error: one English line on stderr and exit status 1.
@@ -29,6 +32,7 @@ from bambu_mcp.manifest import (
     parse_manifest,
     verify_file,
 )
+from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 
 DEFAULT_TOKEN_ENV = "BAMBU_MCP_TOKEN"
 TIMEOUT_S = 120.0
@@ -104,6 +108,28 @@ def _read(path: Path, cap: int) -> bytes:
     return data
 
 
+def _warn(kind: str, text: str) -> None:
+    print(f"bambu-mcp: {kind}: {' '.join(text.split())}", file=sys.stderr)
+
+
+def _role_map(manifest_path: Path, name: str) -> bytes | None:
+    """The role map sidecar ``name`` next to the manifest, None (with a warning) when it cannot go."""
+    path = manifest_path.parent / name
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(SIDECAR_MAX_BYTES + 1)
+    except FileNotFoundError:
+        _warn("warning", f"{name} not found, the job stays without part roles")
+        return None
+    except OSError as exc:
+        _warn("warning", f"cannot read {name} ({exc.strerror or type(exc).__name__}), the job stays without part roles")
+        return None
+    if len(data) > SIDECAR_MAX_BYTES:
+        _warn("warning", f"{name} is too large, the job stays without part roles")
+        return None
+    return data
+
+
 def _check_url(url: str) -> None:
     """Refuse a malformed URL with one line instead of an httpx traceback later."""
     try:
@@ -137,6 +163,7 @@ def _upload(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> 
         raise CliError("--url is required (no service_url in the config named by BAMBU_CONFIG)")
     _check_url(url)
 
+    roles: bytes | None = None
     if args.ready is not None:
         try:
             manifest_bytes, file_bytes = ready_job_parts(
@@ -156,11 +183,16 @@ def _upload(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> 
             verify_file(manifest, file_bytes)
         except ManifestError as exc:
             raise CliError(str(exc)) from None
+        if manifest.roles is not None:
+            roles = _role_map(args.manifest, manifest.roles)
 
     files = {
         "manifest": ("manifest.json", manifest_bytes, "application/json"),
         "file": (manifest.file, file_bytes, "application/octet-stream"),
     }
+    if roles is not None:
+        assert manifest.roles is not None
+        files["roles"] = (manifest.roles, roles, "application/json")
     try:
         with httpx.Client(transport=transport, timeout=TIMEOUT_S) as client:
             response = client.post(
@@ -175,11 +207,15 @@ def _upload(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> 
     if response.status_code != 201:
         raise CliError(f"the service refused the job: {_detail(response)}")
     try:
-        job_id = response.json()["job_id"]
+        body = response.json()
+        job_id = body["job_id"]
     except (ValueError, KeyError, TypeError):
         raise CliError("the service answered without a job id") from None
     if not isinstance(job_id, int) or isinstance(job_id, bool):
         raise CliError("the service answered without a job id")
+    note = body.get("role_map_note")
+    if isinstance(note, str) and note.strip():
+        _warn("note", note[:_DETAIL_MAX])
     print(job_id)
     return 0
 

@@ -31,8 +31,6 @@ FILES = {  # action -> (what the tab shows when the picture is there)
     "modelpng": "Картинка модели готова.",
     "toolpath": "Траектории готовы.",  # a sliced job's toolpaths (spec 18.4)
 }
-MODELS_KEPT = 80  # catalog entries the tab's state carries, newest first
-MODELS_MIN = 20  # kept before the snapshot's lists are cut
 MODEL_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}|j-[1-9][0-9]{0,9}")
 CATALOG_ID_RE = re.compile(r"[sp]-[0-9a-f]{16}")  # build and job take only server and PC models
 FLOW = ("build", "job", "slice", "evaluate", "variant")  # from a model to a print (design 14.7)
@@ -44,6 +42,11 @@ THUMB_FRESH_S = 24 * 3600  # the relay keeps a file a day
 THUMB_STALE_S = THUMB_FRESH_S - 3600  # shown no longer than this: the page asks again before the relay drops it
 THUMB_RETRY_S = 3600  # a picture the service has not: asked again after this
 NO_FILES = "Файлы недоступны: relay не принял картинку."
+# The owner's logo for the tab's header: private, so a file on this machine beside miniapp.json, never in
+# the repo or relay-public. Put for the page like a camera frame, shown when present (plan 2026-12-03-print-tab-visual).
+LOGO = client.CONFIG.parent / "tab-logo.png"
+LOGO_MAX = 200 * 1024
+LOGO_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
 CAMERA_EVERY = 60  # seconds between frames while printing with the page open (design 15.6)
 CAMERA_STATES = ("RUNNING", "PAUSE")
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
@@ -53,7 +56,25 @@ POSTS = {  # action -> (path, what the tab shows when the service took it)
     "stop": ("/v1/request-stop", "Подтверди остановку: кнопки появятся здесь и в Telegram."),
     "snapshot": ("/v1/snapshot-to-telegram", "Снимок придёт в Telegram."),
     "prepare": ("/v1/prepare", "Готовлю печать. Подтверждение появится здесь и в Telegram."),
+    # the empty-plate check's reference (plan 2026-12-04-plate-check): a fresh frame of the empty bed
+    "plateref": ("/v1/plate-reference", "Пустой стол запомнен. Следующая проверка сравнит с ним."),
+    # shop prices (plan 2026-12-05-prices): {link_id} comes from the checked values
+    "pricelink": ("/v1/price-links", "Ссылка добавлена"),
+    "pricelinkdel": ("/v1/price-links/{link_id}/remove", "Ссылка удалена"),
+    "pricecheck": ("/v1/price-links/{link_id}/check", "Цена обновлена"),
+    "priceset": ("/v1/price-links/{link_id}/price", "Цена записана"),
 }
+PLATE_TYPE_MAX = 64
+PRICE_POSTS = ("pricelink", "pricelinkdel", "pricecheck", "priceset")
+PRICE_CHECKING = "Проверяю цену, результат появится через минуту"  # the service answered 202: the check goes on
+PRICE_CHECK_FAILED = {  # a finished check that read no price: its status -> what the tab shows
+    "blocked": "Магазин блокирует проверку, введи цену вручную",
+    "no_price": "Цену на странице найти не удалось",
+    "error": "Цену прочитать не удалось",
+}
+URL_MAX = 2000
+NET_G_MAX = 10000
+PRICE_UAH_MAX = 100000
 
 _people = {}  # person -> _Person, the owner's only in practice
 _lock = threading.Lock()
@@ -70,12 +91,14 @@ class _Person:
         self.dirty = False     # an action came during a read: read again as soon as it ends
         self.fast_until = 0.0  # read every POLL_ACTIVE seconds until then
         self.files = []        # [{"name", "key", "at"}], pictures put for the page, newest first
-        self.models = None     # the 3D catalog as the tab last asked for it
+        self.built = {}        # model id -> built_at from the tab's last catalog read: never pushed
         self.thumbs = {}       # name -> {"key", "at"} or {"failed": at}, small pictures, insertion order = age
         self.framing = False   # a camera frame is being fetched
         self.framed = {}       # message id of a start confirmation -> when its frame was last asked
         self.lock = threading.RLock()  # files and the state put on the page: one writer at a time
         self.camera_tried = 0.0  # when the camera was last asked while printing
+        self.logo = None       # {"key", "at", "stamp"}: the logo put for the page, stamp = the file's (mtime, size)
+        self.logo_bad = None   # the stamp of a logo file already logged as unusable
 
 
 def make_client():
@@ -136,10 +159,8 @@ def chat_tab_action(user, action, values):
             answer = _post(action, values)
         elif action in FILES:
             answer = _file(user, action, values)
-        elif action == "models":
-            answer = _models(user)
         elif action == "view":
-            return _view(values)  # a read: nothing about the printer changed, no quick reads after it
+            return _view(user, values)  # a read: nothing about the printer changed, no quick reads after it
         elif action == "spools":
             return _spool_action(user, action, values)  # a read as well
         elif action in SPOOL_ACTIONS:
@@ -167,10 +188,81 @@ def _post(action, values):
         if job_id is None or plate is None:
             return {"error": "Не понял, какое задание и какой стол."}
         body = {"job_id": job_id, "plate": plate}
+    elif action == "plateref":
+        plate_type = values.get("plate_type")
+        if not isinstance(plate_type, str) or not 1 <= len(plate_type) <= PLATE_TYPE_MAX:
+            return {"error": "Не понял, какая пластина."}
+        body = {"plate_type": plate_type}
+    elif action in PRICE_POSTS:
+        checked = _price_body(action, values)
+        if "error" in checked:
+            return checked
+        path, body = path.replace("{link_id}", str(checked.pop("link_id", ""))), checked["body"]
     status, answer = _service().post(path, body)
+    if action in PRICE_POSTS and status in (200, 202):
+        text = done
+        if action == "pricecheck":
+            check = answer.get("check") if isinstance(answer.get("check"), dict) else {}
+            if status == 202:
+                text = PRICE_CHECKING
+            elif check.get("status") != "ok":
+                text = PRICE_CHECK_FAILED.get(check.get("status"), PRICE_CHECK_FAILED["error"])
+        return {"text": text, "data": answer}
     if status in (200, 202):
         return {"text": done}
     return {"error": str(answer.get("error") or f"Сервис ответил {status}.")}
+
+
+def _bool(value):
+    """True, False, or None when the tab's value is neither."""
+    if isinstance(value, bool):
+        return value
+    return BOOLS.get(value) if isinstance(value, str) else None
+
+
+def _price_body(action, values):
+    """The checked values of a price action: {"body", "link_id"?} or {"error"}. The service checks again."""
+    if action == "pricelink":
+        url = values.get("url")
+        if (not isinstance(url, str) or not url.startswith("https://") or len(url) > URL_MAX
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in url)):
+            return {"error": "Не понял ссылку: нужна ссылка https:// не длиннее 2000 символов."}
+        line_id = values.get("line_id")
+        if not isinstance(line_id, str) or not SLUG_RE.fullmatch(line_id):
+            return {"error": "Не понял, какая линейка."}
+        body = {"line_id": line_id, "url": url}
+        colour = values.get("colour_slug")
+        if colour not in (None, ""):
+            if not isinstance(colour, str) or not SLUG_RE.fullmatch(colour):
+                return {"error": "Не понял цвет."}
+            body["colour_slug"] = colour
+        if values.get("net_g") not in (None, ""):
+            net_g = _number(values.get("net_g"))
+            if net_g is None or net_g > NET_G_MAX:
+                return {"error": f"Не понял граммы: целое число от 1 до {NET_G_MAX}."}
+            body["net_g"] = net_g
+        if values.get("manual") not in (None, ""):
+            manual = _bool(values.get("manual"))
+            if manual is None:
+                return {"error": "Не понял, только ли вручную."}
+            body["manual"] = manual
+        return {"body": body}
+    raw = values.get("link_id")
+    link_id = _view_value("int", str(raw) if type(raw) is int else raw)
+    if link_id is None:
+        return {"error": "Не понял, какая ссылка."}
+    if action != "priceset":
+        return {"body": None, "link_id": link_id}
+    price = _float(values.get("price_uah"))
+    if price is None or not 1 <= price <= PRICE_UAH_MAX:
+        return {"error": f"Не понял цену: число от 1 до {PRICE_UAH_MAX}."}
+    body = {"price_uah": price}
+    if values.get("in_stock") not in (None, ""):
+        in_stock = _bool(values.get("in_stock"))
+        if in_stock is None:
+            return {"error": "Не понял, есть ли в наличии."}
+        body["in_stock"] = in_stock
+    return {"body": body, "link_id": link_id}
 
 
 def _file(user, action, values):
@@ -184,6 +276,11 @@ def _file(user, action, values):
             return {"error": "Не понял, какая это модель."}
         kind = "preview.bin" if action == "model" else "png"
         name, path = f"{action}:{model}", f"/v1/models/{model}/{kind}"
+    elif action == "toolpath" and "print_id" in values:  # a print started elsewhere, by its journal id
+        print_id = _number(values.get("print_id"))
+        if print_id is None:
+            return {"error": "Не понял, какая печать."}
+        name, path = f"toolpath:p{print_id}", f"/v1/prints/{print_id}/toolpath.bin"
     elif action == "toolpath":
         job_id = _number(values.get("job_id"))
         if job_id is None:
@@ -216,9 +313,9 @@ def _file(user, action, values):
     return {"text": FILES[action]}
 
 
-def _keep_files(person, names, key):
+def _keep_files(person, names, key, **extra):
     now = time.time()
-    person.files = [*({"name": name, "key": key, "at": now} for name in names),
+    person.files = [*({"name": name, "key": key, "at": now, **extra} for name in names),
                     *[f for f in person.files if f["name"] not in names]][:FILES_KEPT]
 
 
@@ -251,13 +348,39 @@ def _frames_due(person, snapshot, now):
     return names
 
 
-def _fetch_frame(user, person, names):
-    """One camera frame put once, its key under every wanted name. A busy camera is skipped quietly."""
+def _judged(snapshot):
+    """Message ids of start questions whose plate verdict has a frame the service kept (the tab shows that one)."""
+    out = set()
+    for p in (snapshot or {}).get("pending") or [] if isinstance(snapshot, dict) else []:
+        check = ((p.get("facts") or {}).get("plate_check") or {}) if isinstance(p, dict) else {}
+        if isinstance(check, dict) and check.get("frame") is True:
+            out.add(str(p.get("message_id")))
+    return out
+
+
+def _fetch_frame(user, person, names, judged=frozenset()):
+    """The frame each start question's plate verdict was made on, else one camera frame put once, its key
+    under every other wanted name. A busy camera or a missing verdict frame is skipped quietly."""
+    try:
+        taken = []
+        for name in names:
+            message = name.split(":", 1)[1] if name.startswith("confirm:") else None
+            if message in judged and _put_frame(user, person, f"/v1/plate-frame/{message}.jpg", [name], checked=True):
+                taken.append(name)
+        names = [n for n in names if n not in taken]
+        if names:
+            _put_frame(user, person, "/v1/camera.jpg", names)
+    finally:
+        person.framing = False
+
+
+def _put_frame(user, person, path, names, **extra):
+    """One picture from the service put for the page under ``names``: whether it was put."""
     fd, temp = tempfile.mkstemp(prefix="bambu-frame-")
     os.close(fd)
     try:
         try:
-            content_type = _service().get_file("/v1/camera.jpg", temp)
+            content_type = _service().get_file(path, temp)
             key = _chat_module().put_file(user, ADDON, temp, content_type)
         except client.FileRefused:
             key = None
@@ -266,14 +389,14 @@ def _fetch_frame(user, person, names):
             _log(f"bambu: a camera frame failed: {e!r}")
         if key:
             with person.lock:
-                _keep_files(person, names, key)
+                _keep_files(person, names, key, **extra)
                 _put_state(user, person)
+        return bool(key)
     finally:
         try:
             os.unlink(temp)
         except OSError:
             pass
-        person.framing = False
 
 
 _thumbing = [0]  # thumbs fetches started and not finished
@@ -350,12 +473,12 @@ def _thumb_path(name):
 
 
 def _built_at(person, model_id):
-    return next((m.get("built_at") for m in person.models or () if isinstance(m, dict) and m.get("id") == model_id), None)
+    return person.built.get(model_id)
 
 
-def _drop_rebuilt_thumbs(person, models):
-    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes."""
-    built = {m.get("id"): m.get("built_at") for m in models if isinstance(m, dict)}
+def _drop_rebuilt_thumbs(person, built):
+    """A model built again since its picture was asked (or found missing) shows a new one: the old entry goes.
+    built: model id -> built_at, as the catalog read just listed them."""
     stale = [name for name, kept in person.thumbs.items() if name.startswith("model:") and name[6:] in built
              and kept.get("built") != built[name[6:]]]
     if stale:
@@ -423,14 +546,19 @@ def _choice(user, values):
     return body
 
 
-def _models(user):
-    """The 3D catalog into the tab's state (newest first, cut to MODELS_KEPT)."""
-    listed = _service().models().get("models")
+def _remember_builds(user, data):
+    """After the tab read the catalog: keep each model's build time (for its thumbnail, never pushed) and drop
+    the pictures of models built again since. The page sees a dropped picture by the next push, put now."""
+    listed = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(listed, list):
+        return
     person = _people.setdefault(user.name, _Person())
-    person.models = (listed if isinstance(listed, list) else [])[:MODELS_KEPT]
-    _drop_rebuilt_thumbs(person, person.models)
-    _put_state(user, person)
-    return {"text": f"Моделей: {len(person.models)}."}
+    built = {m.get("id"): m.get("built_at") for m in listed if isinstance(m, dict)}
+    before = person.thumbs
+    person.built = built
+    _drop_rebuilt_thumbs(person, built)
+    if person.thumbs is not before:
+        _put_state(user, person)
 
 
 def _put_state(user, person):
@@ -447,20 +575,14 @@ def _put_state(user, person):
 def _state(person):
     state = client.tab_state(person.snapshot, person.last_ok, time.time(), person.down)
     state["files"] = list(person.files)
+    if person.logo:
+        state["logo"] = {"key": person.logo["key"], "at": person.logo["at"]}
     fresh = time.time() - THUMB_STALE_S
     thumbs = {name: kept for name, kept in list(person.thumbs.items()) if kept.get("key") and kept["at"] > fresh}
     state["thumbs"] = thumbs
-    if person.models is not None:
-        # the chat takes a state up to 64 KB: the catalog gives way first, then the snapshot's lists
-        models = list(person.models)
-        state["models"] = models
-        while len(models) > MODELS_MIN and _size(state) > client.STATE_MAX:
-            models.pop()
-        if _size(state) > client.STATE_MAX and state.get("snapshot"):
-            state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
-                         files=state["files"], models=models, thumbs=thumbs)
-        while models and _size(state) > client.STATE_MAX:
-            models.pop()
+    if _size(state) > client.STATE_MAX and state.get("snapshot"):  # the chat takes a state up to 64 KB
+        state.update(client.tab_state(_trimmed(state["snapshot"], state), person.last_ok, time.time(), person.down),
+                     files=state["files"], thumbs=thumbs)
     while thumbs and _size(state) > client.STATE_MAX:  # the thumbnails give way last
         thumbs.pop(next(iter(thumbs)))
     return state
@@ -472,7 +594,12 @@ VIEWS = {  # name -> (the service's path, {value: type}): what the page may read
     "spool": ("/v1/spools/{id}", {"id": "int"}),
     "lines": ("/v1/catalogue/lines", {}),
     "line": ("/v1/catalogue/lines/{id}", {"id": "slug"}),
+    "calibrations": ("/v1/catalogue/lines/{id}/calibrations", {"id": "slug"}),  # a line's history (tab step 7)
+    "models": ("/v1/models", {}),  # the 3D catalog, newest first, capped by the service (print tab v2 step 5)
+    "prices": ("/v1/prices", {"line_id": "slug", "colour_slug": "slug", "spool_id": "int"}),  # a line's shop links (plan 2026-12-05-prices)
 }
+VIEW_REQUIRED = {"prices": ("line_id",)}  # values a view needs that are not in its path
+VIEW_OPTIONAL_EMPTY = {"prices"}  # views where an empty value means "not given" (a spool without a colour)
 SLUG_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 INT_RE = re.compile(r"[0-9]{1,10}")
 INT_MAX = 10**9
@@ -493,7 +620,7 @@ def _view_value(kind, value):
     return value if SLUG_RE.fullmatch(value) else None
 
 
-def _view(values):
+def _view(user, values):
     """A read for the page: the answer of one of the VIEWS' paths. Checked before any call:
     an unknown name, a value the view doesn't declare or one of the wrong type is refused."""
     name = values.get("name")
@@ -502,7 +629,9 @@ def _view(values):
         return {"error": BAD_VIEW}
     template, declared = view
     given = {k: v for k, v in values.items() if k != "name"}
-    if not set(given) <= set(declared):
+    if name in VIEW_OPTIONAL_EMPTY:
+        given = {k: v for k, v in given.items() if v != ""}
+    if not set(given) <= set(declared) or not set(VIEW_REQUIRED.get(name, ())) <= set(given):
         return {"error": BAD_VIEW}
     path, query = template, ""
     for key, kind in declared.items():
@@ -515,9 +644,14 @@ def _view(values):
             return {"error": BAD_VIEW}
         if kind == "bool":
             query = f"?{key}=1" if value else ""
-        else:
+        elif "{" + key + "}" in template:
             path = path.replace("{" + key + "}", value)
-    return {"text": "ok", "data": _service().get_json(path + query)}
+        else:  # a slug or a number: nothing to encode
+            query += ("&" if query else "?") + f"{key}={value}"
+    data = _service().get_json(path + query)
+    if name == "models":
+        _remember_builds(user, data)
+    return {"text": "ok", "data": data}
 
 
 def _dry(action, values):
@@ -689,8 +823,8 @@ def _size(state):
 
 
 def _trimmed(snapshot, state):
-    """The snapshot cut so that it fits beside the state's files and models."""
-    extra = _size({"files": state["files"], "models": state.get("models", []), "thumbs": state.get("thumbs", {})})
+    """The snapshot cut so that it fits beside the state's files and thumbnails."""
+    extra = _size({"files": state["files"], "thumbs": state.get("thumbs", {}), "logo": state.get("logo")})
     cut = dict(snapshot)
     for key in ("history", "jobs"):
         items = list(cut.get(key) or [])
@@ -732,6 +866,7 @@ def _read(chat, user, person):
     except Exception as e:  # noqa: BLE001 - a background read: logged, tried again later
         person.down = type(e).__name__
         _log(f"bambu: reading the printer's snapshot failed: {e!r}")
+    _ensure_logo(user, person)
     try:
         now = time.time()
         every = client.POLL_ACTIVE if now < person.fast_until else client.poll_every(person.snapshot)
@@ -750,10 +885,48 @@ def _read(chat, user, person):
             names = _frames_due(person, person.snapshot, now)
             if names:
                 person.framing = True
-                threading.Thread(target=_fetch_frame, args=(user, person, names), name="bambu-tab-frame",
-                                 daemon=True).start()
+                threading.Thread(target=_fetch_frame, args=(user, person, names, _judged(person.snapshot)),
+                                 name="bambu-tab-frame", daemon=True).start()
     finally:
         person.reading = False
+
+
+def _logo_type(head):
+    """The logo's content type from its first bytes: PNG, JPEG or WebP, None for anything else (SVG too)."""
+    for magic, kind in LOGO_TYPES:
+        if head.startswith(magic):
+            return kind
+    return "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None
+
+
+def _ensure_logo(user, person):
+    """Put the logo file for the page when it is new, changed or about to expire on the relay. A missing
+    file clears it quietly, an unusable one is logged once. Never fails the read."""
+    try:
+        info = LOGO.stat()
+    except OSError:
+        person.logo = None
+        return
+    stamp = (info.st_mtime, info.st_size)
+    kept = person.logo
+    if kept and kept["stamp"] == stamp and time.time() - kept["at"] < THUMB_STALE_S:
+        return
+    try:
+        if not LOGO.is_file() or info.st_size > LOGO_MAX:
+            raise ValueError(f"not a file or over {LOGO_MAX} bytes")
+        with open(LOGO, "rb") as f:
+            kind = _logo_type(f.read(16))
+        if kind is None:
+            raise ValueError("not a PNG, JPEG or WebP")
+        key = _chat_module().put_file(user, ADDON, str(LOGO), kind)
+    except Exception as e:  # noqa: BLE001 - the logo is decoration: the tab works without it
+        person.logo = None
+        if person.logo_bad != stamp:
+            person.logo_bad = stamp
+            _log(f"bambu: the tab's logo is not used: {e!r}")
+        return
+    with person.lock:
+        person.logo = {"key": key, "at": time.time(), "stamp": stamp} if key else None
 
 
 def _read_soon(user):

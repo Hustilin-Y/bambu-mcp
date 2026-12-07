@@ -3,9 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from bambu_mcp.manifest import ManifestError, load_manifest, verify_file
+from bambu_mcp.manifest import ManifestError, load_manifest, parse_manifest, verify_file
 
 FIX = Path(__file__).parent / "fixtures" / "manifest"
+
+
+@pytest.fixture
+def part_manifest() -> dict:
+    return json.loads((FIX / "part.print.json").read_text(encoding="utf-8"))
 
 
 def _mutated(tmp_path: Path, name: str, **changes) -> Path:
@@ -192,9 +197,19 @@ def test_manifest_accepts_goal_hints_and_rejects_unknown_goal(tmp_path):
             parse_manifest(_part(hints={"goal_reason": bad}))
 
 
+def test_manifest_accepts_loads_hint():
+    from bambu_mcp.manifest import parse_manifest
+
+    assert parse_manifest(_part(hints={"loads": True})).hints["loads"] is True
+    assert parse_manifest(_part(hints={"loads": False})).hints["loads"] is False
+    for bad in ("yes", 1, None):
+        with pytest.raises(ManifestError, match="hint 'loads' must be"):
+            parse_manifest(_part(hints={"loads": bad}))
+
+
 # -- filaments (multi-colour) -------------------------------------------------------
 
-from bambu_mcp.manifest import FilamentInfo, is_multi, parse_manifest, used_filaments  # noqa: E402
+from bambu_mcp.manifest import FilamentInfo, is_multi, used_filaments  # noqa: E402
 
 _TWO = [{"index": 1, "material": "PLA", "color": "#ffffff"}, {"index": 3, "material": "PLA", "color": "#792b36"}]
 
@@ -284,3 +299,136 @@ def test_layer_lock_is_read(tmp_path):
 def test_bad_layer_fields_are_refused(tmp_path, changes, match):
     with pytest.raises(ManifestError, match=match):
         load_manifest(_profile(tmp_path, **changes))
+
+
+def test_manifest_reads_roles_and_rules(part_manifest):
+    m = parse_manifest({**part_manifest, "roles": "box.roles.json",
+                        "rules": {"bed_chamfer": {"edges": 4}, "teardrop": {"holes": 2}}})
+    assert m.roles == "box.roles.json"
+    assert m.rules == {"bed_chamfer": {"edges": 4}, "teardrop": {"holes": 2}}
+
+
+def test_manifest_without_roles_is_as_before(part_manifest):
+    m = parse_manifest(part_manifest)
+    assert m.roles is None and m.rules == {}
+
+
+@pytest.mark.parametrize("bad", ["../x.roles.json", "box.json", "", 5, ".a.roles.json"])
+def test_manifest_refuses_a_bad_roles_name(part_manifest, bad):
+    with pytest.raises(ManifestError, match="roles"):
+        parse_manifest({**part_manifest, "roles": bad})
+
+
+def test_manifest_drops_rule_counts_that_are_not_positive_ints(part_manifest):
+    m = parse_manifest({**part_manifest, "rules": {"bed_chamfer": {"edges": 0}, "x": {"n": "2"}, "teardrop": {"holes": 1}}})
+    assert m.rules == {"teardrop": {"holes": 1}}
+
+
+# -- the calibration block (filament KB stage 5B) -----------------------------------------------------
+
+from bambu_mcp.manifest import CAL_TESTS, FIT_KEYS, CalibrationInfo  # noqa: E402
+
+
+def _cal(tmp_path: Path, name: str, calibration) -> Path:
+    return _mutated(tmp_path, name, calibration=calibration)
+
+
+def _block(name: str) -> dict:
+    return json.loads((FIX / name).read_text(encoding="utf-8"))["calibration"]
+
+
+def test_calibration_constants():
+    assert CAL_TESTS == ("temp_tower", "retraction", "fit")
+    assert FIT_KEYS == ("hole_clearance_mm", "press_fit_mm", "slide_fit_mm", "magnet_fit_mm", "thread_clearance_mm")
+
+
+def test_temp_tower_fixture_parses():
+    m = load_manifest(FIX / "temp_tower.print.json")
+    assert m.calibration == CalibrationInfo(
+        test="temp_tower",
+        variable="nozzle_temperature",
+        sections=(
+            (0.0, 11.0, 250), (11.0, 21.0, 245), (21.0, 31.0, 240), (31.0, 41.0, 235),
+            (41.0, 51.0, 230), (51.0, 61.0, 225), (61.0, 71.0, 220),
+        ),
+    )
+    assert all(isinstance(v, int) for _, _, v in m.calibration.sections)
+
+
+def test_retraction_fixture_parses():
+    m = load_manifest(FIX / "retraction.print.json")
+    assert m.calibration == CalibrationInfo("retraction", "filament_retraction_length", value=0.8)
+
+
+def test_retraction_speed_is_an_int():
+    block = {"test": "retraction", "variable": "filament_retraction_speed", "value": 30}
+    m = parse_manifest(_part(calibration=block))
+    assert m.calibration.value == 30 and isinstance(m.calibration.value, int)
+
+
+def test_coupon_fixture_parses():
+    m = load_manifest(FIX / "coupon_press.print.json")
+    assert m.calibration.test == "fit" and m.calibration.variable == "press_fit_mm"
+    assert m.calibration.samples == ((".00", 0.0), (".05", 0.05), (".10", 0.1), (".15", 0.15), (".20", 0.2), (".25", 0.25))
+
+
+def test_plain_part_has_no_calibration():
+    assert load_manifest(FIX / "part.print.json").calibration is None
+
+
+def test_shaft_coupon_block_parses():
+    # cad-workshop's shaft coupon writes a fit block too: it parses, runs only take the FIT_KEYS ones
+    block = {"test": "fit", "variable": "shaft_press_mm", "samples": [{"label": ".00", "value": 0.0},
+                                                                     {"label": ".45", "value": 0.45}]}
+    m = parse_manifest(_part(calibration=block))
+    assert m.calibration.variable == "shaft_press_mm" and m.calibration.variable not in FIT_KEYS
+
+
+@pytest.mark.parametrize(
+    "mutate, match",
+    [
+        (lambda b: b["sections"][0].update(value=400), "nozzle_temperature"),
+        (lambda b: b["sections"][1].update(z_from_mm=12.0), "contiguous"),
+        (lambda b: b["sections"][0].update(z_from_mm=1.0), "start at 0"),
+        (lambda b: b["sections"][2].update(z_to_mm=20.0), "above"),
+        (lambda b: b["sections"][0].update(value=250.5), "nozzle_temperature"),
+        (lambda b: b.update(variable="fan_max_speed"), "variable"),
+        (lambda b: b.update(value=0.8), "only sections"),
+        (lambda b: b.update(sections=[]), "sections"),
+        (lambda b: b.update(sections=[{"z_from_mm": float(i), "z_to_mm": float(i + 1), "value": 200}
+                                      for i in range(21)]), "sections"),
+        (lambda b: b.update(test="flow"), "test"),
+    ],
+)
+def test_bad_tower_blocks(tmp_path, mutate, match):
+    block = _block("temp_tower.print.json")
+    mutate(block)
+    with pytest.raises(ManifestError, match=match):
+        load_manifest(_cal(tmp_path, "temp_tower.print.json", block))
+
+
+@pytest.mark.parametrize(
+    "block, match",
+    [
+        ({"test": "retraction", "variable": "filament_retraction_length",
+          "sections": [{"z_from_mm": 0.0, "z_to_mm": 5.0, "value": 1}]}, "only value"),
+        ({"test": "retraction", "variable": "filament_retraction_length", "value": 11}, "filament_retraction_length"),
+        ({"test": "retraction", "variable": "filament_retraction_speed", "value": 30.5}, "integer"),
+        ({"test": "retraction", "variable": "z_hop", "value": 0.4}, "variable"),
+        ({"test": "fit", "variable": "infill", "samples": [{"label": "a", "value": 0.1}]}, "variable"),
+        ({"test": "fit", "variable": "press_fit_mm", "samples": [{"label": "a", "value": 2.5}]}, "0..2"),
+        ({"test": "fit", "variable": "press_fit_mm", "samples": [{"label": "", "value": 0.1}]}, "label"),
+        ({"test": "fit", "variable": "press_fit_mm", "samples": []}, "samples"),
+        ({"test": "fit", "variable": "press_fit_mm",
+          "samples": [{"label": str(i), "value": 0.01 * i} for i in range(31)]}, "samples"),
+        ({"test": "fit", "variable": "press_fit_mm", "value": 0.1}, "only samples"),
+        ("tower", "object"),
+    ],
+)
+def test_bad_calibration_blocks(block, match):
+    with pytest.raises(ManifestError, match=match):
+        parse_manifest(_part(calibration=block))
+
+
+def test_null_calibration_is_none():
+    assert parse_manifest(_part(calibration=None)).calibration is None

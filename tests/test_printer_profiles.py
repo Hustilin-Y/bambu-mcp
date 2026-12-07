@@ -47,6 +47,19 @@ def test_p2s_matches_current_constants():
     assert p.unverified == frozenset()  # everything checked live: multi_filament (the paw print) and ams_drying (D1-D4), 2026-12-01
 
 
+def test_hardened_nozzles():
+    assert load_profile("p2s").hardened_nozzles == ("0.4",)
+    assert load_profile("a1").hardened_nozzles == ()
+
+
+def test_bad_hardened_nozzles_rejected():
+    text = _p2s_text()
+    edited = text.replace('hardened_nozzles = ["0.4"]', "hardened_nozzles = [0.4]")
+    assert edited != text
+    with pytest.raises(ValueError, match="hardened_nozzles"):
+        _parse(edited, "p2s")
+
+
 def test_a1_profile():
     p = load_profile("a1")
     assert p.model_name == "Bambu Lab A1"

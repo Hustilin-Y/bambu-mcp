@@ -222,3 +222,26 @@ def test_effective_hygroscopic_material_default(material, level):
 def test_effective_hygroscopic_composites_take_the_base(material, level):
     line = Line(id="x", brand="B", name="N", material=material)
     assert effective_hygroscopic(line) == level
+
+
+def test_effect_parses_and_defaults_to_none():
+    assert parse_lines(doc(), "t")[0].effect is None
+    (line,) = parse_lines(doc('effect = "silk"\ncolour_effects = {glow-green = "glow"}'), "t")
+    assert line.effect == "silk" and dict(line.colour_effects) == {"glow-green": "glow"}
+    assert parse_lines(doc(), "t")[0].colour_effects == {}
+
+
+def test_unknown_effect_refused():
+    text = '[[line]]\nid="x"\nbrand="B"\nname="N"\nmaterial="PLA"\neffect="sparkly"\n'
+    with pytest.raises(CatalogueError, match="effect"):
+        parse_lines(text, "t")
+
+
+@pytest.mark.parametrize("extra", [
+    'colour_effects = {"Not A Slug" = "glow"}',
+    'colour_effects = {glow-green = "sparkly"}',
+    'colour_effects = ["glow"]',
+])
+def test_bad_colour_effects_refused(extra):
+    with pytest.raises(CatalogueError, match="colour_effects"):
+        parse_lines(doc(extra), "t")

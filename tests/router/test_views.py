@@ -21,6 +21,8 @@ def view(mc, **values):
     ({"name": "lines"}, "/v1/catalogue/lines"),
     ({"name": "line", "id": "sunlu-pla-plus"}, "/v1/catalogue/lines/sunlu-pla-plus"),
     ({"name": "line", "id": "x1"}, "/v1/catalogue/lines/x1"),
+    ({"name": "calibrations", "id": "sunlu-petg"}, "/v1/catalogue/lines/sunlu-petg/calibrations"),
+    ({"name": "models"}, "/v1/models"),
 ])
 def test_view_maps_to_its_path(mc, values, path):
     mc.client.json_answers[path] = {"marker": path}
@@ -50,6 +52,10 @@ def test_view_maps_to_its_path(mc, values, path):
     {"name": "lines", "id": "x"},
     {"name": "line"},
     {"name": "line", "id": "../v1/pause"},
+    {"name": "calibrations"},
+    {"name": "calibrations", "id": "../pause"},
+    {"name": "calibrations", "id": "Sunlu"},
+    {"name": "calibrations", "id": "x", "all": "1"},
     {"name": "line", "id": "Sunlu"},
     {"name": "line", "id": "a--b"},
     {"name": "line", "id": "-a"},
@@ -58,6 +64,8 @@ def test_view_maps_to_its_path(mc, values, path):
     {"name": "line", "id": "a\n"},
     {"name": "line", "id": "x", "extra": "1"},
     {"name": ["spools"]},
+    {"name": "models", "all": "1"},                      # the catalog takes no values
+    {"name": "models", "id": "1"},
 ])
 def test_view_refused_without_a_call(mc, values):
     answer = mc.bambu.chat_tab_action(OWNER, "view", values)

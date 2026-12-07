@@ -7,6 +7,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from bambu_mcp.plate_check import PlateCheckSettings
+from bambu_mcp.prices.settings import PricesSettings
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
 
 # A finished print is reported ready to take off once the bed is down to this, °C: Bambu's plates
@@ -130,14 +132,21 @@ class Settings:
     jobs_root_allowed: Path | None = None  # None: create_job from a path is off
     models_root: Path | None = None  # the 3D catalog's cad-workshop folder, None: jobs_root_allowed
     ready_3mf_root: Path | None = None  # None: create_job_from_3mf is off
+    scans_root: Path | None = None  # None: attach_scan is off
     gateway_url: str | None = None
     slice_agent_url: str | None = None
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
+    ask_fit: bool = False  # after a finished print, ask «Как села деталь» with fit buttons (off: owner, 2026-12-05)
+    roles_default: bool = False  # part compiler roles on for a cad-workshop part with no choice made (off until the gate)
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
     dry_remind_hour: int = 10  # local hour (owner's timezone) at which the reminder may go out
+    ams_humidity_warn_pct: float = 40.0  # warn about a hygroscopic spool when its AMS unit reads above this humidity
+    effect_warn_factor: float = 0.85  # warn when an effect's strength factor is below this and the part must be strong
+    plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
+    prices: PricesSettings = field(default_factory=PricesSettings)  # [prices]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
@@ -196,6 +205,10 @@ class Settings:
         if ready_root is not None and (not isinstance(ready_root, str) or not Path(ready_root).is_absolute()):
             raise ValueError("ready_3mf_root must be an absolute path")
 
+        scans_root = raw.get("scans_root")
+        if scans_root is not None and (not isinstance(scans_root, str) or not Path(scans_root).is_absolute()):
+            raise ValueError("scans_root must be an absolute path")
+
         models_root = raw.get("models_root")
         if models_root is not None and (not isinstance(models_root, str) or not Path(models_root).is_absolute()):
             raise ValueError("models_root must be an absolute path")
@@ -203,6 +216,12 @@ class Settings:
         halfway_message = raw.get("halfway_message", defaults.halfway_message)
         if not isinstance(halfway_message, bool):
             raise ValueError("halfway_message must be true or false")
+        ask_fit = raw.get("ask_fit", defaults.ask_fit)
+        if not isinstance(ask_fit, bool):
+            raise ValueError("ask_fit must be true or false")
+        roles_default = raw.get("roles_default", defaults.roles_default)
+        if not isinstance(roles_default, bool):
+            raise ValueError("roles_default must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
@@ -217,8 +236,17 @@ class Settings:
                 raise ValueError(f"{key} must be a whole number, {limit}")
             remind[key] = value
 
+        factors = {}
+        for key, top in (("ams_humidity_warn_pct", 100.0), ("effect_warn_factor", 1.0)):
+            value = raw.get(key, getattr(defaults, key))
+            if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= top:
+                raise ValueError(f"{key} must be a number above 0, up to {top:g}")
+            factors[key] = float(value)
+
         ca_file = raw.get("ca_file")
         return cls(
+            plate_check=_plate_check(raw.get("plate_check", {})),
+            prices=_prices(raw.get("prices", {})),
             printer=printer,
             data_dir=Path(raw.get("data_dir", defaults.data_dir)),
             listen=listen,
@@ -237,11 +265,83 @@ class Settings:
             jobs_root_allowed=Path(jobs_root) if jobs_root else None,
             models_root=Path(models_root) if models_root else None,
             ready_3mf_root=Path(ready_root) if ready_root else None,
+            scans_root=Path(scans_root) if scans_root else None,
             halfway_message=halfway_message,
+            ask_fit=ask_fit,
+            roles_default=roles_default,
             halfway_min_left=halfway_min_left,
             **remind,
+            **factors,
             **urls,
         )
+
+
+def _plate_check(raw: Any) -> PlateCheckSettings:
+    """The ``[plate_check]`` table. Every key is optional, an unknown or odd one is an error."""
+    if not isinstance(raw, dict):
+        raise ValueError("plate_check must be a table")
+    defaults = PlateCheckSettings()
+    unknown = set(raw) - set(PlateCheckSettings.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"unknown plate_check keys: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    enabled = raw.get("enabled", defaults.enabled)
+    if not isinstance(enabled, bool):
+        raise ValueError("plate_check.enabled must be true or false")
+    values["enabled"] = enabled
+    for key in ("empty_max", "occupied_min", "floor_max", "dark_mean", "gain_min", "gain_max", "timeout_s"):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            raise ValueError(f"plate_check.{key} must be a number above 0")
+        values[key] = float(value)
+    if values["empty_max"] >= values["occupied_min"]:
+        raise ValueError("plate_check.empty_max must be below plate_check.occupied_min")
+    if not values["gain_min"] < 1 < values["gain_max"]:
+        raise ValueError("plate_check.gain_min must be below 1 and plate_check.gain_max above 1")
+    roi = raw.get("roi", defaults.roi)
+    points = []
+    ok = isinstance(roi, list | tuple) and 3 <= len(roi) <= 16
+    for point in roi if ok else ():
+        if (not isinstance(point, list | tuple) or len(point) != 2
+                or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v <= 1 for v in point)):
+            ok = False
+            break
+        points.append((float(point[0]), float(point[1])))
+    if not ok:
+        raise ValueError("plate_check.roi must be 3 to 16 [x, y] points, each from 0 to 1")
+    values["roi"] = tuple(points)
+    return PlateCheckSettings(**values)
+
+
+def _prices(raw: Any) -> PricesSettings:
+    """The ``[prices]`` table. Every key is optional, an unknown or odd one is an error."""
+    if not isinstance(raw, dict):
+        raise ValueError("prices must be a table")
+    defaults = PricesSettings()
+    unknown = set(raw) - set(PricesSettings.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"unknown prices keys: {', '.join(sorted(unknown))}")
+    enabled = raw.get("enabled", defaults.enabled)
+    if not isinstance(enabled, bool):
+        raise ValueError("prices.enabled must be true or false")
+    ints = {}
+    for key, low, high in (("hour", 0, 23), ("max_bytes", 10_000, 10_000_000), ("drop_alert_pct", 0, 90)):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(f"prices.{key} must be a whole number, {low} to {high}")
+        ints[key] = value
+    floats = {}
+    # spacing_s is the politeness pause between two shops: never 0.
+    for key, low, high in (("spacing_s", 1.0, 600.0), ("timeout_s", 1.0, 120.0)):
+        value = raw.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+            raise ValueError(f"prices.{key} must be a number, {low:g} to {high:g}")
+        floats[key] = float(value)
+    agent = raw.get("user_agent", defaults.user_agent)
+    if (not isinstance(agent, str) or not agent.strip() or len(agent) > 200 or not agent.isprintable()
+            or not agent.isascii()):  # an HTTP header value: httpx refuses anything else
+        raise ValueError("prices.user_agent must be a printable ASCII string of 1 to 200 characters")
+    return PricesSettings(enabled=enabled, user_agent=agent, **ints, **floats)
 
 
 def _url(raw: dict[str, Any], key: str) -> str | None:

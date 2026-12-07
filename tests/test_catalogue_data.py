@@ -5,6 +5,7 @@ import re
 import pytest
 
 from bambu_mcp.catalogue import HYGROSCOPIC, SPOOL_KINDS, load_builtin
+from bambu_mcp.effects import EFFECTS
 
 CYRILLIC = re.compile("[А-Яа-яЁё]")
 TARE_SOURCES = {"maker", "community", "spoolmandb"}
@@ -67,3 +68,19 @@ def test_researched_lines(line_id):
 def test_researched_list_matches_the_catalogue():
     flagged = sorted(i for i, line in load_builtin().lines.items() if line.researched)
     assert flagged == sorted(RESEARCHED)
+
+_EFFECT_WORDS = {"cf": ("cf", "carbon"), "gf": ("gf", "glass")}
+_EFFECT_ALLOWLIST: dict[str, str] = {}  # line id -> why its effect is not in the name
+
+
+def test_builtin_effects():
+    cat = load_builtin()
+    assert cat.get("sunlu-silk-pla-plus").effect == "silk"
+    assert cat.get("elegoo-paht-cf").effect == "cf"
+    assert cat.get("sunlu-pla").effect is None
+    assert cat.get("sunlu-pa6-gf").effect == cat.get("sunlu-abs-gf").effect == "gf"
+    for line in cat.lines.values():  # an effect is stated only where name or tags say it
+        assert line.effect is None or line.effect in EFFECTS
+        if line.effect is not None and line.id not in _EFFECT_ALLOWLIST:  # a tag alone does not state an effect
+            words = _EFFECT_WORDS.get(line.effect, (line.effect,))
+            assert any(w in line.name.lower() for w in words), f"{line.id}: effect {line.effect} not in the name"

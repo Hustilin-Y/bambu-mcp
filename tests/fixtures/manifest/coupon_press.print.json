@@ -1,0 +1,79 @@
+{
+ "calibration": {
+  "samples": [
+   {
+    "label": ".00",
+    "value": 0.0
+   },
+   {
+    "label": ".05",
+    "value": 0.05
+   },
+   {
+    "label": ".10",
+    "value": 0.1
+   },
+   {
+    "label": ".15",
+    "value": 0.15
+   },
+   {
+    "label": ".20",
+    "value": 0.2
+   },
+   {
+    "label": ".25",
+    "value": 0.25
+   }
+  ],
+  "test": "fit",
+  "variable": "press_fit_mm"
+ },
+ "checks": {
+  "base_warn": false,
+  "bodies_above_bed": 0,
+  "failed": false,
+  "islands": 0,
+  "overhang_warn": false,
+  "supports_suggested": false
+ },
+ "estimate": {
+  "grams": 14.2
+ },
+ "file": "coupon-press-d5.3mf",
+ "file_sha256": "7c60f0ea3da6b845423df529ad2c441b06d7bf514bc5ffeeefd822de536d5d5b",
+ "hints": {
+  "goal": "fit",
+  "goal_reason": "calibration coupon for press_fit_mm"
+ },
+ "kind": "part",
+ "name": "coupon-press-d5",
+ "plates": [
+  {
+   "index": 1,
+   "objects": [
+    {
+     "bbox_mm": [
+      60.0,
+      14.0,
+      6.0
+     ],
+     "name": "coupon-press-d5",
+     "volume_mm3": 9800.0
+    }
+   ]
+  }
+ ],
+ "print_ready": true,
+ "profile": {
+  "material": "PETG",
+  "nozzle_mm": 0.4
+ },
+ "schema": 1,
+ "source": {
+  "git_commit": "abc1234",
+  "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "original_sha256": null,
+  "overrides": {}
+ }
+}

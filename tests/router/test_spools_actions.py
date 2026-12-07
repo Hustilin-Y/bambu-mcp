@@ -1,7 +1,7 @@
 """The Print tab's spool and slot actions in the router (design 2026-11-28, 16.6)."""
 
 from bambu import client as bambu_client
-from .test_hooks import MEMBER, OWNER, mc, states  # noqa: F401 - the fake multiclaude fixture
+from .test_hooks import MEMBER, OWNER, mc, states, tick_and_wait  # noqa: F401 - the fake multiclaude fixture
 
 
 def inventory(n=2, retired=0):
@@ -99,16 +99,16 @@ def test_slot_answer_passes_the_tips_on(mc):
     assert got == {"text": "Слот 2: №12, отправил на принтер.", "data": {"tips": ["Совет один.", "Совет два."]}}
 
 
-def test_state_carries_the_catalog_and_no_inventory(mc):
+def test_state_carries_neither_catalog_nor_inventory(mc):
     serve(mc)
     mc.chat.open = {"alice"}
-    mc.bambu.chat_tab_action(OWNER, "models", {})
-    assert "models" in states(mc)[-1]
+    tick_and_wait(mc, now=0)
+    mc.bambu.chat_tab_action(OWNER, "view", {"name": "models"})
     mc.bambu.chat_tab_action(OWNER, "spools", {"all": "1"})
     mc.client.answers["/v1/spools/1"] = (200, {"id": 1})
     mc.bambu.chat_tab_action(OWNER, "spool", {"id": "1", "remaining_g": "5"})
-    assert all("spools" not in x for x in states(mc))
-    assert "models" in states(mc)[-1]
+    tick_and_wait(mc, now=10**10)
+    assert states(mc) and all("spools" not in x and "models" not in x for x in states(mc))
 
 
 def test_non_owner_refused_spool_actions(mc):

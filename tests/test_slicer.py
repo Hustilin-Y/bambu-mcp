@@ -230,6 +230,9 @@ async def test_slice_client_against_the_agent(tmp_path):
             slicer_version="02.08.02.61",
             sha256=hashlib.sha256(sliced).hexdigest(),
             toolpath="lamp-arm-7-p1.toolpath.bin",  # named always, built when fetched
+            lint={"1": {"layers": 0, "slowed_layers": 0, "over_flow_moves": 0, "outer_wall_mm_s": None,
+                        "flow_limit_mm3_s": None, "max_flow_mm3_s": None, "slowed_ranges_mm": [],
+                        "cooling_layers": 0, "layer_time_s": None}},  # the nulls stay
         )
         assert await client.fetch_png(outcome.file, 1) == PNG + b"\x01"
         assert await client.fetch_png(outcome.file, 2) is None
@@ -1007,3 +1010,206 @@ async def test_export_preset_refusal_names_the_reason():
     assert "AppData" not in str(e.value)
     with pytest.raises(FetchError, match="update slice-agent"):
         await Bases(httpx.Response(404)).client().export_preset("BMCP X", "B", {})
+
+
+# -- lint (G-code linter answer) -------------------------------------------------------
+
+LINT_PLATE = {
+    "layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 8, "slowed_ranges_mm": [[8.0, 15.0]],
+    "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 13.5, "over_flow_moves": 3,
+}
+
+
+async def test_outcome_keeps_lint():
+    body = {**OK_BODY, "lint": {"1": LINT_PLATE}}
+    outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint == {"1": LINT_PLATE}
+
+
+async def test_outcome_keeps_the_nulls_the_agent_sends():
+    plate = {**LINT_PLATE, "outer_wall_mm_s": None, "flow_limit_mm3_s": None, "max_flow_mm3_s": None,
+             "slowed_layers": 0, "slowed_ranges_mm": [], "over_flow_moves": 0}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint == {"1": plate}
+
+
+async def test_outcome_without_lint_is_none():
+    outcome = await Agent(httpx.Response(200, json=OK_BODY)).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": None})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+@pytest.mark.parametrize(
+    "lint",
+    [
+        [], "x", 7, {"1": "x"}, {"x": LINT_PLATE}, {"1": {**LINT_PLATE, "outer_wall_mm_s": 1e9}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, 2]] * 11}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, "a"]]}},
+        {"1": {**LINT_PLATE, "slowed_ranges_mm": [[1, 2, 3]]}},
+        {"1": {**LINT_PLATE, "over_flow_moves": True}},
+        {"1": {**LINT_PLATE, "slowed_layers": -1}},
+        {"1": {k: v for k, v in LINT_PLATE.items() if k != "layers"}},
+    ],
+)
+async def test_outcome_bad_lint_ignored(lint):
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+async def test_outcome_drops_only_the_bad_plate():
+    lint = {"1": LINT_PLATE, "2": {**LINT_PLATE, "layers": "many"}, "3": None}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": LINT_PLATE}
+
+
+def _raw_body(lint_json: str) -> bytes:
+    """An OK body with the lint written as raw JSON text (huge ints and NaN cannot go through json.dumps)."""
+    head = json.dumps(OK_BODY)[:-1]
+    return f'{head}, "lint": {lint_json}}}'.encode()
+
+
+@pytest.mark.parametrize(
+    "plate_json",
+    [
+        '{"layers": 40, "outer_wall_mm_s": 60, "slowed_layers": 8, "slowed_ranges_mm": [[8, 15]],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 1' + "0" * 400 + ', "over_flow_moves": 3}',
+        '{"layers": 40, "outer_wall_mm_s": 60, "slowed_layers": 8, "slowed_ranges_mm": [[8, 1' + "0" * 400 + ']],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 13, "over_flow_moves": 3}',
+        '{"layers": 40, "outer_wall_mm_s": NaN, "slowed_layers": 8, "slowed_ranges_mm": [[8, 15]],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 13, "over_flow_moves": 3}',
+        '{"layers": 40, "outer_wall_mm_s": 60, "slowed_layers": 8, "slowed_ranges_mm": [[8, Infinity]],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 13, "over_flow_moves": 3}',
+        '{"layers": 40, "outer_wall_mm_s": 60, "slowed_layers": 8, "slowed_ranges_mm": [[15, 8]],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 13, "over_flow_moves": 3}',
+        '{"layers": 40, "outer_wall_mm_s": 60, "slowed_layers": 8, "slowed_ranges_mm": [[-1, 8]],'
+        ' "flow_limit_mm3_s": 12, "max_flow_mm3_s": 13, "over_flow_moves": 3}',
+    ],
+)
+async def test_huge_or_nonfinite_lint_never_fails_the_slice(plate_json):
+    resp = httpx.Response(200, content=_raw_body('{"1": ' + plate_json + "}"),
+                          headers={"content-type": "application/json"})
+    outcome = await Agent(resp).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+async def test_outcome_keeps_the_cooling_fields():
+    plate = {**LINT_PLATE, "cooling_layers": 12, "layer_time_s": 8.1}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+    plate = {**LINT_PLATE, "cooling_layers": 0, "layer_time_s": None}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": plate}})).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": plate}
+
+
+async def test_an_older_agent_lint_has_no_cooling_fields():
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": {"1": LINT_PLATE}})).client().slice(
+        request(), UPLOAD)
+    assert "cooling_layers" not in outcome.lint["1"] and "layer_time_s" not in outcome.lint["1"]
+
+
+@pytest.mark.parametrize("bad", [{"cooling_layers": -1}, {"cooling_layers": 1.5}, {"cooling_layers": True},
+                                 {"cooling_layers": None}, {"layer_time_s": "8"}, {"layer_time_s": -1.0},
+                                 {"layer_time_s": True}])
+async def test_bad_cooling_fields_drop_the_plate(bad):
+    lint = {"1": {**LINT_PLATE, "cooling_layers": 3, "layer_time_s": 8.0, **bad}}
+    outcome = await Agent(httpx.Response(200, json={**OK_BODY, "lint": lint})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and outcome.lint is None
+
+
+async def test_lint_for_a_plate_not_asked_for_is_dropped():
+    body = {**OK_BODY, "lint": {"1": LINT_PLATE, "2": LINT_PLATE}}
+    outcome = await Agent(httpx.Response(200, json=body)).client().slice(request(), UPLOAD)
+    assert outcome.lint == {"1": LINT_PLATE}
+
+
+async def test_huge_feature_volume_is_ignored_not_fatal():
+    raw = json.dumps({**OK_BODY, "plates": [{**OK_BODY["plates"][0], "layer_height": 0.2}]})[:-1]
+    feats = ", ".join(f'"{k}": 1' for k in FEATURES_BODY).replace('"outer_wall": 1', '"outer_wall": 1' + "0" * 400)
+    text = raw.replace('"layer_height": 0.2', f'"layer_height": 0.2, "features": {{{feats}}}') + "}"
+    outcome = await Agent(httpx.Response(200, content=text.encode(),
+                                         headers={"content-type": "application/json"})).client().slice(request(), UPLOAD)
+    assert outcome.status == "ok" and "features" not in outcome.plates[0]
+
+
+async def test_slice_client_fetches_a_model_role_map(tmp_path):
+    app = _printable_app(tmp_path)
+    out = tmp_path / "cad" / "parts" / "lamp" / "out"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        (entry,) = await client.list_models()
+        assert await client.fetch_model_roles(entry["id"]) is None  # the manifest names none
+        (out / "lamp.roles.json").write_bytes(b'{"schema": 1}')
+        (out / "lamp.print.json").write_text(
+            json.dumps({"file": "lamp.3mf", "file_sha256": "d" * 64, "roles": "lamp.roles.json"}))
+        assert await client.fetch_model_roles(entry["id"]) == b'{"schema": 1}'
+        (out / "lamp.roles.json").write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        with pytest.raises(FetchError):
+            await client.fetch_model_roles(entry["id"])
+        with pytest.raises(ValueError):
+            await client.fetch_model_roles("../x")
+
+
+def test_request_sends_the_compile_directive_only_when_there_is_one():
+    assert "compile" not in json.loads(request().to_json())
+    directive = {"file_sha256": "a" * 64, "triangles": 12, "paint": {"enforce": [[10, 12]], "block": []},
+                 "modifiers": [], "copies": 1, "tower": None}
+    assert json.loads(request(compile=directive).to_json())["compile"] == directive
+
+
+def test_request_sends_layer_temps_only_when_there_are_some():
+    assert "layer_temps" not in json.loads(request().to_json())
+    body = json.loads(request(layer_temps=((11.0, 245), (21.0, 240))).to_json())
+    assert body["layer_temps"] == [{"z_from_mm": 11.0, "temp": 245}, {"z_from_mm": 21.0, "temp": 240}]
+
+
+# -- calibration builds (filament KB stage 5B) -------------------------------------------------------
+
+
+def _cal_client(status, body=None, text=None):
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, json.loads(request.content), request.headers.get("authorization")))
+        if text is not None:
+            return httpx.Response(status, text=text)
+        return httpx.Response(status, json=body)
+
+    return SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(handler))), seen
+
+
+async def test_start_calibration_build_sends_the_body():
+    client, seen = _cal_client(202, {"build_id": "ab" * 8})
+    body = {"kind": "model", "folder": "temp-tower", "set": {"START_C": 250}}
+    assert await client.start_calibration_build(body) == "ab" * 8
+    ((method, path, sent, auth),) = seen
+    assert (method, path, sent) == ("POST", "/calibration-builds", body) and auth == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "status, body, text, words",
+    [
+        (404, None, "Not Found", "обнови slice-agent"),
+        (405, None, "Method Not Allowed", "обнови slice-agent"),
+        (404, {"error": "not_found"}, None, "папка моделей"),
+        (400, {"error": "bad_request", "detail": "material 'PLA-CF' is not in printer.toml, known: PETG, PLA"}, None,
+         "PLA-CF"),
+        (409, {"error": "busy"}, None, "уже идёт другая сборка"),
+        (500, {"error": "x"}, None, "не принял"),
+    ],
+)
+async def test_start_calibration_build_refusals(status, body, text, words):
+    client, _ = _cal_client(status, body, text)
+    with pytest.raises(FetchError) as caught:
+        await client.start_calibration_build({"kind": "model"})
+    assert words in caught.value.text
+
+
+async def test_start_calibration_build_unreachable():
+    def handler(request):
+        raise httpx.ConnectError("down", request=request)
+
+    client = SliceClient(AGENT, TOKEN, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(FetchError) as caught:
+        await client.start_calibration_build({"kind": "model"})
+    assert "не ответил" in caught.value.text

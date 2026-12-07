@@ -1,9 +1,21 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY, PrinterState, Tray, apply, identity
+from bambu_mcp.printer.state import (
+    EXTERNAL_AMS,
+    EXTERNAL_TRAY,
+    NozzleKind,
+    PrinterState,
+    Tray,
+    apply,
+    identity,
+    nozzle_hardened,
+    parse_nozzle_type,
+)
+from bambu_profiles import load_profile
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "p2s"
 
@@ -72,7 +84,7 @@ def test_identity_from_running_fixture():
 
 def test_non_dict_or_info_messages_ignored():
     base = apply(PrinterState.empty(), load("running_mid"))
-    assert apply(base, load("version")) == base
+    assert apply(base, load("version")) == replace(base, firmware="01.03.00.00")  # only the firmware changes
     assert apply(base, load("gcode_line")) == base
     assert apply(base, ["not", "a", "dict"]) == base  # type: ignore[arg-type]
     assert apply(base, {"print": "nope"}) == base
@@ -284,3 +296,165 @@ def test_gcode_file_is_kept():
 
     state = apply(PrinterState.empty(), {"print": {"gcode_state": "RUNNING", "gcode_file": "/mnt/sdcard/cube.gcode.3mf"}})
     assert state.gcode_file == "/mnt/sdcard/cube.gcode.3mf"
+
+
+# -- read-only telemetry for the Print tab (plan 2026-12-03-print-tab-visual, Task 1) ----------
+
+def test_telemetry_from_a_running_report():
+    s = apply(PrinterState.empty(), load("running_mid"))
+    assert (s.nozzle_temp, s.nozzle_target, s.bed_temp, s.bed_target) == (255.0, 255.0, 70.0, 70.0)
+    assert s.chamber_temp == 39.0
+    assert (s.fan_part, s.fan_aux, s.fan_chamber) == (90, 50, 50)
+    assert (s.speed_level, s.speed_percent) == (2, 100)
+
+
+def test_idle_and_finish_targets_are_zero_not_none():
+    assert apply(PrinterState.empty(), load("finish")).nozzle_target == 0.0
+    idle = apply(PrinterState.empty(), load("pushall_idle"))
+    assert (idle.bed_target, idle.fan_part, idle.chamber_temp) == (0.0, 0, 25.0)
+
+
+@pytest.mark.synthetic
+def test_packed_device_temps_when_plain_keys_are_absent():
+    report = {"print": {"device": {"extruder": {"info": [{"id": 0, "temp": 9175180}]},
+                                   "bed": {"info": {"temp": 4587590}}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.nozzle_target, s.bed_temp, s.bed_target) == (140.0, 140.0, 70.0, 70.0)
+
+
+@pytest.mark.synthetic
+def test_plain_keys_win_over_packed_device_temps():
+    report = {"print": {"nozzle_temper": 200.5, "nozzle_target_temper": 220,
+                        "device": {"extruder": {"info": [{"id": 0, "temp": 9175180}]}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.nozzle_target) == (200.5, 220.0)
+
+
+@pytest.mark.synthetic
+def test_chamber_and_fans_fall_back():
+    report = {"print": {"info": {"temp": 31},
+                        "device": {"airduct": {"parts": [{"id": 16, "state": 40}, {"id": 32, "state": 70}]}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.chamber_temp, s.fan_part, s.fan_aux, s.fan_chamber) == (31.0, 40, 70, None)
+
+
+@pytest.mark.synthetic
+def test_a_delta_without_telemetry_keeps_the_last_values():
+    s = apply(apply(PrinterState.empty(), load("running_mid")), {"print": {"mc_percent": 50}})
+    assert (s.nozzle_temp, s.chamber_temp, s.fan_part, s.speed_level) == (255.0, 39.0, 90, 2)
+
+
+@pytest.mark.synthetic
+def test_garbage_telemetry_is_ignored():
+    report = {"print": {"nozzle_temper": "hot", "bed_temper": 9999, "chamber_temper": None,
+                        "cooling_fan_speed": "x", "big_fan1_speed": "16", "spd_lvl": 9, "spd_mag": True,
+                        "device": {"ctc": {"info": {"temp": float("nan")}}}}}
+    s = apply(PrinterState.empty(), report)
+    assert (s.nozzle_temp, s.bed_temp, s.chamber_temp, s.fan_part, s.fan_aux, s.speed_level,
+            s.speed_percent) == (None, None, None, None, None, None, None)
+
+
+@pytest.mark.synthetic
+def test_fan_scale_rounds_to_tens():
+    def fan(raw):
+        return apply(PrinterState.empty(), {"print": {"cooling_fan_speed": raw}}).fan_part
+    assert [fan("0"), fan("1"), fan("7"), fan("13"), fan("15"), fan(15)] == [0, 10, 50, 90, 100, 100]
+
+
+# -- stg_cur: the printer's step within a print (the stage waits for preparation) ---------------------------
+
+def test_stage_from_the_recorded_reports():
+    assert apply(PrinterState.empty(), load("running_layer0")).stage == 11  # identifying the build plate
+    assert apply(PrinterState.empty(), load("running_layer1")).stage == 0
+    assert apply(PrinterState.empty(), load("running_mid")).stage == 0
+    assert apply(PrinterState.empty(), load("finish")).stage == -1
+    assert apply(PrinterState.empty(), load("pushall_idle")).stage == -1
+    assert PrinterState.empty().stage is None
+
+
+@pytest.mark.synthetic
+def test_a_delta_without_stg_cur_keeps_the_stage():
+    s = apply(apply(PrinterState.empty(), load("running_layer0")), {"print": {"mc_percent": 1}})
+    assert s.stage == 11
+    assert apply(s, {"print": {"stg_cur": 0}}).stage == 0
+    assert apply(s, {"print": {"stg_cur": "x"}}).stage is None
+
+
+def test_chamber_light_on_from_pushall():
+    assert apply(PrinterState.empty(), load("pushall_idle")).chamber_light is True
+
+
+def test_chamber_light_off():
+    report = {"print": {"lights_report": [{"node": "chamber_light", "mode": "off"}]}}
+    assert apply(PrinterState.empty(), report).chamber_light is False
+
+
+def test_chamber_light_missing_keeps_previous():
+    on = apply(PrinterState.empty(), load("pushall_idle"))
+    assert apply(on, {"print": {"mc_percent": 5}}).chamber_light is True
+    assert PrinterState.empty().chamber_light is None
+
+
+def test_chamber_light_odd_report_is_unknown():
+    report = {"print": {"lights_report": [{"node": "work_light", "mode": "on"}]}}
+    assert apply(PrinterState.empty(), report).chamber_light is None
+
+
+def test_get_version_sets_firmware():
+    report = {"info": {"command": "get_version", "module": [
+        {"name": "ota", "sw_ver": "01.03.00.00"}, {"name": "esp32", "sw_ver": "01.12.34.56"},
+    ]}}
+    state = apply(PrinterState.empty(), report)
+    assert state.firmware == "01.03.00.00"
+    assert apply(state, {"print": {"gcode_state": "IDLE"}}).firmware == "01.03.00.00"  # kept by later reports
+
+
+def test_get_version_without_ota_leaves_firmware_unset():
+    report = {"info": {"command": "get_version", "module": [{"name": "esp32", "sw_ver": "01.12.34.56"}]}}
+    assert apply(PrinterState.empty(), report).firmware is None
+    assert apply(PrinterState.empty(), {"info": {"command": "get_version"}}).firmware is None
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("HS01", NozzleKind("hardened", "standard")),
+    ("HS01-0.4", NozzleKind("hardened", "standard")),
+    ("HH00-0.6", NozzleKind("stainless", "high-flow")),
+    ("HU05", NozzleKind("tungsten", "tpu-high-flow")),
+    ("HS05", NozzleKind("tungsten", "standard")),
+    ("hardened_steel", NozzleKind("hardened", "standard")),
+    ("stainless_steel", NozzleKind("stainless", "standard")),
+    ("N/A", None), ("", None), (None, None), ("HZ99", None), ("HS", None), ("HS07", None),
+])
+def test_parse_nozzle_type(text, expected):
+    assert parse_nozzle_type(text) == expected
+
+
+def test_fixture_report_has_kind_cali_and_humidity():
+    state = apply(PrinterState.empty(), load("pushall_idle"))
+    assert state.nozzle_kind == NozzleKind("hardened", "standard")
+    assert [t.cali_idx for t in state.trays if t.ams == 0][:3] == [7, -1, -1]
+    assert state.dryers[0].humidity_pct == 13.0
+
+
+def test_partial_report_keeps_nozzle_kind_and_reads_the_device_node():
+    base = apply(PrinterState.empty(), load("pushall_idle"))
+    assert apply(base, {"print": {"mc_percent": 5}}).nozzle_kind == base.nozzle_kind
+    assert apply(base, {"print": {"nozzle_type": "N/A"}}).nozzle_kind is None
+    device = {"device": {"nozzle": {"info": [{"id": 0, "type": "HH00-0.6"}]}}}
+    assert apply(PrinterState.empty(), {"print": device}).nozzle_kind == NozzleKind("stainless", "high-flow")
+
+
+def test_humidity_ignores_the_index_and_garbage():
+    unit = {"id": "0", "humidity": "5", "humidity_raw": "n/a", "tray": []}
+    state = apply(PrinterState.empty(), {"print": {"ams": {"ams": [unit]}}})
+    assert state.dryers[0].humidity_pct is None
+
+
+def test_nozzle_hardened_falls_back_to_profile():
+    p2s = load_profile("p2s")
+    empty = PrinterState.empty()
+    assert nozzle_hardened(empty, p2s, "0.4") is True
+    assert nozzle_hardened(empty, p2s, "0.2") is False
+    assert nozzle_hardened(empty, load_profile("a1"), "0.4") is False
+    assert nozzle_hardened(replace(empty, nozzle_kind=NozzleKind("stainless", "standard")), p2s, "0.4") is False
+    assert nozzle_hardened(replace(empty, nozzle_kind=NozzleKind("tungsten", "standard")), load_profile("a1"), "0.4") is True

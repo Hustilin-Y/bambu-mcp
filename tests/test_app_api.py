@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from bambu_mcp.app_api import SNAPSHOT_MAX, build_capabilities, build_snapshot
+from bambu_mcp.app_api import MODELS_BYTES, MODELS_SHOWN, SNAPSHOT_MAX, build_capabilities, build_snapshot, models_page
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.mcp_server import build_mcp
 from bambu_mcp.printer.link import LinkStatus
@@ -253,6 +253,18 @@ class EndpointService(StubService):
             raise self.control_error
         return StopRequest("b" * 32, "stop?")
 
+    plate_error = None
+    frames: dict = {}
+
+    async def remember_empty_plate(self, plate_type=None):
+        self.calls.append(("remember", plate_type))
+        if self.plate_error is not None:
+            raise self.plate_error
+        return {"plate_type": plate_type or "Textured PEI Plate", "taken_at": 5.0, "replaced": True}
+
+    def start_frame(self, message_id):
+        return self.frames.get(message_id)
+
     def start_prepare(self, job_id, plate):
         self.calls.append(("prepare", job_id, plate))
         if self.preparing:
@@ -376,6 +388,42 @@ def test_plate_png_bad_values(app_client, path):
     assert app_client.get(path, headers=APP).status_code == 404
 
 
+def test_plate_reference_endpoint_ok(app_client):
+    r = app_client.post("/v1/plate-reference", json={"plate_type": "Cool Plate"}, headers=APP)
+    assert r.status_code == 200 and r.json() == {"plate_type": "Cool Plate", "taken_at": 5.0, "replaced": True}
+    r = app_client.post("/v1/plate-reference", json={}, headers=APP)
+    assert r.status_code == 200 and app_client.service.calls[-1] == ("remember", None)
+
+
+def test_plate_reference_endpoint_refused_409(app_client):
+    from bambu_mcp.service import PlateRefRefused
+
+    app_client.service.plate_error = PlateRefRefused(["принтер печатает", "ещё"], "busy")
+    r = app_client.post("/v1/plate-reference", json={}, headers=APP)
+    assert r.status_code == 409 and r.json()["error"] == "Принтер печатает. Ещё."
+
+
+@pytest.mark.parametrize("body", [{"plate_type": 3}, {"plate_type": ""}, {"plate_type": "x" * 65}, [1]])
+def test_plate_reference_endpoint_bad_body(app_client, body):
+    assert app_client.post("/v1/plate-reference", json=body, headers=APP).status_code == 422
+    assert not any(isinstance(c, tuple) and c[0] == "remember" for c in app_client.service.calls)
+
+
+def test_plate_frame_endpoint(app_client):
+    app_client.service.frames = {"901": b"\xff\xd8judged"}
+    r = app_client.get("/v1/plate-frame/901.jpg", headers=APP)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == b"\xff\xd8judged"
+    missing = app_client.get("/v1/plate-frame/902.jpg", headers=APP)
+    assert missing.status_code == 404 and missing.json()["error"]
+    assert app_client.get("/v1/plate-frame/x1.jpg", headers=APP).status_code == 404
+
+
+def test_plate_routes_need_the_app_token(app_client):
+    mcp_token = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
+    assert app_client.post("/v1/plate-reference", json={}, headers=mcp_token).status_code == 403
+    assert app_client.get("/v1/plate-frame/901.jpg", headers=mcp_token).status_code == 403
+
+
 def test_files_need_the_app_token(app_client):
     assert app_client.get("/v1/camera.jpg", headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}).status_code == 403
 
@@ -416,6 +464,28 @@ def test_models_endpoints(app_client):
     assert preview.headers["content-type"] == "application/octet-stream"
     assert app_client.get(f"/v1/models/{entry['id']}/png", headers=APP).status_code == 404
     assert app_client.get("/v1/models/p-..%2F..%2Fx/preview.bin", headers=APP).status_code == 404
+    assert listed.json()["total"] == 1
+
+
+def _entries(count, name="m"):
+    return [{"id": f"s-{i:016x}", "name": name, "built_at": 10_000 - i} for i in range(count)]
+
+
+def test_models_list_has_total():
+    assert models_page(_entries(3)) == {"models": _entries(3), "total": 3}
+
+
+def test_models_list_caps_count():
+    page = models_page(_entries(350))
+    assert MODELS_SHOWN == 300 and len(page["models"]) == 300 and page["total"] == 350
+    assert page["models"][0]["id"] == "s-0000000000000000"  # the newest first, the oldest cut
+
+
+def test_models_list_caps_bytes():
+    page = models_page(_entries(300, name="модель" * 90))  # about 1.2 KB each
+    size = len(json.dumps(page["models"], ensure_ascii=False).encode())
+    assert MODELS_BYTES == 192 * 1024 and size <= MODELS_BYTES and page["total"] == 300
+    assert 100 < len(page["models"]) < 300 and page["models"][0]["id"] == "s-0000000000000000"
 
 
 def test_snapshot_names_a_job_model(app_client):
@@ -526,7 +596,7 @@ class FlowService(EndpointService):
         self.calls.append(("build", model_id))
         self._maybe_raise()
 
-    def start_model_job(self, model_id):
+    async def start_model_job(self, model_id):
         self.calls.append(("job", model_id))
         self._maybe_raise()
         return self.job_answer
@@ -740,3 +810,161 @@ def test_snapshot_lists_the_filaments_of_a_multi_colour_job(tmp_path):
     ]
     assert "filaments" not in jobs[single]
     env.store.close()
+
+
+# -- the visual step's data (plan 2026-12-03-print-tab-visual, Task 2) -------------------------
+
+from bambu_mcp.mcp_server import _status  # noqa: E402
+
+TELEMETRY_KEYS = {"nozzle", "nozzle_target", "bed", "bed_target", "chamber", "fan_part", "fan_aux",
+                  "fan_chamber", "speed_level", "speed_percent"}
+
+
+def test_snapshot_carries_the_telemetry(tmp_path):
+    env = _env(tmp_path, nozzle_temp=254.6, nozzle_target=255.0, bed_temp=70.0, bed_target=70.0,
+               chamber_temp=39.0, fan_part=90, fan_aux=50, fan_chamber=50, speed_level=2, speed_percent=100)
+    assert build_snapshot(*env, now=NOW)["status"]["telemetry"] == {
+        "nozzle": 255, "nozzle_target": 255, "bed": 70, "bed_target": 70, "chamber": 39, "fan_part": 90,
+        "fan_aux": 50, "fan_chamber": 50, "speed_level": 2, "speed_percent": 100}
+    env.store.close()
+
+
+def test_snapshot_telemetry_is_null_before_a_report(api_env):
+    telemetry = build_snapshot(*api_env, now=NOW)["status"]["telemetry"]
+    assert set(telemetry) == TELEMETRY_KEYS and all(v is None for v in telemetry.values())
+
+
+def test_the_mcp_status_shape_has_no_telemetry(api_env):
+    assert "telemetry" not in _status(api_env.service.state, LinkStatus.CONNECTED)
+
+
+def test_snapshot_names_the_running_job_and_plate(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    job_id = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    other = env.store.open_print(("bracket", "776", "1700000000"), T0, "job")
+    env.store.set_print_fields(other, job_id=job_id, plate=1)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (None, None)  # another print's row
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "job")
+    env.store.set_print_fields(row, job_id=job_id, plate=2)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (job_id, 2)
+    env.store.close()
+
+
+def test_snapshot_running_job_is_null_for_a_print_started_elsewhere(tmp_path):
+    env = _env(tmp_path)
+    env.store.open_print(("bracket", "777", None), T0, "external")
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert (status["job_id"], status["job_plate"]) == (None, None)
+    env.store.close()
+
+
+# -- toolpaths of a print started elsewhere (plan 2026-12-03-print-tab-visual, Task 13) -----------------------
+
+FOREIGN_CWTP = b"CWTP" + (2).to_bytes(2, "little") + bytes(2) + (1).to_bytes(2, "little") + (3).to_bytes(2, "little") + b"rest"
+
+
+def _foreign_file(settings, print_id, data=FOREIGN_CWTP):
+    from bambu_mcp.foreign import FOREIGN_DIR, toolpath_file
+
+    path = toolpath_file(settings.data_dir / FOREIGN_DIR, print_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_snapshot_gives_a_foreign_print_its_toolpaths(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "external")
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert not {"toolpath", "toolpath_kb", "toolpath_plate", "toolpath_print"} & set(status)  # not built yet
+    path = _foreign_file(env.settings, row)
+    status = build_snapshot(*env, now=NOW)["status"]
+    assert status["toolpath_print"] == row and status["toolpath_plate"] == 3 and status["toolpath_kb"] == 1
+    assert status["toolpath"] == round(path.stat().st_mtime * 1000) and status["job_id"] is None
+    assert str(env.settings.data_dir) not in json.dumps(status)
+    env.store.close()
+
+
+def test_snapshot_shows_no_foreign_toolpaths_for_our_job_or_another_print(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    job_id = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    old = env.store.open_print(("bracket", "776", "1700000000"), T0, "external")
+    _foreign_file(env.settings, old)  # an earlier print's file, not the running one's
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "job")
+    env.store.set_print_fields(row, job_id=job_id, plate=1)
+    _foreign_file(env.settings, row)
+    assert "toolpath" not in build_snapshot(*env, now=NOW)["status"]
+    env.store.close()
+
+
+def test_snapshot_ignores_a_foreign_file_that_is_not_toolpaths(tmp_path):
+    env = _env(tmp_path, gcode_start_time="1700000000")
+    row = env.store.open_print(("bracket", "777", "1700000000"), T0, "external")
+    _foreign_file(env.settings, row, b"CW")
+    assert "toolpath" not in build_snapshot(*env, now=NOW)["status"]
+    env.store.close()
+
+
+def test_foreign_toolpath_route_serves_only_a_foreign_prints_file(app_client, monkeypatch):
+    from slice_agent import toolpath
+
+    built = []
+    monkeypatch.setattr(toolpath, "build_toolpaths", lambda *a, **k: built.append(a))
+    row = app_client.store.open_print(("bracket", "777", None), T0, "external")
+    missing = app_client.get(f"/v1/prints/{row}/toolpath.bin", headers=APP)
+    assert missing.status_code == 404 and missing.json()["error"] == "траекторий этой печати нет"
+    assert str(app_client.settings.data_dir) not in missing.text
+    assert not any((app_client.settings.data_dir / "foreign").glob("*.toolpath.bin")) and built == []  # never built here
+    _foreign_file(app_client.settings, row)
+    r = app_client.get(f"/v1/prints/{row}/toolpath.bin", headers=APP)
+    assert r.status_code == 200 and r.content == FOREIGN_CWTP and r.headers["cache-control"] == "no-store"
+    assert app_client.get("/v1/prints/0/toolpath.bin", headers=APP).status_code == 404
+    assert app_client.get("/v1/prints/9999/toolpath.bin", headers=APP).status_code == 404
+    assert app_client.get(f"/v1/prints/{row}/toolpath.bin",
+                          headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}).status_code == 403
+    job_id = app_client.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    ours = app_client.store.open_print(("hook", "778", None), T0, "job")
+    app_client.store.set_print_fields(ours, job_id=job_id)
+    _foreign_file(app_client.settings, ours)
+    assert app_client.get(f"/v1/prints/{ours}/toolpath.bin", headers=APP).status_code == 404  # our job: its own route
+
+
+def test_snapshot_gives_the_toolpath_size(tmp_path):
+    env = _env(tmp_path)
+    drawn = env.store.add_job("bracket", "part", "{}", "a" * 64, T0)
+    bare = env.store.add_job("hook", "part", "{}", "b" * 64, T0)
+    for job_id, name in ((drawn, "bracket-1-p1.gcode.3mf"), (bare, "hook-2-p1.gcode.3mf")):
+        env.store.update_job(job_id, status="sliced", sliced_file=name, result_json="{}")
+    folder = job_dir(env.settings, drawn)
+    folder.mkdir(parents=True)
+    (folder / "toolpath.bin").write_bytes(b"CWTP" + b"\0" * 2048)
+    jobs = {j["id"]: j["toolpath_kb"] for j in build_snapshot(*env, now=NOW)["jobs"]}
+    assert jobs == {drawn: 3, bare: None}  # 2052 bytes: rounded up
+    env.store.close()
+
+
+def test_snapshot_slot_spool_has_its_net_grams(api_env):
+    spool = api_env.store.add_spool("SUNLU", "PETG", "синий", "#3C74C9", None, 500.0, 1000.0)
+    api_env.store.map_slot(0, 1, spool)
+    slots = {s["slot"]: s for s in build_snapshot(*api_env, now=NOW)["slots"]}
+    assert slots[2]["spool"]["net_g"] == 1000 and slots[2]["spool"]["remaining_g"] == 1000
+
+
+# -- the printer's step within a print (stg_cur) ---------------------------------------------------------------
+
+
+def test_snapshot_names_the_printers_step(tmp_path):
+    for code, want in ((11, {"code": 11, "text": "Определение пластины"}), (0, {"code": 0, "text": "Печать"}),
+                       (2, {"code": 2, "text": "Нагрев стола"}), (99, {"code": 99, "text": "Подготовка"}),
+                       (-1, None), (255, None), (None, None)):
+        env = _env(tmp_path / str(code), stage=code)
+        assert build_snapshot(*env, now=NOW)["status"]["stage"] == want, code
+        env.store.close()
+
+
+def test_stage_texts_have_no_dash_or_semicolon():
+    from bambu_mcp.app_api import STAGE_TEXTS
+
+    assert all("—" not in t and ";" not in t and t for t in STAGE_TEXTS.values())

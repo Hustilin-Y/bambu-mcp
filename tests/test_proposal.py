@@ -314,6 +314,19 @@ def test_render_sliced_unknown_filament_price():
     assert "🧵 пластик: цена неизвестна" in text and "💰 итого 1.68 грн" in text
 
 
+def test_render_sliced_shows_the_compiler_line_before_the_warnings():
+    cost = _cost(14.0, 100.2, 0.39)
+    plates = [{"index": 1, "minutes": 100.2, "grams": {"PETG": 14.04}}]
+    choice = replace(CHOICE, warning="⚠️ слот не тот")
+    compiler = {"lines": ["шов в канале"], "rules": {}}
+    lines = _unescape(render_sliced(_job("part"), plates, [cost], settings=SETTINGS, slot_choice=choice,
+                                    plate_type="Textured PEI Plate", compiler=compiler)).split("\n")
+    assert lines[-2:] == ["🧩 Компилятор: шов в канале", "⚠️ слот не тот"]
+    plain = render_sliced(_job("part"), plates, [cost], settings=SETTINGS, slot_choice=choice,
+                          plate_type="Textured PEI Plate")
+    assert "Компилятор" not in plain
+
+
 def test_render_sliced_kit_lists_plates_and_total():
     raw = _raw("kit")
     amort = Amortization(date(2024, 6, 1), 30000.0, 5000.0, 2.0, "UAH")
@@ -916,3 +929,156 @@ def test_proposal_says_the_layer_is_kept_or_warns():
     (other,) = _layer_lock_lines(SimpleNamespace(manifest=m, settings={"layer_height": 0.12}))
     assert other.startswith("⚠️") and "0.12" in other
     assert _layer_lock_lines(SimpleNamespace(manifest=_locked_manifest(locked=()), settings={})) == []
+
+
+# -- lint lines in the slice summary --------------------------------------------------
+
+_LINT = {
+    "layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 0, "slowed_ranges_mm": [],
+    "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0,
+}
+_ONE_PLATE = [{"index": 1, "minutes": 100.2, "grams": {"PETG": 14.04}}]
+
+
+def _sliced(lint, plates=_ONE_PLATE, job=None, costs=None):
+    costs = costs or [_cost(14.0, 100.2, 0.39) for _ in plates]
+    return _unescape(render_sliced(job or _job("part"), plates, costs, settings=SETTINGS, slot_choice=CHOICE,
+                                   plate_type="Textured PEI Plate", lint=lint))
+
+
+def test_summary_slowed_line():
+    lint = {"1": {**_LINT, "slowed_layers": 12, "slowed_ranges_mm": [[8.0, 15.0], [20.5, 22.25]]}}
+    lines = _sliced(lint).split("\n")
+    assert lines[-1] == ("⚠️ 12 из 40 слоёв печатаются медленнее ради охлаждения (8–15, 20.5–22.25 мм): "
+                         "на стенке может проступить полоса")
+
+
+def test_summary_flow_line():
+    lint = {"1": {**_LINT, "over_flow_moves": 5}}
+    assert _sliced(lint).split("\n")[-1] == "⚠️ 5 движений быстрее предела расхода 12 мм³/с: подача может не успевать"
+
+
+def test_summary_both_lines_and_no_forbidden_chars():
+    lint = {"1": {**_LINT, "slowed_layers": 2, "slowed_ranges_mm": [[1, 2]], "over_flow_moves": 1}}
+    text = _sliced(lint)
+    assert text.count("⚠️") == 2 and "—" not in text and ";" not in text
+
+
+def test_summary_silent_without_lint():
+    plain = _sliced(None)
+    assert "⚠️" not in plain
+    assert _sliced({"1": _LINT}) == plain  # clean
+    assert _sliced({}) == plain  # the plate could not be read
+
+
+def test_summary_lint_lines_follow_the_slot_warning():
+    choice = SlotChoice(0, 2, 1, "в слоте PLA", tray_type="PETG", color_name="чёрный", remaining_g=310.0)
+    lint = {"1": {**_LINT, "over_flow_moves": 5}}
+    text = _unescape(render_sliced(_job("part"), _ONE_PLATE, [_cost(14.0, 100.2, 0.39)], settings=SETTINGS,
+                                   slot_choice=choice, plate_type="Textured PEI Plate", lint=lint))
+    assert text.split("\n")[-1].startswith("⚠️ 5 движений")
+
+
+def test_summary_lint_nulls_do_not_crash_and_print_the_right_lines():
+    nulls = {**_LINT, "outer_wall_mm_s": None, "flow_limit_mm3_s": None, "max_flow_mm3_s": None}
+    assert "⚠️" not in _sliced({"1": {**nulls, "over_flow_moves": 4}})  # moves without a known limit: no line
+    text = _sliced({"1": {**nulls, "slowed_layers": 2, "slowed_ranges_mm": [[1, 2]]}})
+    assert "2 из" in text and "быстрее предела" not in text
+    assert "быстрее предела" not in _sliced({"1": {**_LINT, "over_flow_moves": 0}})
+
+
+def test_summary_kit_names_the_plate():
+    plates = [{"index": 1, "minutes": 40, "grams": {"PETG": 14.0}}, {"index": 2, "minutes": 40, "grams": {"PETG": 14.0}}]
+    lint = {"2": {**_LINT, "over_flow_moves": 5}}
+    text = _sliced(lint, plates, _job("kit", _raw("kit")))
+    assert text.split("\n")[-1] == ("⚠️ Пластина 2: 5 движений быстрее предела расхода 12 мм³/с: "
+                                    "подача может не успевать")
+
+
+@pytest.mark.parametrize("n, layers_word, moves_word", [
+    (1, "слоя", "движение"), (3, "слоёв", "движения"), (5, "слоёв", "движений"), (21, "слоя", "движение"),
+    (11, "слоёв", "движений"),
+])
+def test_summary_lint_words_agree_with_the_numbers(n, layers_word, moves_word):
+    lint = {"1": {**_LINT, "layers": n, "slowed_layers": 1, "slowed_ranges_mm": [[1, 2]], "over_flow_moves": n}}
+    text = _sliced(lint)
+    assert f"1 из {n} {layers_word} печатаются" in text
+    assert f"{n} {moves_word} быстрее предела" in text
+
+
+# -- abrasive spools the nozzle cannot take (stage 2, Task 4) ---------------------------------
+
+REASON = "⛔ причина"
+
+
+def _two_pla():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PLA"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PLA", "синий")}
+    return trays, spools
+
+
+def test_pick_slot_skips_refused_for_plain_one():
+    trays, spools = _two_pla()
+    choice = pick_slot(trays, spools, "PLA", "белый", refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot, choice.warning) == (0, 1, None)
+
+
+def test_pick_slot_only_refused_left():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert choice.ams is None and choice.slot is None and choice.warning == REASON
+
+
+def test_pick_slot_only_refused_loaded_and_no_match():
+    trays = (_tray(0, 0, "PETG"),)
+    spools = {(0, 0): _preset_spool(1, "PETG", "белый")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert choice.ams is None and choice.warning == REASON
+
+
+def test_pick_slot_mismatch_fallback_skips_refused():
+    trays = (_tray(0, 0, "PETG"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PETG", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot) == (0, 1) and "Нужен PLA" in choice.warning
+
+
+def test_forced_refused_slot_kept_with_reason():
+    trays, spools = _two_pla()
+    choice = pick_slot(trays, spools, "PLA", None, forced=(0, 0), refused={(0, 0): REASON})
+    assert (choice.ams, choice.slot) == (0, 0) and choice.warning == REASON
+
+
+def test_forced_refused_slot_joins_the_mismatch_warning_and_the_reason():
+    trays = (_tray(0, 0, "PLA"), _tray(0, 1, "PETG"))
+    spools = {(0, 0): _preset_spool(1, "PLA", "белый"), (0, 1): _preset_spool(2, "PETG", "синий")}
+    choice = pick_slot(trays, spools, "PLA", None, forced=(0, 1), refused={(0, 1): REASON})
+    assert choice.warning == "⚠️ Нужен PLA, а выбран слот 2 PETG: печать будет из PETG\n" + REASON
+
+
+def test_usable_slots_mark_refused_ones_and_keep_them():
+    trays, spools = _two_pla()
+    usable = usable_slots(trays, spools, {(0, 1): REASON})
+    assert [(u.number, u.refused) for u in usable] == [(1, None), (2, REASON)]
+    assert [u.refused for u in usable_slots(trays, spools)] == [None, None]
+
+
+def test_multi_colour_one_refused_does_not_refuse_others():
+    trays, spools = _ams_three()
+    trays, spools = [trays[0], trays[2]], {k: v for k, v in spools.items() if k != (0, 2)}  # white and red only
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {}, {(0, 3): REASON})
+    assert (got[1].ams, got[1].slot, got[1].warning) == (0, 0, None)
+    assert got[3].ams is None and got[3].warning == REASON
+
+
+def test_multi_colour_refused_slot_not_taken_when_another_fits():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE], {}, {(0, 0): REASON})
+    assert (got[1].ams, got[1].slot) == (0, 2)
+
+
+def test_multi_colour_forced_refused_slot_keeps_the_reason():
+    trays, spools = _ams_three()
+    got = pick_slots(trays, spools, [WHITE, DARK_RED], {1: (0, 0)}, {(0, 0): REASON})
+    assert (got[1].ams, got[1].slot, got[1].warning) == (0, 0, REASON)

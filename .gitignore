@@ -14,5 +14,8 @@ spike/dm/
 spike/cube.gcode.3mf
 /hms*.json
 
+# the owner's private logo for the tab: it lives on workshop in ~/.config/bambu/, never in the repo
+tab-logo.*
+
 # the tab app's dependencies (npm ci in multiclaude/addon/tab)
 multiclaude/addon/tab/node_modules/

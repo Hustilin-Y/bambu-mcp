@@ -57,10 +57,6 @@ class AppClient:
     def snapshot(self):
         return self.get_json("/v1/snapshot")
 
-    def models(self):
-        """The 3D catalog: {"models": [...]}."""
-        return self.get_json("/v1/models")
-
     def capabilities(self):
         return self.get_json("/v1/capabilities")
 

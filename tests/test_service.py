@@ -17,7 +17,9 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from bambu_mcp import jobs as jobs_module
-from bambu_mcp import mcp_server
+from bambu_mcp import app_api, mcp_server
+from bambu_mcp import service as service_module
+from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.evaluation import GOALS
 from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced
@@ -26,6 +28,7 @@ from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotif
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
 from bambu_mcp.printer.link import LinkStatus, PrinterNotConnected, tray_setting
 from bambu_mcp.printer.state import PrinterState, Tray
+from bambu_mcp.passport import passport
 from bambu_mcp.printgate import gate_hash
 from bambu_mcp.proposal import SlotChoice, SlotUnusable, predict_cost
 from bambu_mcp.service import (
@@ -35,15 +38,19 @@ from bambu_mcp.service import (
     sliced_on_server,
     ControlRefused,
     JobBusy,
+    OLD_AGENT_COMPILE_TEXT,
+    PlateRefRefused,
     PrepareResult,
     PrintRefused,
     Service,
     build_notifier,
     notify_dedupe,
+    roles_on,
 )
 from bambu_mcp.slicer import FetchError, SliceOutcome, WakeError
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import SentRef
+from roles_fixtures import part as role_part
 
 FIXTURES = Path(__file__).parent / "fixtures" / "p2s"
 T0 = datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
@@ -138,7 +145,7 @@ class Harness:
     def __init__(self, store: Store, clock: Clock, notifier: RecordingNotifier, tmp: Path) -> None:
         self.store, self.clock, self.notifier = store, clock, notifier
         self.links: list[FakeLink] = []
-        self.settings = Settings(data_dir=tmp)
+        self.settings = Settings(data_dir=tmp, ask_fit=True)  # most tests count the fit question
         self.service: Service | None = None
         self.task: asyncio.Task | None = None
         self.sleep = asyncio.sleep
@@ -146,6 +153,8 @@ class Harness:
         self.waker = None
         self.link_class = FakeLink
         self.service_kwargs: dict = {}
+        self.camera_image: bytes | None = JPEG  # what the fake camera returns
+        self.camera_delay = 0.0
 
     def _factory(self, on_report, on_status) -> FakeLink:
         link = self.link_class(on_report, on_status)
@@ -154,7 +163,9 @@ class Harness:
 
     async def start(self) -> Service:
         async def camera() -> bytes | None:
-            return JPEG
+            if self.camera_delay:
+                await asyncio.sleep(self.camera_delay)
+            return self.camera_image
 
         self.service = Service(
             SECRETS,
@@ -817,7 +828,7 @@ async def test_cost_failure_still_sends_finished_and_questions(tmp_path):
     assert "✅ Печать завершена" in heads
     finished = next(m for m in h.notifier.sent if m["text"].startswith("✅"))
     assert "Длительность" in finished["text"] and "итого" not in finished["text"]
-    assert any(m["text"].startswith("Как села деталь") for m in h.notifier.sent)
+    assert not any(m["text"].startswith("Как села деталь") for m in h.notifier.sent)  # ask_fit is off
     await h.stop()
     store.close()
 
@@ -980,6 +991,7 @@ async def test_times_follow_the_configured_timezone(harness):
 
 
 async def test_job_name_is_escaped_in_questions(harness):
+    harness.settings = Settings(data_dir=harness.settings.data_dir, ask_fit=True)
     await harness.start()
     for name in ("running_layer0", "running_layer2", "finish"):
         payload = report(name)
@@ -1115,6 +1127,7 @@ def job_service(tmp_path, slicer=None, waker=None, *, configured=True, sleep=Non
 async def test_propose_sends_the_summary_with_slice_and_change_buttons(tmp_path):
     service, store, notifier = job_service(tmp_path)
     spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     await service.propose(job.id)
     await drain(service)
@@ -1193,7 +1206,7 @@ async def test_proposal_says_when_a_price_is_in_another_currency(tmp_path):
 
 async def test_propose_warns_when_the_spool_has_no_filament_preset(tmp_path):
     service, store, notifier = job_service(tmp_path)
-    add_spool(store, preset=None)
+    store.update_spool(add_spool(store, preset=None), last_dried_on=T0.date().isoformat())  # no drying line
     job = add_job(store, service._settings)
     await service.propose(job.id)
     await drain(service)
@@ -1869,7 +1882,7 @@ async def test_fallback_goal_keeps_the_hints(tmp_path):
 
 async def test_explicit_setting_breaking_the_goal_rule_is_warned(tmp_path):
     service, store, notifier = job_service(tmp_path)
-    add_spool(store)
+    store.update_spool(add_spool(store), last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     assert "⚠️" not in await service.propose(job.id, goal="fit")
     await drain(service)
@@ -2653,6 +2666,7 @@ class PrintLink(FakeLink):
         self.refuse = False
         self.after_send: Exception | None = None  # raised once the project_file is out
         self.echo = False  # answer a project_file with its echo first, as the printer does
+        self.finish_push = False  # then a status push still in FINISH naming the new job (2026-12-06)
         self.events: list[str] = []
 
     def request_full_report(self) -> None:
@@ -2664,6 +2678,15 @@ class PrintLink(FakeLink):
         if self.refuse:
             raise PrinterNotConnected("printer link is not connected, nothing was sent")
         self.events.append("pause")
+
+    def set_bed_temp(self, target: int) -> dict:
+        if self.refuse:
+            raise PrinterNotConnected("printer link is not connected, nothing was sent")
+        from bambu_mcp.printer.link import bed_temp_setting
+
+        payload = bed_temp_setting(target)  # ValueError out of range, as the real link
+        self.events.append(f"bed:{target}")
+        return payload
 
     def resume(self) -> None:
         if self.refuse:
@@ -2686,6 +2709,11 @@ class PrintLink(FakeLink):
             self.on_report({"print": {
                 "command": "project_file", "sequence_id": "1", "result": "success", "param": "Metadata/plate_1.gcode",
                 "subtask_name": fields["subtask_name"], "task_id": fields["task_id"],
+            }})
+        if self.finish_push:
+            self.on_report({"print": {
+                "command": "push_status", "gcode_state": "FINISH",
+                "task_id": fields["task_id"], "subtask_name": fields["subtask_name"],
             }})
         if self.answer is not None:
             self.on_report({"print": {
@@ -2874,7 +2902,7 @@ async def test_print_confirmation_shows_breakdown(harness):
         "🛠 амортизация: не задана",
         "💰 итого 9.57 грн",
     ]
-    assert lines[-1].startswith("Проверь, что стол чистый")
+    assert lines[-1].startswith("Проверить стол не удалось: нет снимка пустого стола")  # no reference here
 
 
 async def test_prepare_refused_lists_reasons_and_sends_nothing(harness):
@@ -2953,6 +2981,31 @@ async def test_a_start_after_a_finished_print_is_announced_once(harness):
     printer["print"].update(gcode_state="FINISH", subtask_name="last-job-1-p1", task_id="1795858419")
     link = harness.links[-1]
     link.echo, link.answer = True, "PREPARE"
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await until(lambda: harness.store.outbox_count() == 0)
+
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+
+    task_id = link.projects[0]["task_id"]
+    name = link.projects[0]["subtask_name"]
+    await harness.feed_report({"print": {
+        "command": "push_status", "gcode_state": "RUNNING", "subtask_name": name, "task_id": task_id,
+        "mc_percent": 0, "layer_num": 0, "total_layer_num": 50,
+    }})
+    await until(lambda: harness.store.outbox_count() == 0)
+    started = [m for m in harness.notifier.sent if "Печать началась" in m["text"]]
+    assert len(started) == 1
+    assert plain(started[0]["buttons"])[0] == [(f"pause:{task_id}", "⏸ Пауза"), (f"stop:ask:{task_id}", "Остановить…")]
+
+
+async def test_a_new_job_named_in_a_finish_push_is_announced_once(harness):
+    # 2026-12-06, job 58: a status push still in FINISH already named the new job, then PREPARE came.
+    # The detector held the start a report, so the press fallback announced it and the event did too.
+    service, job, printer = await print_harness(harness)
+    printer["print"].update(gcode_state="FINISH", subtask_name="last-job-1-p1", task_id="1795858419")
+    link = harness.links[-1]
+    link.finish_push, link.answer = True, "PREPARE"
     cid = (await service.prepare_print(job.id)).confirm_id
     await until(lambda: harness.store.outbox_count() == 0)
 
@@ -3152,6 +3205,19 @@ async def test_kit_print_button_asks_for_plate(harness):
     assert (project["plate"], project["md5"]) == (2, MD5_2.lower())
 
 
+async def test_one_plate_kit_print_button_asks_nothing(harness):
+    _service, job, _printer = await print_harness(harness, kit=True, plates=PART_PLATES)
+    result = json.loads(job.result_json)
+    result["plates"] = result["plates"][:1]
+    harness.store._conn().execute("UPDATE jobs SET result_json = ? WHERE id = ?", (json.dumps(result), job.id))
+    harness.store._conn().commit()
+    await press(harness, f"job:{job.id}:print", "m5")
+    await until(lambda: any(b.id.startswith("start:") for m in harness.notifier.sent for row in m["buttons"] for b in row))
+    (confirmation,) = harness.notifier.sent  # straight to the confirmation, no plate question
+    cid = confirmation["buttons"][0][0].id.split(":")[1]
+    assert harness.store.confirmation(cid).plate == 1
+
+
 @pytest.mark.parametrize(
     ("result", "text"),
     [(False, "не проснулся"), (WakeError("unreachable", "the gateway did not answer"), "шлюз не ответил")],
@@ -3181,6 +3247,122 @@ async def test_started_print_matched_by_journal(harness):
     assert (row.source, row.job_id, row.plate, row.spool_id) == ("job", job.id, 1, harness.spool)
     assert row.grams == pytest.approx(14.0)
     assert harness.store.spools()[0].remaining_g == pytest.approx(986.0)
+
+
+VERSION_REPORT = {"info": {"command": "get_version", "module": [{"name": "ota", "sw_ver": "01.03.00.00"}]}}
+
+
+async def start_print(harness, service, job) -> None:
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+
+
+async def test_start_records_flags_and_firmware(harness):
+    service, job, _printer = await print_harness(harness)
+    await harness.feed_report(VERSION_REPORT)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware == "01.03.00.00"
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_without_firmware_records_null(harness):
+    service, job, _printer = await print_harness(harness)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.firmware is None
+    assert json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+def _set_result(harness, job, **extra):
+    result = json.loads(harness.store.job(job.id).result_json)
+    harness.store.update_job(job.id, result_json=json.dumps({**result, **extra}))
+
+
+async def test_start_records_the_printed_slice_and_a_reslice_does_not_change_the_passport(harness):
+    service, job, _printer = await print_harness(harness)
+    _set_result(harness, job, slicer_version="02.08.02.61", process_set="bmcp-process",
+                filament_presets=[{"index": 1, "name": "BMCP PETG"}], lint={"1": {"layers": 5}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 1 and snap["lint"] == {"layers": 5} and snap["slicer_version"] == "02.08.02.61"
+    assert snap["file_sha256"] == job.file_sha256 and snap["nozzle"] == "0.4"
+    assert {"settings", "explicit", "named_set", "plate_type"} <= set(snap)
+    before = passport(harness.store, row.id)
+    _set_result(harness, job, slicer_version="99.0", filament_presets=[{"index": 1, "name": "NEW"}],
+                lint={"1": {"layers": 99}})
+    after = passport(harness.store, row.id)
+    assert after == before and after["slice_source"] == "print"
+    assert after["slicer"]["version"] == "02.08.02.61" and after["lint"] == {"layers": 5}
+
+
+async def test_kit_print_snapshot_holds_only_its_plates_lint(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert json.loads(row.slice_json)["lint"] == {"layers": 5}
+    assert passport(harness.store, row.id)["lint"] == {"layers": 5}
+
+
+async def test_kit_print_started_on_plate_two_snapshots_plate_two(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    cid = (await service.prepare_print(job.id, plate=2)).confirm_id
+    await press(harness, f"start:{cid}:go")
+    assert await pressed_to_the_end(harness, cid) == "started"
+    (row,) = harness.store.history(None, 10)
+    snap = json.loads(row.slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
+async def test_kit_print_with_an_unknown_plate_has_no_lint_until_the_journal_learns_it(harness):
+    service, job, _printer = await print_harness(harness, kit=True)
+    _set_result(harness, job, lint={"1": {"layers": 5}, "2": {"layers": 7}})
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    harness.store.set_print_fields(row.id, plate=None)  # the printer never said which plate
+    snap = service._slice_snapshot(row.id)  # no plate from the printer, none sent known
+    harness.store.set_print_fields(row.id, slice_json=json.dumps(snap))
+    row = harness.store.print_by_id(row.id)
+    assert snap["plate"] is None and snap["lint"] is None and snap["nozzle"] == "0.4"
+    assert passport(harness.store, row.id)["lint"] is None
+    service._journal._fill_snapshot_plate(row, harness.store.job(job.id), 2)  # learnt at the end
+    snap = json.loads(harness.store.print_by_id(row.id).slice_json)
+    assert snap["plate"] == 2 and snap["lint"] == {"layers": 7}
+
+
+async def test_start_survives_a_failing_snapshot_and_keeps_the_flags(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "slice_json" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert row.slice_json is None and json.loads(row.start_flags) == harness.settings.profile.print_flags
+
+
+async def test_start_survives_a_failing_passport_write(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    real = harness.store.set_print_fields
+
+    def failing(print_id, **fields):
+        if "start_flags" in fields or "firmware" in fields:
+            raise RuntimeError("disk")
+        return real(print_id, **fields)
+
+    monkeypatch.setattr(harness.store, "set_print_fields", failing)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert (row.source, row.job_id) == ("job", job.id)
+    assert (row.firmware, row.start_flags) == (None, None)
 
 
 async def test_print_cache_keeps_twenty_files_and_a_pending_ones(harness):
@@ -3298,6 +3480,30 @@ STOP_GO_TEXT = "Да, остановить"
 async def running(harness, printer: dict, *, task_id: str = "777", name: str = "other-print", state: str = "RUNNING"):
     printer["print"].update(gcode_state=state, task_id=task_id, subtask_name=name)
     await harness.feed_report(printer)
+
+
+async def test_bed_temp_only_while_no_print_runs(harness):
+    service, _job, printer = await print_harness(harness)
+    link = harness.links[-1]
+    result = await service.set_bed_temp(55)  # IDLE
+    assert result["target_c"] == 55 and result["state"] == "IDLE"
+    assert harness.events.count("bed:55") == 1
+    with pytest.raises(ControlRefused) as info:
+        await service.set_bed_temp(111)
+    assert "nothing was sent" in str(info.value)
+    for state in ("RUNNING", "PAUSE"):
+        await running(harness, printer, state=state)
+        with pytest.raises(ControlRefused) as info:
+            await service.set_bed_temp(0)
+        assert state in str(info.value) and "nothing was sent" in str(info.value)
+    assert "bed:0" not in harness.events
+    await running(harness, printer, state="FINISH")
+    assert (await service.set_bed_temp(0))["target_c"] == 0
+    link.refuse = True
+    with pytest.raises(ControlRefused) as info:
+        await service.set_bed_temp(55)
+    assert "not connected" in str(info.value)
+    assert harness.events.count("bed:55") == 1
 
 
 async def test_pause_only_while_running(harness):
@@ -4248,6 +4454,7 @@ async def test_prepare_keeps_the_checklist_facts_with_the_confirmation(harness):
     service, job, _printer = await print_harness(harness)
     cid = (await service.prepare_print(job.id)).confirm_id
     facts = json.loads(harness.store.confirmation(cid).payload_json)["facts"]
+    assert facts.pop("plate_check")["reason"] == "no_reference"  # the empty-plate check's verdict
     assert facts == {
         "job_id": job.id, "name": job.name, "plate": 1, "slot": 1, "material": facts["material"],
         "color": "белый", "color_hex": "#FFFFFF", "grams": 14.0, "spool_grams": 1000,
@@ -4369,6 +4576,7 @@ async def _foreign_print(harness, fetcher, *, sdcard=True, name="Spool Ring", pe
     await _printing(harness, printer, task_id="5693", name=name)
     row = harness.store.history(None, 1)[0]
     await until(lambda: harness.store.print_by_id(row.id).plan_note is not None or harness.store.print_by_id(row.id).plan_g is not None)
+    await until(lambda: not service._plan_tasks)  # its toolpaths too: the file goes after them
     printer["print"].update(mc_percent=percent)
     await running(harness, printer, task_id="5693", name=name, state=state)
     await until(lambda: harness.store.outbox_count() == 0)
@@ -4424,6 +4632,112 @@ async def test_our_own_print_never_reads_the_stick(harness):
     await _printing(harness, printer, task_id="5693", name=name)
     await asyncio.sleep(0.05)
     assert fetcher.calls == []
+
+
+# -- toolpaths of a print started elsewhere (plan 2026-12-03-print-tab-visual, Task 13) --------------------
+
+PATHS_GCODE = """; HEADER_BLOCK_START
+G90
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+G1 Z0.2
+; FEATURE: Outer wall
+G1 X20 Y10 E0.5
+G1 X20 Y20 E0.5
+"""
+
+
+def sliced_with_paths(gcode: str = PATHS_GCODE) -> bytes:
+    """sliced_bytes' one-plate file with G-code that draws."""
+    src = zipfile.ZipFile(io.BytesIO(sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))))
+    buf = io.BytesIO()
+    with src, zipfile.ZipFile(buf, "w") as z:
+        for name in src.namelist():
+            z.writestr(name, gcode if name == "Metadata/plate_1.gcode" else src.read(name))
+    return buf.getvalue()
+
+
+def _paths_of(harness, print_id: int) -> Path:
+    return harness.settings.data_dir / "foreign" / f"print-{print_id}.toolpath.bin"
+
+
+async def test_foreign_print_gets_its_toolpaths_from_the_same_file(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    harness.settings.data_dir.joinpath("foreign").mkdir(parents=True, exist_ok=True)
+    old = _paths_of(harness, 999)
+    old.write_bytes(b"CWTPold")  # an earlier print started elsewhere
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    assert row.plan_g == 20.0 and len(fetcher.calls) == 1  # one fetch for the grams and the toolpaths
+    assert _paths_of(harness, row.id).read_bytes()[:4] == b"CWTP"
+    assert not old.exists()  # only the current print's file stays
+    assert sorted(p.name for p in (harness.settings.data_dir / "foreign").iterdir()) == [f"print-{row.id}.toolpath.bin"]
+    status = app_api.build_snapshot(service, harness.store, harness.settings, harness.clock.now.timestamp())["status"]
+    assert status["toolpath_print"] == row.id and status["toolpath_plate"] == 1 and status["job_id"] is None
+
+
+async def test_foreign_toolpaths_are_built_once_per_print(harness, monkeypatch):
+    calls = []
+    real = service_module.foreign_toolpaths
+
+    def counted(*a):
+        calls.append(a[2])
+        return real(*a)
+
+    monkeypatch.setattr(service_module, "foreign_toolpaths", counted)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    await service._build_foreign_paths(row.id, Path("never-read"), harness.settings.data_dir / "foreign")
+    assert calls == [row.id]
+
+
+async def test_a_foreign_file_read_at_the_end_draws_no_toolpaths(harness):
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    service, _job, printer = await print_harness(harness)
+    service._fetcher = fetcher
+    printer["print"].update(mc_percent=10)
+    printer["print"]["ams"]["tray_now"] = "0"
+    await _printing(harness, printer, task_id="5693", name="Spool Ring")
+    row = harness.store.history(None, 1)[0]
+    await until(lambda: not service._plan_tasks and harness.store.print_by_id(row.id).plan_g is not None)
+    _paths_of(harness, row.id).unlink()
+    service._paths_for = None  # as after a restart mid-print
+    harness.store.set_print_fields(row.id, plan_g=None)
+    printer["print"].update(mc_percent=100)
+    await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")
+    await until(lambda: harness.store.print_by_id(row.id).grams is not None)
+    await until(lambda: not service._plan_tasks)
+    assert len(fetcher.calls) == 2 and not _paths_of(harness, row.id).exists()
+
+
+async def test_foreign_toolpaths_over_the_file_cap_are_skipped_and_logged_once(harness, monkeypatch, caplog):
+    from bambu_mcp import foreign
+
+    monkeypatch.setattr(foreign, "TOOLPATH_MAX_FILE", 100)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    with caplog.at_level(logging.WARNING):
+        _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_g == 20.0  # the grams do not wait on the toolpaths
+    assert not _paths_of(harness, row.id).exists()
+    assert caplog.text.count(f"print {row.id}: toolpaths not written") == 1
+
+
+async def test_foreign_toolpaths_over_the_segment_cap_are_not_written(harness, monkeypatch):
+    from bambu_mcp import foreign
+
+    monkeypatch.setattr(foreign, "TOOLPATH_SEGMENTS", 1)
+    fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_with_paths()})
+    _service, row = await _foreign_print(harness, fetcher)
+    assert row.plan_g == 20.0 and not _paths_of(harness, row.id).exists()
+
+
+async def test_foreign_fetch_failure_builds_no_toolpaths(harness):
+    fetcher = FakeFetcher({}, error=RuntimeError("boom"))
+    service, row = await _foreign_print(harness, fetcher, state="RUNNING")
+    assert row.plan_note == "ftps_failed"
+    assert not any((harness.settings.data_dir / "foreign").glob("*.toolpath.bin"))
+    status = app_api.build_snapshot(service, harness.store, harness.settings, harness.clock.now.timestamp())["status"]
+    assert "toolpath" not in status  # the stage stays on the camera frame
 
 
 # -- mid-print progress and "📷 Снимок сейчас" (2026-11-29) -------------------------
@@ -4523,6 +4837,7 @@ async def test_foreign_print_whose_start_was_missed_reads_its_file_at_the_end(ha
     await _printing(harness, printer, task_id="5693", name="Spool Ring")
     row = harness.store.history(None, 1)[0]
     await until(lambda: harness.store.print_by_id(row.id).plan_g is not None)
+    await until(lambda: not service._plan_tasks)
     harness.store.set_print_fields(row.id, plan_g=None)  # as if the service restarted before reading
     printer["print"].update(mc_percent=100)
     await running(harness, printer, task_id="5693", name="Spool Ring", state="FINISH")
@@ -4975,6 +5290,42 @@ async def test_linked_spool_slices_with_its_generated_preset(tmp_path):
     store.close()
 
 
+async def test_sliced_result_records_presets(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    link_spool(store, add_spool(store))
+    calibrate(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    (entry,) = json.loads(job.result_json)["filament_presets"]
+    assert entry["index"] == 1 and entry["name"] == "BMCP SUNLU PETG black @P2S 0.4"
+    assert re.fullmatch(r"[0-9a-f]{64}", entry["values_sha256"])
+    (res,) = service._plan(job, None, "standard").resolutions
+    canonical = json.dumps({"base": res.base, "values": res.overrides()}, sort_keys=True, separators=(",", ":"))
+    assert entry["values_sha256"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    store.close()
+
+
+async def test_sliced_result_records_unlinked_presets_as_null(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["filament_presets"] == [{"index": 1, "name": None, "values_sha256": None}]
+    store.close()
+
+
+async def test_multi_sliced_result_records_a_preset_per_filament(tmp_path):
+    slicer = FakeSlicer(bases=frozenset({SUNLU, GENERIC}))
+    service, store, _notifier = job_service(tmp_path, slicer=slicer)
+    add_spool(store)
+    link_spool(store, add_blue_spool(store), "blue")
+    job = await service.slice_job(add_multi_job(store, service._settings).id)
+    presets = json.loads(job.result_json)["filament_presets"]
+    assert [p["index"] for p in presets] == [1, 2, 3, 4]
+    assert [p["name"] for p in presets] == [None, None, "BMCP SUNLU PETG blue @P2S 0.4", None]
+    assert presets[2]["values_sha256"] and presets[0]["values_sha256"] is None
+    store.close()
+
+
 async def test_linked_plan_carries_its_resolution(tmp_path):
     service, store, _notifier = job_service(tmp_path)
     link_spool(store, add_spool(store))
@@ -5302,7 +5653,7 @@ async def test_linked_proposal_names_the_fallback_base(tmp_path):
 
 async def test_unlinked_proposal_text_is_unchanged(tmp_path):
     service, store, _notifier = job_service(tmp_path)
-    add_spool(store)
+    store.update_spool(add_spool(store), last_dried_on=T0.date().isoformat())  # no drying line in the proposal
     job = add_job(store, service._settings)
     plan = service._plan(job, None, "standard")
     assert plan.resolutions == (None,)
@@ -5684,3 +6035,1068 @@ async def test_proposal_goes_out_without_tips_when_the_catalogue_fails(tmp_path,
     text, rows = service._proposal(job, plan)
     assert "Совет" not in text and rows
     assert "tips failed" in caplog.text
+
+
+# -- the empty-plate check (plan 2026-12-04-plate-check) -------------------------------------------
+
+from plate_frames import plate as plate_frame  # noqa: E402
+
+from bambu_mcp.plate_check import PlateCheckSettings  # noqa: E402
+from bambu_mcp.plate_refs import PlateRefs  # noqa: E402
+
+PART_ON_BED = (0.45, 0.40, 0.08, 0.10, 200)
+
+
+def with_reference(harness, plate_type="Textured PEI Plate", **kw):
+    PlateRefs.for_settings(harness.settings).save(plate_type, plate_frame(seed=1, **kw), T0.timestamp() - 3600)
+
+
+async def sent_question(harness, service, job):
+    result = await service.prepare_print(job.id)
+    await until(lambda: harness.store.outbox_count() == 0)
+    (message,) = [m for m in harness.notifier.sent if "Печатать" in m["text"]]
+    return result, message
+
+
+async def test_prepare_empty_plate_says_empty_without_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1] == "Стол пуст ✓ (по снимку). Кнопка действует 10 минут."
+    assert message["files"] == []
+    assert result.plate["status"] == "empty" and result.plate["reason"] is None
+
+
+async def test_prepare_part_on_plate_warns_with_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    frame = plate_frame(seed=2, part=PART_ON_BED)
+    harness.camera_image = frame
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1].startswith("⚠️ На столе что-то есть")
+    assert message["files"] == [("plate.jpg", frame)]
+    assert plain(message["buttons"])[0][0] == (f"start:{result.confirm_id}:go", GO_TEXT)
+    assert result.plate["status"] == "occupied" and result.plate["blocks"]
+
+
+async def test_prepare_without_reference_is_unsure_with_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    frame = plate_frame(seed=2)
+    harness.camera_image = frame
+    result, message = await sent_question(harness, service, job)
+    assert "нет снимка пустого стола для Textured PEI" in result.text
+    assert message["files"] == [("plate.jpg", frame)]
+    assert result.plate["reason"] == "no_reference"
+
+
+async def test_prepare_camera_none_is_unsure_without_frame(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = None
+    result, message = await sent_question(harness, service, job)
+    assert "камера не ответила. Посмотри на стол сам" in result.text
+    assert message["files"] == [] and result.plate["reason"] == "camera"
+
+
+async def test_prepare_camera_slow_times_out(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.settings.plate_check = PlateCheckSettings(timeout_s=0.05)
+    harness.camera_delay = 1.0
+    result, _message = await sent_question(harness, service, job)
+    assert result.plate["reason"] == "camera" and "камера не ответила" in result.text
+
+
+async def test_prepare_check_exception_never_blocks(harness, monkeypatch):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("bug in the check")
+
+    monkeypatch.setattr(service_module, "judge", boom)
+    result, message = await sent_question(harness, service, job)
+    assert result.plate["status"] == "unsure" and result.plate["reason"] == "error"
+    assert plain(message["buttons"])[0][0][1] == GO_TEXT
+
+
+async def test_prepare_light_off_is_unsure(harness):
+    service, job, printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2)
+    printer["print"]["lights_report"] = [{"node": "chamber_light", "mode": "off"}]
+    result, _message = await sent_question(harness, service, job)
+    assert result.plate["reason"] == "light_off" and "свет в камере выключен" in result.text
+
+
+async def test_prepare_check_disabled_keeps_old_line(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.settings.plate_check = PlateCheckSettings(enabled=False)
+    result, message = await sent_question(harness, service, job)
+    assert result.text.split("\n")[-1] == "Проверь, что стол чистый и пустой. Кнопка действует 10 минут."
+    assert result.plate is None and message["files"] == []
+
+
+async def test_occupied_warning_does_not_change_the_press(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    harness.camera_image = plate_frame(seed=2, part=PART_ON_BED)
+    result, message = await sent_question(harness, service, job)
+    assert message["files"]  # the question went out as a message with the bed frame
+
+    await press(harness, f"start:{result.confirm_id}:go")
+    assert await pressed_to_the_end(harness, result.confirm_id) == "started"
+    assert harness.events == ["upload", "project_file"]
+    assert len(harness.links[-1].projects) == 1
+    # The photo question is edited by its message id like a text one (service-notify keeps its picture),
+    # then «▶️ Печать началась» follows as its own message with the print's buttons and no picture.
+    assert harness.notifier.edits == [("m1", UPLOADING)]
+    started = [m for m in harness.notifier.sent if m["text"].startswith("▶️ Печать началась")]
+    assert len(started) == 1 and started[0]["files"] == []
+
+
+async def test_refused_prepare_takes_no_frame(harness):
+    service, job, printer = await print_harness(harness)
+    calls = []
+
+    async def counting_camera():
+        calls.append(1)
+        return JPEG
+
+    service._camera = counting_camera
+    printer["print"].update(gcode_state="RUNNING")
+    with pytest.raises(PrintRefused):
+        await service.prepare_print(job.id)
+    assert calls == []
+
+
+async def test_plate_frame_removed_with_the_row(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=2)
+    await sent_question(harness, service, job)
+    root = harness.settings.data_dir / service_module.ATTACHMENTS_DIR
+    assert not root.exists() or not any(root.iterdir())
+
+
+async def test_facts_carry_the_verdict_and_the_frame_is_kept_for_the_tab(harness):
+    service, job, _printer = await print_harness(harness)
+    with_reference(harness)
+    frame = plate_frame(seed=2)
+    harness.camera_image = frame
+    result, _message = await sent_question(harness, service, job)
+    payload = json.loads(harness.store.confirmation(result.confirm_id).payload_json)
+    check = payload["facts"]["plate_check"]
+    assert check["status"] == "empty" and check["plate_type"] == "Textured PEI Plate"
+    assert check["frame"] is True and check["checked_at"] == harness.clock().timestamp()
+    assert service.start_frame("m1") == frame
+    assert service.start_frame("m999") is None
+
+
+async def test_start_frame_gone_after_the_confirmation_ends(harness):
+    service, job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=2)
+    result, _message = await sent_question(harness, service, job)
+    await press(harness, f"start:{result.confirm_id}:cancel")
+    await until(lambda: harness.store.confirmation(result.confirm_id).state != "pending")
+    assert service.start_frame("m1") is None
+
+
+async def test_old_start_frames_are_swept(harness):
+    service, job, _printer = await print_harness(harness)
+    frames = harness.settings.data_dir / service_module.PLATE_FRAMES_DIR
+    frames.mkdir(parents=True, exist_ok=True)
+    old = frames / ("0" * 32 + ".jpg")
+    old.write_bytes(b"x")
+    os.utime(old, (T0.timestamp() - 7200, T0.timestamp() - 7200))
+    harness.camera_image = plate_frame(seed=2)
+    await sent_question(harness, service, job)
+    assert not old.exists()
+
+
+async def test_remember_saves_and_replaces(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=3)
+    first = await service.remember_empty_plate()
+    assert first == {"plate_type": "Textured PEI Plate", "taken_at": harness.clock().timestamp(), "replaced": False}
+    assert PlateRefs.for_settings(harness.settings).load("Textured PEI Plate")[0] == plate_frame(seed=3)
+    second = await service.remember_empty_plate("Textured PEI Plate")
+    assert second["replaced"] is True
+
+
+async def test_remember_refuses_while_printing(harness):
+    service, _job, printer = await print_harness(harness)
+    harness.camera_image = plate_frame(seed=3)
+    printer["print"].update(gcode_state="RUNNING")
+    await harness.feed_report(printer)
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "печатает" in " ".join(info.value.lines)
+    assert PlateRefs.for_settings(harness.settings).load("Textured PEI Plate") is None
+
+
+async def test_remember_refuses_dark_frame(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame(light=0.2)
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "темно" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_without_a_frame(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = None
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate()
+    assert "камера" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_unknown_plate_type(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame()
+    with pytest.raises(PlateRefRefused) as info:
+        await service.remember_empty_plate("Glass Plate")
+    assert "Glass Plate" in " ".join(info.value.lines)
+
+
+async def test_remember_refuses_during_a_start_press(harness):
+    service, _job, _printer = await print_harness(harness)
+    harness.camera_image = plate_frame()
+    await service._start_lock.acquire()
+    try:
+        with pytest.raises(PlateRefRefused):
+            await service.remember_empty_plate()
+    finally:
+        service._start_lock.release()
+
+
+async def test_sliced_result_records_lint_and_the_summary_warns(tmp_path):
+    lint = {"1": {"layers": 40, "outer_wall_mm_s": 60.0, "slowed_layers": 3, "slowed_ranges_mm": [[8.0, 15.0]],
+                  "flow_limit_mm3_s": 12.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0}}
+    outcome = replace(ok(), lint=lint)
+    service, store, notifier = job_service(tmp_path, slicer=FakeSlicer(outcome))
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] == lint
+    await drain(service)
+    assert any("3 из 40 слоёв" in m["text"] for m in notifier.sent), notifier.sent
+    store.close()
+
+
+async def test_sliced_result_lint_is_null_from_an_older_agent(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer())
+    add_spool(store)
+    job = await service.slice_job(add_job(store, service._settings).id)
+    assert json.loads(job.result_json)["lint"] is None
+    store.close()
+
+
+# -- the part compiler: role plan, directive, summary line -------------------------------------
+
+_TODAY_KEYS = {"job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type", "overrides"}
+
+
+def add_role_job(store: Store, settings: Settings, tmp_path: Path, *, sidecar: bool = True, **changes):
+    """The roles fixture box as a job: its manifest names the role map (sent with it unless ``sidecar`` is False)."""
+    folder = tmp_path / "cad"
+    folder.mkdir(exist_ok=True)
+    path, roles, manifest = role_part(folder)
+    manifest.update({"roles": "box.roles.json", **changes})
+    if manifest["roles"] is None:
+        del manifest["roles"]
+    return jobs_module.create_job_from_bytes(
+        store, settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles if sidecar else None
+    )
+
+
+def role_service(tmp_path, *, roles_default: bool, slicer=None):
+    service, store, notifier = job_service(tmp_path, slicer=slicer)
+    service._settings = replace(service._settings, roles_default=roles_default)
+    add_spool(store)
+    return service, store, notifier
+
+
+def test_roles_on_takes_the_jobs_choice_over_the_default(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    assert roles_on(job, service._settings) is False
+    assert roles_on(job, replace(service._settings, roles_default=True)) is True
+    store.update_job(job.id, compile_json=json.dumps({"roles": True, "copies": None, "tower": None}))
+    assert roles_on(store.job(job.id), service._settings) is True
+    store.update_job(job.id, compile_json=json.dumps({"roles": False, "copies": None, "tower": None}))
+    assert roles_on(store.job(job.id), replace(service._settings, roles_default=True)) is False
+    store.update_job(job.id, compile_json=json.dumps({"roles": None, "copies": 2, "tower": None}))
+    assert roles_on(store.job(job.id), replace(service._settings, roles_default=True)) is True
+    store.update_job(job.id, compile_json="not json")
+    assert roles_on(store.job(job.id), service._settings) is False
+    store.close()
+
+
+async def test_roles_off_sends_todays_job(tmp_path):  # Review Focus 4
+    service, store, notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    plain = add_role_job(store, service._settings, tmp_path, roles=None)  # the same part as before roles existed
+    await service.slice_job(job.id)
+    await service.slice_job(plain.id)
+    sent, today = (json.loads(r.to_json()) for r in service._slicer.requests)
+    assert set(sent) == _TODAY_KEYS and "outer_wall_acceleration" not in sent["overrides"]
+    assert {**sent, "job_id": None} == {**today, "job_id": None}
+    assert sent["overrides"] == json.loads(store.job(job.id).settings_json)
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: роли детали не применены (выключены)" in summary
+    assert json.loads(store.job(job.id).result_json)["compiler"]["roles"] is False
+    assert json.loads(store.job(plain.id).result_json)["compiler"] is None
+    store.close()
+
+
+async def test_roles_on_sends_the_directive_and_keeps_settings_clean(tmp_path):
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path, rules={"bed_chamfer": {"edges": 4}})
+    await service.slice_job(job.id)
+    (req,) = service._slicer.requests
+    sent = json.loads(req.to_json())
+    assert sent["compile"]["paint"]["enforce"] == [[10, 12]]
+    assert sent["compile"]["file_sha256"] == job.file_sha256 and sent["compile"]["triangles"] == 12
+    assert sent["overrides"]["outer_wall_acceleration"] == 2000
+    done = store.job(job.id)
+    assert "outer_wall_acceleration" not in json.loads(done.settings_json)
+    compiler = json.loads(done.result_json)["compiler"]
+    assert compiler["roles"] is True and compiler["role_map"] == "kept"
+    assert compiler["overrides"] == {"outer_wall_acceleration": 2000}
+    assert compiler["directive"] == sent["compile"] and compiler["rules"] == {"bed_chamfer": {"edges": 4}}
+    assert compiler["lines"][0] == "шов в канале"
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: шов в канале, " in summary and "фаска по низу (4)" in summary
+    store.close()
+
+
+def _set_bed_area(service, job, mm2):
+    from bambu_mcp.rolemap import FACTS_FILE
+
+    path = jobs_module.job_dir(service._settings, job.id) / FACTS_FILE
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    facts["cosmetic_bed_mm2"] = mm2
+    path.write_text(json.dumps(facts), encoding="utf-8")
+
+
+@pytest.mark.parametrize("roles_default", [False, True])
+async def test_proposal_suggests_a_smooth_plate_with_roles_on_or_off(tmp_path, roles_default):
+    service, store, _notifier = role_service(tmp_path, roles_default=roles_default)
+    store.add_plate("Гладкая", "Smooth PEI Plate")
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_bed_area(service, job, 400.0)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Совет: Низ детали виден: на пластине «Гладкая» он выйдет гладким." in text
+    _set_bed_area(service, job, 10.0)
+    text, _rows = service._proposal(job, service._plan(job, None, "standard"))
+    assert "Низ детали" not in text
+    store.close()
+
+
+async def test_proposal_has_no_plate_tip_when_the_owner_chose_the_plate_or_there_are_no_facts(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_bed_area(service, job, 400.0)
+    chosen = service._plan(job, {"curr_bed_type": "Textured PEI Plate"}, "standard")
+    store.update_job(job.id, explicit_json=json.dumps({"curr_bed_type": "Textured PEI Plate"}))
+    text, _rows = service._proposal(store.job(job.id), chosen)
+    assert "Низ детали" not in text
+    plain = add_job(store, service._settings)  # a readymade job has no facts
+    text, _rows = service._proposal(plain, service._plan(plain, None, "standard"))
+    assert "Низ детали" not in text
+    store.close()
+
+
+async def test_an_explicit_setting_beats_the_role_default(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id, {"outer_wall_acceleration": 5000})
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["overrides"]["outer_wall_acceleration"] == 5000 and "compile" in sent
+    assert "outer_wall_acceleration" not in json.loads(store.job(job.id).result_json)["compiler"]["overrides"]
+    store.close()
+
+
+async def test_old_agent_gets_a_clear_line(tmp_path):  # Review Focus 3
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: compile"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    store.close()
+
+
+@pytest.mark.parametrize("key", ["outer_wall_acceleration", "seam_slope_type"])
+async def test_old_agent_refusing_a_role_override_gets_the_clear_line(tmp_path, monkeypatch, key):
+    # An overrides-only role plan (no directive) reaches an agent that predates the role keys.
+    from bambu_mcp.compiler import RolePlan
+
+    old = FakeSlicer(SliceOutcome("failed", detail=f"422: unknown override: {key}"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    monkeypatch.setattr(service, "_role_plan", lambda *_a: RolePlan({key: "x"}, None, ("x",)))
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert "compile" not in json.loads(old.requests[-1].to_json())
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    assert not any("unknown override" in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_an_unknown_override_outside_the_role_plan_stays_raw(tmp_path):
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown override: wall_loops"))
+    service, store, notifier = role_service(tmp_path, roles_default=True, slicer=old)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert not any(OLD_AGENT_COMPILE_TEXT in m["text"] for m in notifier.sent)
+    assert any("unknown override: wall\\_loops" in m["text"] or "unknown override: wall_loops" in m["text"]
+               for m in notifier.sent)
+    store.close()
+
+
+# -- layering: no role key replaces a layer above role defaults ------------------------------------
+
+async def test_a_variant_key_beats_the_role_override(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, variant_json=json.dumps({"outer_wall_acceleration": 5000}))
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["overrides"]["outer_wall_acceleration"] == 5000 and "compile" in sent
+    assert "outer_wall_acceleration" not in json.loads(store.job(job.id).result_json)["compiler"]["overrides"]
+    store.close()
+
+
+async def test_a_goal_base_key_beats_the_role_override(tmp_path, monkeypatch):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    plan = service._plan(job, None, "standard", goal=("quality", None))
+    assert plan.role_plan.overrides["ironing_type"] == "topmost"  # the role default when no layer names it
+    monkeypatch.setitem(GOALS["quality"].base, "ironing_type", "no ironing")
+    plan = service._plan(job, None, "standard", goal=("quality", None))
+    assert plan.settings["ironing_type"] == "no ironing" and "ironing_type" in plan.fixed
+    assert "ironing_type" not in plan.role_plan.overrides
+    store.close()
+
+
+async def test_a_layer_lock_key_beats_the_role_override(tmp_path, monkeypatch):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    profile = {"material": "PETG", "nozzle_mm": 0.4, "layer_mm": 0.2, "layer_locked": ["magnets"]}
+    job = add_role_job(store, service._settings, tmp_path, profile=profile)
+    plan = service._plan(job, None, "standard")
+    assert plan.settings["layer_height"] == 0.2 and "layer_height" in plan.fixed
+    lock = {"layer_height": 0.2, "outer_wall_acceleration": 1000}
+    monkeypatch.setattr(service_module, "layer_lock", lambda _m: dict(lock))
+    plan = service._plan(job, None, "standard")
+    assert plan.settings["outer_wall_acceleration"] == 1000 and "outer_wall_acceleration" in plan.fixed
+    assert "outer_wall_acceleration" not in plan.role_plan.overrides
+    store.close()
+
+
+async def test_readymade_job_never_compiles(tmp_path):  # spec item 9
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_job(store, service._settings)  # no `roles` in the manifest
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert set(sent) == _TODAY_KEYS
+    assert json.loads(store.job(job.id).result_json)["compiler"] is None
+    await drain(service)
+    assert not any("Компилятор" in m["text"] for m in notifier.sent)
+    store.close()
+
+
+async def test_a_kit_never_gets_a_role_plan(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_job(store, service._settings, kind="kit", roles="desk.roles.json")  # no sidecar: a note
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert "compile" not in sent and set(sent["overrides"]) == set(json.loads(store.job(job.id).settings_json))
+    assert json.loads(store.job(job.id).result_json)["compiler"] is None
+    store.close()
+
+
+async def test_a_role_map_not_kept_says_so_in_the_summary(tmp_path):
+    service, store, notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False)
+    assert (jobs_module.job_dir(service._settings, job.id) / jobs_module.ROLES_NOTE_FILE).exists()
+    await service.slice_job(job.id)
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    await drain(service)
+    summary = next(m["text"] for m in notifier.sent if f"job:{job.id}:print" in str(m.get("buttons")))
+    assert "🧩 Компилятор: роли детали не прочитаны" in summary
+    store.close()
+
+
+async def test_print_snapshot_carries_the_compiler(harness):
+    service, job, _printer = await print_harness(harness)
+    compiler = {"roles": True, "role_map": "kept", "overrides": {}, "directive": None, "lines": ["шов в канале"],
+                "rules": {}}
+    _set_result(harness, job, compiler=compiler)
+    await start_print(harness, service, job)
+    (row,) = harness.store.history(None, 10)
+    assert json.loads(row.slice_json)["compiler"] == compiler
+    assert passport(harness.store, row.id)["compiler"] == compiler
+
+
+# -- the small-part offer: copies or a tower -----------------------------------------------------
+
+def _cooling_lint(cooling: int, layers: int = 100) -> dict:
+    return {"1": {"layers": layers, "outer_wall_mm_s": 20.0, "slowed_layers": 0, "slowed_ranges_mm": [],
+                  "flow_limit_mm3_s": 21.0, "max_flow_mm3_s": 10.0, "over_flow_moves": 0,
+                  "cooling_layers": cooling, "layer_time_s": 8.1}}
+
+
+def _summary(notifier: RecordingNotifier, job_id: int) -> dict:
+    return [m for m in notifier.sent if f"job:{job_id}:print" in str(m.get("buttons"))][-1]
+
+
+def _button_ids(message: dict) -> list[list[str]]:
+    return [[b.id for b in row] for row in message["buttons"]]
+
+
+async def _settle(service: Service) -> None:
+    while service._slice_tasks:
+        await asyncio.gather(*list(service._slice_tasks))
+    await drain(service)
+
+
+def small_service(tmp_path, cooling: int = 64, *, layers: int = 100):
+    slicer = FakeSlicer(replace(ok(), lint=_cooling_lint(cooling, layers)))
+    return role_service(tmp_path, roles_default=False, slicer=slicer)
+
+
+async def test_small_part_offer(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь: 64 % слоёв замедлены для охлаждения" in summary["text"]
+    assert _button_ids(summary) == [
+        [f"job:{job.id}:print"], [f"job:{job.id}:copies:2", f"job:{job.id}:copies:4", f"job:{job.id}:tower"],
+    ]
+    assert store.job(job.id).compile_json is None  # an offer, nothing applied unasked
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    store.close()
+
+
+async def test_offer_press_reslices_with_the_choice(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    text = service._on_job_press(Press(1, "m1", f"job:{job.id}:copies:4", T0))
+    assert text == "✂️ Режу «box» заново: 4 копии на пластине. Пришлю результат"
+    assert json.loads(store.job(job.id).compile_json) == {"roles": None, "copies": 4, "tower": None}
+    await _settle(service)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 4 and sent["compile"]["tower"] is None
+    assert sent["compile"]["paint"] == {"enforce": [], "block": []}  # roles stay off
+    summary = _summary(notifier, job.id)
+    assert "4 копии на пластине" in summary["text"]
+    assert "Мелкая деталь" not in summary["text"]  # chosen already: no second offer
+    assert _button_ids(summary) == [[f"job:{job.id}:print"], [f"job:{job.id}:single"]]  # the way back
+    store.close()
+
+
+async def test_single_press_undoes_the_choice_and_offers_again(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": True, "copies": None, "tower": True}))
+    await service.slice_job(job.id)
+    await drain(service)
+    text = service._on_job_press(Press(1, "m1", f"job:{job.id}:single", T0))
+    assert text == "✂️ Режу «box» заново: одна деталь, без копий и башни. Пришлю результат"
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": None, "tower": None}
+    await _settle(service)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 1 and sent["compile"]["tower"] is None
+    assert sent["compile"]["paint"]["enforce"] == [[10, 12]]  # the roles choice stays
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь" in summary["text"]  # no choice left: the offer is back
+    assert [f"job:{job.id}:single"] not in _button_ids(summary)
+    store.close()
+
+
+async def test_single_press_without_a_choice_is_ignored(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    assert service._on_job_press(Press(1, "m1", f"job:{job.id}:single", T0)) is None
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    store.close()
+
+
+async def test_tower_press_reslices_with_a_tower(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    service._on_job_press(Press(1, "m1", f"job:{job.id}:tower", T0))
+    assert json.loads(store.job(job.id).compile_json) == {"roles": None, "copies": None, "tower": True}
+    await _settle(service)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 1 and sent["compile"]["tower"]["height_mm"] > 0
+    store.close()
+
+
+async def test_offer_press_keeps_the_roles_choice(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": True, "copies": None, "tower": None}))
+    await service.slice_job(job.id)
+    service._on_job_press(Press(1, "m1", f"job:{job.id}:copies:2", T0))
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    await _settle(service)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 2 and sent["compile"]["paint"]["enforce"] == [[10, 12]]
+    store.close()
+
+
+async def test_offer_press_while_slicing_is_busy(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, status="slicing")
+    assert service._on_job_press(Press(1, "m1", f"job:{job.id}:copies:2", T0)) == "Уже режу «box»"
+    assert store.job(job.id).compile_json is None
+    store.close()
+
+
+@pytest.mark.parametrize("button", ["copies:3", "copies:1", "copies:x", "tower:2", "copies"])
+async def test_odd_offer_buttons_are_ignored(tmp_path, button):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    assert service._on_job_press(Press(1, "m1", f"job:{job.id}:{button}", T0)) is None
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    store.close()
+
+
+async def test_no_offer_under_the_share(tmp_path):
+    service, store, notifier = small_service(tmp_path, cooling=29)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь" not in summary["text"] and _button_ids(summary) == [[f"job:{job.id}:print"]]
+    store.close()
+
+
+async def test_offer_at_the_share_boundary(tmp_path):
+    service, store, notifier = small_service(tmp_path, cooling=30)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert "Мелкая деталь: 30 %" in _summary(notifier, job.id)["text"]
+    store.close()
+
+
+async def test_no_offer_for_a_kit_or_a_readymade_part(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    kit = add_job(store, service._settings, kind="kit")
+    readymade = add_job(store, service._settings)  # no role map: the compiler never touches it
+    await service.slice_job(kit.id)
+    await service.slice_job(readymade.id)
+    await drain(service)
+    assert not any("Мелкая деталь" in m["text"] for m in notifier.sent)
+    assert not any("copies" in str(m.get("buttons")) for m in notifier.sent)
+    store.close()
+
+
+async def test_no_offer_once_chosen(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": None, "copies": None, "tower": True}))
+    await service.slice_job(job.id)
+    await drain(service)
+    assert "Мелкая деталь" not in _summary(notifier, job.id)["text"]
+    store.close()
+
+
+async def test_slice_job_takes_the_small_choice(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    done = await service.slice_job(job.id, small=Small(copies=2))
+    assert json.loads(done.compile_json) == {"roles": None, "copies": 2, "tower": None}
+    assert json.loads(service._slicer.requests[-1].to_json())["compile"]["copies"] == 2
+    done = await service.slice_job(job.id)  # None keeps the stored choice
+    assert json.loads(service._slicer.requests[-1].to_json())["compile"]["copies"] == 2
+    done = await service.slice_job(job.id, small=Small())  # Small() clears it
+    assert json.loads(done.compile_json) == {"roles": None, "copies": None, "tower": None}
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    store.close()
+
+
+async def test_slice_job_refuses_a_small_choice_it_cannot_apply(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    readymade = add_job(store, service._settings)
+    kit = add_job(store, service._settings, kind="kit")
+    role_job = add_role_job(store, service._settings, tmp_path)
+    for job_id, small in ((readymade.id, Small(copies=2)), (kit.id, Small(tower=True)),
+                          (role_job.id, Small(copies=5)), (role_job.id, Small(copies=0))):
+        with pytest.raises(ValueError):
+            await service.slice_job(job_id, small=small)
+        assert store.job(job_id).status == "new" and store.job(job_id).compile_json is None
+    assert not service._slicer.requests
+    store.close()
+
+
+_NO_BBOX = [{"index": 1, "objects": [{"name": "box", "volume_mm3": 12000.0}]}]
+
+
+async def test_no_tower_button_when_the_height_is_unknown(tmp_path):
+    service, store, notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False, plates=_NO_BBOX)  # no facts, no bbox
+    await service.slice_job(job.id)
+    await drain(service)
+    summary = _summary(notifier, job.id)
+    assert "Мелкая деталь" in summary["text"] and "башня" not in summary["text"]
+    assert _button_ids(summary) == [
+        [f"job:{job.id}:print"], [f"job:{job.id}:copies:2", f"job:{job.id}:copies:4"],
+    ]
+    store.close()
+
+
+async def test_tower_refused_in_russian_when_the_height_is_unknown(tmp_path):
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path, sidecar=False, plates=_NO_BBOX)
+    with pytest.raises(ValueError, match="высота детали неизвестна") as info:
+        await service.slice_job(job.id, small=Small(tower=True))
+    assert "—" not in str(info.value) and ";" not in str(info.value)
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    text = service._on_job_press(Press(1, "m1", f"job:{job.id}:tower", T0))
+    assert "высота детали неизвестна" in text and store.job(job.id).compile_json is None
+    store.close()
+
+
+async def test_tower_takes_the_kept_facts_height_with_roles_off(tmp_path):
+    service, store, _notifier = small_service(tmp_path)  # roles off: the kept facts still know the height
+    job = add_role_job(store, service._settings, tmp_path, plates=_NO_BBOX)
+    await service.slice_job(job.id, small=Small(tower=True))
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["tower"]["height_mm"] == pytest.approx(30)
+    store.close()
+
+
+def test_old_agent_text_fits_copies_and_towers():
+    assert "копии" in OLD_AGENT_COMPILE_TEXT and "башню" in OLD_AGENT_COMPILE_TEXT
+    assert "—" not in OLD_AGENT_COMPILE_TEXT and ";" not in OLD_AGENT_COMPILE_TEXT
+
+
+def test_no_offer_for_a_multi_filament_part(tmp_path):
+    from bambu_mcp.manifest import FilamentInfo, needs_mapping, parse_manifest
+
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    manifest = parse_manifest(json.loads(job.manifest_json))
+    assert service_module._small_offer(job, manifest, _cooling_lint(64)) is not None  # the gate below is the cause
+    multi = replace(manifest, filaments=(FilamentInfo(1, "PETG", "#FFFFFF"), FilamentInfo(2, "PETG", "#000000")))
+    assert needs_mapping(multi)
+    assert service_module._small_offer(job, multi, _cooling_lint(64)) is None
+    store.close()
+
+
+def test_no_offer_unless_the_lint_has_exactly_one_plate(tmp_path):
+    from bambu_mcp.manifest import parse_manifest
+
+    service, store, _notifier = small_service(tmp_path)
+    job = add_role_job(store, service._settings, tmp_path)
+    manifest = parse_manifest(json.loads(job.manifest_json))
+    two = {**_cooling_lint(64), "2": _cooling_lint(64)["1"]}
+    assert service_module._small_offer(job, manifest, two) is None
+    assert service_module._small_offer(job, manifest, {}) is None
+    assert service_module._small_offer(job, manifest, None) is None
+    store.close()
+
+
+# -- role-aware evaluation and the roles choice (Task 11) -------------------------------------
+
+
+def _set_fact(service, job, key, value):
+    from bambu_mcp.rolemap import FACTS_FILE
+
+    path = jobs_module.job_dir(service._settings, job.id) / FACTS_FILE
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    facts[key] = value
+    path.write_text(json.dumps(facts), encoding="utf-8")
+
+
+async def test_each_variant_carries_its_role_plan(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.evaluate(job.id, goal="strength")
+    requests = service._slicer.requests
+    assert len(requests) > 2
+    walls = [dict(r.overrides)["wall_loops"] for r in requests]
+    assert {w < 4 for w in walls} == {True, False}  # the run has both kinds
+    for r, w in zip(requests, walls, strict=True):
+        assert r.compile is not None and r.compile["paint"]["enforce"] == [[10, 12]]
+        # The zone modifier adds 4 walls: pointless on a variant that has them already.
+        assert bool(r.compile["modifiers"]) is (w < 4), w
+    # The baseline is the balanced slice with balanced role settings, the strength variants take none.
+    assert dict(requests[0].overrides)["outer_wall_acceleration"] == 2000
+    assert all("outer_wall_acceleration" not in dict(r.overrides) for r in requests[1:])
+    stored = json.loads(store.job(job.id).variants_json)["variants"]
+    assert all("outer_wall_acceleration" not in v["settings"] for v in stored)  # role keys stay out
+    store.close()
+
+
+async def test_evaluation_with_roles_off_sends_todays_variants(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.evaluate(job.id, goal="quality")
+    requests = service._slicer.requests
+    assert all(r.compile is None for r in requests)
+    assert all("outer_wall_acceleration" not in dict(r.overrides) for r in requests)
+    assert any(dict(r.overrides).get("ironing_type") == "top" for r in requests)  # today's grid
+    store.close()
+
+
+async def test_evaluation_grid_drops_ironing_without_a_cosmetic_top(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    _set_fact(service, job, "cosmetic_top_mm2", 0.0)
+    _set_fact(service, job, "cosmetic_topmost_mm2", 0.0)
+    await service.evaluate(job.id, goal="quality")
+    assert all(dict(r.overrides).get("ironing_type", "no ironing") == "no ironing" for r in service._slicer.requests)
+    store.close()
+
+
+async def test_evaluate_stores_the_roles_choice_first(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False, slicer=EvalSlicer())
+    job = add_role_job(store, service._settings, tmp_path)
+    store.update_job(job.id, compile_json=json.dumps({"roles": None, "copies": 2, "tower": None}))
+    await service.evaluate(job.id, goal="strength", roles=True)
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    assert all(r.compile is not None and r.compile["paint"]["enforce"] for r in service._slicer.requests)
+    store.close()
+
+
+async def test_slice_job_stores_the_roles_choice(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id, roles=False)
+    assert json.loads(store.job(job.id).compile_json) == {"roles": False, "copies": None, "tower": None}
+    assert "compile" not in json.loads(service._slicer.requests[-1].to_json())
+    await service.slice_job(job.id, roles=True, small=Small(copies=2))
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["compile"]["copies"] == 2 and sent["compile"]["paint"]["enforce"] == [[10, 12]]
+    await service.slice_job(job.id)  # None keeps both choices
+    assert json.loads(store.job(job.id).compile_json) == {"roles": True, "copies": 2, "tower": None}
+    with pytest.raises(ValueError, match="roles"):
+        await service.slice_job(job.id, roles="yes")  # type: ignore[arg-type]
+    store.close()
+
+
+async def test_copies_refused_for_a_multi_filament_role_part(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=False)
+    job = add_role_job(store, service._settings, tmp_path, filaments=MULTI)
+    for small in (Small(copies=2), Small(tower=True)):
+        with pytest.raises(ValueError, match="one filament"):
+            await service.slice_job(job.id, small=small)
+    assert store.job(job.id).compile_json is None and not service._slicer.requests
+    store.close()
+
+
+# -- abrasive spool the nozzle cannot take (stage 2, Task 4) ---------------------------------
+
+
+def _abrasive_setup(tmp_path, *, hardened: bool):
+    from bambu_mcp.printer.state import NozzleKind
+
+    service, store, _notifier = job_service(tmp_path)
+    cf = add_spool(store)
+    store.update_spool(cf, line_id="elegoo-paht-cf")
+    plain = add_blue_spool(store)
+    service._state = replace(service._state, nozzle_kind=NozzleKind("hardened" if hardened else "stainless", "standard"))
+    return service, store, cf, plain
+
+
+async def test_plan_passes_over_an_abrasive_spool_on_a_soft_nozzle(tmp_path):
+    service, store, cf, plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert (plan.choice.ams, plan.choice.slot, plan.choice.spool_id) == (0, 1, plain)
+    refused = {u.number: u.refused for u in plan.usable}
+    assert refused[2] is None and f"№{cf}" in refused[1] and "не закалённое" in refused[1]
+    store.close()
+
+
+async def test_plan_keeps_a_forced_abrasive_spool_with_the_reason(tmp_path):
+    service, store, cf, _plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard", slot=1)
+    assert plan.choice.spool_id == cf and "не закалённое" in plan.choice.warning
+    store.close()
+
+
+async def test_plan_takes_an_abrasive_spool_on_a_hardened_nozzle(tmp_path):
+    service, store, cf, _plain = _abrasive_setup(tmp_path, hardened=True)
+    job = add_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choice.spool_id == cf and plan.choice.warning is None
+    assert all(u.refused is None for u in plan.usable)
+    store.close()
+
+
+async def test_multi_plan_passes_over_an_abrasive_spool_on_a_soft_nozzle(tmp_path):
+    service, store, cf, plain = _abrasive_setup(tmp_path, hardened=False)
+    job = add_multi_job(store, service._settings)
+    plan = service._plan(job, None, "standard")
+    assert plan.choices[1].ams == 0 and plan.choices[1].spool_id == plain
+    assert plan.choices[3].ams is None and f"№{cf}" in plan.choices[3].warning
+    store.close()
+
+
+
+# -- material lines in the proposal (stage 2, Task 5) --------------------------------------------
+
+PLA_TRAYS = (Tray(0, 0, "PLA", "C0C0C0FF", None), Tray(0, 1, "PLA", "FFFFFFFF", None))
+
+
+def _silk_setup(tmp_path):
+    """A silk PLA spool in slot 1, a plain PLA one in slot 2: the plain one is stronger."""
+    service, store, _notifier = job_service(tmp_path)
+    service._state = replace(service._state, trays=PLA_TRAYS)
+    silk = add_spool(store, material="PLA")
+    store.update_spool(silk, line_id="elegoo-silk-pla")
+    plain = store.add_spool("Elegoo", "PLA", "белый_снег", "#FFFFFF", PRESET, 600.0, 1000.0)
+    store.map_slot(0, 1, plain)
+    return service, store, silk, plain
+
+
+async def test_proposal_warns_silk_for_strength_goal(tmp_path):
+    service, store, silk, plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    text = await service.propose(job.id, slot=1, goal="strength")
+    assert f"⚠️ Катушка №{silk}: шёлк, прочность между слоями около 70 % от обычного PLA (оценка)." in text
+    assert f"Прочнее: катушка №{plain} белый\\_снег." in text  # the owner's colour name is escaped
+    store.close()
+
+
+async def test_proposal_has_no_strength_line_for_a_balanced_goal(tmp_path):
+    service, store, _silk, _plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    assert "прочность между слоями" not in await service.propose(job.id, slot=1)
+    store.close()
+
+
+async def test_proposal_warns_silk_for_a_loaded_part(tmp_path):
+    service, store, silk, _plain = _silk_setup(tmp_path)
+    job = add_job(store, service._settings, hints={"material": "PLA", "loads": True})
+    assert f"Катушка №{silk}: шёлк, прочность между слоями" in await service.propose(job.id, slot=1)
+    store.close()
+
+
+
+async def test_proposal_offers_no_stronger_spool_the_nozzle_cannot_take(tmp_path):
+    from bambu_mcp.printer.state import NozzleKind
+
+    service, store, silk, plain = _silk_setup(tmp_path)
+    store.update_spool(plain, line_id="sunlu-glow-pla")  # glow 0.8: stronger than silk, but abrasive
+    service._settings = replace(service._settings, effect_warn_factor=0.75)
+    soft = NozzleKind("stainless", "standard")
+    service._state = replace(service._state, nozzle_kind=soft)
+    job = add_job(store, service._settings, hints={"material": "PLA"})
+    text = await service.propose(job.id, slot=1, goal="strength")
+    assert f"Катушка №{silk}: шёлк" in text and "Прочнее" not in text
+    service._state = replace(service._state, nozzle_kind=NozzleKind("hardened", "standard"))
+    assert f"Прочнее: катушка №{plain}" in await service.propose(job.id, slot=1, goal="strength")
+    store.close()
+
+async def test_proposal_warns_undried_petg(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert f"⚠️ Катушка №{spool} PETG ни разу не сушилась, а она впитывает влагу." in text.split("\n")
+    store.close()
+
+
+async def test_proposal_names_the_ams_humidity(tmp_path):
+    from bambu_mcp.printer.state import AmsDryer
+
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())
+    service._state = replace(service._state, dryers=(AmsDryer(0, "off", None, None, None, None, (), 55.0),))
+    job = add_job(store, service._settings)
+    assert f"⚠️ В AMS влажность 55 %, катушка №{spool} PETG впитывает влагу." in await service.propose(job.id)
+    store.close()
+
+
+async def test_proposal_names_printer_k_slot(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=7), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    assert "Принтер держит для слота свою калибровку K #7." in (await service.propose(job.id)).split("\n")
+    store.close()
+
+
+async def test_proposal_names_printer_k_slot_and_the_preset_k(tmp_path):
+    service, store, _notifier = job_service(tmp_path, slicer=FakeSlicer(bases=frozenset({SUNLU, GENERIC})))
+    link_spool(store, add_spool(store))
+    calibrate(store, pressure_advance=0.03)
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=7), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert "свою калибровку K #7, пресет тоже задаёт K 0.03: скорее всего в печати будет K из пресета." in text
+    store.close()
+
+
+async def test_plain_dried_spool_adds_no_lines(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    spool = add_spool(store)
+    store.update_spool(spool, last_dried_on=T0.date().isoformat())
+    service._state = replace(service._state, trays=(replace(TRAYS[0], cali_idx=-1), *TRAYS[1:]))
+    job = add_job(store, service._settings)
+    text = await service.propose(job.id)
+    assert "⚠️" not in text and "⛔" not in text and "калибровку K" not in text
+    store.close()
+
+
+async def test_multi_proposal_prefixes_material_lines_with_the_colour(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    white = add_spool(store)
+    blue = add_blue_spool(store)
+    job = add_multi_job(store, service._settings)
+    lines = (await service.propose(job.id)).split("\n")
+    assert f"Цвет 1: ⚠️ Катушка №{white} PETG ни разу не сушилась, а она впитывает влагу." in lines
+    assert f"Цвет 3: ⚠️ Катушка №{blue} PETG ни разу не сушилась, а она впитывает влагу." in lines
+    store.close()
+
+
+async def test_proposal_goes_out_without_material_lines_when_they_fail(tmp_path, monkeypatch, caplog):
+    service, store, _notifier = job_service(tmp_path)
+    add_spool(store)
+    job = add_job(store, service._settings)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("bad line")
+
+    monkeypatch.setattr("bambu_mcp.service.drying_note", broken)
+    text = await service.propose(job.id)
+    assert "сушилась" not in text and "material lines failed" in caplog.text
+    store.close()
+
+
+async def test_forced_abrasive_slot_on_a_02_nozzle_still_slices(tmp_path):
+    service, store, _notifier = job_service(tmp_path)
+    cf = add_spool(store)
+    store.update_spool(cf, line_id="elegoo-paht-cf")
+    add_blue_spool(store)
+    job = add_job(store, service._settings, profile={"material": "PETG", "nozzle_mm": 0.2})
+    text = await service.propose(job.id, slot=1)
+    assert f"⛔ Катушка №{cf}" in text and "сопло 0.2 мм" in text
+    assert text.count("⛔") == 1  # the slot's warning, not repeated by the material lines
+    done = await service.slice_job(job.id, slot=1)
+    assert done.status == "sliced"
+    slot = json.loads(store.job(job.id).result_json)["slot"]
+    assert (slot["ams"], slot["slot"], slot["spool_id"]) == (0, 0, cf) and "⛔" in slot["warning"]
+    store.close()

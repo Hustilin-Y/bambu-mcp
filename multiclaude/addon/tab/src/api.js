@@ -17,16 +17,22 @@ export function hostError(error) {
   return Object.hasOwn(HOST_ERRORS, text) ? HOST_ERRORS[text] : text;
 }
 
-const sendError = (error) => `Не отправилось: ${hostError(error?.message || error)}`;
+export const sendError = (error) => `Не отправилось: ${hostError(error?.message || error)}`;
 const translated = (answer) => (answer?.error ? { ...answer, error: hostError(answer.error) } : answer);
 
 export function createApi(host) {
   const listeners = new Set();
   let hooked = false;
-  let last = null;  // {state}: the newest push, for a listener that comes later (legacy loads after the first)
+  let last = null;  // {state}: the newest push, for a listener that comes later (a screen that mounts after the first)
 
+  /* Never rejects: a request the host could not send answers {error: "Не отправилось: …"} in Russian, for the
+   * shell and every screen. */
   async function request(action, values = {}) {
-    return translated(await host.request(action, values));
+    try {
+      return translated(await host.request(action, values));
+    } catch (error) {
+      return { error: sendError(error) };
+    }
   }
 
   /* A data view (router action "view"): resolves to its data, rejects with the router's Russian error.
@@ -47,7 +53,7 @@ export function createApi(host) {
     return answer?.data;
   }
 
-  /* One subscription to the host, fanned out: the shell and legacy both listen. Returns the unsubscribe. */
+  /* One subscription to the host, fanned out: the shell and its screens listen. Returns the unsubscribe. */
   function onState(cb) {
     listeners.add(cb);
     if (!hooked) {

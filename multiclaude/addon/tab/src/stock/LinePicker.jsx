@@ -115,7 +115,7 @@ export function LinePicker({ kb, set, card, view, busy = false }) {
   const fallback = spool.low_stock_default != null ? `${Math.round(spool.low_stock_default)}` : "";
 
   return (
-    <fieldset class="bt-section bt-fieldset" disabled={busy} aria-label="Линейка">
+    <fieldset class="bt-fieldset bt-stock bt-stock-line" disabled={busy} aria-label="Линейка">
       <div class="bt-group" role="group" aria-label="Линейка">
         <span class="bt-field-label">Линейка</span>
         <div class="bt-line">

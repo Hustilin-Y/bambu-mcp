@@ -4,6 +4,142 @@ All notable changes to bambu-mcp. Format: [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## 2026-12-07
+
+### Added
+- `set_bed_temp(target)` MCP tool: sets the bed target (`M140 S<n>`, whole °C 0–110, 0 turns the heater off) while no print runs, sent once. The printer link allows exactly this one `gcode_line`, rebuilt and compared like every other write; any other G-code stays refused. Refused while `PREPARE`, `RUNNING` or `PAUSE` (the print's G-code owns the bed). For keeping a finished print warm on the bed until the owner switches it off. Assistant rules mention it.
+- Calibration runs (filament KB stage 5B): a temperature tower, a retraction series (length or speed) or a cad-workshop fit coupon for the spool in a slot. The service plans the values, has the PC build each model, checks the manifest's `calibration` block against the plan, creates and slices the jobs in the background and writes in Telegram when the run is ready or why it failed. Run jobs are sliced with the default process for the nozzle (`0.20mm Standard @BBL P2S` for 0.4), no goal, variant, role plan or owner settings, and the tested value over the line's preset.
+- MCP tools `calibration_run_create`, `calibration_runs`, `calibration_run_pick` (the winner becomes an active calibration of the line, or a fit result, and the run closes), `calibration_run_cancel` and `fit_results`, each with all four hints.
+- Manifest `calibration` block (`temp_tower` sections, `retraction` value, `fit` samples), values checked against the filament key registry.
+- slice-agent per-layer temperatures: the `/slice` job's optional `layer_temps` becomes `Metadata/custom_gcode_per_layer.xml` (`M104` at each section's first layer) in a work copy, after the part compiler's copy. An older agent's `unknown job field: layer_temps` becomes a Russian line asking to update it.
+- slice-agent `POST /calibration-builds`: builds a whitelisted cad-workshop calibration model (`temp-tower`, `retraction`) or fit coupon (hole, press, slide, magnet, thread) with checked parameters, in the one build slot. A coupon build's status names the `printer.toml` material key it matched, and the fit run and its result take that spelling.
+- Store migration 25: `calibration_runs`, `calibration_run_jobs`, `fit_results`.
+- Part compiler, role map intake: a cad-workshop part's role map (`<name>.roles.json`, named by the manifest's `roles` key, with the geometry `rules` it applied) is kept with the job from every intake path when it checks out against the 3MF (`file_sha256` and triangle count), and one streaming pass derives its facts (height, cosmetic share, seam cover, cosmetic area on the bed and on top). A stale sidecar leaves the job plain. Store migration 24 keeps a job's compiler choice (`roles`, `copies`, `tower`).
+- Part compiler plan (`bambu_mcp.compiler.plan_roles`): roles, facts and the print goal become global role overrides, a slice-agent directive (seam paint, `wall_loops = 4` modifier zones around fits and threads, copies, a cooling tower) and Russian summary fragments, by the goal tier table in `docs/part-compiler.md`. A key the owner, the locked layer, the variant or the goal's base point sets is never replaced.
+- slice-agent compiles a work copy: the `/slice` job gains an optional `compile` field, the agent writes a compiled copy of the 3MF in its work dir and slices that, the original is never touched. An older agent's `unknown job field: compile` becomes a Russian line asking to update it.
+- slice-agent `GET /models/{id}/roles`: the role map sidecar a model's manifest names, so a Print tab build keeps its roles.
+- Override keys `outer_wall_acceleration` and `seam_slope_type` (the slice-agent adds `override_filament_scarf_seam_setting = 1` with a scarf, Studio 02.08 ignores it otherwise).
+- Linter `cooling_layers` and `layer_time_s` per plate: layers slowed for cooling, the filament's minimum speed included, and the median layer time.
+- Small-parts offer: when at least 30 % of a part's layers are slowed for cooling, the slice summary offers «2 копии», «4 копии» or «Башня».
+- Plate tip: a cosmetic face on the bed suggests a smooth plate the owner owns instead of Textured PEI.
+- Slice summary line saying what the part compiler did (seam, walls, skipped zones, scarf, acceleration, ironing, copies, tower), and the job result's `compiler` record.
+- `roles_default` setting (false): part roles for a cad-workshop part with no choice made. It stays off until the time gate (`scripts/roles_time_gate.py`) and a print confirm it.
+- MCP `slice_job` gains `roles`, `copies` and `tower`, `evaluate_job` gains `roles`, and every variant of an evaluation slices with its own role plan.
+- Empty-plate check before a print start: the service compares a fresh bed frame with a stored reference of the empty plate (one per plate type, in `data_dir/plate_refs/`, never in git) and says the result in the Telegram start question, the tab's confirm sheet and the `prepare_print` result (`plate`). Advisory only: it never starts or blocks anything, the owner's press still starts the print. Pillow only, about 30 ms a frame.
+- MCP tools `remember_empty_plate` (a fresh frame of the empty bed as the plate type's reference, only while the printer is idle) and `check_plate` (the check now, with the frame marked up, for tuning).
+- `/v1/plate-reference` (POST) and `/v1/plate-frame/{message_id}.jpg` (GET), the router's `plateref` action and the tab's «Стол пуст, запомнить».
+- `[plate_check]` settings: thresholds, ROI, camera timeout. The printer state reads the chamber light from `lights_report`.
+- Filament prices: shop and hotline.ua product links per KB line and colour, a daily check on workshop reading schema.org `Offer` / `AggregateOffer`, `product:price:*` meta or microdata, price history (400 days), the best current price per kilogram next to the price paid. Pages behind bot protection are never bypassed: they take a manual price.
+- MCP tools `price_links`, `add_price_link`, `remove_price_link`, `check_prices`, `record_price`, `price_history`. Endpoints `/v1/prices`, `/v1/price-links*`, the router view `prices` and actions `pricelink`, `pricelinkdel`, `pricecheck`, `priceset`.
+- The tab: a «Цены» sub-tab in the spool card and a «−N %» badge in the «Склад» list when a shop sells the same line cheaper than you paid.
+- `[prices]` settings: run hour, spacing, caps, User-Agent, optional Telegram note on a price drop (`drop_alert_pct`, off by default).
+- A hotline.ua product link also keeps the page's per-shop list (shop, price, delivery, a link through hotline) from its newest good check of 30 days: `offers` in `/v1/prices` and `price_links`, a fold-out list under the link in «Цены», cheapest first.
+- Price drop notes stay off unless `drop_alert_pct` is set above 0. When on, one note per drop: a further note needs another `drop_alert_pct` % fall, a rise back, or 30 days.
+- Guards on what a page can do: pages are parsed one at a time, an ld+json block over 256 KB is skipped, a price under 1 or over 1 000 000 is not read, a UAH price under 50 per kg is stored with a «подозрительная цена» mark and never used for the best price, the badge or a note, and a page that fails to parse is stored as an `error` check. One log line per check with the shop's host name and the status.
+- Print quality program, stage 0 and 1 docs: the owner's physical setup check list (`docs/print-quality-stage0-check.md`), the baseline table (`docs/print-quality-baseline.md`), and the spec and plan for the program.
+- Scan intake: the `attach_scan` tool stores a scan of a printed reference coupon (JPEG, PNG or TIFF, from `scans_root`) against a print and runs the banding analysis on wall coupons, and the `scans` tool lists them (store migration 23, new `scans_root` setting).
+- Print passport data: a sliced job records each filament's generated preset (name and values hash) in its result, and a started print records the `print_flags` sent and the printer firmware (from the `get_version` reply) on its journal row (store migration 23).
+- slice-agent G-code linter v1 (`slice_agent.lint`): the `/slice` answer gains `lint`, per requested plate (`{"<plate>": {layers, outer_wall_mm_s, slowed_layers, slowed_ranges_mm, flow_limit_mm3_s, max_flow_mm3_s, over_flow_moves}}`, or `null`). Finds layers whose outer wall is slowed under 90 % of the plate median and moves over 105 % of the filament's volumetric speed limit. A linter failure never fails the slice.
+- Lint and passport: the slice summary warns about layers slowed for cooling and flow over the filament limit (from the slice-agent's `lint`, also kept in the job result), and the new `print_passport` tool answers what a print was made from: model, slicer settings, filament presets, start flags, firmware, lint and scans.
+- Print passport describes the printed slice: a started print stores a snapshot of its slice (slicer, presets, settings, its plate's lint) in `prints.slice_json` (migration 23), `print_passport` reads it (`slice_source` says whether it came from the print or, for older rows, from the job), and `job_status` shows `lint`. Slice-agent lint stops after 60 s, and image analysis (scans, plate check) runs one at a time.
+- Banding analysis works on phone photos where the wall face does not fill the frame: the face's extent across the layers is found from its layer texture (the blurred scene beside it has none), and the tick strips and the central band are taken from the face, not the whole image. Scans of the face alone analyse as before.
+- Filament effects: a catalogue line has an `effect` and each colour slug can have `colour_effects` (table in `bambu_mcp/effects.py`: strength factor estimate, abrasive flag, Russian label). `catalogue_line` shows them, and the 16 built-in lines got an effect from their name.
+- Printer state: `printer_status` shows `nozzle_kind` (material and flow, from the nozzle type `HS01` = hardened steel), `ams_status` shows each tray's `cali_idx` (the printer's own K record) and the AMS unit humidity as `humidity_pct`. Printer profiles gain `hardened_nozzles` (p2s: 0.4).
+- Material checks (`bambu_mcp/material_checks.py`) with new settings `effect_warn_factor` (0.85) and `ams_humidity_warn_pct` (40).
+- Proposal lines: a weak effect for the goal «Прочно» or a part with the new manifest hint `loads: true` (with a stronger owned spool of the same material when there is one), drying (never dried or overdue) with the AMS humidity, and the printer's own K record selected for the slot.
+- `spool_links` (read only): active spools without a catalogue line, each with up to 3 candidate lines (same brand and material) and why they matched. Linking stays with `update_spool` after the owner confirms.
+- `record_wizard`: stores what the owner read off Bambu Studio's wizards for a spool (flow ratio, max volumetric speed, flow dynamics K) as a calibration of the spool's line, colour, batch or spool, and answers the spool's new preset name.
+- Guide `docs/studio-wizards-guide.md` for running the Studio flow ratio and max volumetric speed wizards.
+- K on the printer spike report `docs/k-on-printer-spike.md` (part A) and the read-only probe `spike/k_probe.py` for the owner's live run (part B).
+- Print tab, spool card «Печать»: «История калибровок» of the spool's line, read-only, newest first. Each entry shows the date, test, what it covers (line, colour, batch, spool), the nozzle, the values and its state for this spool: «действует», «другой цвет / партия / катушка», «заменена <date>» or «выключена». Service route `GET /v1/catalogue/lines/{id}/calibrations`, router view `calibrations` (print tab v2 step 7).
+- Read-only printer telemetry in the tab snapshot (`status.telemetry`): nozzle and bed temperature with their targets, chamber temperature, part, aux and chamber fan percent, speed level and percent. Read from the P2S report (`nozzle_temper`, `bed_temper`, their `*_target_temper`, `device.ctc`, `cooling_fan_speed`, `big_fan1_speed`, `big_fan2_speed`, `spd_lvl`, `spd_mag`), with the packed `device.*` values and the airduct percents as fallbacks. Nothing in the tab shows them yet (the visual step's PR 2 does).
+- The running print's job and plate in the snapshot (`status.job_id`, `status.job_plate`), the toolpath file's size per job (`toolpath_kb`) and a slot spool's net grams (`net_g`), for the visual step's stage and spool circles.
+- The tab's private logo: the router puts `~/.config/bambu/tab-logo.png` (beside `miniapp.json`, never in the repo) for the page like a camera frame, as `state.logo`. How to install it: `multiclaude/addon/README.md`.
+- A print started from Bambu Studio or the printer's screen gets the 3D stage too: the service builds the toolpaths of the `.gcode.3mf` it already reads from the USB stick for the grams (no second fetch), once per print, in a background thread, while the print runs. The file is kept under the print's journal id, and only the current one stays on disk.
+- Snapshot: `status.toolpath_print`, `status.toolpath`, `status.toolpath_kb` and `status.toolpath_plate` for such a print, absent otherwise. Route `GET /v1/prints/{print_id}/toolpath.bin`. The router's `toolpath` action takes `print_id`.
+- `slice_agent.toolpath.build_toolpaths` takes `max_segments` (default `MAX_SEGMENTS`).
+- The printer's current step (`stg_cur` from push_status) is kept in `PrinterState.stage` across deltas and sent in the snapshot as `status.stage = {code, text}` with a short Russian name (unknown codes: «Подготовка», idle -1 and 255: absent). Codes from the community list in ha-bambulab `pybambu/const.py`.
+- The stage shows a chip with the step while the printer prepares or stops mid-print (filament change, pause), and the task row reads «Подготовка: <шаг>» during preparation.
+- The status card's stage shows the running job in 3D: its toolpaths up to the current layer (walls, surfaces and supports, no infill), the layers above as a faint ghost, and a nozzle marker running along the layer's outer wall (illustrative: the printer reports no XY). The marker stops on pause, with reduced motion, when the stage is scrolled away, the page hidden or Telegram inactive.
+- A job without toolpaths shows its model growing: cut at the print's height (layer / total layers of the model's height), the rest above as a faint ghost. The viewer gains `setClip(z | null, rgb)`.
+- Toolpaths over 2 MB are not loaded by themselves: the growing model shows with a chip «Траектории N МБ» that loads them on tap.
+- `viewer.js`: `setMarker`, `setClip`, `markerVertices`, the `maxDpr` and `pose` options. The detail is unchanged.
+- One parsed toolpath file is shared by the stage and the job's detail (`src/detail/pathsFile.js`): opening the running job's detail neither fetches nor parses again.
+- «Одна деталь» on the slice summary of a part sliced with copies or a tower: clears that choice and slices one part again, and the small-part offer comes back.
+- `bambu-mcp upload` sends the role map the manifest names (`roles`) as the `roles` part. A missing or oversized sidecar is a warning and the job goes without it, and the service's `role_map_note` is printed on stderr.
+
+### Changed
+- Print quality program spec: stage 2 adds the filament effect (`silk`, `matte`, `glow` and others) as KB data with layer-strength factors and an abrasive flag, the colour hex used for appearance only; stage 5 adds a layer-adhesion coupon whose reading becomes a per-colour or per-spool calibration.
+- Pre-flight (`prepare_print` and the start press) refuses a calibration run job when the run is not ready or the spool in the run's slot is not the run's spool.
+- `evaluate_job`, `choose_variant`, slot changes and explicit settings are refused for a calibration run job.
+- Evaluation drops the ironing variants of a part whose role map shows no cosmetic flat top.
+- The start question ends with the check's verdict («Стол пуст ✓ (по снимку)», «⚠️ На столе что-то есть» or «Проверить стол не удалось: …») instead of «Проверь, что стол чистый и пустой». The bed frame goes with it to Telegram only when the plate is not judged empty.
+- The tab's confirm sheet shows the verdict instead of «Стол пуст?», and the frame the verdict was made on (a fresh camera frame when the service has none). After an empty verdict the frame is one tap away.
+- Print tab v2, step 4: «Принтер» is the Preact shell's own. A status card stays on top (camera frame, state, progress, Пауза / Продолжить / Печатать / Снимок / Стоп), then quiet sub-tabs «Задания · Слоты · История» (the choice kept in localStorage `bambu-tab.printer-tab`, «!» on «Слоты» for a low or dry-due spool or a slot that asks). The AMS drying cards sit under the slots, «Что умеет система» at the end of «История».
+- The job and model detail (3D viewer, toolpaths, plates, slice / evaluate flow, print bar, build and job actions) is the shell's, opened from «Принтер» and from a «Модели» cell. `viewer.js` and `toolpath.js` load beside `print.js` at runtime, only when a detail opens.
+- The start or stop confirmation floats at the bottom on every segment, with room under the content that follows its height and the viewport.
+- The capabilities list opens in the shell's modal sheet.
+- Send errors read «Не отправилось: …» in Russian everywhere: the shell's request wrapper never rejects.
+- Inputs and selects sit on Telegram's `bg_color` (`--bt-field`), white inside white cards in the light theme.
+- Start, resume and stop are still presses on the service's own Telegram buttons (`confirm`), unchanged.
+- Slot pick passes over an abrasive spool that the nozzle cannot take (not hardened, or 0.2 mm). Forcing such a spool keeps the slot and adds a ⛔ reason to the proposal.
+- Print tab v2, step 5: «Модели» is the Preact shell's own, in the v3 look: a two-column grid of cards (the model's picture on the stage background, an empty plate with a cube without one, the name, the source with its icon), search by name or folder and the «Все / Сервер / ПК» chips kept for the page's life. A card opens the shell's detail as before.
+- The catalog is read on request (`view models`) on every visit and no longer travels in the pushed state: about 24 KB less in every push after a visit to «Модели», and the snapshot's jobs and history are no longer cut to make room for it. The detail and the reread after a finished build use the same page-life catalog.
+- `GET /v1/models` answers `{models, total}`: the newest 300 models, at most 192 KB of JSON. Over the cap the grid says «Показаны N самых новых из M.».
+- A filtered grid with no match reads «Ничего не нашлось.» (an empty catalog still «Моделей нет.»). The outage banner shows once, the shell's.
+- Model thumbnails load and are released through the shell's one picture store.
+- «Склад» in the v3 look: one list of spool cards with the spool circle, an accent border and «Слот N» / «Внешняя» pills for spools in the AMS, a sort chip with four orders («Сначала в AMS», «По номеру», «По остатку», «По материалу») kept between visits, the material chips in one row, «+ Новая катушка» pinned at the bottom.
+- The spool card has a header with tiles («Осталось, г», «Цена, ₴», «Куплена») and the sub-tabs «Обзор · Печать · Взвешивания · Данные». Weighing, editing and a new spool open in bottom sheets. Saving an edit keeps the card open. Search and the material chip survive a segment switch.
+- Accent buttons take their text colour from contrast (at least 4.5:1): dark text in the dark theme, the fill nudged a few percent where Telegram's own pair falls short.
+- Telegram's back button closes a sheet first, then the card under it.
+
+Deploy: `install.sh` and `assistant relay deploy` (tab files only, `relay-public/print.js` 47.6 KB gzip). No service restart.
+- A bed temperature outside -20..500 °C in a report is ignored instead of kept.
+
+Deploy: `bambu-service` restart only while the printer is idle (the parser and the snapshot changed), then `install.sh` and `assistant relay deploy` for the router. No tab files change.
+- Guards for the service's 200 MB memory limit: at most 1.5M segments read (about +13 MB peak measured on the PC), no file over 40 MB, 180 s at most. Over a cap the stage stays on the camera frame and the journal gets one line.
+
+Deploy: `uv sync --frozen --no-dev`, restart `bambu-service` while the printer is idle, then `install.sh` and `assistant relay deploy` (router and `print.js`, 43.3 KB gzip).
+- The tab takes the v3 look: colours from Telegram's theme with tints mixed in JS (tiles, tracks, the stage, chips, warn orange), big radii, raised cards, 48 px buttons, bottom sheets with a handle, a centred title and a close button (Telegram's back button closes them too).
+- Header: the private logo (`state.logo`) left of the segments, the chosen segment a raised card on a track. Without a logo the segments take the row.
+- The outage line is one banner under the header on every segment and over the detail.
+- «Принтер» → «Задания»: the status card with a stage (the last camera frame, an empty plate when idle and the frame is older than 10 minutes, the camera button turns between them, «Снимок» asks a new frame and shows it), nozzle and bed chips, the running job's thumbnail, percent, time left, «Слой a/b · до ЧЧ:ММ», the buttons in one row with Стоп as an icon. Six read-only telemetry tiles under it («нет данных» without a value). The first ready job is a large card with its plate picture, the rest are rows.
+- «Слоты» and «История» show a compact status strip instead of the card (no buttons there).
+- «Слоты»: a card per AMS unit with spool circles (fill from remaining and net grams, «!», «ПЕЧАТЬ», «❓»), the external holder as a row. A tap opens the slot's sheet: the spool, grams, badges, a remaining bar, nozzle temperature and last drying from the spool's card, then step 4's question, actions and picker.
+- The start confirmation: a sheet with the plate thumbnail, the bed frame with «Стол пуст? Снимок N с назад» over it, the slot and plate rows, the service's buttons two per row (its first on the right), and «Кнопки те же, что в Telegram. Старт только по нажатию.».
+- The stage waits for the printer: while it prepares (PREPARE, or RUNNING with a step other than 0 before layer 1) the whole model is a ghost and nothing grows, the head is parked over the first point of the first layer. Growth and motion start at step 0 and layer 1. Mid-print stops keep the head still. Without `stg_cur` (an older service) the stage behaves as before.
+- `viewer.js`: a simple print head (a box over a cone nozzle, accent colour with a darker outline, always on top) replaces the thin nozzle marker. `setHead(point | null, rgb, scale)` replaces `setMarker`, the mesh is uploaded once and only moved by a `place` uniform. Its size follows the part's footprint (0.5 to 1.5 times 20 mm).
+
+Deploy: `uv sync --frozen --no-dev`, restart `bambu-service` while the printer is idle, then `install.sh` and `assistant relay deploy` (`print.js` 43.7 KB gzip, `viewer.js`).
+- The tab's bundle is minified (`vite.config.js`): `relay-public/print.js` 43.1 KB gzip, was 45.7 KB.
+- The stage falls back to the camera frame or the empty plate when WebGL is refused, the context is lost or a file fails to load. One WebGL context at most: the stage unmounts on «Слоты», «История», another segment and the detail.
+
+Deploy: `install.sh` and `assistant relay deploy` (tab files only: `print.js`, `viewer.js`). No service restart.
+- The «Как села деталь» question after a finished print is off by default (owner's call). `ask_fit = true` in `config.toml` brings it back. Presses on fit buttons in earlier messages still land in the journal.
+- Job intake runs in a worker thread for `create_job`, `POST /jobs` and a server model's job from the Mini App, so the role facts pass no longer blocks the event loop. Intakes still never interleave (one lock in `jobs`).
+- Print tab stage: the print head is a generic enclosed toolhead (front cover with a fan grille and a status strip in the accent colour, a finned heatsink section, side vents, a duct) over a silicone sock and a hexagonal brass nozzle whose tip is on the toolpath. Under 600 triangles, no maker's shapes or marks.
+
+### Removed
+- `legacy-print.js` keeps only the «Модели» grid (search, source filter, thumbnails). `relay-public/spools.js` is gone, its slot, picker and drying parts live in the shell (`tab/src/printer/`).
+
+Deploy: `install.sh`, then `assistant relay deploy` for the tab (`print.js`, `legacy-print.js`). No service or router restart for code.
+- `relay-public/legacy-print.js` and its runtime load from `print.js`, with `tests/tab/print.test.mjs` (its cases live in `tests/tab/models.test.mjs`).
+- The router's `models` action, its pushed catalog (`MODELS_KEPT`, `MODELS_MIN`) and the client's `models()` read.
+- The «Принтер: <state>» line in the header (`status.js`).
+
+Deploy: `install.sh` and `assistant relay deploy` (tab files only, `relay-public/print.js` 45.7 KB gzip). No service restart.
+
+### Fixed
+- A ready 3MF with big meshes no longer pushes the service to its memory limit: mesh members are parsed as a stream into compact arrays instead of whole XML trees and tuple lists (traced peak ~61 MB down to ~5 MB on a test file with 11 MB of mesh XML), and `ready_job_parts` reads the file once instead of twice.
+- Cleaning a ready 3MF streams its members into the new zip instead of holding each one whole.
+- A print started from Telegram right after a finished one was announced twice ("Печать началась") when the printer's status push already named the new job while still in FINISH: the event detector held the start one report as if it were the old job, so the press fallback and the event both sent it. The detector now compares a start with the job that ended, not with the previous report.
+- The Telegram print button asks which plate only when a kit has more than one: a one-plate kit goes straight to the print confirmation, as a part does.
+- Print tab: orange text (the «мало» and suspicious-price pills, warnings, paused job words) and green text (the cheaper price) are derived from the theme to read at 4.5:1 on their tint, the card and the page. The «мало» pill in the light theme was about 2.6:1.
+- The empty-plate check's default ROI lay over the back wall and the right side frame and missed most of the bed, so a part in the middle or front of the plate went unseen. It now covers the bed as the P2S camera sees it (checked on a live frame). Stored references stay valid: the ROI is applied at compare time.
+- Print tab: red text on danger buttons, the stop button and error boxes is derived from the theme to read at 4.5:1 (Telegram's dark red was about 3.7:1).
+- Print tab: the «!» badge on a slot is dark on the orange (was white at about 2.9:1), and the «!» on the «Слоты» tab reads at 4.5:1.
+- Print tab: Telegram's back button in «Склад» → «Убранные» returns to the list.
+
 ## 2026-12-02
 
 ### Added

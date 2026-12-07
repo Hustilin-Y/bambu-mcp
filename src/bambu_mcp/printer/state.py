@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from bambu_profiles import PrinterProfile
 
 KNOWN_STATES = frozenset(
     {"FAILED", "FINISH", "IDLE", "INIT", "OFFLINE", "PAUSE", "PREPARE", "RUNNING", "SLICING"}
@@ -29,6 +32,46 @@ EXTERNAL_TRAY = 254
 _PLATE_GCODE = re.compile(r"plate_([1-9][0-9]{0,3})\.gcode", re.ASCII)
 
 
+NozzleMaterial = Literal["stainless", "hardened", "tungsten"]
+NozzleFlow = Literal["standard", "high-flow", "tpu-high-flow"]
+
+
+@dataclass(frozen=True)
+class NozzleKind:
+    material: NozzleMaterial
+    flow: NozzleFlow
+
+
+_NOZZLE_TYPE = re.compile(r"H([SAXHEU])(00|01|05)(?:-[0-9.]+)?", re.ASCII)
+_NOZZLE_FLOW: dict[str, NozzleFlow] = {
+    "S": "standard", "A": "standard", "X": "standard", "H": "high-flow", "E": "high-flow", "U": "tpu-high-flow",
+}
+_NOZZLE_MATERIAL: dict[str, NozzleMaterial] = {"00": "stainless", "01": "hardened", "05": "tungsten"}
+_NOZZLE_OLD: dict[str, NozzleKind] = {
+    "hardened_steel": NozzleKind("hardened", "standard"),
+    "stainless_steel": NozzleKind("stainless", "standard"),
+}
+
+
+def parse_nozzle_type(text: str | None) -> NozzleKind | None:
+    """Studio's nozzle_type: ``H`` + flow letter + two material digits, optional ``-<diameter>``."""
+    if not isinstance(text, str):
+        return None
+    if text in _NOZZLE_OLD:
+        return _NOZZLE_OLD[text]
+    m = _NOZZLE_TYPE.fullmatch(text)
+    return NozzleKind(_NOZZLE_MATERIAL[m[2]], _NOZZLE_FLOW[m[1]]) if m else None
+
+
+def nozzle_hardened(state: PrinterState, profile: PrinterProfile, diameter: str) -> bool:
+    """The live nozzle kind when parsed (hardened or tungsten), else the profile's mark for the diameter.
+
+    The live kind describes the mounted nozzle whatever diameter is asked."""
+    if state.nozzle_kind is not None:
+        return state.nozzle_kind.material in ("hardened", "tungsten")
+    return diameter in profile.hardened_nozzles
+
+
 @dataclass(frozen=True)
 class Tray:
     ams: int
@@ -37,6 +80,7 @@ class Tray:
     color_rgba: str | None
     remain_pct: int | None
     present: bool | None = None  # filament in the slot (tray_exist_bits), None when not reported
+    cali_idx: int | None = None  # the printer's calibration index for the tray, -1 = none, None when not reported
 
 
 DRY_STATUS = ("off", "checking", "drying", "cooling", "stopping", "error", "runaway")  # info bits 4..7
@@ -54,6 +98,7 @@ class AmsDryer:
     hours: int | None  # dry_setting.dry_duration
     filament: str | None  # dry_setting.dry_filament
     reasons: tuple[int, ...]  # dry_sf_reason: why the unit can't dry now
+    humidity_pct: float | None = None  # humidity_raw, percent (not `humidity`, a 1-5 index)
 
 
 @dataclass(frozen=True)
@@ -84,6 +129,22 @@ class PrinterState:
     dryers: tuple[AmsDryer, ...] = ()  # per AMS unit, for the drying controls
     drying: tuple[int, ...] = ()  # AMS units drying now (dry_time > 0): the P2S will not start a print
     gcode_file: str | None = None  # the file the print runs, as the printer names it (a print started elsewhere)
+    # Read-only telemetry for the Print tab (plan 2026-12-03-print-tab-visual). None until a report says.
+    nozzle_temp: float | None = None  # °C, nozzle_temper, else device.extruder packed
+    nozzle_target: float | None = None  # °C, 0 = heater off
+    bed_target: float | None = None  # °C, 0 = heater off
+    chamber_temp: float | None = None  # °C, device.ctc.info.temp, else info.temp
+    fan_part: int | None = None  # percent, cooling_fan_speed (0..15), else airduct part 16
+    fan_aux: int | None = None  # percent, big_fan1_speed (0..15), else airduct part 32
+    fan_chamber: int | None = None  # percent, big_fan2_speed (0..15)
+    speed_level: int | None = None  # spd_lvl: 1 silent, 2 standard, 3 sport, 4 ludicrous
+    speed_percent: int | None = None  # spd_mag
+    # stg_cur: what the printer is doing within a print. 0 printing, -1 / 255 idle, else a preparation step
+    # (heating, levelling, plate check, ...) or a mid-print stop (filament change, pause). None until said.
+    stage: int | None = None
+    chamber_light: bool | None = None  # lights_report's chamber_light: on, off, None until a report says
+    firmware: str | None = None  # the ota module's sw_ver from the get_version reply, None until it says
+    nozzle_kind: NozzleKind | None = None  # parsed nozzle_type, None until a report says or when unparseable
 
     @classmethod
     def empty(cls) -> PrinterState:
@@ -92,6 +153,15 @@ class PrinterState:
 
 def identity(state: PrinterState) -> tuple[str | None, str | None, str | None]:
     return (state.subtask_name, state.task_id, state.gcode_start_time)
+
+
+def _chamber_light(lights: Any) -> bool | None:
+    """True or False from ``lights_report``'s chamber_light node, None when it is not there."""
+    for light in lights if isinstance(lights, list) else ():
+        if isinstance(light, dict) and light.get("node") == "chamber_light":
+            mode = light.get("mode")
+            return True if mode == "on" else False if mode == "off" else None
+    return None
 
 
 def _int(value: Any) -> int | None:
@@ -125,6 +195,7 @@ def _tray(ams: int, slot: int, raw: dict, present: bool | None = None) -> Tray:
         color_rgba=raw.get("tray_color") or None,
         remain_pct=remain if remain is not None and remain >= 0 else None,
         present=present,
+        cali_idx=_int(raw.get("cali_idx")),
     )
 
 
@@ -209,6 +280,7 @@ def _parse_dryers(ams_block: Any) -> tuple[AmsDryer, ...] | None:
         temp, hours = _int(setting.get("dry_temperature")), _int(setting.get("dry_duration"))
         filament = setting.get("dry_filament")
         reasons = unit.get("dry_sf_reason")
+        humidity = _float(unit.get("humidity_raw"))
         out.append(AmsDryer(
             ams=ams_id,
             status=status,
@@ -217,6 +289,7 @@ def _parse_dryers(ams_block: Any) -> tuple[AmsDryer, ...] | None:
             hours=hours if hours is not None and hours > 0 else None,
             filament=filament if isinstance(filament, str) and filament else None,
             reasons=tuple(r for r in (_int(x) for x in reasons) if r is not None) if isinstance(reasons, list) else (),
+            humidity_pct=humidity if humidity is not None and 0 <= humidity <= 100 else None,
         ))
     return tuple(out)
 
@@ -247,6 +320,102 @@ def _parse_nozzle(p: dict) -> float | None:
     return _float(p.get("nozzle_diameter"))
 
 
+def _parse_nozzle_kind(p: dict) -> NozzleKind | None:
+    """``print.nozzle_type``, else the type of ``device.nozzle.info`` entry 0, None when neither parses."""
+    kind = parse_nozzle_type(p.get("nozzle_type"))
+    if kind is not None:
+        return kind
+    device = p.get("device")
+    nozzle = device.get("nozzle") if isinstance(device, dict) else None
+    info = nozzle.get("info") if isinstance(nozzle, dict) else None
+    for entry in info if isinstance(info, list) else ():
+        if isinstance(entry, dict) and _int(entry.get("id")) == 0:
+            return parse_nozzle_type(entry.get("type"))
+    return None
+
+
+TEMP_RANGE = (-20.0, 500.0)  # °C: anything outside is the printer's garbage
+FAN_STEPS = 15  # the 0..15 scale of cooling_fan_speed and big_fan*_speed
+SPEED_LEVELS = range(1, 5)
+SPEED_PERCENT = range(1, 301)
+_AIRDUCT_PART_FAN, _AIRDUCT_AUX_FAN = 16, 32  # airduct part ids (P2S 01.03, live check pending)
+
+
+def _temp(value: Any) -> float | None:
+    """A temperature in °C, None when it is not a finite number in TEMP_RANGE."""
+    t = _float(value)
+    return t if t is not None and math.isfinite(t) and TEMP_RANGE[0] <= t <= TEMP_RANGE[1] else None
+
+
+def _packed(value: Any) -> tuple[float | None, float | None]:
+    """``device.*.info.temp``: the current temperature in the low 16 bits, the target in the high 16."""
+    raw = _int(value)
+    if raw is None or raw < 0:
+        return None, None
+    return _temp(raw & 0xFFFF), _temp(raw >> 16 & 0xFFFF)
+
+
+def _fan_percent(value: Any) -> int | None:
+    """A 0..15 fan speed as a percent rounded to tens (13 -> 90), None outside the scale."""
+    step = _int(value)
+    if step is None or not 0 <= step <= FAN_STEPS:
+        return None
+    return round(step / FAN_STEPS * 10) * 10
+
+
+def _percent(value: Any) -> int | None:
+    pct = _int(value)
+    return pct if pct is not None and 0 <= pct <= 100 else None
+
+
+def _device_part(device: Any, name: str) -> Any:
+    """``device[name]`` when both are dicts, else None."""
+    return device.get(name) if isinstance(device, dict) and isinstance(device.get(name), dict) else None
+
+
+def _parse_telemetry(p: dict) -> dict[str, Any]:
+    """The telemetry fields a report carries: the plain keys first, the ``device`` block where they are absent."""
+    out: dict[str, Any] = {}
+    device = p.get("device")
+    extruder = _device_part(device, "extruder")
+    info = extruder.get("info") if extruder else None
+    nozzle = next((e for e in info if isinstance(e, dict) and _int(e.get("id")) == 0), None) if isinstance(info, list) else None
+    bed = _device_part(device, "bed")
+    for plain, target, packed_from, now_field, target_field in (
+        ("nozzle_temper", "nozzle_target_temper", nozzle, "nozzle_temp", "nozzle_target"),
+        ("bed_temper", "bed_target_temper", bed.get("info") if bed else None, "bed_temp", "bed_target"),
+    ):
+        packed = _packed(packed_from.get("temp")) if isinstance(packed_from, dict) else (None, None)
+        now = _temp(p[plain]) if plain in p else packed[0]
+        aim = _temp(p[target]) if target in p else packed[1]
+        if now is not None:
+            out[now_field] = now
+        if aim is not None:
+            out[target_field] = aim
+    ctc = _device_part(device, "ctc")
+    ctc_info = ctc.get("info") if ctc and isinstance(ctc.get("info"), dict) else None
+    top_info = p.get("info") if isinstance(p.get("info"), dict) else None
+    source = ctc_info if ctc_info is not None and "temp" in ctc_info else top_info
+    chamber = _temp(source.get("temp")) if source is not None else None
+    if chamber is not None:
+        out["chamber_temp"] = chamber
+    airduct = _device_part(device, "airduct")
+    parts = airduct.get("parts") if airduct else None
+    duct = {_int(x.get("id")): _percent(x.get("state")) for x in parts if isinstance(x, dict)} if isinstance(parts, list) else {}
+    for key, field, part in (("cooling_fan_speed", "fan_part", _AIRDUCT_PART_FAN),
+                             ("big_fan1_speed", "fan_aux", _AIRDUCT_AUX_FAN),
+                             ("big_fan2_speed", "fan_chamber", None)):
+        fan = _fan_percent(p[key]) if key in p else duct.get(part) if part is not None else None
+        if fan is not None:
+            out[field] = fan
+    level, mag = _int(p.get("spd_lvl")), _int(p.get("spd_mag"))
+    if level in SPEED_LEVELS:
+        out["speed_level"] = level
+    if mag in SPEED_PERCENT:
+        out["speed_percent"] = mag
+    return out
+
+
 def _parse_plate(p: dict) -> int | None:
     """``plate_idx``, else ``plate_id``, else the number in ``gcode_file`` (``plate_2.gcode``)."""
     for key in ("plate_idx", "plate_id"):
@@ -258,10 +427,24 @@ def _parse_plate(p: dict) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _firmware(info: dict) -> str | None:
+    """The ``ota`` module's ``sw_ver`` of a get_version reply, None when it has none."""
+    modules = info.get("module")
+    for module in modules if isinstance(modules, list) else ():
+        if isinstance(module, dict) and module.get("name") == "ota":
+            version = module.get("sw_ver")
+            return version if isinstance(version, str) and version else None
+    return None
+
+
 def apply(state: PrinterState, report: dict) -> PrinterState:
     """Merge a report into the state. Fields absent from the report are kept."""
     if not isinstance(report, dict):
         return state
+    info = report.get("info")
+    if isinstance(info, dict) and info.get("command") == "get_version":
+        firmware = _firmware(info)
+        return replace(state, firmware=firmware) if firmware is not None and firmware != state.firmware else state
     p = report.get("print")
     # Only status pushes describe the printer. A command's echo (project_file, gcode_line, ...)
     # repeats the request: project_file names the new job while the printer still reports the
@@ -286,6 +469,7 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         ("task_id", "task_id", _str),
         ("gcode_start_time", "gcode_start_time", _str),
         ("gcode_file", "gcode_file", _str),
+        ("stg_cur", "stage", _int),
     ):
         if key in p:
             changes[field] = conv(p[key])
@@ -293,6 +477,8 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         changes["plate"] = _parse_plate(p)
     elif any(key in changes and changes[key] != getattr(state, key) for key in _IDENTITY_KEYS):
         changes["plate"] = None  # another job without its plate: never keep the last one's
+    if "lights_report" in p:
+        changes["chamber_light"] = _chamber_light(p["lights_report"])
     if "sdcard" in p:
         changes["sdcard"] = p["sdcard"] if isinstance(p["sdcard"], bool) else None
     if "print_error" in p:
@@ -303,9 +489,11 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
     nozzle = _parse_nozzle(p)
     if nozzle is not None:
         changes["nozzle_diameter"] = nozzle
-    bed_temp = _float(p.get("bed_temper"))
-    if bed_temp is not None and math.isfinite(bed_temp):
-        changes["bed_temp"] = bed_temp
+    if "nozzle_type" in p or "device" in p:
+        kind = _parse_nozzle_kind(p)
+        if kind is not None or "nozzle_type" in p:
+            changes["nozzle_kind"] = kind
+    changes.update(_parse_telemetry(p))  # bed_temp among them
     ams_trays = _parse_trays(p.get("ams"))
     drying = _parse_drying(p.get("ams"))
     dryers = _parse_dryers(p.get("ams"))

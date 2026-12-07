@@ -14,6 +14,8 @@ from pathlib import Path
 
 from slice_agent.output import OutputError, read_output
 
+FOREIGN_DIR = "foreign"  # under data_dir: the file of a print started elsewhere while it is read, its toolpaths
+
 # Why a print started elsewhere has no grams: a code on the journal row, words for the owner.
 NOTES: dict[str, str] = {
     "no_usb": "в принтере нет флешки",
@@ -88,3 +90,35 @@ def plate_plan(path: Path, plate: int | None) -> Plan:
     if len(used) > 1:
         return Plan(None, "multi_filament")
     return Plan(round(sum(used.values()), 2))
+
+
+# The 3D stage of the Print tab for a print started elsewhere (plan 2026-12-03-print-tab-visual, Task 13): the
+# toolpaths of the same file, built in the service's own process. bambu-service runs under MemoryMax=200M (about
+# 84 MB idle, 150 MB at the peak of a long print), so the caps are tighter than the slice agent's: 1.5M segments
+# read peaked at about +13 MB on the PC (measured 2026-12-03, an 18.6 MB kit refused at the cap, a 17.4 MB one of
+# 1.1M segments written), 8M would be about +100 MB.
+TOOLPATH_SEGMENTS = 1_500_000
+TOOLPATH_MAX_FILE = 40 * 1024 * 1024  # a bigger .gcode.3mf is not read for toolpaths at all
+TOOLPATH_DEADLINE_S = 180.0  # the old laptop reads slower than the PC (an 18 MB kit took 26 s there)
+TOOLPATH_SUFFIX = ".toolpath.bin"
+
+
+def toolpath_file(folder: Path, print_id: int) -> Path:
+    """Where the toolpaths of the print with this journal id live, under the service's foreign folder."""
+    return folder / f"print-{print_id}{TOOLPATH_SUFFIX}"
+
+
+def foreign_toolpaths(sliced: Path, folder: Path, print_id: int) -> dict | None:
+    """Build the toolpaths of ``sliced`` for this print, dropping any other print's first (at most the current
+    one's stays on disk). None, with nothing written, when the file is over ``TOOLPATH_MAX_FILE`` or
+    ``build_toolpaths`` gives up (over ``TOOLPATH_SEGMENTS``, past ``TOOLPATH_DEADLINE_S``, nothing to draw).
+    Blocking: the caller runs it in a thread."""
+    from slice_agent.toolpath import build_toolpaths  # read only for a print started elsewhere
+
+    dest = toolpath_file(folder, print_id)
+    for old in folder.glob(f"print-*{TOOLPATH_SUFFIX}"):
+        if old != dest:
+            old.unlink(missing_ok=True)
+    if sliced.stat().st_size > TOOLPATH_MAX_FILE:
+        return None
+    return build_toolpaths(sliced, dest, deadline_s=TOOLPATH_DEADLINE_S, max_segments=TOOLPATH_SEGMENTS)

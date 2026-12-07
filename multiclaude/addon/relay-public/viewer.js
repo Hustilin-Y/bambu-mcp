@@ -154,16 +154,185 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
-const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; varying vec3 vn; varying vec3 vc;
-void main() { vn = n; vc = c; gl_Position = m * vec4(p, 1.0); }`;
-const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; uniform vec3 light; uniform float lit;
-uniform float alpha;
-void main() { float d = abs(dot(normalize(vn), light)); gl_FragColor = vec4(vc * mix(1.0, 0.3 + 0.7 * d, lit), alpha); }`;
+// place: the print head's spot (xyz) and scale (w), (0, 0, 0, 1) for everything else
+const VERTEX = `attribute vec3 p; attribute vec3 n; attribute vec3 c; uniform mat4 m; uniform vec4 place; varying vec3 vn;
+varying vec3 vc; varying float vz;
+void main() { vec3 q = p * place.w + place.xyz; vn = n; vc = c; vz = q.z; gl_Position = m * vec4(q, 1.0); }`;
+// clip: the band of z drawn (the growing model of the status card's stage), tint: a colour mixed in (its ghost)
+const FRAGMENT = `precision mediump float; varying vec3 vn; varying vec3 vc; varying float vz; uniform vec3 light; uniform float lit;
+uniform float alpha; uniform vec2 clip; uniform vec4 tint;
+void main() { if (vz < clip.x || vz > clip.y) discard; float d = abs(dot(normalize(vn), light));
+gl_FragColor = vec4(mix(vc, tint.rgb, tint.a) * mix(1.0, 0.3 + 0.7 * d, lit), alpha); }`;
 const GHOST_ALPHA = 0.14;  // the toolpath layers above the current one: see-through
+const MODEL_GHOST_ALPHA = 0.3;  // the model above the clip: faint, so the shape reads
+const MODEL_GHOST_TINT = 0.5;  // half its own colour, so it shows on a light bed and a dark one
+const OPEN = [-1e4, 1e4];  // no clip (mediump holds 2^14)
 
-/* Draw model on canvas: {setPlate(n), setLines(lines), destroy()}. bed: [x, y] mm, drawn as an outline under
- * the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn unlit after the model. */
-export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0, inline: startInline = true, spin = true, onTouch } = {}) {
+/* The print head's colours (0..1): neutral greys, brass for the nozzle. TINT marks the status strip, drawn in setHead's rgb. */
+const HEAD_COLOURS = {
+  cover: [0.68, 0.7, 0.73],  // the front cover
+  back: [0.27, 0.29, 0.32],  // the heatsink section behind it
+  fin: [0.2, 0.21, 0.23],  // its fins on top
+  slat: [0.52, 0.54, 0.57],  // the side vents' slats
+  grille: [0.14, 0.15, 0.17],  // the fan opening and the duct
+  ring: [0.5, 0.52, 0.55],  // the fan grille's rings
+  collar: [0.18, 0.19, 0.2],  // the recess around the nozzle
+  throat: [0.6, 0.61, 0.63],
+  sock: [0.34, 0.33, 0.33],  // the silicone sock
+  brass: [0.82, 0.63, 0.3],
+};
+const TINT = null;
+const HEAD_LINE = [0.1, 0.11, 0.12];  // the outline: dark, so the light cover reads on a light stage
+
+/* A rounded rectangle x0..x1, y0..y1 as a counter-clockwise outline: the front corners (y0) of radius rf, the back
+ * ones of rb, seg segments each (a zero radius repeats its corner point, so every outline has the same count). */
+function roundRect(x0, x1, y0, y1, rf, rb, seg = 4) {
+  const out = [];
+  const corners = [[x1 - rf, y0 + rf, rf, -0.5], [x1 - rb, y1 - rb, rb, 0], [x0 + rb, y1 - rb, rb, 0.5], [x0 + rf, y0 + rf, rf, 1]];
+  for (const [cx, cy, r, start] of corners) {
+    for (let i = 0; i <= seg; i++) {
+      const a = Math.PI * (start + i / (2 * seg));
+      out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+    }
+  }
+  return out;
+}
+
+/* A regular polygon of n sides, radius r, around (cx, cy). */
+const polygon = (n, r, cx = 0, cy = 0, turn = 0) =>
+  Array.from({ length: n }, (_, i) => [cx + r * Math.cos(turn + (2 * Math.PI * i) / n), cy + r * Math.sin(turn + (2 * Math.PI * i) / n)]);
+
+/* A modern enclosed CoreXY print head (no maker's shape or mark), nozzle tip at the origin, in mm, front to -y: a light
+ * front cover with a fan grille and a status strip, a darker finned heatsink section behind it with side vents, a
+ * duct and a dark recess under it, then the throat, a silicone sock and a hexagonal brass nozzle. 20 mm wide, 26 tall.
+ * {tri, normals, colours, tinted (vertex indices of the strip), lines: the outline as pairs}, built once per mount and
+ * moved by the place uniform. Flat faces: each triangle's normal is its own (the shader lights both sides alike). */
+export function headMesh() {
+  const tri = [];
+  const normals = [];
+  const colours = [];
+  const tinted = [];
+  const lines = [];
+  const face = (a, b, c, colour) => {
+    const n = cross(sub(b, a), sub(c, a));
+    if (Math.hypot(...n) < 1e-9) return;  // a repeated corner point
+    if (colour === TINT) for (let k = 0; k < 3; k++) tinted.push(tri.length / 3 + k);
+    tri.push(...a, ...b, ...c);
+    const nv = norm(n);
+    for (let k = 0; k < 3; k++) { normals.push(...nv); colours.push(...(colour || [0, 0, 0])); }
+  };
+  const quad = (a, b, c, d, colour) => { face(a, b, c, colour); face(a, c, d, colour); };
+  const at = (outline, z) => outline.map(([x, y]) => [x, y, z]);
+  /* The side between two outlines of one count (a prism, a frustum, a chamfer). */
+  const band = (lo, zlo, hi, zhi, colour) => {
+    const [a, b] = [at(lo, zlo), at(hi, zhi)];
+    for (let i = 0; i < a.length; i++) {
+      const j = (i + 1) % a.length;
+      quad(a[i], a[j], b[j], b[i], colour);
+    }
+  };
+  /* A convex outline's cap at z: a fan. */
+  const cap = (outline, z, colour) => {
+    const p = at(outline, z);
+    for (let i = 1; i < p.length - 1; i++) face(p[0], p[i], p[i + 1], colour);
+  };
+  const loop = (outline, z) => {
+    const p = at(outline, z);
+    for (let i = 0; i < p.length; i++) lines.push(...p[i], ...p[(i + 1) % p.length]);
+  };
+  /* An axis-aligned box from [x0, y0, z0] to [x1, y1, z1]: its five faces but the one at skip ("-z", "+x" and so on). */
+  const box = ([x0, y0, z0], [x1, y1, z1], colour, skip) => {
+    const v = (x, y, z) => [[x0, x1][x], [y0, y1][y], [z0, z1][z]];
+    const sides = {
+      "-z": [v(0, 0, 0), v(1, 0, 0), v(1, 1, 0), v(0, 1, 0)], "+z": [v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1)],
+      "-y": [v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1)], "+y": [v(0, 1, 0), v(1, 1, 0), v(1, 1, 1), v(0, 1, 1)],
+      "-x": [v(0, 0, 0), v(0, 1, 0), v(0, 1, 1), v(0, 0, 1)], "+x": [v(1, 0, 0), v(1, 1, 0), v(1, 1, 1), v(1, 0, 1)],
+    };
+    for (const [name, q] of Object.entries(sides)) if (name !== skip) quad(...q, colour);
+  };
+  /* A flat disc or ring on the front face (normal -y) at depth y, around (0, z): radius r0 (0: a disc) to r1. */
+  const frontRing = (r0, r1, y, z, colour, n = 20) => {
+    for (let i = 0; i < n; i++) {
+      const [a, b] = [(2 * Math.PI * i) / n, (2 * Math.PI * (i + 1)) / n];
+      const p = (r, t) => [r * Math.cos(t), y, z + r * Math.sin(t)];
+      if (r0 > 0) quad(p(r0, a), p(r1, a), p(r1, b), p(r0, b), colour);
+      else face([0, y, z], p(r1, a), p(r1, b), colour);
+    }
+  };
+  const C = HEAD_COLOURS;
+  // y: the cover's front, its joint with the heatsink, the back. z: the body's bottom, the cover's top. The nozzle
+  // sits near the front, as on such printers, so it shows under the cover from the stage's camera (34° above).
+  const [F, J, B] = [-6.5, 0.5, 11.5];
+  const [Z0, Z1] = [10.2, 26];
+
+  // the nozzle: a hexagonal brass cone with its tip on the point, the hex flats, then the sock and the throat
+  const hexTip = polygon(6, 0.5, 0, 0, Math.PI / 6);
+  const hexFlat = polygon(6, 2.2, 0, 0, Math.PI / 6);
+  cap(hexTip, 0, C.brass);
+  band(hexTip, 0, hexFlat, 2.8, C.brass);
+  band(hexFlat, 2.8, hexFlat, 4.4, C.brass);
+  const sockLow = polygon(12, 3.3);
+  const sock = polygon(12, 4.2);
+  const hexRim = hexFlat.flatMap((p, i) => { const q = hexFlat[(i + 1) % 6]; return [p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]]; });
+  band(hexRim, 4.4, sockLow, 4.4, C.sock);  // the hex as 12 points (its edges' midpoints added), to meet the sock
+  band(sockLow, 4.4, sock, 5.1, C.sock);
+  band(sock, 5.1, sock, 7.6, C.sock);
+  const throat = polygon(12, 1.3);
+  band(sock, 7.6, throat, 7.6, C.sock);
+  band(throat, 7.6, throat, 8.8, C.throat);
+  // the dark recess the nozzle comes out of, under the body
+  const collar = polygon(12, 3.6);
+  cap(collar, 8.8, C.collar);
+  band(collar, 8.8, collar, Z0, C.collar);
+  // the part-cooling duct on the right side, sloping down toward the nozzle
+  const ductTop = roundRect(5, 10, -4.5, 2.5, 0.8, 0.8, 2);
+  const ductLow = roundRect(4.2, 7.2, -2.6, 0.6, 0.5, 0.5, 2);
+  band(ductLow, 7, ductTop, Z0, C.grille);
+  cap(ductLow, 7, C.grille);
+
+  // the heatsink section: a darker block behind the cover, fins on top, a vent of slats on each side
+  const back = roundRect(-9.3, 9.3, J, B, 0, 2.5);
+  band(back, Z0 + 1, back, Z1 - 1.4, C.back);
+  cap(back, Z0 + 1, C.back);
+  cap(back, Z1 - 1.4, C.back);
+  for (const y of [J + 2.6, J + 4.8, J + 7, J + 9.2]) box([-8, y - 0.45, Z1 - 1.4], [8, y + 0.45, Z1 - 0.2], C.fin, "-z");
+  for (const side of [-1, 1]) {
+    const x = side * 9.3;
+    for (const z of [14, 16.5, 19, 21.5]) box([Math.min(x, x + side * 0.6), J + 1.5, z], [Math.max(x, x + side * 0.6), B - 2.5, z + 1], C.slat, side > 0 ? "-x" : "+x");
+  }
+  loop(back, Z1 - 1.4);
+
+  // the front cover: rounded at the front, its top chamfered, a fan grille and the status strip on its face
+  const cover = roundRect(-10, 10, F, J, 3, 0);
+  const coverTop = roundRect(-9, 9, F + 1, J, 2, 0);
+  const [gz, gy] = [Z0 + 7.2, F - 0.5];  // the grille: its centre height, the face (y) its rings stand on
+  band(cover, Z0, cover, Z1 - 1, C.cover);
+  band(cover, Z1 - 1, coverTop, Z1, C.cover);
+  cap(cover, Z0, C.cover);
+  cap(coverTop, Z1, C.cover);
+  frontRing(0, 5, gy, gz, C.grille);
+  frontRing(3.3, 4, gy - 0.5, gz, C.ring);
+  frontRing(1.4, 2.1, gy - 0.5, gz, C.ring);
+  frontRing(0, 0.8, gy - 0.5, gz, C.ring, 8);
+  box([-4.2, gy - 0.4, gz - 0.3], [4.2, gy, gz + 0.3], C.ring, "+y");  // the grille's cross bars
+  box([-0.3, gy - 0.4, gz - 4.2], [0.3, gy, gz + 4.2], C.ring, "+y");
+  box([-5.5, F - 0.6, Z1 - 3.4], [5.5, F + 0.1, Z1 - 2.3], TINT, "+y");  // the status strip
+  loop(cover, Z0);
+  loop(coverTop, Z1);
+  for (const [x, y] of [cover[0], cover.at(-1)]) lines.push(x, y, Z0, x, y, Z1 - 1);
+  for (let i = 0; i < 24; i++) {
+    const [a, b] = [(2 * Math.PI * i) / 24, (2 * Math.PI * (i + 1)) / 24];
+    lines.push(5 * Math.cos(a), gy, gz + 5 * Math.sin(a), 5 * Math.cos(b), gy, gz + 5 * Math.sin(b));
+  }
+  return { tri: new Float32Array(tri), normals: new Float32Array(normals), colours: new Float32Array(colours),
+    tinted: Uint32Array.from(tinted), lines: new Float32Array(lines) };
+}
+
+/* Draw model on canvas: {setPlate(n), setLines(lines), setHead(point, rgb, scale), setClip(z, rgb), destroy()}. bed: [x, y]
+ * mm, drawn as an outline under the model. setLines takes toolpath.js's {pos, col, count, bounds} (null: none), drawn
+ * unlit after the model. maxDpr caps the canvas's pixel ratio, pose {yaw, pitch} (radians) the first view. */
+export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 0, inline: startInline = true, spin = true, onTouch,
+  maxDpr = Infinity, pose = null } = {}) {
   let inline = startInline;
   const gl = canvas.getContext("webgl", { antialias: true });
   if (!gl) throw new Error("WebGL is off");
@@ -178,7 +347,8 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   gl.useProgram(program);
   const loc = { p: gl.getAttribLocation(program, "p"), n: gl.getAttribLocation(program, "n"), c: gl.getAttribLocation(program, "c"),
     m: gl.getUniformLocation(program, "m"), light: gl.getUniformLocation(program, "light"), lit: gl.getUniformLocation(program, "lit"),
-    alpha: gl.getUniformLocation(program, "alpha") };
+    alpha: gl.getUniformLocation(program, "alpha"), clip: gl.getUniformLocation(program, "clip"), tint: gl.getUniformLocation(program, "tint"),
+    place: gl.getUniformLocation(program, "place") };
   const buffers = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer() };
   let centre = [0, 0, 0];
   let radius = 1;
@@ -187,6 +357,9 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   let view = { ...home, pan: [...home.pan] };
   let lost = false;
   let extra = null;  // the line layer: {p, c, count, bounds}
+  let head = null;  // the print head: {mesh buffers, at: [x, y, z], scale, rgb} once set, at null while hidden
+  let clip = null;  // {z, rgb}: the model drawn up to z, the rest as a ghost in rgb
+  const look = { yaw: pose?.yaw ?? -0.7, pitch: pose?.pitch ?? 0.6 };
 
   /* The bounds of what is shown: the model's, or the line layer's when the model is empty. */
   const shown = (plate) => (!model.groups.length && extra ? extra.bounds : boundsOf(model.groups, plate));
@@ -197,7 +370,7 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     centre = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
     radius = Math.max(Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2, 1);
     floor = z0;
-    home = { yaw: -0.7, pitch: 0.6, distance: null, pan: [0, 0, 0] };  // null: fitted to the canvas at each draw
+    home = { ...look, distance: null, pan: [0, 0, 0] };  // null: fitted to the canvas at each draw
     view = { ...home, pan: [...home.pan] };
   }
   /* The distance now: the owner's zoom, else the fit to the canvas. */
@@ -244,8 +417,9 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
   function draw() {
     frame = 0;
     if (lost) return;
-    const width = Math.round(canvas.clientWidth * (window.devicePixelRatio || 1));
-    const height = Math.round(canvas.clientHeight * (window.devicePixelRatio || 1));
+    const ratio = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const width = Math.round(canvas.clientWidth * ratio);
+    const height = Math.round(canvas.clientHeight * ratio);
     if (!width || !height) return;  // hidden (another tab): no fit from a 0 x 0 canvas, the resize draws again
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -268,10 +442,27 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
     gl.uniform3fv(loc.light, new Float32Array(key));
     gl.uniform1f(loc.lit, 1);
     gl.uniform1f(loc.alpha, 1);
+    gl.uniform4f(loc.tint, 0, 0, 0, 0);
+    gl.uniform4f(loc.place, 0, 0, 0, 1);
+    gl.uniform2f(loc.clip, OPEN[0], clip ? clip.z : OPEN[1]);
     attribute(loc.p, buffers.p);
     attribute(loc.n, buffers.n);
     attribute(loc.c, buffers.c);
     gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+    if (clip && mesh.count) {  // the rest of the model over the cut, see-through, half in the ghost colour
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniform1f(loc.alpha, MODEL_GHOST_ALPHA);
+      gl.uniform4f(loc.tint, clip.rgb[0], clip.rgb[1], clip.rgb[2], MODEL_GHOST_TINT);
+      gl.uniform2f(loc.clip, clip.z, OPEN[1]);
+      gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.uniform1f(loc.alpha, 1);
+      gl.uniform4f(loc.tint, 0, 0, 0, 0);
+    }
+    gl.uniform2f(loc.clip, OPEN[0], OPEN[1]);
     gl.uniform1f(loc.lit, 0);
     if (loc.n >= 0) {
       gl.disableVertexAttribArray(loc.n);
@@ -294,6 +485,26 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       gl.depthMask(true);
       gl.disable(gl.BLEND);
       gl.uniform1f(loc.alpha, 1);
+    }
+    if (head?.at) {  // over everything (the depth cleared): the head never hides behind the walls it prints
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.uniform4f(loc.place, head.at[0], head.at[1], head.at[2], head.scale);
+      gl.uniform1f(loc.lit, 1);
+      attribute(loc.p, head.p);
+      attribute(loc.n, head.n);
+      attribute(loc.c, head.c);
+      gl.drawArrays(gl.TRIANGLES, 0, head.count);
+      gl.uniform1f(loc.lit, 0);
+      if (loc.n >= 0) {
+        gl.disableVertexAttribArray(loc.n);
+        gl.vertexAttrib3f(loc.n, 0, 0, 1);
+      }
+      gl.depthFunc(gl.LEQUAL);  // the outline on the head's own edges
+      attribute(loc.p, head.lp);
+      attribute(loc.c, head.lc);
+      gl.drawArrays(gl.LINES, 0, head.lines);
+      gl.depthFunc(gl.LESS);
+      gl.uniform4f(loc.place, 0, 0, 0, 1);
     }
   }
 
@@ -424,6 +635,38 @@ export function mount(canvas, model, { bed = [256, 256], onLost, plate: first = 
       }
       if (!model.groups.length && extra && extra.bounds.join() !== before) { spinning = null; upload(shownPlate); }
       else redraw();
+    },
+    /* The print head with its nozzle tip at point [x, y, z] mm, its status strip in rgb (0..1), scale times headMesh's
+     * size. null: hidden. The mesh is uploaded once, a new point only moves it, a new colour recolours the strip. */
+    setHead(point, rgb = [0.2, 0.5, 0.8], scale = 1) {
+      if (!point) {
+        if (head) head.at = null;
+        redraw();
+        return;
+      }
+      if (!head) {
+        const mesh = headMesh();
+        const upload = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
+        const lineColours = new Float32Array(mesh.lines.length);
+        for (let i = 0; i < lineColours.length; i++) lineColours[i] = HEAD_LINE[i % 3];
+        head = { p: upload(mesh.tri), n: upload(mesh.normals), lp: upload(mesh.lines), c: gl.createBuffer(), lc: upload(lineColours),
+          count: mesh.tri.length / 3, lines: mesh.lines.length / 3, colours: mesh.colours, tinted: mesh.tinted, rgb: null };
+      }
+      if (head.rgb?.join() !== rgb.join()) {  // the strip in rgb, the rest as built
+        const colours = head.colours.slice();
+        for (const v of head.tinted) colours.set(rgb, v * 3);
+        gl.bindBuffer(gl.ARRAY_BUFFER, head.c);
+        gl.bufferData(gl.ARRAY_BUFFER, colours, gl.STATIC_DRAW);
+        head.rgb = [...rgb];
+      }
+      head.at = [point[0], point[1], point[2]];
+      head.scale = scale > 0 ? scale : 1;
+      redraw();
+    },
+    /* The model drawn up to z mm, the rest as a faint ghost in rgb (0..1). null: the whole model. */
+    setClip(z, rgb = [0.6, 0.6, 0.62]) {
+      clip = z == null || !Number.isFinite(z) ? null : { z, rgb };
+      redraw();
     },
     destroy() {
       spinning = null;

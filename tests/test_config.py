@@ -259,10 +259,35 @@ def test_ready_3mf_root(tmp_path):
         Settings.load(toml)
 
 
+def test_scans_root(tmp_path):
+    toml = tmp_path / "config.toml"
+    assert Settings.load(_empty(tmp_path)).scans_root is None
+    root = (tmp_path / "scans").as_posix()
+    toml.write_text(f'scans_root = "{root}"\n')
+    assert Settings.load(toml).scans_root == Path(root)
+    toml.write_text('scans_root = "scans"\n')
+    with pytest.raises(ValueError, match="scans_root must be an absolute path"):
+        Settings.load(toml)
+
+
 def _empty(tmp_path):
     path = tmp_path / "empty.toml"
     path.write_text("")
     return path
+
+
+def test_material_warning_settings(tmp_path):
+    s = Settings()
+    assert (s.ams_humidity_warn_pct, s.effect_warn_factor) == (40.0, 0.85)
+    toml = tmp_path / "config.toml"
+    toml.write_text("ams_humidity_warn_pct = 55\neffect_warn_factor = 0.7\n")
+    s = Settings.load(toml)
+    assert (s.ams_humidity_warn_pct, s.effect_warn_factor) == (55.0, 0.7)
+    for bad in ("ams_humidity_warn_pct = 0", "ams_humidity_warn_pct = 101", "effect_warn_factor = 1.5",
+                "effect_warn_factor = true", 'effect_warn_factor = "0.8"'):
+        toml.write_text(bad + "\n")
+        with pytest.raises(ValueError):
+            Settings.load(toml)
 
 
 def test_drying_reminder_settings(tmp_path):
@@ -279,6 +304,16 @@ def test_drying_reminder_settings(tmp_path):
             Settings.load(toml)
 
 
+def test_ask_fit_setting(tmp_path):
+    assert Settings().ask_fit is False
+    toml = tmp_path / "config.toml"
+    toml.write_text("ask_fit = true\n")
+    assert Settings.load(toml).ask_fit is True
+    toml.write_text('ask_fit = "yes"\n')
+    with pytest.raises(ValueError, match="ask_fit"):
+        Settings.load(toml)
+
+
 def test_low_stock_setting(tmp_path):
     assert Settings().low_stock_g == 150
     toml = tmp_path / "config.toml"
@@ -288,3 +323,111 @@ def test_low_stock_setting(tmp_path):
         toml.write_text(bad + "\n")
         with pytest.raises(ValueError):
             Settings.load(toml)
+
+
+def test_plate_check_defaults(tmp_path):
+    from bambu_mcp.plate_check import DEFAULT_ROI, PlateCheckSettings
+
+    settings = Settings.load(tmp_path / "missing.toml")
+    assert settings.plate_check == PlateCheckSettings()
+    assert settings.plate_check.roi == DEFAULT_ROI
+    assert (settings.plate_check.empty_max, settings.plate_check.occupied_min) == (12.0, 25.0)
+
+
+def test_plate_check_overrides(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[plate_check]\nenabled = false\nempty_max = 8\noccupied_min = 30.5\ntimeout_s = 5\n"
+        "roi = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]\n"
+    )
+    pc = Settings.load(path).plate_check
+    assert pc.enabled is False and pc.empty_max == 8.0 and pc.occupied_min == 30.5 and pc.timeout_s == 5.0
+    assert pc.roi == ((0.1, 0.1), (0.9, 0.1), (0.9, 0.9))
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ("empty_max = 30\noccupied_min = 20", "empty_max"),
+        ("gain_min = 1.2", "gain_min"),
+        ("dark_mean = -1", "dark_mean"),
+        ("roi = [[0.1, 0.1], [1.5, 0.1], [0.9, 0.9]]", "roi"),
+        ("roi = [[0.1, 0.1], [0.9, 0.1]]", "roi"),
+        ("enabled = 1", "enabled"),
+        ("colour = 3", "colour"),
+    ],
+)
+def test_plate_check_rejects_bad_values(tmp_path, body, key):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[plate_check]\n{body}\n")
+    with pytest.raises(ValueError, match=key):
+        Settings.load(path)
+
+
+def test_prices_defaults(tmp_path):
+    from bambu_mcp.prices.settings import DEFAULT_USER_AGENT, PricesSettings
+
+    prices = Settings.load(tmp_path / "missing.toml").prices
+    assert prices == PricesSettings()
+    assert (prices.enabled, prices.hour, prices.spacing_s, prices.timeout_s) == (True, 9, 5.0, 20.0)
+    assert (prices.max_bytes, prices.drop_alert_pct, prices.user_agent) == (3_000_000, 0, DEFAULT_USER_AGENT)
+
+
+def test_prices_overrides(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[prices]\nenabled = false\nhour = 7\nspacing_s = 2\ntimeout_s = 30.5\nmax_bytes = 1000000\n'
+        'drop_alert_pct = 10\nuser_agent = "probe/1.0"\n'
+    )
+    p = Settings.load(path).prices
+    assert (p.enabled, p.hour, p.spacing_s, p.timeout_s, p.max_bytes, p.drop_alert_pct, p.user_agent) == (
+        False, 7, 2.0, 30.5, 1_000_000, 10, "probe/1.0")
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ("hour = 24", "hour"),
+        ("hour = -1", "hour"),
+        ("hour = 9.5", "hour"),
+        ("enabled = 1", "enabled"),
+        ("spacing_s = -1", "spacing_s"),
+        ("spacing_s = 0", "spacing_s"),
+        ('user_agent = "цены/1.0"', "user_agent"),
+        ("timeout_s = 0", "timeout_s"),
+        ("timeout_s = true", "timeout_s"),
+        ("max_bytes = 10", "max_bytes"),
+        ("max_bytes = 10000001", "max_bytes"),  # the 200 MB service budget
+        ("drop_alert_pct = 95", "drop_alert_pct"),
+        ("drop_alert_pct = -5", "drop_alert_pct"),
+        ('user_agent = ""', "user_agent"),
+        ('user_agent = "a\\tb"', "user_agent"),
+        ("cookie = 1", "cookie"),
+    ],
+)
+def test_prices_rejects_bad_values(tmp_path, body, key):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[prices]\n{body}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=key):
+        Settings.load(path)
+
+
+def test_prices_must_be_a_table(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("prices = 1\n")
+    with pytest.raises(ValueError, match="prices"):
+        Settings.load(path)
+
+
+def test_roles_default_setting(tmp_path):
+    assert Settings().roles_default is False
+    toml = tmp_path / "config.toml"
+    toml.write_text("")
+    assert Settings.load(toml).roles_default is False
+    toml.write_text("roles_default = true\n")
+    assert Settings.load(toml).roles_default is True
+    toml.write_text("roles_default = false\n")
+    assert Settings.load(toml).roles_default is False
+    toml.write_text('roles_default = "yes"\n')
+    with pytest.raises(ValueError, match="roles_default"):
+        Settings.load(toml)
