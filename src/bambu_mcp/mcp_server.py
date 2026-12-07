@@ -263,6 +263,8 @@ class StatusSource(Protocol):
 
     async def pause_print(self) -> dict[str, str | None]: ...
 
+    async def set_bed_temp(self, target: int) -> dict[str, Any]: ...
+
     async def request_stop(self) -> Any: ...
 
     def start_drying(self, ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]: ...
@@ -1916,6 +1918,20 @@ def build_mcp(
         except ControlRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": "pause", **paused, "note": PAUSE_NOTE}
+
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
+    async def set_bed_temp(target: int) -> dict[str, Any]:
+        """Set the bed's target temperature in whole C (0 turns the heater off): only when the owner asks.
+
+        Only while no print runs (a print's G-code owns the bed). The printer keeps heating until
+        it is set again or a print starts and finishes. Sent once: printer_status shows bed_temp
+        rising within a minute.
+        """
+        try:
+            sent = await service.set_bed_temp(target)
+        except ControlRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": "bed_temp", **sent}
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:

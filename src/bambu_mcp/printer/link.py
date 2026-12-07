@@ -3,9 +3,11 @@
 The only network path to the printer. It sends the two read commands in
 ``READ_COMMANDS``, since phase 2 ``ams_filament_setting`` built by ``tray_setting``
 (AMS slot material and colour), and since phase 3 ``project_file`` built by
-``project_file``, ``PAUSE_PRINT`` and ``STOP_PRINT``. Every write is checked
-structurally before it is published: exact key set, exact types, rebuilt and
-compared as JSON. ``resume``, ``gcode_line`` and everything else are refused.
+``project_file``, ``PAUSE_PRINT`` and ``STOP_PRINT``, and one ``gcode_line``:
+``M140 S<n>`` built by ``bed_temp_setting`` (the bed target, as Handy and Studio
+set it). Every write is checked structurally before it is published: exact key
+set, exact types, rebuilt and compared as JSON. Any other ``gcode_line`` and
+everything else are refused.
 Nothing is published until the peer is verified as the configured printer, and
 no write is ever retried or replayed.
 
@@ -75,6 +77,9 @@ TRAY_INFO_IDX_RE: Final = re.compile(r"[A-Z0-9]{3,8}", re.ASCII)
 PAUSE_PRINT: Final = {"print": {"sequence_id": "0", "command": "pause", "param": ""}}
 RESUME_PRINT: Final = {"print": {"sequence_id": "0", "command": "resume", "param": ""}}
 STOP_PRINT: Final = {"print": {"sequence_id": "0", "command": "stop", "param": ""}}
+# The bed target, as Bambu Studio's and Handy's temperature field sends it. The only gcode_line allowed.
+GCODE_LINE: Final = "gcode_line"
+BED_TEMP_RANGE: Final = (0, 110)  # 0 turns the bed heater off; the P2S bed reaches 110 C
 PROJECT_FILE: Final = "project_file"
 GCODE_3MF_SUFFIX: Final = ".gcode.3mf"
 PLATES: Final = range(1, 51)
@@ -470,12 +475,39 @@ def _is_drying(payload: Any, profile: PrinterProfile) -> bool:
     return _same_json(rebuilt, payload)
 
 
+def bed_temp_setting(target: int) -> dict:
+    """``M140 S<target>`` as a ``gcode_line``: set the bed target, don't wait. 0 turns it off."""
+    lo, hi = BED_TEMP_RANGE
+    if not (_is_int(target) and lo <= target <= hi):
+        raise ValueError(f"bed target must be a whole number {lo}..{hi} C")
+    return {"print": {"sequence_id": "0", "command": GCODE_LINE, "param": f"M140 S{target}\n"}}
+
+
+_BED_PARAM_RE: Final = re.compile(r"M140 S([0-9]{1,3})\n", re.ASCII)
+
+
+def _is_bed_temp(payload: Any) -> bool:
+    """True only for a payload ``bed_temp_setting`` builds itself."""
+    body = payload.get("print") if isinstance(payload, dict) and set(payload) == {"print"} else None
+    if not isinstance(body, dict) or body.get("command") != GCODE_LINE or not isinstance(body.get("param"), str):
+        return False
+    match = _BED_PARAM_RE.fullmatch(body["param"])
+    if match is None:
+        return False
+    try:
+        rebuilt = bed_temp_setting(int(match.group(1)))
+    except ValueError:
+        return False
+    return _same_json(rebuilt, payload)
+
+
 def _is_allowed(payload: Any, profile: PrinterProfile) -> bool:
     """The whole write allowlist: the reads, a tray setting, project_file, pause, resume,
-    stop, AMS drying start and stop, each as built for ``profile``."""
+    stop, AMS drying start and stop, each as built for ``profile``, and the bed target."""
     if any(_same_json(payload, fixed) for fixed in (*READ_COMMANDS, PAUSE_PRINT, RESUME_PRINT, STOP_PRINT)):
         return True
-    return _is_tray_setting(payload, profile) or _is_project_file(payload, profile) or _is_drying(payload, profile)
+    return (_is_tray_setting(payload, profile) or _is_project_file(payload, profile)
+            or _is_drying(payload, profile) or _is_bed_temp(payload))
 
 
 class LinkStatus(Enum):
@@ -715,6 +747,13 @@ class PrinterLink:
         log.info("sent ams_filament_drying stop: AMS %d", ams)
         return payload
 
+    def set_bed_temp(self, target: int) -> dict:
+        """Set the bed target (``M140``), 0 = off. Returns the payload. Never retried."""
+        payload = bed_temp_setting(target)
+        self._send_once(payload)
+        log.info("sent bed target %d C", target)
+        return payload
+
     def pause(self) -> None:
         """Pause the running print. ``PrinterNotConnected`` when nothing was sent."""
         self._send_once(PAUSE_PRINT)
@@ -746,7 +785,8 @@ class PrinterLink:
         """Publish an allowed payload. False when the link is not verified or paho refuses it."""
         if not _is_allowed(payload, self._profile):
             raise ValueError(
-                "only the read commands, a valid tray setting, project_file, pause, resume and stop may be sent"
+                "only the read commands, a valid tray setting, project_file, pause, resume, stop, AMS drying"
+                " and the bed target may be sent"
             )
         if not self._verified:
             log.debug("printer link not verified, request dropped")
