@@ -2679,6 +2679,15 @@ class PrintLink(FakeLink):
             raise PrinterNotConnected("printer link is not connected, nothing was sent")
         self.events.append("pause")
 
+    def set_bed_temp(self, target: int) -> dict:
+        if self.refuse:
+            raise PrinterNotConnected("printer link is not connected, nothing was sent")
+        from bambu_mcp.printer.link import bed_temp_setting
+
+        payload = bed_temp_setting(target)  # ValueError out of range, as the real link
+        self.events.append(f"bed:{target}")
+        return payload
+
     def resume(self) -> None:
         if self.refuse:
             raise PrinterNotConnected("printer link is not connected, nothing was sent")
@@ -3471,6 +3480,30 @@ STOP_GO_TEXT = "Да, остановить"
 async def running(harness, printer: dict, *, task_id: str = "777", name: str = "other-print", state: str = "RUNNING"):
     printer["print"].update(gcode_state=state, task_id=task_id, subtask_name=name)
     await harness.feed_report(printer)
+
+
+async def test_bed_temp_only_while_no_print_runs(harness):
+    service, _job, printer = await print_harness(harness)
+    link = harness.links[-1]
+    result = await service.set_bed_temp(55)  # IDLE
+    assert result["target_c"] == 55 and result["state"] == "IDLE"
+    assert harness.events.count("bed:55") == 1
+    with pytest.raises(ControlRefused) as info:
+        await service.set_bed_temp(111)
+    assert "nothing was sent" in str(info.value)
+    for state in ("RUNNING", "PAUSE"):
+        await running(harness, printer, state=state)
+        with pytest.raises(ControlRefused) as info:
+            await service.set_bed_temp(0)
+        assert state in str(info.value) and "nothing was sent" in str(info.value)
+    assert "bed:0" not in harness.events
+    await running(harness, printer, state="FINISH")
+    assert (await service.set_bed_temp(0))["target_c"] == 0
+    link.refuse = True
+    with pytest.raises(ControlRefused) as info:
+        await service.set_bed_temp(55)
+    assert "not connected" in str(info.value)
+    assert harness.events.count("bed:55") == 1
 
 
 async def test_pause_only_while_running(harness):

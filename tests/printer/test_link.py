@@ -33,6 +33,7 @@ from bambu_mcp.printer.link import (
     LinkStatus,
     PrinterLink,
     PrinterNotConnected,
+    bed_temp_setting,
     build_tls_context,
     project_file,
     tray_setting,
@@ -678,10 +679,44 @@ def test_publish_refuses_everything_else(h, payload):
     assert "publish" not in h.client.names()
 
 
+def test_bed_temp_payload_exact(h):
+    h.client.fire_connect()
+    h.client.calls.clear()
+    payload = h.link.set_bed_temp(55)
+    assert payload == {"print": {"sequence_id": "0", "command": "gcode_line", "param": "M140 S55\n"}}
+    assert h.link.set_bed_temp(0)["print"]["param"] == "M140 S0\n"
+    assert _sent(h) == [payload, bed_temp_setting(0)]
+
+
+@pytest.mark.parametrize("target", [-1, 111, 55.0, True, "55", None])
+def test_bed_temp_out_of_range_sends_nothing(h, target):
+    h.client.fire_connect()
+    h.client.calls.clear()
+    with pytest.raises(ValueError):
+        h.link.set_bed_temp(target)
+    assert "publish" not in h.client.names()
+
+
+@pytest.mark.parametrize(
+    "param",
+    ["M140 S55", "M140 S111\n", "M140 S055\n", "M190 S55\n", "M140 S55\nG28\n", "M104 S200\n", "M140 S-1\n",
+     " M140 S55\n", "M140  S55\n"],
+)
+def test_other_gcode_lines_stay_refused(h, param):
+    h.client.fire_connect()
+    h.client.calls.clear()
+    with pytest.raises(ValueError):
+        h.link._publish({"print": {"sequence_id": "0", "command": "gcode_line", "param": param}})
+    with pytest.raises(ValueError):
+        h.link._publish({"print": {"sequence_id": "0", "command": "gcode_line", "param": "M140 S55\n", "x": 1}})
+    assert "publish" not in h.client.names()
+
+
 def test_publish_accepts_exactly_the_allowed_payloads(h):
     h.client.fire_connect()
     h.client.calls.clear()
-    allowed = (GET_VERSION, PUSH_ALL, TRAY_PAYLOAD, PROJECT_PAYLOAD, PAUSE_PRINT, RESUME_PRINT, STOP_PRINT)
+    allowed = (GET_VERSION, PUSH_ALL, TRAY_PAYLOAD, PROJECT_PAYLOAD, PAUSE_PRINT, RESUME_PRINT, STOP_PRINT,
+               bed_temp_setting(55))
     for payload in allowed:
         h.link._publish(payload)
     assert _sent(h) == list(allowed)

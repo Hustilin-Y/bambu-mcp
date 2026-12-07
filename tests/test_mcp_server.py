@@ -81,6 +81,7 @@ TOOL_NAMES = {
     "load_spool",
     "prepare_print",
     "pause_print",
+    "set_bed_temp",
     "request_stop",
     "dry_ams",
     "stop_drying",
@@ -111,7 +112,7 @@ TOOL_NAMES = {
     "price_history",
 }
 DESTRUCTIVE_TOOLS = {
-    "prepare_print", "pause_print", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+    "prepare_print", "pause_print", "set_bed_temp", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
     "remove_price_link",
 }
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
@@ -222,6 +223,12 @@ class FakeService:
 
         self.calls.append(("check_plate", plate_type))
         return PlateVerdict("occupied", None, 40.0, 2.0, (0, 0), ((9, 5),)), self.plate_frame
+
+    async def set_bed_temp(self, target: int) -> dict:
+        self.calls.append(("set_bed_temp", target))
+        if self.control_error is not None:
+            raise self.control_error
+        return {"target_c": target, "bed_c": 30.0, "state": "FINISH"}
 
     async def pause_print(self) -> dict:
         self.calls.append(("pause_print",))
@@ -355,7 +362,7 @@ def test_lists_exact_tool_names(h):
 IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
-    "reset_settings", "pause_print", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
+    "reset_settings", "pause_print", "set_bed_temp", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
     "calibration_run_cancel",
 }
@@ -454,6 +461,15 @@ def test_pause_and_request_stop_tools(h):
     assert stop["confirm_id"] == "b" * 32 and "Остановить" in stop["text"]
     assert "nothing" in stop["note"].lower() and "Telegram" in stop["note"]
     assert h.service.calls == [("pause_print",), ("request_stop",)]
+
+
+def test_set_bed_temp_tool(h):
+    sent = h.call("set_bed_temp", target=55)
+    assert sent == {"sent": "bed_temp", "target_c": 55, "bed_c": 30.0, "state": "FINISH"}
+    assert h.service.calls == [("set_bed_temp", 55)]
+    h.service.control_error = ControlRefused("the printer is RUNNING: the print's G-code sets the bed")
+    refused = h.call_raw("set_bed_temp", target=55)
+    assert refused.get("isError") is True and "RUNNING" in refused["content"][0]["text"]
 
 
 @pytest.mark.parametrize(

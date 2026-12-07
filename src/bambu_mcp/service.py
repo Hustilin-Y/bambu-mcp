@@ -377,6 +377,8 @@ class Link(Protocol):
 
     def pause(self) -> None: ...
 
+    def set_bed_temp(self, target: int) -> dict: ...
+
     def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict: ...
 
     def dry_stop(self, ams: int) -> dict: ...
@@ -4596,6 +4598,30 @@ class Service:
             raise ControlRefused("the printer link is not connected, nothing was sent") from None
         log.info("pause sent")
         return {"task_id": state.task_id, "job_name": state.subtask_name}
+
+    async def set_bed_temp(self, target: int) -> dict[str, Any]:
+        """Set the bed target (0 turns the heater off) while no print runs. Sent once.
+
+        The printer holds it until it is changed or a print's own G-code sets another. Raises
+        ``ControlRefused`` (English) when nothing was sent: a print is under way (its G-code owns
+        the bed), the link is down, or the value is out of range.
+        """
+        if not self.state_fresh:
+            await self._refresh_state()
+        link = self._control_link()
+        state = self._state
+        if state.gcode_state in ACTIVE_STATES:
+            raise ControlRefused(
+                f"the printer is {state.gcode_state}: the print's G-code sets the bed, nothing was sent"
+            )
+        try:
+            link.set_bed_temp(target)
+        except ValueError as exc:
+            raise ControlRefused(f"{exc}, nothing was sent") from None
+        except PrinterNotConnected:
+            raise ControlRefused("the printer link is not connected, nothing was sent") from None
+        log.info("bed target %d C sent", target)
+        return {"target_c": target, "bed_c": state.bed_temp, "state": state.gcode_state}
 
     async def request_stop(self) -> StopRequest:
         """Send the stop confirmation for the current print to Telegram. Stops nothing itself.

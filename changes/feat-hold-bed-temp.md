@@ -1,0 +1,2 @@
+### Added
+- `set_bed_temp(target)` MCP tool: sets the bed target (`M140 S<n>`, whole °C 0–110, 0 turns the heater off) while no print runs, sent once. The printer link allows exactly this one `gcode_line`, rebuilt and compared like every other write; any other G-code stays refused. Refused while `PREPARE`, `RUNNING` or `PAUSE` (the print's G-code owns the bed). For keeping a finished print warm on the bed until the owner switches it off. Assistant rules mention it.
