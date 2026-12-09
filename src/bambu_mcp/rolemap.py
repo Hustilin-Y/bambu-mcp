@@ -44,6 +44,27 @@ _COVER_STEP_MM = 0.01  # z resolution of the seam cover
 _COVER_MAX_STEPS = 100_000
 
 
+FIT_ROLES = ("mating", "thread")  # cad-workshop roles whose faces meet another part
+
+
+def part_has_fits(manifest, load) -> bool:
+    """A part (not a kit, not a calibration coupon) with mating or thread faces in its role map, or whose
+    goal names fit. ``load`` reads the job's kept role map (``load(folder)``), called only when needed."""
+    if manifest.kind == "kit" or getattr(manifest, "calibration", None) is not None:
+        return False
+    goal = (manifest.hints or {}).get("goal") if isinstance(manifest.hints, dict) else None
+    goals = goal if isinstance(goal, (list, tuple)) else [goal]
+    if "fit" in goals:
+        return True
+    if manifest.roles is None:
+        return False
+    loaded = load()
+    if loaded is None:
+        return False
+    rm = loaded[0]
+    return any(rm.ranges.get(role) for role in FIT_ROLES) or any(z.role in FIT_ROLES for z in rm.zones)
+
+
 class RoleMapError(ValueError):
     """The role map or the model it describes is not usable. The message is safe to show."""
 

@@ -75,7 +75,7 @@ from bambu_mcp.jobs import (
 from bambu_mcp.jobs import (
     create_job_from_3mf as create_job_from_3mf_file,
 )
-from bambu_mcp.journal import FIT_VALUES, rebook_grams
+from bambu_mcp.journal import FAILURE_NOTE_MAX, FAILURE_REASONS, FIT_VALUES, rebook_grams
 from bambu_mcp.manifest import (
     INFILL_PATTERNS,
     MAX_MANIFEST_BYTES,
@@ -527,6 +527,8 @@ def _print(row: PrintRow, tz: ZoneInfo, store: Store | None = None) -> dict[str,
         "cost_total": _money(sum(costs)) if costs else None,
         "currency": row.currency,
         "fit": row.fit,
+        "failure": row.failure,
+        "failure_note": row.failure_note,
         **_print_spools(row, store),
     }
 
@@ -1522,8 +1524,14 @@ def build_mcp(
         spool_id: int | None = None,
         fit: str | None = None,
         filament_index: int | None = None,
+        failure: str | None = None,
+        failure_note: str | None = None,
     ) -> dict[str, Any]:
         """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool.
+
+        `failure`: why a print failed or was cancelled (adhesion, spaghetti, layer_shift, extrusion,
+        warping, supports, filament, owner, other), `failure_note`: the owner's words (up to 200
+        characters, "" clears it). The Telegram buttons after a failed print set `failure` too.
 
         For a multi-colour print (its history row lists `spools`), `filament_index` corrects that
         one filament's grams and spool; the totals follow."""
@@ -1532,6 +1540,15 @@ def build_mcp(
             raise ToolError(f"no print {print_id}")
         if fit is not None and fit not in FIT_VALUES:
             raise ToolError(f"fit must be one of {sorted(FIT_VALUES)}")
+        if failure is not None and failure not in FAILURE_REASONS:
+            raise ToolError(f"failure must be one of {', '.join(FAILURE_REASONS)}")
+        if failure_note is not None and len(failure_note) > FAILURE_NOTE_MAX:
+            raise ToolError(f"failure_note is up to {FAILURE_NOTE_MAX} characters")
+        outcome_fields: dict[str, Any] = {}
+        if failure is not None:
+            outcome_fields["failure"] = failure
+        if failure_note is not None:
+            outcome_fields["failure_note"] = failure_note.strip() or None
         if grams is not None and grams < 0:
             raise ToolError("grams must not be negative")
         if filament_index is not None:
@@ -1548,6 +1565,7 @@ def build_mcp(
                 store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
             if fit is not None:
                 store.set_print_fields(print_id, fit=fit)
+            store.set_print_fields(print_id, **outcome_fields)
             service.check_low_stock()
             updated = store.print_by_id(print_id)
             assert updated is not None
@@ -1567,6 +1585,7 @@ def build_mcp(
                 rebook_grams(store, print_id, spool, new_grams)
         if fit is not None:
             store.set_print_fields(print_id, fit=fit)
+        store.set_print_fields(print_id, **outcome_fields)
         service.check_low_stock()
         updated = store.print_by_id(print_id)
         assert updated is not None

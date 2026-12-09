@@ -38,10 +38,10 @@ def test_migration_25_from_v24_keeps_rows(tmp_path: Path):
     conn = s._conn()
     conn.executescript(
         "BEGIN; DROP TABLE calibration_run_jobs; DROP TABLE calibration_runs; DROP TABLE fit_results;"
-        " PRAGMA user_version = 24; COMMIT;"
+        " ALTER TABLE prints DROP COLUMN failure; ALTER TABLE prints DROP COLUMN failure_note; PRAGMA user_version = 24; COMMIT;"
     )
     s.migrate()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 26
     assert [sp.id for sp in s.spools()] == [sid]
     assert s.runs() == [] and s.fit_results() == []
     s.close()

@@ -305,7 +305,7 @@ def test_drying_reminder_settings(tmp_path):
 
 
 def test_ask_fit_setting(tmp_path):
-    assert Settings().ask_fit is False
+    assert Settings().ask_fit == "fits"
     toml = tmp_path / "config.toml"
     toml.write_text("ask_fit = true\n")
     assert Settings.load(toml).ask_fit is True
