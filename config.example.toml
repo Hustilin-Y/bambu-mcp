@@ -29,6 +29,12 @@ tls_mode = "ca"
 # Without notify_url and NOTIFY_TOKEN notifications go to the log only.
 # notify_url = "http://127.0.0.1:8790"
 
+# After a finished print, «Как села деталь» with fit buttons: "fits" asks only for a part whose role
+# map has mating or thread faces or whose goal is fit (coupons, kits and prints started elsewhere are
+# not asked), true asks after every print, false never. A failed or cancelled print is always asked
+# why (adhesion, spaghetti, layer shift, ...), the answer goes to the print journal.
+ask_fit = "fits"
+
 # -- phase 2: print jobs -------------------------------------------------------
 # Absolute path of the folder on this machine that MCP create_job(manifest_path)
 # may read from (a relative path is refused). Both the

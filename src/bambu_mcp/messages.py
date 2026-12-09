@@ -135,6 +135,30 @@ def fit_question(name: str | None) -> str:
     return f"Как села деталь «{job_name(name)}»?"
 
 
+def failure_question(name: str | None, cancelled: bool) -> str:
+    what = "отменена" if cancelled else "прервана"
+    return f"Почему «{job_name(name)}» {what}? Причина попадёт в журнал печати."
+
+
+# (code, button text): the codes are journal.FAILURE_REASONS, two buttons a row.
+FAILURE_BUTTONS = (
+    ("adhesion", "🧲 Отлипла от стола"),
+    ("spaghetti", "🍝 Спагетти"),
+    ("layer_shift", "↔️ Сдвиг слоёв"),
+    ("extrusion", "🚱 Недоэкструзия / засор"),
+    ("warping", "〰️ Коробление"),
+    ("supports", "🏗 Поддержки"),
+    ("filament", "🧵 Филамент"),
+    ("owner", "✋ Отменил сам"),
+    ("other", "❓ Другое"),
+)
+
+
+def failure_buttons(print_id: int) -> list[list[Button]]:
+    buttons = [Button(f"fail:{print_id}:{code}", text) for code, text in FAILURE_BUTTONS]
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
 def spool_question(name: str | None) -> str:
     return (
         f"С какой катушки печаталась «{job_name(name)}»? "

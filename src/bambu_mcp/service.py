@@ -37,6 +37,7 @@ from bambu_mcp import camera as camera_module
 from bambu_mcp import jobs as jobs_module
 from bambu_mcp import mcp_server
 from bambu_mcp import rolemap
+from bambu_mcp.rolemap import part_has_fits
 from bambu_mcp.calibration_runs import guard_lines, tower_job_temps
 from bambu_mcp.calibration_service import RUN_JOB_FIXED, RunDriver, kind_text, value_text
 from bambu_mcp.catalogue import Catalogue, Line, load_builtin
@@ -93,6 +94,8 @@ from bambu_mcp.messages import (
     price_drop_notice,
     unload_buttons,
     eval_buttons,
+    failure_buttons,
+    failure_question,
     fit_question,
     filament_lines,
     filament_source_lines,
@@ -2043,16 +2046,40 @@ class Service:
             log.info("print %d: toolpaths of %d segments%s", print_id, info["segments"],
                      ", thinned" if info["simplified"] else "")
 
+    def _wants_fit(self, print_id: int) -> bool:
+        """Whether to ask «Как села деталь»: always or never as ask_fit says, by default only for a print
+        of one of our jobs whose part has fits (mating or thread faces in its role map, or the fit goal).
+        A calibration coupon, a kit, a print started elsewhere and a part without fits are not asked."""
+        mode = self._settings.ask_fit
+        if mode is True or mode is False:
+            return mode
+        row = self._store.print_by_id(print_id)
+        job = self._store.job(row.job_id) if row is not None and row.job_id is not None else None
+        if job is None:
+            return False
+        try:
+            manifest = parse_manifest(json.loads(job.manifest_json))
+        except Exception:  # checked at intake; a row from an older schema is not worth a crash
+            log.warning("print %d: job %d manifest unreadable for the fit question", print_id, job.id)
+            return False
+        return part_has_fits(manifest, lambda: rolemap.load(jobs_module.job_dir(self._settings, job.id)))
+
     def _ask_post_print(self, event: Event, print_id: int) -> None:
         name = event.state.subtask_name
-        # A failed or stopped print has no part to fit. Off by default: presses on fit buttons sent
-        # earlier still land in the journal.
-        if event.kind is EventKind.FINISHED and self._settings.ask_fit:
+        # A failed or stopped print has no part to fit: it is asked why instead.
+        if event.kind is EventKind.FINISHED and self._wants_fit(print_id):
             self._enqueue(
                 "fit",
                 fit_question(name),
                 f"{event.dedupe_key}|fit",
                 buttons=post_print_buttons(print_id),
+            )
+        elif event.kind in (EventKind.FAILED, EventKind.CANCELLED):
+            self._enqueue(
+                "failure",
+                failure_question(name, event.kind is EventKind.CANCELLED),
+                f"{event.dedupe_key}|failure",
+                buttons=failure_buttons(print_id),
             )
         row = self._store.print_by_id(print_id)
         spools = self._store.spools()

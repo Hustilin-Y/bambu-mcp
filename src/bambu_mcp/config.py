@@ -138,7 +138,10 @@ class Settings:
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
-    ask_fit: bool = False  # after a finished print, ask «Как села деталь» with fit buttons (off: owner, 2026-12-05)
+    # after a finished print, ask «Как села деталь» with fit buttons: "fits" (default) only for a part whose
+    # role map has mating or thread faces or whose goal is fit, true for every print, false never
+    # (owner 2026-12-05: off, it came after every coupon; 2026-12-09: back for parts with fits)
+    ask_fit: bool | str = "fits"
     roles_default: bool = False  # part compiler roles on for a cad-workshop part with no choice made (off until the gate)
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
@@ -217,8 +220,8 @@ class Settings:
         if not isinstance(halfway_message, bool):
             raise ValueError("halfway_message must be true or false")
         ask_fit = raw.get("ask_fit", defaults.ask_fit)
-        if not isinstance(ask_fit, bool):
-            raise ValueError("ask_fit must be true or false")
+        if not isinstance(ask_fit, bool) and ask_fit != "fits":
+            raise ValueError('ask_fit must be true, false or "fits"')
         roles_default = raw.get("roles_default", defaults.roles_default)
         if not isinstance(roles_default, bool):
             raise ValueError("roles_default must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours

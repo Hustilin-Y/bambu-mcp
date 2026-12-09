@@ -14,7 +14,7 @@ from bambu_mcp.config import Settings
 from bambu_mcp.cost import CostBreakdown, CurrencyMismatch, Money, full_cost, plastic_cost, print_kwh
 from bambu_mcp.events import Event, EventKind
 from bambu_mcp.foreign import Plan, note_text
-from bambu_mcp.messages import post_print_buttons
+from bambu_mcp.messages import failure_buttons, post_print_buttons
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Press
 from bambu_mcp.printer.state import PrinterState
@@ -25,6 +25,10 @@ log = logging.getLogger(__name__)
 
 TERMINAL_KINDS = frozenset({EventKind.FINISHED, EventKind.FAILED, EventKind.CANCELLED})
 FIT_VALUES = frozenset({"ok", "tight", "loose", "failed"})
+# Why a print failed or was cancelled: the Telegram buttons (messages.FAILURE_BUTTONS) and update_print.
+FAILURE_REASONS = ("adhesion", "spaghetti", "layer_shift", "extrusion", "warping", "supports", "filament",
+                   "owner", "other")
+FAILURE_NOTE_MAX = 200
 DEFAULT_MATERIAL = "PLA"
 NO_SPOOL = "none"
 
@@ -404,7 +408,7 @@ class Journal:
     # -- presses -------------------------------------------------------------
 
     def on_press(self, press: Press) -> str | None:
-        """Apply a ``fit:`` or ``spool:`` press. Returns the new message text, or None."""
+        """Apply a ``fit:``, ``fail:`` or ``spool:`` press. Returns the new message text, or None."""
         kind, sep, rest = press.button_id.partition(":")
         raw_id, sep2, value = rest.partition(":")
         if not sep or not sep2:
@@ -415,6 +419,8 @@ class Journal:
             return None
         if kind == "fit":
             return self._fit(print_id, value)
+        if kind == "fail":
+            return self._failure(print_id, value)
         if kind == "spool":
             return self._spool(print_id, value)
         return None
@@ -429,6 +435,20 @@ class Journal:
             return None
         labels = {b.id: b.text for row in post_print_buttons(print_id) for b in row}
         return f"Посадка: {labels[f'fit:{print_id}:{value}']}"
+
+    def _failure(self, print_id: int, value: str) -> str | None:
+        if value not in FAILURE_REASONS:
+            return None
+        try:
+            self._store.set_print_fields(print_id, failure=value)
+        except KeyError:
+            log.warning("failure press for unknown print %d ignored", print_id)
+            return None
+        labels = {b.id: b.text for row in failure_buttons(print_id) for b in row}
+        text = f"Причина: {labels[f'fail:{print_id}:{value}']}"
+        if value == "other":
+            text += ". Напиши ассистенту, что случилось: он запишет."
+        return text
 
     def _spool(self, print_id: int, value: str) -> str | None:
         row = self._store.print_by_id(print_id)
