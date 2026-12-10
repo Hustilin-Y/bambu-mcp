@@ -1,5 +1,0 @@
-### Added
-- Parts with copies (cad-workshop `COPIES`): the manifest's optional `copies` (1..50, a part only, equal to its plate's object count). Such a part is sliced with `--arrange 0` (the new optional `/slice` job field `"arrange": false`), so Studio keeps cad-workshop's layout and labels every copy (`M624`/`M625`, `slice_info.config`): the owner can skip a failed copy on the printer. The role map describes one copy: intake measures the first and checks the others, and the compiled copy gets an object per copy, each with the seam paint and its own modifiers, on plate 1. The proposal says «Копий на столе: N, любую можно пропустить на принтере». An older slice-agent fails such a job with «обнови slice-agent на ПК: он не умеет нарезать копии детали на своих местах».
-
-### Changed
-- A part with copies takes no small-part choice: no «2 копии» / «4 копии» / «Башня» offer, and `slice_job` refuses `copies` or `tower` for it. The compile directive's own `copies` must be 1 and `tower` null for a multi-object part.
