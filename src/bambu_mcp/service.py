@@ -93,6 +93,9 @@ from bambu_mcp.messages import (
     low_stock_notice,
     price_drop_notice,
     unload_buttons,
+    unseen_end_answer,
+    unseen_end_buttons,
+    unseen_end_question,
     eval_buttons,
     failure_buttons,
     failure_question,
@@ -333,6 +336,10 @@ STOP_OVER_TEXT = "Эта печать уже не идёт, останавлив
 STOP_UNSURE_TEXT = "⚠️ Не знаю, дошла ли команда остановки. Посмотри на принтер, повторно она не отправляется"
 APP_NOTES_KEPT = 5
 RESUME_RETRY_S = 60  # a resume the printer didn't act on may be pressed again after this
+# A print closed as interrupted unseen whose end the owner is asked about: meta key plus the row id,
+# "asked" until the first «Допечаталась» / «Прервана» press, then the answer (a second press is ignored).
+UNSEEN_END_META = "unseen_end:"
+UNSEEN_END_ASKED = "asked"
 # Auto resume (owner 2026-12-10): a pause neither the owner's nor an emergency is resumed at once.
 AUTO_RESUME_META = "auto_resume"  # the print's auto resumes and the service's own pause, kept across restarts
 AUTO_RESUME_MAX = 3  # auto resumes per print
@@ -1739,6 +1746,9 @@ class Service:
                 return
             if press.button_id.startswith("job:"):
                 text = self._on_job_press(press)
+            elif press.button_id.startswith("end:"):
+                text = self._on_unseen_end_press(press)
+                self.check_low_stock()  # «Допечаталась» books grams
             else:
                 text = self._journal.on_press(press)
                 self.check_low_stock()  # a spool answer books grams
@@ -1960,7 +1970,12 @@ class Service:
         buttons = ref = expires_at = None
         keep = False
         task_id = event.state.task_id
-        if event.kind is EventKind.STARTED:
+        if event.lost and print_id is not None:
+            # Closed as interrupted (the grams given back) until the owner says it finished.
+            text = unseen_end_question(event.state.subtask_name)
+            buttons = unseen_end_buttons(print_id)
+            self._store.set_meta(f"{UNSEEN_END_META}{print_id}", UNSEEN_END_ASKED)
+        elif event.kind is EventKind.STARTED:
             # Any print, wherever it was started: pause, the stop question and a camera frame.
             key = self.print_key(event.state) or self._new_local_key(event)
             buttons, ref = _control_rows(key, False), f"control:{key}"
@@ -2157,7 +2172,40 @@ class Service:
             return False
         return part_has_fits(manifest, lambda: rolemap.load(jobs_module.job_dir(self._settings, job.id)))
 
-    def _ask_post_print(self, event: Event, print_id: int) -> None:
+    def _on_unseen_end_press(self, press: Press) -> str | None:
+        """«Допечаталась» / «Прервана» under a print closed as interrupted unseen. The first press
+        only: «Допечаталась» books it as finished, «Прервана» keeps it as closed. Then the
+        questions a seen end of that kind asks. Returns the question's new text, None: ignored."""
+        parts = press.button_id.split(":")
+        if len(parts) != 3 or parts[2] not in ("finished", "interrupted"):
+            return None
+        if not (parts[1].isascii() and parts[1].isdigit() and len(parts[1]) <= 18):
+            return None
+        print_id, answer = int(parts[1]), parts[2]
+        key = f"{UNSEEN_END_META}{print_id}"
+        with self._store.transaction():
+            if self._store.get_meta(key) != UNSEEN_END_ASKED:
+                log.info("an answer about print %d's unseen end ignored: not asked or answered", print_id)
+                return None
+            row = self._store.print_by_id(print_id)
+            if row is None or row.ended_at is None:
+                return None
+            self._store.set_meta(key, answer)
+            if answer == "finished":
+                self._journal.book_unseen_finish(print_id)
+        name, task_id, start = (part or None for part in row.identity)
+        state = replace(PrinterState.empty(), subtask_name=name, task_id=task_id, gcode_start_time=start)
+        kind = EventKind.FINISHED if answer == "finished" else EventKind.FAILED
+        event = Event(kind, row.identity, press.at, state, end_unknown=True)
+        try:
+            with self._store.transaction():
+                # An interrupted print's grams stay given back: no spool question books them again.
+                self._ask_post_print(event, print_id, ask_spool=answer == "finished")
+        except Exception:
+            log.exception("asking after the unseen end of print %d failed", print_id)
+        return unseen_end_answer(name, answer)
+
+    def _ask_post_print(self, event: Event, print_id: int, ask_spool: bool = True) -> None:
         name = event.state.subtask_name
         # A failed or stopped print has no part to fit: it is asked why instead.
         if event.kind is EventKind.FINISHED and self._wants_fit(print_id):
@@ -2174,6 +2222,8 @@ class Service:
                 f"{event.dedupe_key}|failure",
                 buttons=failure_buttons(print_id),
             )
+        if not ask_spool:
+            return
         row = self._store.print_by_id(print_id)
         spools = self._store.spools()
         if row is None or row.spool_id is not None or not spools:

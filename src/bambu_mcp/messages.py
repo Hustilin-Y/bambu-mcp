@@ -159,6 +159,24 @@ def failure_buttons(print_id: int) -> list[list[Button]]:
     return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
 
+# A print closed as interrupted unseen (IDLE or another job after a restart or a link drop):
+# (code, button text) of the owner's answer, ``end:<print id>:<code>``.
+UNSEEN_END_BUTTONS = (("finished", "Допечаталась"), ("interrupted", "Прервана"))
+_UNSEEN_END_WORDS = {"finished": "допечаталась", "interrupted": "прервана"}
+
+
+def unseen_end_question(name: str | None) -> str:
+    return f"Печать «{job_name(name)}»: не видел, чем закончилась. Допечаталась или прервана?"
+
+
+def unseen_end_buttons(print_id: int) -> list[list[Button]]:
+    return [[Button(f"end:{print_id}:{code}", text) for code, text in UNSEEN_END_BUTTONS]]
+
+
+def unseen_end_answer(name: str | None, code: str) -> str:
+    return f"Печать «{job_name(name)}»: {_UNSEEN_END_WORDS[code]}"
+
+
 def spool_question(name: str | None) -> str:
     return (
         f"С какой катушки печаталась «{job_name(name)}»? "

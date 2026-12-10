@@ -77,6 +77,8 @@ curl -fL -o /srv/bambu/data/bambu.cert \
 
 `tls_mode = "ca"` checks the chain against this file, then checks that the peer CN equals `BAMBU_SERIAL`.
 
+The camera is the exception, an accepted risk (owner's decision of 2026-12-10): the `pyav` backend opens the RTSPS stream on port 322 with `tls_verify=0`, whatever `tls_mode` says, so a device on the LAN that takes the printer's address could inject frames into the snapshots. The access code in the stream URL goes to whoever answers on that address too. MQTT and FTPS keep their checks.
+
 ### HMS texts
 
 The service reads `/srv/bambu/data/hms_en_22E.json` (fixed name). Without it HMS messages show codes only. Build it from a local Bambu Studio install, then copy (PowerShell, output outside the repo so the next `tar` cannot ship it):

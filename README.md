@@ -104,7 +104,7 @@ There is no `start_print` tool and no resume tool: resume is the owner's Resume 
 
 ## Printer models
 
-A printer model is a profile in `src/bambu_profiles/<model>.toml`, picked by `printer = "<model>"` in config.toml (and in the slice-agent's `slice-agent.toml`). The default is `p2s`.
+A printer model is a profile in `src/bambu_profiles/<model>.toml`, picked by `printer = "<model>"` in config.toml (and in the slice-agent's `slice-agent.toml`). Without the key it is `p2s`. The multiclaude add-in's setup has no default: it asks for the model until it gets one.
 
 | Profile | Status |
 | --- | --- |

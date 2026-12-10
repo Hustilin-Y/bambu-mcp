@@ -869,15 +869,27 @@ async def test_finish_while_service_was_down_is_reported_once(harness):
     assert harness.store.open_prints() == []
 
 
-async def test_power_loss_while_service_was_down_closes_the_row(harness):
+UNSEEN_QUESTION = "Печать «cube»: не видел, чем закончилась. Допечаталась или прервана?"
+
+
+def unseen_questions(notifier: RecordingNotifier) -> list[int]:
+    """Indexes of the sent «не видел, чем закончилась» questions."""
+    return [i for i, m in enumerate(notifier.sent) if "не видел, чем закончилась" in m["text"]]
+
+
+async def test_power_loss_while_service_was_down_closes_the_row_and_asks(harness):
+    """IDLE after a restart: closed as interrupted (grams back), and the owner is asked how it ended."""
     await _start_print_then_restart(harness)
     await harness.start()
     await harness.feed_report(IDLE_NO_JOB)
     await harness.feed_report(IDLE_NO_JOB)
-    lost = [m for m in harness.notifier.sent if "пока сервис не видел" in m["text"]]
-    assert len(lost) == 1 and "cube" in lost[0]["text"]
+    (asked,) = unseen_questions(harness.notifier)
+    assert harness.notifier.sent[asked]["text"] == UNSEEN_QUESTION
     row = row_of(harness.store)
-    assert row.outcome == "failed"
+    assert harness.notifier.button_ids(asked) == [f"end:{row.id}:finished", f"end:{row.id}:interrupted"]
+    assert [b.text for b in harness.notifier.sent[asked]["buttons"][0]] == ["Допечаталась", "Прервана"]
+    assert row.outcome == "failed" and row.actual_min is None
+    assert not any("пока сервис не видел" in m["text"] for m in harness.notifier.sent)
 
 
 async def test_new_job_after_downtime_closes_the_old_row(harness):
@@ -888,7 +900,7 @@ async def test_new_job_after_downtime_closes_the_old_row(harness):
     await harness.feed_report(other)
     heads = [m["text"].splitlines()[0] for m in harness.notifier.sent]
     assert heads[-3:] == [
-        "❌ Печать прервана, пока сервис не видел",
+        UNSEEN_QUESTION,
         "▶️ Печать началась",
         "🧱 Первый слой готов",
     ]
@@ -991,7 +1003,7 @@ async def test_idle_after_a_link_drop_is_closed_as_after_a_restart(harness):
     await harness.feed_report(IDLE_NO_JOB, minutes=60)
     heads = [m["text"].splitlines()[0] for m in harness.notifier.sent]
     assert "❌ Печать прервана ошибкой" not in heads
-    assert heads.count("❌ Печать прервана, пока сервис не видел") == 1
+    assert heads.count(UNSEEN_QUESTION) == 1
     assert not any(
         b.startswith("fail:") for i in range(len(harness.notifier.sent)) for b in harness.notifier.button_ids(i)
     )
@@ -1021,7 +1033,7 @@ async def test_new_job_after_a_link_drop_closes_the_old_row(harness):
     sent = len(harness.notifier.sent)
     await harness.feed_report(other, minutes=60)
     heads = [m["text"].splitlines()[0] for m in harness.notifier.sent[sent:]]
-    assert heads == ["❌ Печать прервана, пока сервис не видел", "▶️ Печать началась"]
+    assert heads == [UNSEEN_QUESTION, "▶️ Печать началась"]
     old = row_of(harness.store)
     assert old.outcome == "failed" and old.actual_min is None
     assert [r.identity[0] for r in harness.store.open_prints()] == ["bracket"]
@@ -1034,6 +1046,143 @@ async def test_running_after_a_link_drop_keeps_the_print_open(harness):
     await harness.feed("running_mid", minutes=10)
     assert len(harness.notifier.sent) == sent
     assert [r.identity[0] for r in harness.store.open_prints()] == ["cube"]
+
+
+def _sliced_lamp_arm(store: Store) -> tuple[int, int, str]:
+    """(spool id, job id, file name) of a sliced single-colour part of 12.5 g on a 1000 g spool."""
+    spool = store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    job_id = store.add_job("Lamp Arm", "part", "{}", "a" * 64, T0)
+    plates = [{"index": 1, "minutes": 150.0, "grams": {"PETG": 12.5}}]
+    store.update_job(job_id, status="sliced", result_json=json.dumps({"plates": plates, "slot": {"spool_id": spool}}))
+    return spool, job_id, f"lamp-arm-{job_id}-p1"
+
+
+def _named(fixture: str, name: str) -> dict:
+    payload = report(fixture)
+    payload["print"]["subtask_name"] = name
+    return payload
+
+
+async def _sliced_print_lost_after_restart(harness) -> tuple[int, int]:
+    """A sliced job's print seen running, the service restarted, the printer found IDLE.
+    Returns (spool id, index of the question message)."""
+    spool, _job_id, name = _sliced_lamp_arm(harness.store)
+    await harness.start()
+    await harness.feed_report(_named("running_layer0", name))
+    await harness.feed_report(_named("running_layer2", name))
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)  # booked at the start
+    await harness.stop()
+    await harness.start()
+    await harness.feed_report(IDLE_NO_JOB, minutes=60)
+    (asked,) = unseen_questions(harness.notifier)
+    return spool, asked
+
+
+async def test_unseen_end_finished_press_books_the_print_as_finished(harness):
+    spool, asked = await _sliced_print_lost_after_restart(harness)
+    (row,) = harness.store.history(None, 10)
+    # No answer yet: interrupted, the grams given back to the spool (as before the question).
+    assert row.outcome == "failed" and row.spool_id is None and row.deducted_g is None
+    assert harness.store.spools()[0].remaining_g == pytest.approx(1000.0)
+    mid = f"m{asked + 1}"
+    sent = len(harness.notifier.sent)
+    queue = harness.notifier.press_queue
+    harness.notifier.edits.clear()
+
+    await queue.put(Press(1, mid, f"end:{row.id}:finished", T0))
+    await until(lambda: len(harness.notifier.edits) == 1)
+    assert harness.notifier.edits[0][1].endswith("допечаталась")
+    row = harness.store.print_by_id(row.id)
+    assert (row.outcome, row.spool_id, row.grams) == ("finished", spool, pytest.approx(12.5))
+    assert row.cost_filament_uah is not None and row.actual_min is None  # no duration: no power cost
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)
+    await until(lambda: harness.store.outbox_count() == 0)
+    new = harness.notifier.sent[sent:]
+    assert not any(b.id.startswith("spool:") for m in new for r in m["buttons"] for b in r)  # spool known
+
+    # A second press, of either button, changes nothing.
+    await queue.put(Press(2, mid, f"end:{row.id}:interrupted", T0))
+    await queue.put(Press(3, mid, f"end:{row.id}:finished", T0))
+    await queue.put(Press(4, "m1", f"fit:{row.id}:tight", T0))  # a marker: handled after both
+    await until(lambda: harness.store.print_by_id(row.id).fit == "tight")
+    assert len(harness.notifier.edits) == 2  # only the marker's
+    assert harness.store.print_by_id(row.id).outcome == "finished"
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)
+
+
+async def test_unseen_end_interrupted_press_keeps_it_interrupted_and_asks_why(harness):
+    spool, asked = await _sliced_print_lost_after_restart(harness)
+    (row,) = harness.store.history(None, 10)
+    mid = f"m{asked + 1}"
+    sent = len(harness.notifier.sent)
+    queue = harness.notifier.press_queue
+    harness.notifier.edits.clear()
+
+    await queue.put(Press(1, mid, f"end:{row.id}:interrupted", T0))
+    await until(lambda: len(harness.notifier.edits) == 1)
+    assert harness.notifier.edits[0][1].endswith("прервана")
+    await until(lambda: harness.store.outbox_count() == 0)
+    new = harness.notifier.sent[sent:]
+    (why,) = [m for m in new if m["text"].startswith("Почему")]
+    assert all(b.id.startswith(f"fail:{row.id}:") for r in why["buttons"] for b in r)
+    assert not any(b.id.startswith("spool:") for m in new for r in m["buttons"] for b in r)
+    after = harness.store.print_by_id(row.id)
+    assert (after.outcome, after.spool_id, after.deducted_g) == ("failed", None, None)
+    assert harness.store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+    await queue.put(Press(2, mid, f"end:{row.id}:finished", T0))
+    await queue.put(Press(3, "m1", f"fail:{row.id}:spaghetti", T0))  # a marker: handled after it
+    await until(lambda: harness.store.print_by_id(row.id).failure == "spaghetti")
+    assert len(harness.notifier.edits) == 2  # only the marker's
+    assert harness.store.print_by_id(row.id).outcome == "failed"
+    assert harness.store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+
+async def test_unseen_end_finished_press_asks_the_spool_of_a_foreign_print(harness):
+    """A print started elsewhere, its spool unknown: «Допечаталась» asks which spool, as a FINISH does."""
+    spool = harness.store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 1000.0)
+    await _start_print_then_restart(harness)
+    await harness.start()
+    await harness.feed_report(IDLE_NO_JOB)
+    (asked,) = unseen_questions(harness.notifier)
+    row = row_of(harness.store)
+    sent = len(harness.notifier.sent)
+    await harness.notifier.press_queue.put(Press(1, f"m{asked + 1}", f"end:{row.id}:finished", T0))
+    await until(lambda: harness.store.print_by_id(row.id).outcome == "finished")
+    await until(lambda: harness.store.outbox_count() == 0 and len(harness.notifier.sent) > sent)
+    ids = [b.id for m in harness.notifier.sent[sent:] for r in m["buttons"] for b in r]
+    assert f"spool:{row.id}:{spool}" in ids
+
+
+async def test_unseen_end_press_without_a_question_is_ignored(harness):
+    """Only a print the service asked about takes the answer: a finished print, a made-up id."""
+    await harness.start()
+    await harness.feed("running_layer0", "running_layer2", "finish")
+    row = row_of(harness.store)
+    queue = harness.notifier.press_queue
+    harness.notifier.edits.clear()
+    for seq, button in enumerate(
+        (f"end:{row.id}:interrupted", "end:999:finished", f"end:{row.id}:maybe", "end:x:finished"), 1
+    ):
+        await queue.put(Press(seq, "m1", button, T0))
+    await queue.put(Press(9, "m1", f"fit:{row.id}:ok", T0))  # a marker: handled after them
+    await until(lambda: harness.store.print_by_id(row.id).fit == "ok")
+    assert len(harness.notifier.edits) == 1
+    assert harness.store.print_by_id(row.id).outcome == "finished"
+
+
+@pytest.mark.parametrize("state", ["FINISH", "FAILED"])
+async def test_finish_or_failed_after_a_restart_asks_nothing_new(harness, state):
+    """The printer still names the job: its own end tells the outcome, no «Допечаталась?» question."""
+    await _start_print_then_restart(harness)
+    await harness.start()
+    payload = report("finish")
+    payload["print"]["gcode_state"] = state
+    await harness.feed_report(payload, minutes=60)
+    assert unseen_questions(harness.notifier) == []
+    assert not any(b.startswith("end:") for i in range(len(harness.notifier.sent)) for b in harness.notifier.button_ids(i))
+    row = row_of(harness.store)
+    assert row.outcome == ("finished" if state == "FINISH" else "failed") and row.actual_min is None
 
 
 async def test_print_of_a_sliced_job_books_its_spool_without_a_question(harness):
