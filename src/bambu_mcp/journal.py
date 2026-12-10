@@ -355,6 +355,25 @@ class Journal:
             return
         rebook_grams(self._store, print_id, self._spool_by_id(row.spool_id), grams)
 
+    def book_unseen_finish(self, print_id: int) -> bool:
+        """The owner says a print closed as interrupted unseen did finish: book it as a FINISH
+        found after a restart is booked. Outcome ``finished``, the plate's grams on the spool
+        a print of the job books at its start (or the file's grams of a print started
+        elsewhere), the plastic's cost. The end time stays unknown, so no duration and no
+        power cost. False when the row is gone or still open."""
+        row = self._store.print_by_id(print_id)
+        if row is None or row.ended_at is None:
+            return False
+        self._store.close_print(row.id, str(EventKind.FINISHED), row.ended_at, row.actual_min)
+        if row.job_id is None:
+            self.book_plan(row.id)
+            return True
+        job = self._store.job(row.job_id)
+        match = _job_match(self._store, job, row.plate) if job is not None else None
+        if match is not None:
+            self._book(row.id, match)
+        return True
+
     def cost_line(self, row: PrintRow) -> CostBreakdown | CurrencyMismatch | None:
         """The cost of a closed row as recorded, for the finished message. None: no power cost.
 
@@ -505,7 +524,12 @@ def match_job(store: Store, state: PrinterState) -> JobMatch | None:
         or slug(job.name) != parsed["slug"]
     ):
         return None
-    plate = 1 if job.kind == "part" else state.plate
+    return _job_match(store, job, 1 if job.kind == "part" else state.plate)
+
+
+def _job_match(store: Store, job: Job, plate: int | None) -> JobMatch | None:
+    """The job's ``plate`` (None: a kit's unknown plate, booked as plate 1) as a match, None
+    when the job's result has no such plate."""
     found = _result_plate(job, plate or 1)
     if found is None:
         return None

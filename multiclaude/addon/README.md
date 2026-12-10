@@ -16,7 +16,7 @@ With the chat add-in on, the owner gets a **Печать** tab in the Mini App: 
 ```sh
 git clone https://github.com/Hustilin-Y/bambu-mcp ~/bambu-mcp
 ~/bambu-mcp/multiclaude/install.sh          # --user <name>; the owner by default
-assistant addon enable bambu                 # asks for IP, serial, access code (hidden), model
+assistant addon enable bambu                 # asks for IP, serial, access code (hidden), model (no default)
 ```
 
 `setup` never runs sudo. It writes `~/.config/bambu/.env` (mode 600) and `config.toml`, downloads the Bambu CA bundle into `~/.local/share/bambu`, issues the service-notify key, installs and starts the `bambu-service` user unit, and adds the `bambu` MCP server to the owner's workspace in `~/.claude.json`. Run it again any time: it keeps what is there. `assistant addon disable bambu` stops the service, revokes the key and removes the MCP entry. Settings and data stay.

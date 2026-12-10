@@ -723,6 +723,40 @@ def test_multi_failed_without_percent_gives_the_plastic_back(store):
     assert all(p.spool_id is None for p in store.print_spools(print_id))
 
 
+def test_multi_print_lost_then_said_finished_books_each_spool_again(store):
+    """Closed as interrupted unseen (plastic given back), then the owner's «Допечаталась»."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    lost = job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=None, end_unknown=True, lost=True)
+    journal.on_event(lost)
+    assert remaining(store, white) == pytest.approx(1000.0) and remaining(store, red) == pytest.approx(1000.0)
+
+    assert journal.book_unseen_finish(print_id)
+    row = store.print_by_id(print_id)
+    assert row.outcome == "finished" and row.actual_min is None and row.cost_power_uah is None
+    assert [(p.filament_index, p.spool_id, p.grams) for p in store.print_spools(print_id)] == [
+        (1, white, pytest.approx(7.0)), (3, red, pytest.approx(5.0)),
+    ]
+    assert row.cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+    assert remaining(store, white) == pytest.approx(993.0) and remaining(store, red) == pytest.approx(995.0)
+
+
+def test_external_print_lost_then_said_finished_books_its_file_grams(store):
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(ev(EventKind.STARTED, T0))
+    journal.set_plan(print_id, Plan(20.0))
+    lost = ev(EventKind.FAILED, T0 + timedelta(minutes=30))
+    journal.on_event(replace(lost, end_unknown=True, lost=True))
+    assert store.print_by_id(print_id).grams is None
+
+    assert journal.book_unseen_finish(print_id)
+    row = store.print_by_id(print_id)
+    # The spool is not known: the service asks the spool question, as after a FINISH.
+    assert (row.outcome, row.grams, row.spool_id) == ("finished", pytest.approx(20.0), None)
+
+
 def test_rebook_one_filament(store):
     white, red = two_spools(store)
     job_id = multi_job(store, white, red)
