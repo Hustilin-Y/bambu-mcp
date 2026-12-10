@@ -72,8 +72,9 @@ _TRAY_KEYS: Final = frozenset(
 _COLOR_RE: Final = re.compile(r"[0-9A-F]{8}", re.ASCII)
 TRAY_INFO_IDX_RE: Final = re.compile(r"[A-Z0-9]{3,8}", re.ASCII)
 
-# Phase 3 writes. pause and stop as ha-bambulab sends them. resume only on the owner's press
-# on the service's Resume button (the service's press handler is its one caller).
+# Phase 3 writes. pause and stop as ha-bambulab sends them. resume on the owner's press on the
+# service's Resume button, or the service's auto resume of a pause neither the owner's nor an
+# emergency (owner 2026-12-10, service._on_pause).
 PAUSE_PRINT: Final = {"print": {"sequence_id": "0", "command": "pause", "param": ""}}
 RESUME_PRINT: Final = {"print": {"sequence_id": "0", "command": "resume", "param": ""}}
 STOP_PRINT: Final = {"print": {"sequence_id": "0", "command": "stop", "param": ""}}
@@ -760,7 +761,8 @@ class PrinterLink:
         log.info("sent pause")
 
     def resume(self) -> None:
-        """Resume a paused print. Only the owner's press on the Resume button calls this.
+        """Resume a paused print. Called on the owner's press on the Resume button, and by the
+        service's auto resume of a pause that is neither the owner's nor an emergency.
 
         ``PrinterNotConnected`` when nothing was sent.
         """

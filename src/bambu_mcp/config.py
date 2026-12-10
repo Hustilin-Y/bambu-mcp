@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from bambu_mcp.pause_reason import NEVER_STAGES
 from bambu_mcp.plate_check import PlateCheckSettings
 from bambu_mcp.prices.settings import PricesSettings
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
@@ -179,6 +180,10 @@ class Settings:
     plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
     prices: PricesSettings = field(default_factory=PricesSettings)  # [prices]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
+    # Resume a pause that is neither the owner's nor an emergency at once, and tell the owner (2026-12-10).
+    # Only the stg_cur codes listed resume: the P2S power-loss pause is not known yet (deploy/README.md).
+    auto_resume: bool = True
+    auto_resume_stages: tuple[int, ...] = ()
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
 
@@ -248,6 +253,10 @@ class Settings:
         roles_default = raw.get("roles_default", defaults.roles_default)
         if not isinstance(roles_default, bool):
             raise ValueError("roles_default must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
+        auto_resume = raw.get("auto_resume", defaults.auto_resume)
+        if not isinstance(auto_resume, bool):
+            raise ValueError("auto_resume must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
+        auto_resume_stages = _auto_resume_stages(raw.get("auto_resume_stages", list(defaults.auto_resume_stages)))
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
@@ -296,10 +305,25 @@ class Settings:
             ask_fit=ask_fit,
             roles_default=roles_default,
             halfway_min_left=halfway_min_left,
+            auto_resume=auto_resume,
+            auto_resume_stages=auto_resume_stages,
             **remind,
             **factors,
             **urls,
         )
+
+
+def _auto_resume_stages(raw: Any) -> tuple[int, ...]:
+    """``auto_resume_stages``: stg_cur codes, never one of the owner's pauses or an emergency."""
+    if not isinstance(raw, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in raw):
+        raise ValueError("auto_resume_stages must be a list of whole numbers (stg_cur codes)")
+    never = sorted(set(raw) & NEVER_STAGES)
+    if never:
+        raise ValueError(
+            f"auto_resume_stages must not list {', '.join(map(str, never))}: the owner's own pauses "
+            "and the emergencies are never resumed automatically"
+        )
+    return tuple(raw)
 
 
 def _plate_check(raw: Any) -> PlateCheckSettings:

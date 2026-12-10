@@ -7401,6 +7401,199 @@ async def test_forced_abrasive_slot_on_a_02_nozzle_still_slices(tmp_path):
     store.close()
 
 
+# -- auto resume (owner 2026-12-10) ------------------------------------------------------
+# A pause neither the owner's nor an emergency is resumed at once, without a question. The P2S power-loss
+# pause is not known yet, so its stg_cur comes from auto_resume_stages; 0 stands for it here.
+
+
+POWER_LOSS = 0
+
+
+async def _paused(harness, printer, stage, *, layer=None, **fields):
+    printer["print"].update({"stg_cur": stage, "print_error": 0, "hms": [], **fields})
+    if layer is not None:
+        printer["print"]["layer_num"] = layer
+    await running(harness, printer, state="PAUSE")
+
+
+async def _auto_print(harness, *, stages=(POWER_LOSS,), on=True):
+    service, _job, printer = await print_harness(harness)
+    harness.settings.auto_resume_stages = stages
+    harness.settings.auto_resume = on
+    printer["print"].update(stg_cur=0, layer_num=10, total_layer_num=42)
+    await _printing(harness, printer)
+    return service, printer
+
+
+def _head(harness, prefix: str) -> list[str]:
+    return [m["text"] for m in harness.notifier.sent if m["text"].startswith(prefix)]
+
+
+async def test_a_power_loss_pause_is_resumed_and_the_owner_told(harness, caplog):
+    caplog.set_level(logging.INFO, logger="bambu_mcp.service")
+    _service, printer = await _auto_print(harness)
+    await _paused(harness, printer, POWER_LOSS, mc_print_sub_stage=2)
+    assert harness.events.count("resume") == 1
+    paused = _head(harness, "⏸")
+    assert len(paused) == 1
+    assert paused[0].splitlines()[0] == md_literal("⏸ Пауза: принтер сам встал на паузу (stg_cur 0)")
+    assert "Продолжаю автоматически" in paused[0]
+    assert "stg_cur 0, mc_print_sub_stage 2, print_error 0, HMS -" in caplog.text
+    await running(harness, printer, state="RUNNING")
+    resumed = _head(harness, "▶️ Печать продолжена")
+    assert len(resumed) == 1
+    assert resumed[0].splitlines()[0] == md_literal("▶️ Печать продолжена автоматически: принтер сам встал на паузу (stg_cur 0)")
+
+
+@pytest.mark.parametrize(
+    ("stage", "title"),
+    [
+        (16, "⏸ Пауза: поставлена вручную"),
+        (30, "⏸ Пауза: пауза из G-code"),
+        (6, "⏸ Пауза: закончился филамент"),
+        (35, "⏸ Пауза: засор сопла"),
+    ],
+)
+async def test_owner_and_emergency_pauses_wait_for_the_owner(harness, stage, title):
+    _service, printer = await _auto_print(harness, stages=(POWER_LOSS,))
+    await _paused(harness, printer, stage)
+    assert "resume" not in harness.events
+    paused = _head(harness, "⏸")
+    assert len(paused) == 1 and paused[0].splitlines()[0] == md_literal(title)
+    assert "автоматически" not in paused[0]
+    message_id, _message = _control_message(harness)
+    await until(lambda: harness.notifier.edits and plain(harness.notifier.edit_buttons[-1])[0][0][0] == "resume:777")
+
+
+async def test_an_hms_fatal_pause_waits_for_the_owner(harness):
+    _service, printer = await _auto_print(harness)
+    await _paused(harness, printer, POWER_LOSS, hms=[{"attr": 0x03000300, "code": 0x00010001}])
+    assert "resume" not in harness.events
+    assert _head(harness, md_literal("⏸ Пауза: ошибка принтера HMS_0300_0300_0001_0001"))
+
+
+async def test_an_unknown_pause_waits_and_shows_the_raw_fields(harness):
+    _service, printer = await _auto_print(harness, stages=())
+    await _paused(harness, printer, 99, mc_print_sub_stage=7)
+    assert "resume" not in harness.events
+    paused = _head(harness, "⏸")
+    assert len(paused) == 1 and paused[0].startswith("⏸ Печать на паузе\n")
+    assert md_literal("stg_cur 99, mc_print_sub_stage 7, print_error 0, HMS -") in paused[0]
+
+
+async def test_the_service_pause_button_is_never_undone(harness):
+    _service, printer = await _auto_print(harness)
+    message_id, _message = _control_message(harness)
+    await press(harness, "pause:777", message_id)
+    await until(lambda: "pause" in harness.events)
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+    assert _head(harness, "⏸ Пауза: поставлена кнопкой «Пауза»")
+    # the owner resumes; a later pause of the printer's own is resumed again
+    await running(harness, printer, state="RUNNING")
+    await _paused(harness, printer, POWER_LOSS, layer=11)
+    assert harness.events.count("resume") == 1
+
+
+async def test_pause_print_tool_is_the_owners_pause(harness):
+    service, printer = await _auto_print(harness)
+    await service.pause_print()
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+
+
+async def test_auto_resume_limits(harness):
+    _service, printer = await _auto_print(harness)
+    for layer in (11, 12, 13):
+        await _paused(harness, printer, POWER_LOSS, layer=layer)
+        await running(harness, printer, state="RUNNING")
+        harness.clock.advance(minutes=11)
+    assert harness.events.count("resume") == 3
+    await _paused(harness, printer, POWER_LOSS, layer=14)
+    assert harness.events.count("resume") == 3
+    last = _head(harness, "⏸")[-1]
+    assert "Сам не продолжаю: уже 3 раза за эту печать" in last
+
+
+async def test_no_second_auto_resume_within_ten_minutes(harness):
+    _service, printer = await _auto_print(harness)
+    await _paused(harness, printer, POWER_LOSS, layer=11)
+    await running(harness, printer, state="RUNNING")
+    await _paused(harness, printer, POWER_LOSS, layer=12)  # 2 minutes later
+    assert harness.events.count("resume") == 1
+    assert "Сам не продолжаю: прошлое автопродолжение было 2 мин назад" in _head(harness, "⏸")[-1]
+
+
+async def test_a_restart_into_a_power_loss_pause_resumes(harness):
+    """Last night's case: the server and the printer lost power, the service comes back to a paused print."""
+    _service, printer = await _auto_print(harness)
+    await harness.stop()
+    printer["print"].update(gcode_state="PAUSE", stg_cur=POWER_LOSS)
+    harness.notifier.sent.clear()
+    await harness.start()
+    await connect_printer(harness, printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert harness.events.count("resume") == 1
+    paused = _head(harness, "⏸")
+    assert len(paused) == 1 and "Продолжаю автоматически" in paused[0]
+
+
+async def test_the_limits_survive_a_restart(harness):
+    _service, printer = await _auto_print(harness)
+    for layer in (11, 12, 13):
+        await _paused(harness, printer, POWER_LOSS, layer=layer)
+        await running(harness, printer, state="RUNNING")
+        harness.clock.advance(minutes=11)
+    await harness.stop()
+    printer["print"].update(gcode_state="PAUSE", stg_cur=POWER_LOSS, layer_num=14)
+    await harness.start()
+    await connect_printer(harness, printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert harness.events.count("resume") == 3
+
+
+async def test_a_restart_into_an_owner_pause_sends_its_reason_once(harness):
+    _service, printer = await _auto_print(harness)
+    await _paused(harness, printer, 16)
+    await harness.stop()
+    await harness.start()
+    await connect_printer(harness, printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert "resume" not in harness.events
+    assert len(_head(harness, "⏸")) == 1  # announced before the restart, not again
+
+
+async def test_auto_resume_off_behaves_as_before(harness):
+    _service, printer = await _auto_print(harness, on=False)
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+    paused = _head(harness, "⏸")
+    assert len(paused) == 1 and paused[0].startswith("⏸ Печать на паузе\n")
+    assert "stg" not in paused[0] and "Пауза:" not in paused[0]
+    await harness.stop()
+    harness.notifier.sent.clear()
+    await harness.start()
+    await connect_printer(harness, printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert "resume" not in harness.events and _head(harness, "⏸") == []
+
+
+async def test_no_auto_resume_while_the_link_is_down(harness):
+    _service, printer = await _auto_print(harness)
+    await _status(harness, LinkStatus.DISCONNECTED)
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+    assert "Сам не продолжаю: принтер не на связи" in _head(harness, "⏸")[-1]
+
+
+async def test_no_auto_resume_when_the_send_fails(harness):
+    _service, printer = await _auto_print(harness)
+    harness.links[-1].refuse = True
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+    assert "Сам не продолжаю: принтер не на связи" in _head(harness, "⏸")[-1]
+
+
 # -- a part with copies (cad-workshop COPIES): an object per copy, sliced where cad-workshop laid them ---
 
 

@@ -460,3 +460,40 @@ def test_listen_refuses_malformed_entries(tmp_path, entry):
     toml.write_text(f'listen = ["{entry}"]\n')
     with pytest.raises(ValueError, match="listen entries"):
         Settings.load(toml)
+
+
+# -- auto resume (owner 2026-12-10) ------------------------------------------------------
+
+
+def test_auto_resume_defaults(tmp_path):
+    s = Settings.load(tmp_path / "missing.toml")
+    assert s.auto_resume is True
+    assert s.auto_resume_stages == ()
+
+
+def test_auto_resume_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("auto_resume = false\nauto_resume_stages = [0, 99]\n", encoding="utf-8")
+    s = Settings.load(path)
+    assert s.auto_resume is False
+    assert s.auto_resume_stages == (0, 99)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'auto_resume = "yes"',
+        "auto_resume_stages = 0",
+        'auto_resume_stages = ["0"]',
+        "auto_resume_stages = [true]",
+        "auto_resume_stages = [16]",  # the owner's own pause
+        "auto_resume_stages = [30]",  # a pause from the owner's G-code
+        "auto_resume_stages = [6]",  # filament runout: an emergency
+        "auto_resume_stages = [35]",  # nozzle clog: an emergency
+    ],
+)
+def test_auto_resume_bad_values(tmp_path, line):
+    path = tmp_path / "config.toml"
+    path.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="auto_resume"):
+        Settings.load(path)

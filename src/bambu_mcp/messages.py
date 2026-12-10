@@ -1195,7 +1195,7 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": START_BUTTON_TEXT, "what": "starts the print the confirmation names, after the checks run again"},
     {"label": START_CANCEL_TEXT, "what": "cancels a start or stop confirmation"},
     {"label": PAUSE_BUTTON_TEXT, "what": "pauses the running print"},
-    {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (owner's press only, no tool can)"},
+    {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (no tool can; the service resumes by itself only a pause neither the owner's nor an emergency)"},
     {"label": STOP_ASK_TEXT, "what": "asks for a stop confirmation"},
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
     {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},
