@@ -582,7 +582,7 @@ async def test_reconnect_report_without_task_id_does_not_announce_a_start(harnes
     sent = len(harness.notifier.sent)
     await _status(harness, LinkStatus.DISCONNECTED)
     await _status(harness, LinkStatus.CONNECTED)
-    await harness.feed_report({"print": {"gcode_state": "RUNNING", "mc_percent": 51}})
+    await harness.feed_report({"print": {"gcode_state": "RUNNING", "mc_percent": 62}})
     await until(lambda: harness.store.outbox_count() == 0)
     assert len(harness.notifier.sent) == sent
 
@@ -936,6 +936,85 @@ async def test_restart_mid_print_keeps_the_print_identity(harness):
     assert heads.count("▶️ Печать началась") == 1 and heads.count("✅ Печать завершена") == 1
     (row,) = harness.store.history(None, 10)
     assert row.identity[2] == stamp and row.outcome == "finished" and row.actual_min is not None
+
+
+def screen_at(fixture: str, percent: int, layer: int, remaining: int) -> dict:
+    payload = screen(fixture)
+    payload["print"].update(mc_percent=percent, layer_num=layer, mc_remaining_time=remaining)
+    return payload
+
+
+async def test_a_reprint_during_a_restart_is_another_print(harness):
+    """The print from the screen ended while the service was down and the same file runs again: it
+    is further back than the open row's print was, so it gets its own start and the row is asked about."""
+    await harness.start()
+    await harness.feed_report(screen("running_layer0"))
+    await harness.feed_report(screen("running_mid"))
+    (old,) = harness.store.history(None, 10)
+    await harness.stop()
+    service = await harness.start()
+    await harness.feed_report(screen("running_layer2"), minutes=40)
+    assert service.state.gcode_start_time.startswith("svc:")
+    assert service.state.gcode_start_time != old.identity[2]
+    rows = harness.store.history(None, 10)
+    assert len(rows) == 2
+    closed = next(r for r in rows if r.id == old.id)
+    assert closed.ended_at is not None
+    assert [r.identity[2] for r in harness.store.open_prints()] == [service.state.gcode_start_time]
+    heads = heads_of(harness.notifier)
+    assert heads.count("▶️ Печать началась") == 2 and UNSEEN_QUESTION in heads
+
+
+async def test_a_reprint_that_got_further_during_a_restart_is_another_print(harness):
+    """The reprint is past the old print's last seen percent, but by its percent and remaining minutes
+    it started long after the old print should have ended."""
+    await harness.start()
+    await harness.feed_report(screen("running_layer0"))  # 0 %, 28 min left
+    (old,) = harness.store.history(None, 10)
+    await harness.stop()
+    service = await harness.start()
+    await harness.feed_report(screen("running_mid"), minutes=180)  # 61 %, 10 min left: started ~16 min ago
+    assert service.state.gcode_start_time != old.identity[2]
+    assert len(harness.store.history(None, 10)) == 2
+    assert UNSEEN_QUESTION in heads_of(harness.notifier)
+
+
+async def test_the_same_print_after_a_restart_keeps_its_row_whatever_its_progress(harness):
+    await harness.start()
+    await harness.feed_report(screen("running_layer0"))
+    (old,) = harness.store.history(None, 10)
+    await harness.stop()
+    service = await harness.start()
+    await harness.feed_report(screen("running_mid"), minutes=20)  # started ~4 min after the row: the same
+    assert service.state.gcode_start_time == old.identity[2]
+    assert len(harness.store.history(None, 10)) == 1
+    assert UNSEEN_QUESTION not in heads_of(harness.notifier)
+
+
+async def test_a_pause_after_a_restart_is_not_judged_by_its_remaining_time(harness):
+    """Paused, the printer's percent and remaining minutes say nothing of when the print started."""
+    await harness.start()
+    await harness.feed_report(screen("running_layer0"))
+    (old,) = harness.store.history(None, 10)
+    await harness.stop()
+    service = await harness.start()
+    paused = screen_at("running_mid", 61, 50, 10)
+    paused["print"]["gcode_state"] = "PAUSE"
+    await harness.feed_report(paused, minutes=180)
+    assert service.state.gcode_start_time == old.identity[2]
+    assert len(harness.store.history(None, 10)) == 1
+
+
+async def test_a_reprint_after_a_link_drop_is_another_print(harness):
+    service = await harness.start()
+    await _status(harness, LinkStatus.CONNECTED)
+    await harness.feed_report(screen("running_mid"))
+    stamp = service.state.gcode_start_time
+    await _status(harness, LinkStatus.DISCONNECTED)
+    await _status(harness, LinkStatus.CONNECTED)
+    await harness.feed_report(screen("running_layer2"), minutes=40)
+    assert service.state.gcode_start_time != stamp
+    assert len(harness.store.history(None, 10)) == 2
 
 
 async def test_link_drop_mid_print_keeps_the_print_identity(harness):

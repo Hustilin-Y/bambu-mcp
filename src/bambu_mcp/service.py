@@ -224,6 +224,14 @@ SERVICE_START_PREFIX = "svc:"
 # The start time of a print this service started: its task id is the epoch second of the start
 # (``_new_task_id``), and the printer echoes the task id in every report.
 TASK_START_PREFIX = "task:"
+# The open print's last seen progress, JSON {row, percent, layer, remaining, at}: after a restart or a
+# link drop it tells a reprint of the same file from the screen (same name, task id "0") from the print
+# the open row was opened for (``_reprinted``). One printer prints one thing at a time: one key.
+PROGRESS_META = "print_progress"
+# A print first seen after a gap whose start, worked out from its percent and remaining minutes, is
+# this much later than the open row's print should have ended is another print: the margin covers the
+# printer's estimate. A pause during the gap longer than the whole print reads as a reprint too.
+REPRINT_MARGIN_MIN = 30.0
 ISSUED_TASKS_META = "issued_task_ids"  # the task ids this service sent, newest last (JSON list)
 ISSUED_TASKS_KEPT = 200
 FOREIGN_FETCH_TIMEOUT_S = 300.0
@@ -695,6 +703,7 @@ class Service:
         self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
         self._first_report = True  # the first state after start or a link drop is checked against the journal
+        self._progress_mark: tuple | None = None  # (identity, percent, layer) last written to PROGRESS_META
         self._auth_alerted = False
         self._head_image: tuple[int, bytes | None] | None = None  # outbox head's snapshot
         self._quiet = Throttle(log)
@@ -1812,6 +1821,10 @@ class Service:
                         self._process(event)
                 except Exception:
                     log.exception("handling a %s event failed", event.kind)
+            try:
+                self._note_progress(new, at)
+            except Exception:
+                log.exception("keeping the print's progress failed")
         if state_report:
             if not self._control_restored and new.gcode_state != "UNKNOWN":
                 self._control_restored = True
@@ -1847,26 +1860,88 @@ class Service:
         if stamp is not None:  # a print this service started: its start from the report alone
             return new if stamp == own else replace(new, gcode_start_time=stamp)
         if self._detector.starts(prev, new):
-            stamp = self._open_start(new)
+            stamp = self._open_start(new, at)
             if stamp is None:
                 stamp = SERVICE_START_PREFIX + at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        elif not own and (
+        elif (not own and (
             prev.gcode_state == "UNKNOWN"
             or (prev.subtask_name, prev.task_id) != (new.subtask_name, new.task_id)
-        ):
-            stamp = self._open_start(new)  # first seen after a restart: the print's open row
-            if stamp is None:
+        )) or (self._first_report and own.startswith(SERVICE_START_PREFIX)):  # after a link drop
+            row = self._open_row(new)  # first seen after a restart: the print's open row
+            if row is None:
                 return new
+            stamp = self._open_start(new, at)
+            if stamp is None:  # a reprint of the row's file: its own start, the row closes as unseen
+                stamp = SERVICE_START_PREFIX + at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
             return new
         return new if stamp == own else replace(new, gcode_start_time=stamp or None)
 
-    def _open_start(self, state: PrinterState) -> str | None:
+    def _open_start(self, state: PrinterState, at: datetime) -> str | None:
         """The start of the open journal row with the state's name and task id ("" for a row
-        without one), None without such a row."""
+        without one), None without such a row or when the state is a reprint of its file
+        (``_reprinted``): that print gets its own start, and the row closes as unseen."""
+        row = self._open_row(state)
+        if row is None:
+            return None
+        if self._reprinted(row.id, state, at):
+            log.info("print %d: %s is printed again, another print", row.id, state.subtask_name or "")
+            return None
+        return row.identity[2] or ""
+
+    def _open_row(self, state: PrinterState):
+        """The newest open journal row with the state's name and task id, None without one."""
         want = (state.subtask_name or "", state.task_id or "")
         rows = [r for r in self._store.open_prints() if (r.identity[0] or "", r.identity[1] or "") == want]
-        return (rows[-1].identity[2] or "") if rows else None
+        return rows[-1] if rows else None
+
+    def _reprinted(self, row_id: int, state: PrinterState, at: datetime) -> bool:
+        """Whether ``state``, first seen after a restart or a link drop, is another print of the open
+        row's file: its percent or layer is below the row's last seen ones, or (running) its start,
+        worked out from its percent and remaining minutes, is past the row's expected end plus
+        ``REPRINT_MARGIN_MIN``. False without the row's progress (a row from before this check)."""
+        seen = self._progress(row_id)
+        if seen is None:
+            return False
+        for now, before in ((state.percent, seen.get("percent")), (state.layer, seen.get("layer"))):
+            if now is not None and isinstance(before, int | float) and now < before - 1:
+                return True
+        percent, remaining = state.percent, state.remaining_min
+        last_left, last_at = seen.get("remaining"), seen.get("at")
+        if (
+            state.gcode_state != "RUNNING"
+            or percent is None or remaining is None or not 0 <= percent < 100
+            or not isinstance(last_left, int | float) or not isinstance(last_at, int | float)
+        ):
+            return False
+        started = at.timestamp() - 60.0 * remaining * percent / (100 - percent)
+        expected_end = last_at + 60.0 * last_left
+        return started > expected_end + 60.0 * REPRINT_MARGIN_MIN
+
+    def _progress(self, row_id: int) -> dict | None:
+        raw = self._store.get_meta(PROGRESS_META)
+        try:
+            seen = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return seen if isinstance(seen, dict) and seen.get("row") == row_id else None
+
+    def _note_progress(self, state: PrinterState, at: datetime) -> None:
+        """Keep the open print's percent, layer and remaining minutes, written when they change."""
+        if state.gcode_state not in ACTIVE_STATES or state.percent is None and state.layer is None:
+            return
+        mark = (event_identity(state), state.percent, state.layer)
+        if mark == self._progress_mark:
+            return
+        current = event_identity(state)
+        row = next((r for r in self._store.open_prints() if r.identity == current), None)
+        if row is None:
+            return
+        self._store.set_meta(PROGRESS_META, json.dumps({
+            "row": row.id, "percent": state.percent, "layer": state.layer,
+            "remaining": state.remaining_min, "at": at.timestamp(),
+        }))
+        self._progress_mark = mark
 
     def _track_presence(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
         """Keep each AMS slot's presence in the store. A slot that held nothing and now holds
