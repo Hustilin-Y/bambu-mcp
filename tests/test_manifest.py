@@ -432,3 +432,44 @@ def test_bad_calibration_blocks(block, match):
 
 def test_null_calibration_is_none():
     assert parse_manifest(_part(calibration=None)).calibration is None
+
+
+# -- copies: a part laid out N times on its plate, an object per copy (cad-workshop COPIES) -----------
+
+
+def _copies(part_manifest: dict, n: int, copies: object) -> dict:
+    (obj,) = part_manifest["plates"][0]["objects"]
+    part_manifest["plates"][0]["objects"] = [{**obj, "name": f"lamp-arm #{k}"} for k in range(1, n + 1)]
+    part_manifest["copies"] = copies
+    return part_manifest
+
+
+def test_copies_of_a_part(part_manifest):
+    m = parse_manifest(_copies(part_manifest, 3, 3))
+    assert m.copies == 3 and len(m.plates[0].objects) == 3
+
+
+def test_no_copies_is_one(part_manifest):
+    assert parse_manifest(part_manifest).copies == 1
+
+
+@pytest.mark.parametrize("value", [0, 51, True, "3", 2.5, None])
+def test_bad_copies_are_refused(part_manifest, value):
+    data = _copies(part_manifest, 3, value)
+    if value is None:
+        assert parse_manifest(data).copies == 1  # null reads as absent, like the other optional keys
+        return
+    with pytest.raises(ManifestError, match="copies"):
+        parse_manifest(data)
+
+
+def test_copies_must_match_the_plates_objects(part_manifest):
+    with pytest.raises(ManifestError, match="copies 4 .*3 objects"):
+        parse_manifest(_copies(part_manifest, 3, 4))
+
+
+def test_copies_are_for_a_part_not_a_kit():
+    data = json.loads((FIX / "kit.print.json").read_text(encoding="utf-8"))
+    data["copies"] = 2
+    with pytest.raises(ManifestError, match="copies"):
+        parse_manifest(data)

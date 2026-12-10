@@ -530,3 +530,10 @@ def test_slice_isolated_bad_directive_is_a_failed_slice(tmp_path):
                                 **{**iso_kwargs(), "input_3mf": src})
     assert final is None and run.return_code != 0 and "not the uploaded file" in run.error_string
     assert "argv" not in fake.calls and list(cfg.sliced_dir.iterdir()) == []
+
+
+def test_a_part_whose_copies_are_placed_is_not_arranged(tmp_path):
+    cfg = make_cfg(tmp_path)
+    placed = cmd(cfg, arrange=False)
+    assert placed[placed.index("--arrange") + 1] == "0"
+    assert cmd(cfg, arrange=None) == cmd(cfg)                      # unset: a part is arranged, as before

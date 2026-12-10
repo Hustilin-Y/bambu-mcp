@@ -31,6 +31,7 @@ MAX_NUMBER = 1e9
 NAME_RE = re.compile(r"[A-Za-z0-9._ -]{1,100}")
 ROLES_SUFFIX = ".roles.json"
 MAX_RULES = 20
+MAX_COPIES = 50  # cad-workshop's cadlib.copies.MAX_COPIES
 
 
 class ManifestError(ValueError):
@@ -123,6 +124,9 @@ class Manifest:
     rules: dict[str, dict[str, int]] = field(default_factory=dict)
     # The calibration print's block (filament KB stage 5): the variable under test and its values.
     calibration: CalibrationInfo | None = None
+    # A part laid out N times on its plate (cad-workshop COPIES): an object per copy, placed by
+    # cad-workshop, so Studio labels each and the printer can skip one. The role map describes one copy.
+    copies: int = 1
 
 
 # -- the calibration block (filament KB stage 5, cad-workshop cadlib/calibration.py) -----------------
@@ -274,6 +278,20 @@ def _rules(value: object) -> dict[str, dict[str, int]]:
         ):
             out[key] = dict(counts)
     return out
+
+
+def _copies(value: object, kind: str, plates: list) -> int:
+    """The optional ``copies``: a part's, 1..MAX_COPIES, the count of its plate's objects."""
+    if value is None:
+        return 1
+    if not _is_int(value) or not 1 <= value <= MAX_COPIES:
+        raise ManifestError(f"manifest copies must be an integer 1..{MAX_COPIES}")
+    if kind != "part":
+        raise ManifestError("manifest copies are for a part: a kit counts its copies as objects")
+    objects = len(plates[0].objects)
+    if value != objects:
+        raise ManifestError(f"manifest copies {value} do not match the plate's {objects} objects")
+    return value
 
 
 def _need(data: Mapping, key: str, where: str = "manifest") -> Any:
@@ -523,6 +541,7 @@ def parse_manifest(data: object) -> Manifest:
         filaments=filaments, layer_mm=layer_mm, layer_locked=layer_locked,
         roles=_roles(root.get("roles")), rules=_rules(root.get("rules")),
         calibration=_calibration(root.get("calibration")),
+        copies=_copies(root.get("copies"), kind, plates),
     )
 
 

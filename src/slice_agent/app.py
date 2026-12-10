@@ -23,6 +23,8 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   `M104 S<temp>` at the first layer whose bottom is at or above z_from_mm (slice_agent.layer_temps), 422
   when invalid. The agent hands them to the CLI as a `--load-custom-gcodes` JSON file, so they
   compose with `compile` (the CLI slices the compiled copy with them).
+  Optional `arrange` (a part only): false slices the part's objects where the upload places them
+  (`--arrange 0`, a cad-workshop part with copies, an object per copy); absent, a part is arranged.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
@@ -107,7 +109,7 @@ _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
 _KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile",
-          "layer_temps"}
+          "layer_temps", "arrange"}
 _FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
@@ -158,6 +160,7 @@ class Job:
     directive: Directive | None = None  # the part's compile directive, None: the upload is sliced as is
     # A temperature tower's (z_from_mm, temp) per section above the first (slice_agent.layer_temps).
     layer_temps: tuple[tuple[float, int], ...] = ()
+    arrange: bool | None = None  # False: a part whose objects cad-workshop placed (copies), None: as before
 
     @property
     def out_name(self) -> str:
@@ -272,6 +275,11 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     raw_layers = data.get("layer_temps")
     if raw_layers is not None and (kit or len(filaments) > 1):
         raise BadRequest("layer_temps is for a part with one filament, not a kit")
+    arrange = data.get("arrange")
+    if arrange is not None and not isinstance(arrange, bool):
+        raise BadRequest("arrange must be true or false")
+    if arrange is not None and kit:
+        raise BadRequest("arrange is for a part: a kit is never arranged")
     try:
         layers = () if raw_layers is None else layer_temps.parse(raw_layers)
         directive = None if raw_directive is None else parse_directive(raw_directive)
@@ -280,7 +288,7 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
             job_id, name, kit, tuple(plates), overrides=overrides,
             filaments=tuple(filaments), colors=tuple(colors),
             filament_overrides=filament_overrides, filament_names=filament_names, directive=directive,
-            layer_temps=layers, **names,
+            layer_temps=layers, arrange=arrange, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
@@ -685,6 +693,7 @@ class SliceAgent:
             **job.filament_kwargs(),
             **({"directive": job.directive} if job.directive is not None else {}),
             **({"layer_temps": job.layer_temps} if job.layer_temps else {}),
+            **({"arrange": job.arrange} if job.arrange is not None else {}),
         )
         if final is None:
             if run.error_string and run.error_string.rstrip(".").lower() != "success":  # Studio: "Success."

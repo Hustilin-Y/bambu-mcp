@@ -160,7 +160,7 @@ def _keep_roles(staging: Path, manifest: Manifest, read_roles: Callable[[Manifes
             raise JobError("the role map was not sent")
         sidecar = read_roles(manifest)
         rm = rolemap.parse_sidecar(sidecar, manifest)
-        facts = rolemap.role_facts(staging / manifest.file, rm)
+        facts = rolemap.role_facts(staging / manifest.file, rm, manifest.copies)
         rolemap.save(staging, sidecar, facts)
     except Exception as exc:  # noqa: BLE001 -- zipfile and zlib raise more than ValueError. A role map never fails the job.
         reason = str(exc) if isinstance(exc, (JobError, rolemap.RoleMapError)) else type(exc).__name__

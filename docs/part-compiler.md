@@ -37,6 +37,30 @@ The back end turns that map into Bambu features for one slice:
 Roles apply to cad-workshop parts only (a manifest with a `roles` key and a sidecar that checks out).
 Kits and ready-made 3MFs never get them: `readymade.clean_3mf` still strips foreign paint.
 
+## Parts with copies
+
+A cad-workshop part with `COPIES = N` comes as a part manifest with `copies: N` and N objects on its
+plate. Its 3MF holds an object per copy: the same mesh, triangles in the same order, each object's
+mesh centred on X and Y with its bottom at 0 and its build item moved (never turned) to where
+cad-workshop laid it. Each copy being its own object is what lets Studio label it (`M624`/`M625` and
+`slice_info.config`), so the owner can skip one copy on the printer. The role map describes one copy,
+zones in the object's own coordinates.
+
+- Intake: `role_facts(..., copies=N)` measures the first copy and checks every other has the role
+  map's triangle count and an item that only moves it.
+- Slice: the job sends `"arrange": false` (`--arrange 0`): Studio keeps cad-workshop's layout. An
+  older slice-agent answers `unknown job field: arrange`, which becomes a Russian line asking to update it.
+- Compile: the directive is one copy's. The work copy gets an object per copy, each with the paint and
+  its own modifier boxes, at the input item's place, all on plate 1 of `model_settings.config` (without
+  the plate Studio labels the objects in the G-code but leaves them out of `slice_info.config`).
+  The directive's own `copies` must be 1 and `tower` null for such a part.
+- The small-part offer (copies, tower) is never made for it and `slice_job` refuses a choice: N copies
+  are already on the plate. The proposal says «Копий на столе: N, любую можно пропустить на принтере».
+- Checked end to end with the pinned Studio CLI 02.08.02.61 (2026-12-10): 4 copies of a thread ring
+  with a seam channel, roles on and off, a reinforce modifier forced: 4 objects in `slice_info.config`,
+  `M624`/`M625` around each copy on every layer, Studio's items at cad-workshop's places, the seam paint
+  and the modifier on every copy.
+
 ## The directive
 
 The `compile` field of a `/slice` job. Omitted when the plan adds nothing, so a slice with roles off is
@@ -59,7 +83,7 @@ byte for byte today's request.
   enforces, `paint_seam="8"` blocks, no attribute is neutral.
 - `modifiers`: boxes in part coordinates, each a `<part subtype="modifier_part">` with its
   `wall_loops` in `model_settings.config` (the spike's layout, the one proven to slice). At most 64.
-- `copies`: 1..4 instances of the part on the plate. `tower`: a box `size_mm` square, as tall as the
+- `copies`: 1..4 instances of the part on the plate (1 for a part with copies of its own). `tower`: a box `size_mm` square, as tall as the
   part, printed beside it so each layer takes longer to cool.
 
 An older slice-agent answers `unknown job field: compile`. The service turns that into a Russian line

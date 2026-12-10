@@ -278,8 +278,12 @@ def build_command(
     colors: Sequence[str] = (),
     filament_overrides: Sequence[Mapping[str, object] | None] = (),
     filament_names: Sequence[str | None] = (),
+    arrange: bool | None = None,
 ) -> list[str]:
     """argv for the Studio CLI. Names are checked against the config before they reach a path.
+
+    ``arrange``: whether Studio arranges the objects on the plate; None arranges a part and keeps a
+    kit where cad-workshop placed it. False keeps a part's objects too (a part with copies).
 
     ``filaments`` (2..16, one per declared filament, with ``colors``) slice with the copies
     ``write_multi_profiles`` puts in ``out_dir``; one filament or none is today's command, unless
@@ -309,7 +313,7 @@ def build_command(
     return [
         str(cfg.studio_exe),
         "--slice", "0",
-        "--arrange", "0" if kit else "1",
+        "--arrange", "0" if kit or arrange is False else "1",
         "--orient", "0",
         "--curr-bed-type", plate_type,
         "--load-settings", f"{prof / f'machine-{nozzle}.json'};{process_file}",
