@@ -1,2 +1,0 @@
-### Changed
-- Roadmap and backlog after the owner checks pass of 2026-12-07 (order readiness A8): statuses brought up to date (everything through #87 is merged and deployed), the lists used every day accepted, the calibration ones moved to the calibration work, prices and the part compiler deferred until after the first orders, the plate check not accepted (light off at the frame, scratched plate) and deferred to the end, the fit question to come back for parts with fits only.
