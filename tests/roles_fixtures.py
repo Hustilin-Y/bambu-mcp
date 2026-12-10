@@ -82,3 +82,38 @@ def part(tmp: Path, *, seam_side: bool = True, cosmetic_bottom: bool = False) ->
     manifest.update(name="box", file="box.3mf", file_sha256=sha)
     manifest.pop("roles", None)
     return path, sidecar, manifest
+
+
+def copies_part(tmp: Path, n: int = 3, **kw) -> tuple[Path, bytes, dict]:
+    """``part`` laid out ``n`` times on one plate, as cad-workshop writes a part with COPIES: an object
+    per copy, each the same mesh in the same triangle order, each build item moved 30 mm along X, plus
+    Bambu's plate config. The sidecar describes one copy; the manifest lists an object per copy and
+    ``copies``."""
+    one, _, _ = part(tmp, **kw)
+    with zipfile.ZipFile(one) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    head, rest = model.split("<resources>", 1)
+    obj = rest.split("</resources>", 1)[0]
+    objects = "".join(obj.replace('id="1"', f'id="{k}"', 1).replace('name="box"', f'name="box #{k}"', 1)
+                      for k in range(1, n + 1))
+    items = "".join(f'<item objectid="{k}" transform="1 0 0 0 1 0 0 0 1 {30.0 * k:.4f} 50.0000 0" printable="1"/>'
+                    for k in range(1, n + 1))
+    xml = f"{head}<resources>{objects}</resources><build>{items}</build></model>"
+    instances = "".join(f'<model_instance><metadata key="object_id" value="{k}"/></model_instance>'
+                        for k in range(1, n + 1))
+    path = tmp / "copies.3mf"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", _TYPES)
+        z.writestr("_rels/.rels", _RELS)
+        z.writestr("3D/3dmodel.model", xml)
+        z.writestr("Metadata/model_settings.config",
+                   f'<?xml version="1.0" encoding="UTF-8"?>\n<config><plate>{instances}</plate></config>')
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    _, sidecar, manifest = part(tmp, **kw)
+    doc = json.loads(sidecar)
+    doc.update(file="copies.3mf", file_sha256=sha)
+    sidecar = json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    (obj_entry,) = manifest["plates"][0]["objects"]
+    manifest.update(name="copies", file="copies.3mf", file_sha256=sha, copies=n)
+    manifest["plates"][0]["objects"] = [{**obj_entry, "name": f"box #{k}"} for k in range(1, n + 1)]
+    return path, sidecar, manifest

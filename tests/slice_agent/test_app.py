@@ -817,3 +817,23 @@ def test_a_tower_job_hands_the_cli_its_layer_temps(tmp_path):
     assert stub.argv[-1].endswith(".3mf") and "layered" not in stub.argv[-1]
     events = [(g["print_z"], g["extra"]) for g in stub.custom_gcodes["gcodes"]]
     assert events == [(11.2, "M104 S245"), (21.2, "M104 S240")]
+
+
+# -- a part whose copies cad-workshop placed (COPIES): sliced where they lie ------------------------------
+
+
+def test_arrange_false_reaches_the_slicer(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    r = client.post("/slice", files=files(job(arrange=False)), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert slicer.calls[0]["arrange"] is False
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
+    assert "arrange" not in slicer.calls[1]                         # a job without it calls the slicer as today
+
+
+def test_bad_arrange_is_422(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    for bad, text in ((job(arrange="no"), "arrange"), (job(kit=True, plates=[1], arrange=False), "kit")):
+        r = client.post("/slice", files=files(bad), headers=AUTH)
+        assert r.status_code == 422 and text in r.json()["detail"], r.text
+    assert slicer.calls == []

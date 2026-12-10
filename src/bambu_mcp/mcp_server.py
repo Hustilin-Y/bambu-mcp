@@ -1752,7 +1752,8 @@ def build_mcp(
         by default). `copies` (1..4) and `tower` (a cooling tower) are the owner's small-part choice,
         for a part whose layers slow down for cooling (the summary offers them). Naming either
         replaces the stored choice (the other one resets: 1 copy, no tower), `copies` 1 with `tower`
-        false clears it. Refused for a part without a role map and for a multi-colour part.
+        false clears it. Refused for a part without a role map, for a multi-colour part and for a
+        part whose manifest has `copies` (cad-workshop already laid N copies out, each its own object).
         job_status shows the choices under `compile` and what was applied under `compiler_lines`.
         """
         job = job_or_error(job_id)

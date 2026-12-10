@@ -39,6 +39,7 @@ from bambu_mcp.service import (
     ControlRefused,
     JobBusy,
     OLD_AGENT_COMPILE_TEXT,
+    OLD_AGENT_COPIES_TEXT,
     PlateRefRefused,
     PrepareResult,
     PrintRefused,
@@ -7591,3 +7592,67 @@ async def test_no_auto_resume_when_the_send_fails(harness):
     await _paused(harness, printer, POWER_LOSS)
     assert "resume" not in harness.events
     assert "Сам не продолжаю: принтер не на связи" in _head(harness, "⏸")[-1]
+
+
+# -- a part with copies (cad-workshop COPIES): an object per copy, sliced where cad-workshop laid them ---
+
+
+def add_copies_job(store: Store, settings: Settings, tmp_path: Path, n: int = 3):
+    from roles_fixtures import copies_part
+
+    folder = tmp_path / "cad-copies"
+    folder.mkdir(exist_ok=True)
+    path, roles, manifest = copies_part(folder, n)
+    manifest["roles"] = "copies.roles.json"
+    return jobs_module.create_job_from_bytes(store, settings, json.dumps(manifest).encode("utf-8"), path.read_bytes(), roles)
+
+
+async def test_copies_slice_unarranged_with_the_roles_on_every_copy(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_copies_job(store, service._settings, tmp_path)
+    from bambu_mcp import rolemap
+
+    assert rolemap.load(jobs_module.job_dir(service._settings, job.id)) is not None   # the role map is kept
+    await service.slice_job(job.id)
+    sent = json.loads(service._slicer.requests[-1].to_json())
+    assert sent["arrange"] is False and sent["kit"] is False and sent["plates"] == [1]
+    assert sent["compile"]["copies"] == 1 and sent["compile"]["triangles"] == 12   # one copy's runs
+    plain = add_role_job(store, service._settings, tmp_path)
+    await service.slice_job(plain.id)
+    assert "arrange" not in json.loads(service._slicer.requests[-1].to_json())     # a part as before
+    store.close()
+
+
+async def test_copies_take_no_small_part_choice(tmp_path):
+    from bambu_mcp.manifest import parse_manifest
+
+    service, store, _notifier = small_service(tmp_path)
+    job = add_copies_job(store, service._settings, tmp_path)
+    manifest = parse_manifest(json.loads(job.manifest_json))
+    assert service_module._small_offer(job, manifest, _cooling_lint(64)) is None
+    for small in (Small(copies=2), Small(tower=True)):
+        with pytest.raises(ValueError, match="копи"):
+            await service.slice_job(job.id, small=small)
+    assert not service._slicer.requests
+    store.close()
+
+
+async def test_copies_proposal_says_any_copy_can_be_skipped(tmp_path):
+    service, store, _notifier = role_service(tmp_path, roles_default=True)
+    job = add_copies_job(store, service._settings, tmp_path, 3)
+    text = await service.propose(job.id)
+    assert "Копий на столе: 3, любую можно пропустить на принтере" in text
+    assert "—" not in text.split("Копий")[1].split("\n")[0]
+    store.close()
+
+
+async def test_old_agent_without_arrange_gets_a_clear_line(tmp_path):
+    old = FakeSlicer(SliceOutcome("failed", detail="422: unknown job field: arrange"))
+    service, store, notifier = role_service(tmp_path, roles_default=False, slicer=old)
+    job = add_copies_job(store, service._settings, tmp_path)
+    await service.slice_job(job.id)
+    await drain(service)
+    assert store.job(job.id).status == "slice_failed"
+    assert any(OLD_AGENT_COPIES_TEXT in m["text"] for m in notifier.sent)
+    assert "—" not in OLD_AGENT_COPIES_TEXT and ";" not in OLD_AGENT_COPIES_TEXT
+    store.close()
