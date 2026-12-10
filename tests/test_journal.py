@@ -864,4 +864,5 @@ def test_spool_press_on_a_multi_print_books_only_the_filament_without_a_spool(st
         assert row.cost_filament_uah == pytest.approx(7 * 0.5 + 5 * 0.8)
     else:
         assert remaining(store, black) == pytest.approx(1000.0)
-        assert row.cost_filament_uah == pytest.approx(5 * 0.8)
+        # filament 1 stays without a spool, so its cost is unknown and so is the print's (never a partial sum)
+        assert row.cost_filament_uah is None
