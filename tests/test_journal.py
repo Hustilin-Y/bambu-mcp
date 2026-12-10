@@ -8,6 +8,7 @@ import pytest
 from bambu_mcp.config import Settings
 from bambu_mcp.events import Event, EventKind
 from bambu_mcp.journal import Journal, rebook_grams
+from bambu_mcp.notify import Press
 from bambu_mcp.printer.state import PrinterState
 from bambu_mcp.store.db import Store
 
@@ -722,6 +723,40 @@ def test_multi_failed_without_percent_gives_the_plastic_back(store):
     assert all(p.spool_id is None for p in store.print_spools(print_id))
 
 
+def test_multi_print_lost_then_said_finished_books_each_spool_again(store):
+    """Closed as interrupted unseen (plastic given back), then the owner's «Допечаталась»."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    lost = job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=None, end_unknown=True, lost=True)
+    journal.on_event(lost)
+    assert remaining(store, white) == pytest.approx(1000.0) and remaining(store, red) == pytest.approx(1000.0)
+
+    assert journal.book_unseen_finish(print_id)
+    row = store.print_by_id(print_id)
+    assert row.outcome == "finished" and row.actual_min is None and row.cost_power_uah is None
+    assert [(p.filament_index, p.spool_id, p.grams) for p in store.print_spools(print_id)] == [
+        (1, white, pytest.approx(7.0)), (3, red, pytest.approx(5.0)),
+    ]
+    assert row.cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+    assert remaining(store, white) == pytest.approx(993.0) and remaining(store, red) == pytest.approx(995.0)
+
+
+def test_external_print_lost_then_said_finished_books_its_file_grams(store):
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(ev(EventKind.STARTED, T0))
+    journal.set_plan(print_id, Plan(20.0))
+    lost = ev(EventKind.FAILED, T0 + timedelta(minutes=30))
+    journal.on_event(replace(lost, end_unknown=True, lost=True))
+    assert store.print_by_id(print_id).grams is None
+
+    assert journal.book_unseen_finish(print_id)
+    row = store.print_by_id(print_id)
+    # The spool is not known: the service asks the spool question, as after a FINISH.
+    assert (row.outcome, row.grams, row.spool_id) == ("finished", pytest.approx(20.0), None)
+
+
 def test_rebook_one_filament(store):
     white, red = two_spools(store)
     job_id = multi_job(store, white, red)
@@ -732,6 +767,40 @@ def test_rebook_one_filament(store):
     assert remaining(store, white) == pytest.approx(993.0)
     assert store.print_by_id(print_id).grams == pytest.approx(13.0)
     assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 6 * 0.8)
+
+
+def test_multi_print_cost_is_unknown_when_one_filament_cost_is(store):
+    """A filament without a cost (its spool unknown) makes the print's plastic cost unknown,
+    not the sum of the others."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    store.rebook_print_spool(print_id, 3, None, 5.0, None)
+    row = store.print_by_id(print_id)
+    assert row.grams == pytest.approx(12.0)
+    assert row.cost_filament_uah is None
+    store.rebook_print_spool(print_id, 3, red, 5.0, 5.0 * 0.8)
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+    store.rebook_print_spool(print_id, 3, None, 0.0, None)  # an unused filament costs nothing
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6)
+
+
+def test_multi_print_cost_line_has_no_single_spool_formula(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    store.close_print(print_id, "finished", LATER, 60.0)
+    store.set_print_fields(print_id, kwh=0.1, cost_power_uah=0.5)
+    cost = journal.cost_line(store.print_by_id(print_id))
+    assert cost.plastic.amount == pytest.approx(7 * 0.6 + 5 * 0.8)
+    assert cost.price_per_kg is None  # 12 g × 600/kg would not add up
+    assert cost.grams == pytest.approx(12.0)
+    store.rebook_print_spool(print_id, 3, white, 5.0, 5.0 * 0.6)  # both filaments from one spool
+    cost = journal.cost_line(store.print_by_id(print_id))
+    assert cost.price_per_kg == pytest.approx(600.0)
+    assert cost.plastic.amount == pytest.approx(12 * 0.6)
 
 
 def test_single_print_writes_no_spool_rows(store):
@@ -750,3 +819,151 @@ def test_multi_failed_without_percent_deducts_nothing_from_the_feeding_slot(stor
     journal.on_event(job_ev(EventKind.FAILED, f"paw-{job_id}-p1", LATER, percent=None), slot=(0, 2))
     assert remaining(store, white) == pytest.approx(1000.0)
     assert remaining(store, red) == pytest.approx(1000.0)
+
+
+# -- the spool in the slot at the start, not the one sliced for ----------------------------
+
+
+def test_match_books_the_spool_in_the_slot_at_the_start(store):
+    """The slot was remapped after slicing (map_slot, no re-slice): its spool now takes the grams."""
+    sliced_for = add_spool(store)
+    job_id = sliced_job(store, spool_id=sliced_for)  # sliced for AMS 0 slot 0
+    now_in_slot = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    store.map_slot(0, 0, now_in_slot)
+    print_id = Journal(store, Settings()).on_event(job_ev(EventKind.STARTED, f"lamp-arm-{job_id}-p1"))
+    row = store.print_by_id(print_id)
+    assert row.spool_id == now_in_slot and row.deducted_spool_id == now_in_slot
+    assert row.cost_filament_uah == pytest.approx(12.5 * 0.8)
+    assert remaining(store, now_in_slot) == pytest.approx(987.5)
+    assert remaining(store, sliced_for) == pytest.approx(1000.0)
+
+
+def test_multi_print_books_the_spools_in_the_slots_at_the_start(store):
+    """Each filament: the spool in its slot now, else (an empty slot) the one sliced for."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)  # filament 1 in slot 2, filament 3 in slot 3
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    store.map_slot(0, 3, black)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(print_id)] == [(1, white), (3, black)]
+    assert remaining(store, black) == pytest.approx(995.0)
+    assert remaining(store, red) == pytest.approx(1000.0)
+    assert remaining(store, white) == pytest.approx(993.0)
+
+
+def test_multi_kit_plate_learnt_at_the_close_keeps_the_spools_of_the_start(store):
+    """A slot remapped during the print does not move the booking when the kit's plate is learnt."""
+    white, red = two_spools(store)
+    job_id = multi_kit(store, white, red)
+    name = f"paws-{job_id}-kit"
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, name, plate=None))
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    store.map_slot(0, 3, black)  # after the start
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER, plate=2), slot=(0, 2))
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(print_id)] == [(1, white), (3, red)]
+    assert remaining(store, red) == pytest.approx(991.0)
+    assert remaining(store, black) == pytest.approx(1000.0)
+
+
+@pytest.mark.parametrize("answer", ["spool", "none"])
+def test_spool_press_on_a_multi_print_books_only_the_filament_without_a_spool(store, answer):
+    """Filament 1's spool is gone, filament 3's is booked: the answer moves only filament 1's grams."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    store.update_spool(white, active=False)  # retired after the slice
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    name = f"paw-{job_id}-p1"
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, name))
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER))
+    assert store.print_by_id(print_id).spool_id is None  # the service asks which spool
+
+    value = str(black) if answer == "spool" else "none"
+    text = journal.on_press(Press(1, "m1", f"spool:{print_id}:{value}", LATER))
+
+    assert text is not None
+    chosen = black if answer == "spool" else None
+    assert [(p.filament_index, p.spool_id, p.grams) for p in store.print_spools(print_id)] == [
+        (1, chosen, pytest.approx(7.0)), (3, red, pytest.approx(5.0)),
+    ]
+    row = store.print_by_id(print_id)
+    assert row.grams == pytest.approx(12.0)
+    assert row.deducted_spool_id is None and row.deducted_g is None  # the per-spool rows carry the deductions
+    assert remaining(store, red) == pytest.approx(995.0)
+    assert remaining(store, white) == pytest.approx(1000.0)
+    if answer == "spool":
+        assert remaining(store, black) == pytest.approx(993.0)
+        assert row.cost_filament_uah == pytest.approx(7 * 0.5 + 5 * 0.8)
+    else:
+        assert remaining(store, black) == pytest.approx(1000.0)
+        # filament 1 stays without a spool, so its cost is unknown and so is the print's (never a partial sum)
+        assert row.cost_filament_uah is None
+
+
+def _multi_answered(store, answer: int):
+    """A multi-colour print whose filament 1 had no spool, answered with spool ``answer``.
+    Returns (journal, print id, red)."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    store.update_spool(white, active=False)
+    name = f"paw-{job_id}-p1"
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, name))
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER))
+    journal.on_press(Press(1, "m1", f"spool:{print_id}:{answer}", LATER))
+    return journal, print_id, red
+
+
+def test_no_spool_after_a_spool_answer_on_a_multi_print_gives_the_answer_back(store):
+    """«Не списывать» after a spool answer undoes that answer, as on a single-colour print: filament 1's
+    7 g go back to the spool, filament 3 booked at the start keeps its 5 g, the message says so."""
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    journal, print_id, red = _multi_answered(store, black)
+    assert remaining(store, black) == pytest.approx(993.0)
+
+    text = journal.on_press(Press(2, "m1", f"spool:{print_id}:none", LATER))
+
+    assert text == "Катушка: не списывать"
+    assert [(p.filament_index, p.spool_id, p.grams, p.deducted_g) for p in store.print_spools(print_id)] == [
+        (1, None, pytest.approx(7.0), None), (3, red, pytest.approx(5.0), pytest.approx(5.0)),
+    ]
+    assert remaining(store, black) == pytest.approx(1000.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+    row = store.print_by_id(print_id)
+    assert row.grams == pytest.approx(12.0) and row.cost_filament_uah is None  # unknown, as single-colour
+
+    journal.on_press(Press(3, "m1", f"spool:{print_id}:{black}", LATER))  # and back again: booked once
+    assert remaining(store, black) == pytest.approx(993.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+
+
+def test_another_spool_answer_on_a_multi_print_moves_the_answered_grams(store):
+    """A second spool answer moves what the first one booked, as on a single-colour print, never the
+    filaments booked at the start, and never books twice."""
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    green = store.add_spool("Elegoo", "PLA", "Green", "#00FF00", None, 600.0, 1000.0)
+    journal, print_id, red = _multi_answered(store, black)
+
+    text = journal.on_press(Press(2, "m1", f"spool:{print_id}:{green}", LATER))
+
+    assert text is not None and "Green" in text
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(print_id)] == [(1, green), (3, red)]
+    assert remaining(store, black) == pytest.approx(1000.0)
+    assert remaining(store, green) == pytest.approx(993.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+
+
+def test_spool_answer_before_any_on_a_multi_print_changes_nothing_booked_at_the_start(store):
+    """«Не списывать» first: nothing was answered, filament 3 keeps its spool."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    store.update_spool(white, active=False)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    journal.on_press(Press(1, "m1", f"spool:{print_id}:none", LATER))
+    journal.on_press(Press(2, "m1", f"spool:{print_id}:none", LATER))
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(print_id)] == [(1, None), (3, red)]
+    assert remaining(store, red) == pytest.approx(995.0)

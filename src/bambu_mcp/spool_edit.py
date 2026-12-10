@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -20,6 +21,11 @@ from bambu_mcp.store.models import Spool
 CLEARABLE = ("line_id", "spool_kind", "batch", "colour_slug", "seller", "bought_on", "low_stock_g")
 COLOUR_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
 _CLEAR_NAMES = ", ".join(CLEARABLE)
+TEXT_MAX = 40  # a spool's text fields reach Telegram messages and buttons
+NET_MIN = 1.0
+NET_MAX = 10_000.0
+PRICE_MAX = 1_000_000.0
+_LINE_BREAKING = ("Cc", "Zl", "Zp")  # control characters (newline, tab, ...) and line/paragraph separators
 
 
 class KbRefused(ValueError):
@@ -60,12 +66,48 @@ def check_bought_on(value: object, today: date | None = None) -> str:
     return value
 
 
+def label_text(value: object) -> str | None:
+    """``value`` stripped when it is 1..TEXT_MAX characters on one line, else None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not 0 < len(text) <= TEXT_MAX or any(unicodedata.category(c) in _LINE_BREAKING for c in text):
+        return None
+    return text
+
+
+def check_label(value: object, ru_name: str, en_name: str) -> str:
+    """A spool text field (it reaches Telegram): 1..TEXT_MAX characters, no newline or control character."""
+    text = label_text(value)
+    if text is None:
+        raise KbRefused(f"{ru_name}: от 1 до {TEXT_MAX} знаков в одну строку",
+                        f"{en_name} must be 1..{TEXT_MAX} characters on one line (no newline or control "
+                        f"character), got {str(value)[:60]!r}")
+    return text
+
+
+def finite_number(value: object, low: float, high: float) -> float | None:
+    """``value`` as a float when it is a finite number in ``low..high`` (bool is not a number), else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and low <= number <= high else None
+
+
+def check_number(value: object, low: float, high: float, ru_name: str, en_name: str) -> float:
+    number = finite_number(value, low, high)
+    if number is None:
+        raise KbRefused(f"{ru_name}: число от {low:g} до {high:g}",
+                        f"{en_name} must be a finite number in {low:g}..{high:g}, got {value!r}")
+    return number
+
+
 def _text(value: object, ru_name: str, en_name: str) -> str:
     text = value.strip() if isinstance(value, str) else ""
     if not text:
         raise KbRefused(f"{ru_name}: непустой текст, чтобы убрать, очистите поле",
                         f"{en_name} must be non-empty text, use clear to empty it")
-    return text
+    return check_label(text, ru_name, en_name)
 
 
 def _clear_list(raw: object) -> list[str]:

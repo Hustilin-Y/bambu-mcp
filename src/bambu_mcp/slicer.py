@@ -22,11 +22,12 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 
 from bambu_mcp.evaluation import FEATURE_KEYS
+from bambu_mcp.manifest import MAX_MANIFEST_BYTES
 from bambu_mcp.rolemap import SIDECAR_MAX_BYTES
 
 log = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ MAX_JSON_BYTES = 256 * 1024
 MAX_PNG_BYTES = 5 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MODEL_ID_RE = re.compile(r"[0-9a-f]{16}")
-MODEL_MANIFEST_MAX = 64 * 1024
+MODEL_MANIFEST_MAX = MAX_MANIFEST_BYTES  # what the job intake takes
 MODEL_3MF_MAX = 20 * 1024 * 1024  # the job intake cap (jobs.MAX_FILE_BYTES)
 UNEXPECTED = "slice-agent answered with an unexpected result"
 OVERSIZED = "slice-agent answered with an oversized body"
@@ -97,6 +98,9 @@ def _json(data: bytes) -> object:
 
 
 _TOO_LARGE_TEXT = "нарезанный файл с ПК больше допустимого размера"
+
+
+SLICED_FILE_HELD = "sliced_file"  # a 409's `what`: the job's earlier sliced file is still open on the PC
 
 
 class FetchError(Exception):
@@ -204,6 +208,9 @@ class SliceRequest:
     # A temperature tower's (z_from_mm, temp) per section above the first (filament KB stage 5B),
     # left out of the JSON when empty: a job without them is the request an older agent knows.
     layer_temps: tuple[tuple[float, int], ...] = ()
+    # False: a part whose objects cad-workshop placed (a part with copies), sliced where they lie.
+    # Left out of the JSON when None: a job without it is the request an older agent knows.
+    arrange: bool | None = None
 
     @property
     def has_copy(self) -> bool:
@@ -247,6 +254,7 @@ class SliceRequest:
                     if self.layer_temps
                     else {}
                 ),
+                **({"arrange": self.arrange} if self.arrange is not None else {}),
             }
         ).encode("utf-8")
 
@@ -261,7 +269,8 @@ class SliceOutcome:
     sliced again before it is printed).
     ``toolpath``: the name of the file's toolpaths on the PC (spec 18.4), None when the agent
     wrote none (an older agent, nothing to draw, or it failed).
-    ``busy``: another slice runs on the PC. ``failed``: the agent refused or the slice
+    ``busy``: another slice runs on the PC, or (``detail`` ``SLICED_FILE_HELD``) the job's earlier
+    sliced file is still open there, being downloaded. ``failed``: the agent refused or the slice
     failed, ``detail`` says why. ``unreachable``: no answer (``detail`` is the error type).
     """
 
@@ -493,26 +502,37 @@ class SliceClient:
             raise FetchError(f"slice-agent answered HTTP {status} without a preset list", "ПК не отдал пресеты Studio")
         return [p for p in presets if _scanned(p)]
 
+    async def _json_request(self, method: str, path: str, cap: int = MAX_JSON_BYTES, **kw: Any) -> tuple[int, object]:
+        """(status, parsed JSON body) of a request, the body read streamed up to ``cap`` bytes. A body
+        over the cap is cut off unread and gives None, as does an empty or bad one. httpx errors pass."""
+        async with self._http.stream(method, f"{self._url}{path}", headers=_bearer(self._token), **kw) as resp:
+            status = resp.status_code
+            try:
+                data = await _read_capped(resp, cap)
+            except _TooLarge:
+                log.warning("slice-agent answered %s %s with a body over %d bytes", method, path, cap)
+                return status, None
+        return status, (_json(data) if data else None)
+
     async def export_preset(self, name: str, base: str, values: Mapping[str, float | int]) -> dict:
         """Write the generated preset into Studio (``POST /studio-presets/export``): its
         ``{name, account, file}``. ``FetchError`` with the agent's reason (paths redacted) otherwise."""
         payload = {"name": name, "base": base, "values": dict(values)}
         try:
-            resp = await self._http.post(
-                f"{self._url}/studio-presets/export", json=payload, headers=_bearer(self._token), timeout=FILE_TIMEOUT
+            status, body = await self._json_request(
+                "POST", "/studio-presets/export", json=payload, timeout=FILE_TIMEOUT
             )
         except httpx.HTTPError as exc:
             raise FetchError(f"slice-agent did not answer ({type(exc).__name__})", "слайсер на ПК не ответил") from None
-        if resp.status_code == 404:
+        if status == 404:
             raise FetchError(_OLD_AGENT_STUDIO, OLD_AGENT_STUDIO_TEXT)
-        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
-        if resp.status_code == 200 and isinstance(body, dict) and all(
+        if status == 200 and isinstance(body, dict) and all(
             isinstance(body.get(k), str) for k in ("name", "account", "file")
         ):
             return {k: body[k] for k in ("name", "account", "file")}
-        if resp.status_code == 200:
+        if status == 200:
             raise FetchError(UNEXPECTED, "ПК ответил непонятно")
-        detail = _error_detail(resp.status_code, body)
+        detail = _error_detail(status, body)
         raise FetchError(detail, detail)
 
     async def health(self) -> bool:
@@ -542,7 +562,7 @@ class SliceClient:
                 "POST", f"{self._url}/slice", files=files, headers=_bearer(self._token), timeout=SLICE_TIMEOUT
             ) as resp:
                 status = resp.status_code
-                if status in (401, 409):
+                if status == 401:
                     data = b""  # the answer is in the status
                 else:
                     data = await _read_capped(resp, MAX_JSON_BYTES)
@@ -553,7 +573,9 @@ class SliceClient:
             log.warning("slice-agent /slice failed: %s", type(exc).__name__)
             return SliceOutcome("unreachable", detail=type(exc).__name__)
         if status == 409:
-            return SliceOutcome("busy")
+            body = _json(data)
+            held = isinstance(body, dict) and body.get("what") == SLICED_FILE_HELD
+            return SliceOutcome("busy", detail=SLICED_FILE_HELD if held else "")
         if status == 401:
             return SliceOutcome("failed", detail="slice-agent refused the token")
         if status != 200:
@@ -610,16 +632,11 @@ class SliceClient:
         """The cad-workshop models slice-agent lists (GET /models). None when it didn't answer with a
         list (asleep, an error, bad JSON): that is not "no models", so the cache must stay."""
         try:
-            resp = await self._http.get(f"{self._url}/models", headers=_bearer(self._token), timeout=FILE_TIMEOUT)
+            status, body = await self._json_request("GET", "/models", MAX_JSON_BYTES * 4, timeout=FILE_TIMEOUT)
         except httpx.HTTPError as exc:
             log.warning("slice-agent model list failed: %s", type(exc).__name__)
             return None
-        if resp.status_code != 200 or len(resp.content) > MAX_JSON_BYTES * 4:
-            return None
-        try:
-            models = resp.json().get("models")
-        except (ValueError, AttributeError):
-            return None
+        models = body.get("models") if status == 200 and isinstance(body, dict) else None
         return models if isinstance(models, list) else None
 
     async def fetch_model_file(self, model: str, kind: str, dest: Path, max_bytes: int = MAX_FILE_BYTES) -> None:
@@ -630,7 +647,7 @@ class SliceClient:
         await self._stream_model(model, kind, dest, max_bytes)
 
     async def fetch_model_manifest(self, model: str) -> bytes:
-        """A printable PC model's print manifest (``GET /models/<id>/manifest``), at most 64 KB."""
+        """A printable PC model's print manifest (``GET /models/<id>/manifest``), at most the intake's 1 MiB."""
         if not _MODEL_ID_RE.fullmatch(model):
             raise ValueError("not a model id")
         try:
@@ -680,48 +697,45 @@ class SliceClient:
         if not _MODEL_ID_RE.fullmatch(model):
             raise ValueError("not a model id")
         try:
-            resp = await self._http.post(f"{self._url}/models/{model}/build", headers=_bearer(self._token),
-                                         timeout=FILE_TIMEOUT)
+            status, body = await self._json_request("POST", f"/models/{model}/build", timeout=FILE_TIMEOUT)
         except httpx.HTTPError as exc:
             raise FetchError(f"the build could not be asked for ({type(exc).__name__})",
                              "ПК не ответил на сборку") from None
-        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
         error = body.get("error") if isinstance(body, dict) else None
-        if resp.status_code == 202 and isinstance(body, dict) and isinstance(body.get("build_id"), str):
+        if status == 202 and isinstance(body, dict) and isinstance(body.get("build_id"), str):
             return body["build_id"]
-        if resp.status_code == 404:
+        if status == 404:
             raise FetchError("slice-agent does not know the model", "модель пропала с ПК")
-        if resp.status_code == 409 and error == "printable":
+        if status == 409 and error == "printable":
             raise FetchError("the model is printable already", "модель уже готова к печати")
-        if resp.status_code == 409:
+        if status == 409 and error == "not_buildable":
+            raise FetchError(_error_detail(status, body), "это превью не собирается отдельно: собери саму модель")
+        if status == 409:
             raise FetchError("another build runs on the PC", "на ПК уже идёт сборка")
-        raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build", "ПК не принял сборку")
+        raise FetchError(f"slice-agent answered HTTP {status} for a build", "ПК не принял сборку")
 
     async def start_calibration_build(self, body: Mapping[str, object]) -> str:
         """Ask slice-agent for a calibration build (``POST /calibration-builds``, filament KB stage 5B).
         Its build id. ``FetchError`` with the Russian reason when it refuses, is too old or does not answer."""
         try:
-            resp = await self._http.post(
-                f"{self._url}/calibration-builds", json=dict(body), headers=_bearer(self._token), timeout=FILE_TIMEOUT
-            )
+            status, data = await self._json_request("POST", "/calibration-builds", json=dict(body), timeout=FILE_TIMEOUT)
         except httpx.HTTPError as exc:
             raise FetchError(f"the calibration build could not be asked for ({type(exc).__name__})",
                              "ПК не ответил на сборку") from None
-        data = _json(resp.content[:MAX_JSON_BYTES]) if resp.content else None
         error = data.get("error") if isinstance(data, dict) else None
-        if resp.status_code == 202 and isinstance(data, dict) and isinstance(data.get("build_id"), str):
+        if status == 202 and isinstance(data, dict) and isinstance(data.get("build_id"), str):
             return data["build_id"]
-        if resp.status_code == 404 and error == "not_found":
+        if status == 404 and error == "not_found":
             raise FetchError("slice-agent has no cad-workshop models folder",
                              "на ПК не настроена папка моделей cad-workshop (models_dir)")
-        if resp.status_code in (404, 405):
+        if status in (404, 405):
             raise FetchError(OLD_AGENT_CALIBRATION, OLD_AGENT_CALIBRATION_TEXT)
-        if resp.status_code == 400:
+        if status == 400:
             detail = _error_detail(400, data)
             raise FetchError(detail, f"ПК отказал в калибровочной сборке: {detail}")
-        if resp.status_code == 409:
+        if status == 409:
             raise FetchError("another build runs on the PC", "на ПК уже идёт другая сборка (вкладка или прошлый прогон)")
-        raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a calibration build",
+        raise FetchError(f"slice-agent answered HTTP {status} for a calibration build",
                          "ПК не принял калибровочную сборку")
 
     async def build_status(self, build_id: str) -> dict | None:
@@ -730,15 +744,13 @@ class SliceClient:
         if not _MODEL_ID_RE.fullmatch(build_id):
             return None
         try:
-            resp = await self._http.get(f"{self._url}/builds/{build_id}", headers=_bearer(self._token),
-                                        timeout=FILE_TIMEOUT)
+            status, body = await self._json_request("GET", f"/builds/{build_id}", timeout=FILE_TIMEOUT)
         except httpx.HTTPError as exc:
             raise FetchError(f"the build status did not come ({type(exc).__name__})", "ПК не ответил") from None
-        if resp.status_code == 404:
+        if status == 404:
             return None
-        body = _json(resp.content[:MAX_JSON_BYTES]) if resp.status_code == 200 else None
-        if not isinstance(body, dict) or body.get("state") not in ("running", "done", "failed"):
-            raise FetchError(f"slice-agent answered HTTP {resp.status_code} for a build status", "ПК не ответил")
+        if status != 200 or not isinstance(body, dict) or body.get("state") not in ("running", "done", "failed"):
+            raise FetchError(f"slice-agent answered HTTP {status} for a build status", "ПК не ответил")
         return body
 
     async def _stream_model(self, model: str, kind: str, dest: Path, max_bytes: int) -> None:

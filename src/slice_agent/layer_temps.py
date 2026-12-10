@@ -1,10 +1,11 @@
 """Per-layer nozzle temperatures for a temperature tower (filament KB stage 5, spec section 7 item 2).
 
 The slice job's ``layer_temps`` lists, for every tower section above the first, the height it starts
-at and its temperature. ``inject`` writes them into the work copy of the 3MF as Bambu Studio's own
-per-layer custom G-code (``Metadata/custom_gcode_per_layer.xml``, the format bbs_3mf.cpp
-``_add_custom_gcode_per_print_z_file_to_archive`` writes), which the CLI honours as long as neither
-``--skip-modified-gcodes`` nor ``--load-custom-gcodes`` is passed (the runner passes neither).
+at and its temperature. ``write_json`` puts them in a file for the Studio CLI's ``--load-custom-gcodes``
+(``{"mode", "gcodes": [{"type": "Custom", "print_z", "extruder", "color", "extra"}]}``), which replaces
+the plate's per-layer custom G-code map. The CLI ignores ``Metadata/custom_gcode_per_layer.xml`` in a 3MF
+it did not write (checked live 2026-12-07 on Studio 02.08 with a cad-workshop 3MF), so that member is
+not used. ``--skip-modified-gcodes`` would drop these events: the runner never passes it.
 
 Only ``M104 S<int>`` is ever written, the int in the registry range of ``nozzle_temperature``.
 """
@@ -12,18 +13,15 @@ Only ``M104 S<int>`` is ever written, the int in the registry range of ``nozzle_
 from __future__ import annotations
 
 import math
-import shutil
-import zipfile
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
 from bambu_profiles.filament_keys import KEYS
 
-MEMBER = "Metadata/custom_gcode_per_layer.xml"
-LAYERED_NAME = "layered.3mf"  # the work copy the CLI slices when a job has layer temperatures
+JSON_NAME = "layer_temps.json"  # the --load-custom-gcodes file in the work dir
 MAX_ITEMS = 20
 MAX_Z_MM = 400.0
-CUSTOM_TYPE = "4"  # CustomGCode::Custom (0 colour change, 1 pause, 2 tool change)
 _TEMP = KEYS["nozzle_temperature"]
 
 
@@ -65,8 +63,9 @@ def top_z(z_from: float, first_layer_h: float, layer_h: float) -> float:
     return round(first_layer_h + (n + 1) * layer_h, 3)
 
 
-def gcode_xml(items: Sequence[tuple[float, int]], first_layer_h: float, layer_h: float) -> str:
-    lines = ['<?xml version="1.0" encoding="utf-8"?>', "<custom_gcodes_per_layer>", "<plate>", '<plate_info id="1"/>']
+def gcode_json(items: Sequence[tuple[float, int]], first_layer_h: float, layer_h: float) -> str:
+    """The ``--load-custom-gcodes`` file: one Custom event per section, on its first layer."""
+    events: list[dict[str, object]] = []
     seen: set[float] = set()
     for z, temp in items:
         if not _is_int(temp) or not _TEMP.low <= temp <= _TEMP.high:
@@ -75,34 +74,14 @@ def gcode_xml(items: Sequence[tuple[float, int]], first_layer_h: float, layer_h:
         if at in seen:
             raise ValueError(f"two tower sections start on the layer at {at:g} mm")
         seen.add(at)
-        cmd = f"M104 S{temp}"
-        lines.append(f'<layer top_z="{at:g}" type="{CUSTOM_TYPE}" extruder="1" color="" extra="{cmd}" gcode="{cmd}"/>')
-    lines += ['<mode value="SingleExtruder"/>', "</plate>", "</custom_gcodes_per_layer>"]
-    return "\n".join(lines) + "\n"
+        events.append({"type": "Custom", "print_z": at, "extruder": 1, "color": "", "extra": f"M104 S{temp}"})
+    return json.dumps({"mode": "SingleExtruder", "gcodes": events})
 
 
-def inject(
-    src: Path, dst: Path, items: Sequence[tuple[float, int]], first_layer_h: float, layer_h: float
-) -> None:
-    """Copy the 3MF ``src`` to ``dst`` with the per-layer G-code member added. Every other member is
-    copied byte for byte. ``ValueError`` when ``src`` already has that member or is not a zip;
-    nothing is left at ``dst`` then."""
-    xml = gcode_xml(items, first_layer_h, layer_h)
-    try:
-        with zipfile.ZipFile(src) as zin:
-            if MEMBER in zin.namelist():
-                raise ValueError("input already has per-layer G-code")
-            with zipfile.ZipFile(dst, "w") as zout:
-                for info in zin.infolist():
-                    with zin.open(info) as fin, zout.open(info, "w", force_zip64=True) as fout:
-                        shutil.copyfileobj(fin, fout, 1024 * 1024)
-                zout.writestr(MEMBER, xml, compress_type=zipfile.ZIP_DEFLATED)
-    except zipfile.BadZipFile:
-        dst.unlink(missing_ok=True)
-        raise ValueError("the input is not a 3MF archive") from None
-    except BaseException:
-        dst.unlink(missing_ok=True)
-        raise
+def write_json(dst: Path, items: Sequence[tuple[float, int]], first_layer_h: float, layer_h: float) -> None:
+    """Write ``gcode_json`` to ``dst``; ``ValueError`` leaves nothing there."""
+    text = gcode_json(items, first_layer_h, layer_h)
+    dst.write_text(text, encoding="utf-8")
 
 
 def process_heights(process: dict, overrides: dict[str, object]) -> tuple[float, float]:

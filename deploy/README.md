@@ -77,6 +77,8 @@ curl -fL -o /srv/bambu/data/bambu.cert \
 
 `tls_mode = "ca"` checks the chain against this file, then checks that the peer CN equals `BAMBU_SERIAL`.
 
+The camera is the exception, an accepted risk (owner's decision of 2026-12-10): the `pyav` backend opens the RTSPS stream on port 322 with `tls_verify=0`, whatever `tls_mode` says, so a device on the LAN that takes the printer's address could inject frames into the snapshots. The access code in the stream URL goes to whoever answers on that address too. MQTT and FTPS keep their checks.
+
 ### HMS texts
 
 The service reads `/srv/bambu/data/hms_en_22E.json` (fixed name). Without it HMS messages show codes only. Build it from a local Bambu Studio install, then copy (PowerShell, output outside the repo so the next `tar` cannot ship it):
@@ -112,9 +114,11 @@ Put the printed key into `.env` as `NOTIFY_TOKEN`, set `notify_url` in `config.t
 
 Messages wait in an outbox table in `bambu.db` and are sent in order by one task: a router restart, a Telegram or ISP outage or a service restart only delays them. Retries back off from 30 s to 30 min, and every message carries a dedupe key the add-in honours for 7 days, so a retry never shows twice. A message still not delivered after 24 h is dropped with a warning in the log, as is one the add-in refuses for good (400, 403, 413, 500 `not_kept`, 502 `telegram_refused`). A 401 is retried, so pending messages go out once the token is fixed. Repeated identical warnings (presses poll failures, printer reconnects, outbox retries) are logged once, then at most once an hour with a count.
 
+A print is told apart from the others by its file name, task id and start time: the print messages' dedupe keys, its journal row (`prints.name`, `task_id`, `gcode_start`), its control buttons and its stop confirmation all carry them. The P2S reports no start time, so the service supplies one. A print it started itself has a task id that is the epoch second of its start (the printer repeats it in every report), so its start comes from the report alone: `task:` and that second, e.g. `task:2026-12-09T20:54:58Z`. The service keeps the task ids it sent in `meta` (`issued_task_ids`, the last 200), so this holds after a restart. Any other print (Bambu Studio, the printer screen, a cloud task id) gets `svc:` and the UTC time the service first saw it start, e.g. `svc:2026-12-10T08:15:03Z`. Without it a print from the printer screen (task id "0") restarted with the same file would be the same print. A `svc:` print the service already knows keeps its time across a link drop and across a restart (it comes back from the open journal row with the same name and task id), unless the print seen after the gap is a reprint of that file: its percent or layer is below the last ones the service kept for the row (`meta` `print_progress`), or, running, its start worked out from its percent and remaining minutes is over 30 minutes past the row's expected end. A reprint gets its own `svc:` time, and the row is closed with «Допечаталась или прервана?». A pause during the gap longer than the whole print reads as a reprint too. Rows written before this have an empty `gcode_start` and their print keeps it. A printer that does report `gcode_start_time` keeps its own value. After a restart mid-print the print's control message follows the printer again (Resume on a pause from the screen, no buttons once it ends).
+
 ## 6. Register the MCP
 
-Clients connect by IP: the Host allowlist accepts only the `listen` addresses, so a hostname is rejected. The owner types the token.
+Clients connect by IP: the Host allowlist accepts only the `listen` addresses, so a hostname is rejected. A wildcard `listen` entry (`0.0.0.0`, `::`) fails the start: list the real LAN address. An IPv6 entry goes in brackets (`[fd00::10]:8765`). The owner types the token.
 
 Claude Code on the PC:
 
@@ -188,7 +192,7 @@ sudo systemctl restart bambu-service
 
 `--aliases none` names no real alias: the key can call `/wake` and `/status` but routes no model requests. `printf` is a shell builtin, so the key never shows in `ps`.
 
-How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KEY`, polls slice-agent's `/health` for up to 120 s, then posts the job. One slice at a time: on 409 `busy` it waits 30 s and tries once more. The agent's CLI timeout is 300 s.
+How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KEY`, polls slice-agent's `/health` for up to 120 s, then posts the job. One slice at a time: on 409 `busy` it waits 30 s and tries once more. The agent also answers 409 `busy` when the earlier sliced file of the same name stays open for 10 s (on Windows a file being downloaded cannot be replaced): the earlier file is kept and the retry slices again. The agent's CLI timeout is 300 s.
 
 - The PC needs only the `standard` process set: the service always asks for it, and a named set from the conversation travels as overrides of the whitelisted settings.
 - The filament preset sent is the `filament_preset` of the spool in the chosen AMS slot. It must be one of the agent's `filaments`, or the slice is refused.
@@ -197,7 +201,7 @@ How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KE
 
 ### Booking a sliced print
 
-A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool chosen at slicing, **without asking** the spool question. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
+A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool mapped to the job's slot when the print starts (the one the pre-flight checked, so a `map_slot` after slicing counts), or to the spool chosen at slicing when that slot has none, **without asking** the spool question. A multi-colour print does this per filament, and the spool question then books only the grams of the filaments whose spool is unknown. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
 
 ### Filament knowledge base, stage 2
 
@@ -211,7 +215,7 @@ Catalogue tips, the daily drying reminder and low-stock notices. Server: restart
 
 Spool records have three new fields for `load_spool`: `tray_info_idx`, `nozzle_temp_min` and `nozzle_temp_max`. Copy them from the `slice-agent flatten` output on the PC (one line per filament preset) with `add_spool` or `update_spool`. `update_spool` can set or change them but **cannot clear** them.
 
-`load_spool(spool_id, ams, slot)` sets the AMS slot's material, colour and nozzle range on the printer and maps the spool to the slot. In phase 2 it is the only printer write: the link sends exactly one kind of write, `ams_filament_setting`, besides the phase 1 `get_version` and `pushall` requests. Phase 3 adds `project_file`, `pause` and `stop` (step 8). It refuses, sending nothing, unless all of these hold:
+`load_spool(spool_id, ams, slot)` sets the AMS slot's material, colour and nozzle range on the printer and maps the spool to the slot: it sends `ams_filament_setting`. The link's other writes are listed in step 8, "Never exposed". It refuses, sending nothing, unless all of these hold:
 
 - the printer is connected and has sent a fresh report since it (re)connected,
 - the printer is idle (`IDLE`, `FINISH` or `FAILED`),
@@ -249,7 +253,7 @@ Phase 3 starts prints on the printer, pauses them and stops them. There is no `s
 
 ### The print cache
 
-Sliced files are streamed from the PC to `data_dir/print-cache/` (`/srv/bambu/data/print-cache/`) and from there to the printer, never held whole in memory. The cache keeps the last 3 `*.gcode.3mf` files. Names starting with a dot (`.part` from a fetch, `.upload` from a press) are temporary. A crash can leave one behind: delete it while the service is stopped.
+Sliced files are streamed from the PC to `data_dir/print-cache/` (`/srv/bambu/data/print-cache/`) and from there to the printer, never held whole in memory. The cache keeps the last 20 `*.gcode.3mf` files. Names starting with a dot (`.part` from a fetch, `.upload` from a press) are temporary. A crash can leave one behind: delete it while the service is stopped.
 
 ### The USB stick
 
@@ -257,13 +261,26 @@ The service never deletes anything from the stick. Every printed file stays at i
 
 ### Pause and stop
 
-- `pause_print()` sends `pause` once, only while the printer is `RUNNING`. There is no resume tool and no resume button: resume on the printer screen or in Bambu Studio.
-- `request_stop()` and the "Остановить…" button stop nothing themselves. They send "Остановить печать …?" with "Да, остановить" and "Отмена" (10 minutes, once). The press sends `stop` once, and only while the same print (task id and name) is still `PREPARE` (heating, levelling), `RUNNING` or `PAUSE`. Otherwise it says why and sends nothing.
+- `pause_print()` sends `pause` once, only while the printer is `RUNNING`. There is no resume tool. The owner resumes with "▶️ Продолжить" under the print's message or in the Mini App (`resume` once, only while the same print is `PAUSE`), on the printer screen or in Bambu Studio.
+- Auto resume (owner's decision 2026-12-10, `auto_resume = true` by default): on every report that brings `PAUSE` (the first report after a start of the service or a link drop included) the service logs the printer's reason at INFO (`printer paused: stg_cur …, mc_print_sub_stage …, print_error …, HMS …`) and classifies it (`src/bambu_mcp/pause_reason.py`). It sends `resume` itself, at once and without a question, only for a `stg_cur` listed in `auto_resume_stages`, with `print_error` 0 and no HMS (an info-level one outside the AI camera aside), only while the link is connected and the state fresh, for a print with a control key. At most 3 times per print and never within 10 minutes of the previous one, counted in `meta` (`auto_resume`) so a restart keeps them. The pause message then says "⏸ Пауза: <reason>" and "Продолжаю автоматически.", and the printer's resume comes as "▶️ Печать продолжена автоматически: <reason>". Never resumed: the owner's own pauses (the service's Pause button or `pause_print`, `stg_cur` 16 from the screen or an app, G-code pauses 5 and 30), the emergencies (6 filament runout, 17 front cover, 20/21 nozzle or bed temperature, 23 skipped steps, 26 AMS lost, 27 heat break fan, 28 chamber temperature, 32 filament on the nozzle, 33 cutter, 34 first layer, 35 clog), any pause with an HMS or a non-zero `print_error`. Their message keeps the Resume button and names the reason ("⏸ Пауза: закончился филамент"). A pause whose `stg_cur` is in neither list is not resumed: its message carries the raw `stg_cur`, `mc_print_sub_stage`, `print_error` and HMS. `auto_resume = false` behaves as before.
+- The P2S power-loss pause (the printer comes back paused after a power cut) has not been seen yet: no recorded report and no public source says which `stg_cur` it sends, so `auto_resume_stages` is empty by default and nothing is resumed until the owner lists it. After the next power cut take the `stg_cur` from the pause message or the `printer paused:` log line and add it to `auto_resume_stages` in `config.toml` (the owner's and the emergency codes above are refused there).
+- `request_stop()` and the "Остановить…" button stop nothing themselves. They send "Остановить печать …?" with "Да, остановить" and "Отмена" (10 minutes, once). The press sends `stop` once, and only while the same print (task id, name and start time, see step 5: a print from the printer screen, task id "0", is never confused with a reprint of its file) is still `PREPARE` (heating, levelling), `RUNNING` or `PAUSE`. Otherwise it says why and sends nothing.
 - A restart in the middle of a start (during the upload or the 30 s watch) is reported at the next start of the service: the owner is asked to look at the printer, and the command is never sent again.
 
 ### Never exposed
 
-- Printer commands not reachable from any tool or button: resume, raw G-code, axis moves, heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings. The link sends only `get_version`, `pushall`, `ams_filament_setting`, `project_file`, `pause` and `stop`, each checked field by field before it leaves.
+- `resume` is sent only on the owner's Resume press and by the auto resume above, never by a tool or a client token.
+- The printer writes, all over MQTT, each checked field by field before it leaves:
+  - the start (`project_file`), only on the owner's press on "Стол чистый, печатать" (`prepare_print` and the Print button only ask),
+  - `pause`: `pause_print` and the Pause button, only while `RUNNING`,
+  - `resume`: the owner's Resume button and the auto resume above,
+  - `stop`, only on the owner's press on "Да, остановить" (`request_stop` and the stop button only ask),
+  - the bed target `M140 S<n>` as a `gcode_line`, the only one the link sends: `set_bed_temp`, only while the printer is idle and its state fresh,
+  - AMS drying start and stop (`ams_filament_drying`): `dry_ams` (idle printer only), `stop_drying` and the Mini App's drying buttons,
+  - the AMS slot setting `ams_filament_setting`: `load_spool` and the Mini App's slot send, idle printer only.
+
+  Beside them the link sends only the reads `get_version` and `pushall`. Files reach the printer's storage over FTPS: the start press and `upload_to_printer`, which starts nothing.
+- Printer commands not reachable from any tool or button: any other G-code, axis moves, nozzle or chamber heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings.
 - Tool results and Telegram texts carry file and job names only: no server paths, printer address, serial, access code or tokens. Confirmation ids stay out of the log, and the outbox dedupe keys carry a hash of them. `prepare_print` and `request_stop` return the id to the client, but it confirms nothing: presses come only from the service-notify add-in.
 
 ### Not yet checked on the printer

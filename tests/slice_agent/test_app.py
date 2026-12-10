@@ -19,6 +19,7 @@ from slice_agent.app import MAX_FILE_BYTES, create_app
 from slice_agent.compile import COMPILED_NAME
 from slice_agent.config import AgentConfig
 from slice_agent.lease import Lease
+from slice_agent.profiles import base_file
 from slice_agent.runner import Overrides, SliceRun, slice_isolated
 
 TOKEN = "slice-secret-token"
@@ -29,7 +30,7 @@ UPLOAD = b"PK\x03\x04" + b"model-bytes" * 10
 
 
 def make_cfg(tmp_path: Path) -> AgentConfig:
-    return AgentConfig(
+    cfg = AgentConfig(
         studio_exe=Path("C:/BS/bambu-studio.exe"),
         studio_data=tmp_path / "data",
         studio_resources=tmp_path / "res",
@@ -38,6 +39,10 @@ def make_cfg(tmp_path: Path) -> AgentConfig:
         slice_token=TOKEN,
         pc_agent_token=PC_TOKEN,
     )
+    cfg.profiles_dir.mkdir(parents=True, exist_ok=True)
+    for name in cfg.filaments:  # as `slice-agent flatten` leaves them: no Studio presets needed
+        base_file(cfg, name).write_text(json.dumps({"inherits": name}), encoding="utf-8")
+    return cfg
 
 
 def write_sliced(path: Path, plates=(1,), nozzle="0.4", version="02.08.02.61", gcode="G1 X0\n") -> Path:
@@ -223,6 +228,25 @@ async def test_second_concurrent_slice_gets_409(tmp_path):
     assert len(slicer.calls) == 2
 
 
+async def test_studio_export_waits_for_no_slice(tmp_path):
+    """The export flattens a base into profiles_dir as a slice does: never while one runs."""
+    gate = threading.Event()
+    slicer = FakeSlicer(gate=gate)
+    cfg = make_cfg(tmp_path)
+    app = create_app(cfg, slicer=slicer, pc_agent=PcAgent().client())
+    transport = httpx.ASGITransport(app=app)
+    body = {"name": "BMCP Test", "base": "Generic PETG @BBL P2S", "values": {}}
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent") as client:
+        first = asyncio.create_task(client.post("/slice", files=files(), headers=AUTH))
+        assert await asyncio.to_thread(slicer.started.wait, 5)
+        r = await asyncio.wait_for(client.post("/studio-presets/export", json=body, headers=AUTH), 2)
+        assert r.status_code == 409 and r.json()["error"] == "busy" and "slice is running" in r.json()["detail"]
+        gate.set()
+        assert (await asyncio.wait_for(first, 10)).status_code == 200
+        r = await client.post("/studio-presets/export", json=body, headers=AUTH)
+        assert r.status_code != 409 or r.json()["error"] != "busy"  # the lock was released
+
+
 def test_bad_override_422(tmp_path):
     cfg, slicer, pc, client = harness(tmp_path)
     r = client.post("/slice", files=files(job(overrides={"wall_loops": 99})), headers=AUTH)
@@ -313,9 +337,13 @@ def test_slice_failure_500_with_detail(tmp_path):
     slicer.run = SliceRun(3, "", "")
     r = client.post("/slice", files=files(), headers=AUTH)
     assert r.status_code == 500 and r.json()["detail"] == "exit code 3"
-    slicer.run, slicer.produce = SliceRun(0, "success", "tail"), False
+    slicer.run, slicer.produce = SliceRun(0, "Success.", "tail"), False  # Studio's own result.json text
     r = client.post("/slice", files=files(), headers=AUTH)
-    assert r.status_code == 500 and r.json()["error"] == "slice_failed" and r.json()["detail"]
+    assert r.status_code == 500 and r.json()["error"] == "slice_failed"
+    assert r.json()["detail"] == "the slicer produced no output file"
+    slicer.run = SliceRun(3, "Success.", "")
+    r = client.post("/slice", files=files(), headers=AUTH)
+    assert r.json()["detail"] == "exit code 3"
     assert not any(p.is_file() for p in cfg.sliced_dir.rglob("*"))
 
 
@@ -693,11 +721,14 @@ class StudioStub:
     def __init__(self):
         self.argv = None
         self.compiled = None
+        self.custom_gcodes = None
 
     def __call__(self, argv, **kw):
         self.argv = argv
         last = Path(argv[-1])
         self.compiled = last.read_bytes() if last.is_file() else None
+        if "--load-custom-gcodes" in argv:
+            self.custom_gcodes = json.loads(Path(argv[argv.index("--load-custom-gcodes") + 1]).read_text())
         out_dir = Path(argv[argv.index("--outputdir") + 1])
         write_sliced(out_dir / argv[argv.index("--export-3mf") + 1])
         (out_dir / "result.json").write_text(json.dumps({"return_code": 0, "error_string": "success"}))
@@ -771,7 +802,7 @@ def test_bad_layer_temps_422(tmp_path):
     assert slicer.calls == []
 
 
-def test_a_tower_job_slices_the_layered_copy(tmp_path):
+def test_a_tower_job_hands_the_cli_its_layer_temps(tmp_path):
     stub = StudioStub()
     slicer = functools.partial(slice_isolated, popen=stub, killer=lambda proc: None)
     cfg, _, _, client = harness(tmp_path, slicer=slicer)
@@ -783,7 +814,26 @@ def test_a_tower_job_slices_the_layered_copy(tmp_path):
         z.writestr("3D/3dmodel.model", "<model/>")
     r = client.post("/slice", files=files(job(layer_temps=LAYERS), upload=upload.getvalue()), headers=AUTH)
     assert r.status_code == 200, r.text
-    assert stub.argv[-1].endswith("layered.3mf")
-    with zipfile.ZipFile(io.BytesIO(stub.compiled)) as z:
-        xml = z.read("Metadata/custom_gcode_per_layer.xml").decode()
-    assert 'top_z="11.2"' in xml and 'gcode="M104 S240"' in xml
+    assert stub.argv[-1].endswith(".3mf") and "layered" not in stub.argv[-1]
+    events = [(g["print_z"], g["extra"]) for g in stub.custom_gcodes["gcodes"]]
+    assert events == [(11.2, "M104 S245"), (21.2, "M104 S240")]
+
+
+# -- a part whose copies cad-workshop placed (COPIES): sliced where they lie ------------------------------
+
+
+def test_arrange_false_reaches_the_slicer(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    r = client.post("/slice", files=files(job(arrange=False)), headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert slicer.calls[0]["arrange"] is False
+    assert client.post("/slice", files=files(), headers=AUTH).status_code == 200
+    assert "arrange" not in slicer.calls[1]                         # a job without it calls the slicer as today
+
+
+def test_bad_arrange_is_422(tmp_path):
+    _cfg, slicer, _pc, client = harness(tmp_path)
+    for bad, text in ((job(arrange="no"), "arrange"), (job(kit=True, plates=[1], arrange=False), "kit")):
+        r = client.post("/slice", files=files(bad), headers=AUTH)
+        assert r.status_code == 422 and text in r.json()["detail"], r.text
+    assert slicer.calls == []

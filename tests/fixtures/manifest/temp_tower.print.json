@@ -80,6 +80,8 @@
  ],
  "print_ready": true,
  "profile": {
+  "layer_locked": [],
+  "layer_mm": 0.2,
   "material": "PETG",
   "nozzle_mm": 0.4
  },

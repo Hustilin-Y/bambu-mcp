@@ -4,7 +4,7 @@ import { printerView } from "../printer/printer.js";
 import { Tab } from "../tab.js";
 import { Act } from "../ui/Act.jsx";
 import { Picture } from "../ui/Picture.jsx";
-import { barPlate, canPrint, detailJob, modelsOf, plateNumbers } from "./detail.js";
+import { DERIVED_NOTES, barPlate, canPrint, detailJob, modelsOf, plateNumbers } from "./detail.js";
 import { Flow } from "./Flow.jsx";
 import { createViewer } from "./opened.js";
 import { Viewer } from "./Viewer.jsx";
@@ -126,6 +126,7 @@ function ModelActions({ m, v }) {
       {t?.state === "failed" && t.log_tail ? <details><summary>Подробнее</summary><pre class="bt-log">{t.log_tail}</pre></details> : null}
       {t?.state === "done" && t.job_id ? <p class="bt-note">Задание j{t.job_id} создано, оно в списке заданий.</p> : null}
       {m.next === "assistant" ? <p class="bt-note">Нет файла для печати. Собрать для печати можно через ассистента.</p> : null}
+      {m.next === "derived" ? <p class="bt-note">Нет файла для печати. {DERIVED_NOTES[m.derived]}</p> : null}
       {m.next === "build" ? <p class="bt-note">Нет файла для печати.</p> : null}
       {m.next === "build" ? <Act action="build" values={{ model: m.id }} off={off}>🛠 Собрать на ПК</Act> : null}
       {m.next === "job" ? <Act action="job" values={{ model: m.id }} kind="primary" off={off}>➕ Создать задание</Act> : null}

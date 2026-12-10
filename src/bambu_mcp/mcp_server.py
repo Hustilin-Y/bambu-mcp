@@ -75,7 +75,7 @@ from bambu_mcp.jobs import (
 from bambu_mcp.jobs import (
     create_job_from_3mf as create_job_from_3mf_file,
 )
-from bambu_mcp.journal import FIT_VALUES, rebook_grams
+from bambu_mcp.journal import FAILURE_NOTE_MAX, FAILURE_REASONS, FIT_VALUES, rebook_grams
 from bambu_mcp.manifest import (
     INFILL_PATTERNS,
     MAX_MANIFEST_BYTES,
@@ -85,7 +85,6 @@ from bambu_mcp.manifest import (
 from bambu_mcp.messages import render_variants
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
-    NOZZLE_TEMP_RANGE,
     TRAY_INFO_IDX_RE,
     LinkStatus,
 )
@@ -98,7 +97,18 @@ from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
 from bambu_mcp.scans import ScanError, locked, attach_scan as attach_scan_file, report_text
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
-from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
+from bambu_mcp.spool_edit import (
+    NET_MAX,
+    NET_MIN,
+    PRICE_MAX,
+    KbRefused,
+    check_bought_on,
+    check_colour_slug,
+    check_kb_fields,
+    check_label,
+    check_low_stock_g,
+    check_number,
+)
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spool_links import link_candidates
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
@@ -191,6 +201,8 @@ STOP_NOTE = (
 # reach only the owner's printer, PC, database and Telegram chat, the WRITE_OPEN ones also fetch
 # public shop pages (add_price_link, check_prices). Idempotent: the same call again changes
 # nothing more (the plain WRITE and DESTRUCTIVE ones add rows, start work or send a new message).
+# Destructive: a printer action, or a write that replaces or deletes what cannot be got back. Read-only:
+# no effect at all, so a tool that wakes the PC is not one.
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 WRITE_OPEN = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
@@ -489,12 +501,24 @@ _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
 
 
-def _kb(check: Callable[..., object], *args: object) -> None:
-    """Run a shared spool edit check (spool_edit), its refusal as the model's English ToolError."""
+def _kb(check: Callable[..., Any], *args: object) -> Any:
+    """Run a shared spool edit check (spool_edit): its value, its refusal as the model's English ToolError."""
     try:
-        check(*args)
+        return check(*args)
     except KbRefused as exc:
         raise ToolError(exc.en) from None
+
+
+def _label(value: str | None, ru_name: str, en_name: str) -> str | None:
+    """A spool text field as stored (stripped), None when not given. The tab's check."""
+    return None if value is None else _kb(check_label, value, ru_name, en_name)
+
+
+def _spool_numbers(price_uah: float | None, net_g: float | None) -> tuple[float | None, float | None]:
+    """Price and net weight as the tab checks them: finite, price 0.., net 1..10000 g. None: not given."""
+    price = None if price_uah is None else _kb(check_number, price_uah, 0, PRICE_MAX, "цена", "price_uah")
+    net = None if net_g is None else _kb(check_number, net_g, NET_MIN, NET_MAX, "вес катушки", "net_g")
+    return price, net
 
 
 def _check_low_stock_g(value: float | None) -> None:
@@ -527,6 +551,8 @@ def _print(row: PrintRow, tz: ZoneInfo, store: Store | None = None) -> dict[str,
         "cost_total": _money(sum(costs)) if costs else None,
         "currency": row.currency,
         "fit": row.fit,
+        "failure": row.failure,
+        "failure_note": row.failure_note,
         **_print_spools(row, store),
     }
 
@@ -870,14 +896,14 @@ def _spool_by_id(store: Store, spool_id: int) -> Spool:
 
 
 def _check_tray_metadata(
-    tray_info_idx: str | None, nozzle_temp_min: int | None, nozzle_temp_max: int | None
+    tray_info_idx: str | None, nozzle_temp_min: int | None, nozzle_temp_max: int | None, profile: PrinterProfile
 ) -> None:
-    """The spool's load_spool fields as they will be stored (None = not set)."""
+    """The spool's load_spool fields as they will be stored (None = not set), the nozzle range the printer's."""
     if tray_info_idx is not None and not TRAY_INFO_IDX_RE.fullmatch(tray_info_idx):
         raise ToolError(
             "tray_info_idx must be the preset's filament_id: 3..8 upper-case letters or digits, e.g. GFA00"
         )
-    low, high = NOZZLE_TEMP_RANGE
+    low, high = profile.nozzle_temp_range
     for name, temp in (("nozzle_temp_min", nozzle_temp_min), ("nozzle_temp_max", nozzle_temp_max)):
         if temp is not None and not low <= temp <= high:
             raise ToolError(f"{name} must be {low}..{high} °C")
@@ -1142,6 +1168,8 @@ def build_mcp(
         bought_on is an ISO date. colour_slug (e.g. jet-black) picks the line's colour calibrations.
         low_stock_g: this spool's low-stock threshold in grams (one Telegram notice when its
         remaining falls to it); 0 turns the notice off, omitted uses the service default.
+        Text fields (brand, material, color_name, batch, seller) are 1..40 characters on one line;
+        price_uah is 0 or more, net_g 1..10000 g.
         """
         _check_low_stock_g(low_stock_g)
         tare: dict[str, Any] = {}
@@ -1166,10 +1194,14 @@ def build_mcp(
             nozzle_temp_min = nozzle_temp_min if nozzle_temp_min is not None else low
             nozzle_temp_max = nozzle_temp_max if nozzle_temp_max is not None else high
         assert brand is not None and material is not None and net_g is not None
-        if net_g <= 0 or price_uah < 0:
-            raise ToolError("net_g must be positive and price_uah non-negative")
+        brand = _label(brand, "бренд", "brand")
+        material = _label(material, "материал", "material")
+        color_name = _label(color_name, "название цвета", "color_name")
+        seller = _label(seller, "продавец", "seller")
+        batch = _label(batch, "партия", "batch") if batch is not None and batch.strip() else None
+        price_uah, net_g = _spool_numbers(price_uah, net_g)
         _check_color_hex(color_hex)
-        _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max)
+        _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max, profile)
         _check_bought_on(bought_on)
         _check_colour_slug(colour_slug)
         spool_id = store.add_spool(
@@ -1185,7 +1217,7 @@ def build_mcp(
             nozzle_temp_max=nozzle_temp_max,
             line_id=line_id,
             spool_kind=spool_kind,
-            batch=(batch.strip() or None) if batch is not None else None,
+            batch=batch,
             seller=seller,
             bought_on=bought_on,
             colour_slug=colour_slug,
@@ -1219,6 +1251,7 @@ def build_mcp(
         clear: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
+        Text fields, price_uah and net_g are checked as in add_spool.
 
         A new price_uah is in the current currency (see set_currency), and so becomes the spool's.
 
@@ -1235,6 +1268,10 @@ def build_mcp(
         given and cleared together.
         """
         current = _spool_by_id(store, spool_id)
+        brand = _label(brand, "бренд", "brand")
+        material = _label(material, "материал", "material")
+        color_name = _label(color_name, "название цвета", "color_name")
+        price_uah, net_g = _spool_numbers(price_uah, net_g)
         kb = {"line_id": line_id, "spool_kind": spool_kind, "batch": batch, "seller": seller,
               "bought_on": bought_on, "colour_slug": colour_slug, "low_stock_g": low_stock_g, "clear": clear}
         try:
@@ -1259,13 +1296,12 @@ def build_mcp(
             if v is not None
         }
         fields.update(kb_fields)
-        if net_g is not None and net_g <= 0:
-            raise ToolError("net_g must be positive")
         _check_color_hex(color_hex)
         _check_tray_metadata(  # the values as they will be stored, the other bound included
             fields.get("tray_info_idx", current.tray_info_idx),
             fields.get("nozzle_temp_min", current.nozzle_temp_min),
             fields.get("nozzle_temp_max", current.nozzle_temp_max),
+            profile,
         )
         with _tool_errors():
             store.update_spool(spool_id, **fields)
@@ -1344,9 +1380,9 @@ def build_mcp(
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_spool_weight(spool_id: int, remaining_g: float) -> dict[str, Any]:
-        """Set the remaining filament weight of a spool, in grams."""
-        if remaining_g < 0:
-            raise ToolError("remaining_g must not be negative")
+        """Set the remaining filament weight of a spool, in grams: 0 up to the spool's net_g."""
+        spool = _spool_by_id(store, spool_id)
+        remaining_g = _kb(check_number, remaining_g, 0, spool.net_g, "осталось", "remaining_g")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
         service.check_low_stock()
@@ -1404,7 +1440,8 @@ def build_mcp(
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def load_spool(spool_id: int, ams: int, slot: int) -> dict[str, Any]:
         """Tell the printer which filament is in an AMS slot (material, colour, nozzle range)
-        and map the spool to that slot. The only tool that writes to the printer.
+        and map the spool to that slot. One of the printer writes, beside prepare_print and
+        request_stop (through the owner's press), pause_print, set_bed_temp, dry_ams and stop_drying.
 
         Needs an idle printer (IDLE, FINISH or FAILED), ams and slot 0..3 of a reported
         AMS unit (or ams 255, slot 254: the external spool, unverified on the printer), and a spool with material, color_hex, tray_info_idx and nozzle_temp_min/max.
@@ -1522,8 +1559,14 @@ def build_mcp(
         spool_id: int | None = None,
         fit: str | None = None,
         filament_index: int | None = None,
+        failure: str | None = None,
+        failure_note: str | None = None,
     ) -> dict[str, Any]:
         """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool.
+
+        `failure`: why a print failed or was cancelled (adhesion, spaghetti, layer_shift, extrusion,
+        warping, supports, filament, owner, other), `failure_note`: the owner's words (up to 200
+        characters, "" clears it). The Telegram buttons after a failed print set `failure` too.
 
         For a multi-colour print (its history row lists `spools`), `filament_index` corrects that
         one filament's grams and spool; the totals follow."""
@@ -1532,6 +1575,15 @@ def build_mcp(
             raise ToolError(f"no print {print_id}")
         if fit is not None and fit not in FIT_VALUES:
             raise ToolError(f"fit must be one of {sorted(FIT_VALUES)}")
+        if failure is not None and failure not in FAILURE_REASONS:
+            raise ToolError(f"failure must be one of {', '.join(FAILURE_REASONS)}")
+        if failure_note is not None and len(failure_note) > FAILURE_NOTE_MAX:
+            raise ToolError(f"failure_note is up to {FAILURE_NOTE_MAX} characters")
+        outcome_fields: dict[str, Any] = {}
+        if failure is not None:
+            outcome_fields["failure"] = failure
+        if failure_note is not None:
+            outcome_fields["failure_note"] = failure_note.strip() or None
         if grams is not None and grams < 0:
             raise ToolError("grams must not be negative")
         if filament_index is not None:
@@ -1548,6 +1600,7 @@ def build_mcp(
                 store.rebook_print_spool(print_id, filament_index, spool.id if spool else None, new_grams, amount)
             if fit is not None:
                 store.set_print_fields(print_id, fit=fit)
+            store.set_print_fields(print_id, **outcome_fields)
             service.check_low_stock()
             updated = store.print_by_id(print_id)
             assert updated is not None
@@ -1567,6 +1620,7 @@ def build_mcp(
                 rebook_grams(store, print_id, spool, new_grams)
         if fit is not None:
             store.set_print_fields(print_id, fit=fit)
+        store.set_print_fields(print_id, **outcome_fields)
         service.check_low_stock()
         updated = store.print_by_id(print_id)
         assert updated is not None
@@ -1596,8 +1650,9 @@ def build_mcp(
         file = Path(path)
         if not file.is_absolute():
             raise ToolError("path must be an absolute path")
+        # In a worker thread: a 3MF of up to 256 MB must not hold the event loop (presses, start watch).
         try:
-            job = create_job_from_3mf_file(store, settings, file, root, name)
+            job = await asyncio.to_thread(create_job_from_3mf_file, store, settings, file, root, name)
         except JobError as exc:
             raise ToolError(str(exc)) from None
         manifest = parse_manifest(json.loads(job.manifest_json))
@@ -1611,6 +1666,7 @@ def build_mcp(
         """Create a print job from a CAD Workshop manifest, by its absolute path on the service machine.
 
         Works only when the service allows a jobs root; otherwise upload with `bambu-mcp upload`.
+        A manifest marked `checks.failed` (the model or a kit plate failed its checks) is refused.
         `role_map_note` says why the role map the manifest names was not kept (null: kept or none named).
         """
         root = settings.jobs_root_allowed
@@ -1699,7 +1755,8 @@ def build_mcp(
         by default). `copies` (1..4) and `tower` (a cooling tower) are the owner's small-part choice,
         for a part whose layers slow down for cooling (the summary offers them). Naming either
         replaces the stored choice (the other one resets: 1 copy, no tower), `copies` 1 with `tower`
-        false clears it. Refused for a part without a role map and for a multi-colour part.
+        false clears it. Refused for a part without a role map, for a multi-colour part and for a
+        part whose manifest has `copies` (cad-workshop already laid N copies out, each its own object).
         job_status shows the choices under `compile` and what was applied under `compiler_lines`.
         """
         job = job_or_error(job_id)
@@ -1799,7 +1856,7 @@ def build_mcp(
             raise ToolError(str(exc)) from None
         return {"job_id": job_id, "text": text}
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def reset_settings(job_id: int, keys: list[str] | None = None) -> dict[str, Any]:
         """Clear the owner's explicit settings of a job (those slice_job or evaluate_job stored),
         when the owner asks to drop them: all of them, or only `keys` (setting names, as in
@@ -1867,7 +1924,7 @@ def build_mcp(
             "note": PREPARE_NOTE,
         }
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     async def remember_empty_plate(plate_type: str | None = None) -> dict[str, Any]:
         """Record a fresh camera frame of the empty bed as the reference of `plate_type` (the default plate's
         when omitted), replacing the previous one, for the empty-plate check before a print start. Only while
@@ -1891,7 +1948,7 @@ def build_mcp(
             content.append(Image(data=image, format="jpeg"))
         return content
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     async def upload_to_printer(job_id: int, plate: int = 1) -> dict[str, Any]:
         """Copy a sliced job to the printer's storage (microSD or USB stick) after the same checks as
         prepare_print, and start nothing. For a printer kept in cloud mode, where Bambu's lock refuses a
@@ -1911,7 +1968,8 @@ def build_mcp(
     async def pause_print() -> dict[str, Any]:
         """Pause the current print. Works only while the printer is RUNNING, sent once.
 
-        There is no resume tool: only the owner resumes, with the Resume button.
+        There is no resume tool: the owner resumes with the Resume button, and the service resumes by
+        itself only a pause that is neither the owner's nor an emergency (auto_resume).
         """
         try:
             paused = await service.pause_print()
@@ -1923,7 +1981,8 @@ def build_mcp(
     async def set_bed_temp(target: int) -> dict[str, Any]:
         """Set the bed's target temperature in whole C (0 turns the heater off): only when the owner asks.
 
-        Only while no print runs (a print's G-code owns the bed). The printer keeps heating until
+        Only while the printer is idle (its profile's idle states, IDLE, FINISH or FAILED on a P2S)
+        and its state is fresh: a print's G-code owns the bed. The printer keeps heating until
         it is set again or a print starts and finishes. Sent once: printer_status shows bed_temp
         rising within a minute.
         """
@@ -2305,7 +2364,7 @@ def build_mcp(
             text += " Не печатались: " + ", ".join(f"{v:g}" for v in unprinted) + "."
         return {"run": run_view(run_or_error(run.id)), "record": record, "unprinted": unprinted, "text": text}
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def calibration_run_cancel(run_id: int) -> dict[str, Any]:
         """Cancel a building or ready run: a building run stops after the current step, its jobs are
         refused at print. Cancelling a cancelled run changes nothing, a done or failed one is refused."""
@@ -2369,7 +2428,7 @@ def build_mcp(
             answer["note"] = BASES_UNKNOWN_NOTE
         return answer
 
-    @mcp.tool(annotations=READ)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def studio_presets_scan() -> dict[str, Any]:
         """The owner's Bambu Studio user filament presets on the PC (wakes it): name, base (inherits),
         account folder, the registry values they set and the other keys by name only."""
@@ -2414,7 +2473,7 @@ def build_mcp(
             )
         return answer
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def export_presets(spool_id: int | None = None, line_id: str | None = None) -> dict[str, Any]:
         """Write the generated BMCP presets into Bambu Studio on the PC (wakes it), for the printer's
         current nozzle: of one spool (spool_id) or of a line (line_id: its line preset and each active

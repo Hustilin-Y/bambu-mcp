@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -277,9 +278,46 @@ def _profile(tmp_path: Path, **profile_changes) -> Path:
     return path
 
 
-def test_layer_fields_are_optional_and_read():
-    old = load_manifest(FIX / "part.print.json")
+def test_layer_fields_are_optional_and_read(tmp_path):
+    data = json.loads((FIX / "part.print.json").read_text(encoding="utf-8"))
+    for key in ("layer_mm", "layer_locked"):
+        del data["profile"][key]  # an older CAD build wrote neither
+    path = tmp_path / "part.print.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    old = load_manifest(path)
     assert old.layer_mm is None and old.layer_locked == ()
+
+
+# Every manifest fixture as cad-workshop writes it now: the real parser takes each one, the layer
+# fields included. part and kit are copies of cad-workshop's tests/fixtures/manifest.
+FIXTURE_NAMES = sorted(p.name for p in FIX.glob("*.print.json"))
+
+
+def test_fixture_set_is_complete():
+    assert FIXTURE_NAMES == [
+        "coupon_press.print.json", "kit.print.json", "part.print.json",
+        "retraction.print.json", "temp_tower.print.json",
+    ]
+
+
+@pytest.mark.parametrize("name", FIXTURE_NAMES)
+def test_every_fixture_loads_with_its_layer_fields(name):
+    raw = json.loads((FIX / name).read_text(encoding="utf-8"))
+    assert {"layer_mm", "layer_locked"} <= raw["profile"].keys()
+    m = load_manifest(FIX / name)
+    assert m.layer_mm == raw["profile"]["layer_mm"] == 0.2
+    assert m.layer_locked == tuple(raw["profile"]["layer_locked"]) == ()
+
+
+CAD_WORKSHOP_FIXTURES = os.environ.get("CAD_WORKSHOP_DIR")
+
+
+@pytest.mark.skipif(not CAD_WORKSHOP_FIXTURES, reason="set CAD_WORKSHOP_DIR to a cad-workshop checkout")
+@pytest.mark.parametrize("name", ["part.print.json", "kit.print.json"])
+def test_shared_fixtures_match_cad_workshop(name):
+    """Run by hand with CAD_WORKSHOP_DIR: our copies of cad-workshop's fixtures have not drifted."""
+    theirs = Path(CAD_WORKSHOP_FIXTURES) / "tests" / "fixtures" / "manifest" / name
+    assert json.loads(theirs.read_text(encoding="utf-8")) == json.loads((FIX / name).read_text(encoding="utf-8"))
 
 
 def test_layer_lock_is_read(tmp_path):
@@ -294,7 +332,7 @@ def test_layer_lock_is_read(tmp_path):
     ({"layer_mm": "0.2"}, "layer_mm"),
     ({"layer_mm": 0.2, "layer_locked": "magnets"}, "layer_locked"),
     ({"layer_mm": 0.2, "layer_locked": [""]}, "layer_locked"),
-    ({"layer_locked": ["magnets"]}, "layer_mm"),
+    ({"layer_mm": None, "layer_locked": ["magnets"]}, "layer_mm"),
 ])
 def test_bad_layer_fields_are_refused(tmp_path, changes, match):
     with pytest.raises(ManifestError, match=match):
@@ -432,3 +470,44 @@ def test_bad_calibration_blocks(block, match):
 
 def test_null_calibration_is_none():
     assert parse_manifest(_part(calibration=None)).calibration is None
+
+
+# -- copies: a part laid out N times on its plate, an object per copy (cad-workshop COPIES) -----------
+
+
+def _copies(part_manifest: dict, n: int, copies: object) -> dict:
+    (obj,) = part_manifest["plates"][0]["objects"]
+    part_manifest["plates"][0]["objects"] = [{**obj, "name": f"lamp-arm #{k}"} for k in range(1, n + 1)]
+    part_manifest["copies"] = copies
+    return part_manifest
+
+
+def test_copies_of_a_part(part_manifest):
+    m = parse_manifest(_copies(part_manifest, 3, 3))
+    assert m.copies == 3 and len(m.plates[0].objects) == 3
+
+
+def test_no_copies_is_one(part_manifest):
+    assert parse_manifest(part_manifest).copies == 1
+
+
+@pytest.mark.parametrize("value", [0, 51, True, "3", 2.5, None])
+def test_bad_copies_are_refused(part_manifest, value):
+    data = _copies(part_manifest, 3, value)
+    if value is None:
+        assert parse_manifest(data).copies == 1  # null reads as absent, like the other optional keys
+        return
+    with pytest.raises(ManifestError, match="copies"):
+        parse_manifest(data)
+
+
+def test_copies_must_match_the_plates_objects(part_manifest):
+    with pytest.raises(ManifestError, match="copies 4 .*3 objects"):
+        parse_manifest(_copies(part_manifest, 3, 4))
+
+
+def test_copies_are_for_a_part_not_a_kit():
+    data = json.loads((FIX / "kit.print.json").read_text(encoding="utf-8"))
+    data["copies"] = 2
+    with pytest.raises(ManifestError, match="copies"):
+        parse_manifest(data)

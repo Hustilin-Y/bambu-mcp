@@ -135,6 +135,48 @@ def fit_question(name: str | None) -> str:
     return f"Как села деталь «{job_name(name)}»?"
 
 
+def failure_question(name: str | None, cancelled: bool) -> str:
+    what = "отменена" if cancelled else "прервана"
+    return f"Почему «{job_name(name)}» {what}? Причина попадёт в журнал печати."
+
+
+# (code, button text): the codes are journal.FAILURE_REASONS, two buttons a row.
+FAILURE_BUTTONS = (
+    ("adhesion", "🧲 Отлипла от стола"),
+    ("spaghetti", "🍝 Спагетти"),
+    ("layer_shift", "↔️ Сдвиг слоёв"),
+    ("extrusion", "🚱 Недоэкструзия / засор"),
+    ("warping", "〰️ Коробление"),
+    ("supports", "🏗 Поддержки"),
+    ("filament", "🧵 Филамент"),
+    ("owner", "✋ Отменил сам"),
+    ("other", "❓ Другое"),
+)
+
+
+def failure_buttons(print_id: int) -> list[list[Button]]:
+    buttons = [Button(f"fail:{print_id}:{code}", text) for code, text in FAILURE_BUTTONS]
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+# A print closed as interrupted unseen (IDLE or another job after a restart or a link drop):
+# (code, button text) of the owner's answer, ``end:<print id>:<code>``.
+UNSEEN_END_BUTTONS = (("finished", "Допечаталась"), ("interrupted", "Прервана"))
+_UNSEEN_END_WORDS = {"finished": "допечаталась", "interrupted": "прервана"}
+
+
+def unseen_end_question(name: str | None) -> str:
+    return f"Печать «{job_name(name)}»: не видел, чем закончилась. Допечаталась или прервана?"
+
+
+def unseen_end_buttons(print_id: int) -> list[list[Button]]:
+    return [[Button(f"end:{print_id}:{code}", text) for code, text in UNSEEN_END_BUTTONS]]
+
+
+def unseen_end_answer(name: str | None, code: str) -> str:
+    return f"Печать «{job_name(name)}»: {_UNSEEN_END_WORDS[code]}"
+
+
 def spool_question(name: str | None) -> str:
     return (
         f"С какой катушки печаталась «{job_name(name)}»? "
@@ -1171,7 +1213,7 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": START_BUTTON_TEXT, "what": "starts the print the confirmation names, after the checks run again"},
     {"label": START_CANCEL_TEXT, "what": "cancels a start or stop confirmation"},
     {"label": PAUSE_BUTTON_TEXT, "what": "pauses the running print"},
-    {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (owner's press only, no tool can)"},
+    {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (no tool can; the service resumes by itself only a pause neither the owner's nor an emergency)"},
     {"label": STOP_ASK_TEXT, "what": "asks for a stop confirmation"},
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
     {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},

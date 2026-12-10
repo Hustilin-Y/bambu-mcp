@@ -2,7 +2,7 @@
 
 Hardware: Bambu Lab P2S, firmware `ota 01.03.00.00`, AMS 2 Pro `05.00.22.22`, Filament Buffer `01.01.16.19`. Nozzle 0.4 `HS01`. Printer at `192.168.88.14` (static DHCP lease in MikroTik since 2026-11-22). LAN Only on, Developer Mode on, LAN Only Liveview on. Serial is the CN of the printer's TLS certificate.
 
-Spike scripts: `spike/` (throwaway). Secrets in `spike/.env` (git-ignored).
+Spike scripts: `spike/` (throwaway). Secrets in `spike/.env` (git-ignored). Only `spike/make_fixtures.py` and the later `spike/k_probe.py` are kept: the phase 0 probe, TLS, upload, camera, flatten and print-start scripts were removed on 2026-12-10 (the service and the slice-agent replace them, and the print-start script started a print without the owner's press).
 
 ## Results
 
@@ -25,7 +25,7 @@ The 20 mm test cube (PETG on Textured PEI, 28 min predicted) printed to the end.
 
 ## CLI recipe (verified)
 
-Presets flattened by `spike/flatten.py`:
+Presets flattened by the phase 0 flatten script (today `slice-agent flatten`, `src/slice_agent/profiles.py`):
 1. Resolve `inherits` recursively, then `include` templates in order, then the preset's own keys (without `include`, the P2S start G-code is the generic one).
 2. Set `from: "User"`, `inherits: <the system preset's own name>`, and `printer_settings_id` / `print_settings_id` / `filament_settings_id` (empty ids give `-17 printer not compatible with the process preset`).
 3. Remove from process and filament every key the machine preset defines.

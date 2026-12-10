@@ -182,6 +182,22 @@ def test_setup_rejects_unknown_model(e):
     assert "no printer profile 'x9'" in result.stderr
 
 
+def test_setup_asks_the_model_again_after_an_empty_answer(e):
+    """No default model: an empty answer asks again, the next answer is the one written."""
+    result = e.setup(stdin="192.0.2.30\nSERIAL01\nACCESS99\n\np2s\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Printer model, one of:") == 2
+    assert 'printer = "p2s"' in (e.home / ".config" / "bambu" / "config.toml").read_text()
+
+
+def test_setup_without_a_model_answer_fails(e):
+    """Input ends before a model is given: setup stops, it never picks one itself."""
+    result = e.setup(stdin="192.0.2.30\nSERIAL01\nACCESS99\n\n")
+    assert result.returncode != 0
+    assert "no printer model given" in result.stderr
+    assert not (e.home / ".config" / "bambu" / "config.toml").exists()
+
+
 def test_teardown_keeps_data(e):
     assert e.setup().returncode == 0
     result = e.teardown()

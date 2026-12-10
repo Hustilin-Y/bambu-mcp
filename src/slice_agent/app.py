@@ -21,7 +21,10 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   compiled copy the CLI slices (seam paint, modifiers, copies, a tower), 422 with its reason when invalid.
   Optional `layer_temps` (a part with one filament only): [{z_from_mm, temp}, ...] ascending, each an
   `M104 S<temp>` at the first layer whose bottom is at or above z_from_mm (slice_agent.layer_temps), 422
-  when invalid. It composes with `compile`: the per-layer G-code goes into the compiled copy.
+  when invalid. The agent hands them to the CLI as a `--load-custom-gcodes` JSON file, so they
+  compose with `compile` (the CLI slices the compiled copy with them).
+  Optional `arrange` (a part only): false slices the part's objects where the upload places them
+  (`--arrange 0`, a cad-workshop part with copies, an object per copy); absent, a part is arranged.
 - GET /filament-bases: {"bases": [...]}, the sorted filament presets ending with the printer's suffix
   that resolve.
 - GET /studio-presets: {"presets": [...]}, the Studio user filament presets (any account) with a
@@ -30,7 +33,10 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   `<account>/filament/<name>.json` (studio_presets.export). 200 {name, account, file}, 400
   {"error": "bad filament override: <key>..."} for a bad value, 409 {"error": "export_refused", detail}
   when the name is not `BMCP *`, the account folder is ambiguous or missing, the target is not an own
-  BMCP preset or the base does not resolve, 422 for a malformed body. Nothing is written on a refusal.
+  BMCP preset or the base does not resolve, 409 {"error": "busy", detail} while a slice runs, 422 for
+  a malformed body. Nothing is written on a refusal.
+  /slice answers 409 {"error": "busy"} while another slice runs, and 409 {"error": "busy", "what":
+  "sliced_file", detail} when the job's earlier sliced file stays open (the service is downloading it).
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
@@ -73,7 +79,7 @@ from starlette.routing import Route
 from bambu_mcp.manifest import NAME_RE
 from bambu_profiles.filament_keys import FilamentKeyError, check_values
 from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, calibration_command, run_process
-from slice_agent.models import ModelFile, read_manifest, scan_models
+from slice_agent.models import DERIVED_BUILD_NOTES, ModelFile, read_manifest, scan_models
 from slice_agent.compile import Directive, parse_directive, write_work_copy
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
@@ -84,6 +90,7 @@ from slice_agent import layer_temps, studio_presets
 from slice_agent.runner import (
     OUT_SUFFIX,
     Overrides,
+    SlicedFileBusy,
     base_path,
     build_command,
     check_out_name,
@@ -105,7 +112,7 @@ _BODY_SLACK = 64 * 1024  # multipart boundaries and part headers
 _DETAIL_MAX = 200
 _REQUIRED = ("job_id", "name", "kit", "plates", "nozzle", "process_set", "filament", "plate_type")
 _KNOWN = {*_REQUIRED, "overrides", "filaments", "colors", "filament_overrides", "filament_names", "compile",
-          "layer_temps"}
+          "layer_temps", "arrange"}
 _FILAMENT_NAME_MAX = 200
 _OUT_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9]{1,13}-(?:p1|kit)"
 SLICED_RE = re.compile(_OUT_RE + re.escape(OUT_SUFFIX))
@@ -156,6 +163,7 @@ class Job:
     directive: Directive | None = None  # the part's compile directive, None: the upload is sliced as is
     # A temperature tower's (z_from_mm, temp) per section above the first (slice_agent.layer_temps).
     layer_temps: tuple[tuple[float, int], ...] = ()
+    arrange: bool | None = None  # False: a part whose objects cad-workshop placed (copies), None: as before
 
     @property
     def out_name(self) -> str:
@@ -270,6 +278,11 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
     raw_layers = data.get("layer_temps")
     if raw_layers is not None and (kit or len(filaments) > 1):
         raise BadRequest("layer_temps is for a part with one filament, not a kit")
+    arrange = data.get("arrange")
+    if arrange is not None and not isinstance(arrange, bool):
+        raise BadRequest("arrange must be true or false")
+    if arrange is not None and kit:
+        raise BadRequest("arrange is for a part: a kit is never arranged")
     try:
         layers = () if raw_layers is None else layer_temps.parse(raw_layers)
         directive = None if raw_directive is None else parse_directive(raw_directive)
@@ -278,7 +291,7 @@ def parse_job(raw: bytes, cfg: AgentConfig) -> Job:
             job_id, name, kit, tuple(plates), overrides=overrides,
             filaments=tuple(filaments), colors=tuple(colors),
             filament_overrides=filament_overrides, filament_names=filament_names, directive=directive,
-            layer_temps=layers, **names,
+            layer_temps=layers, arrange=arrange, **names,
         )
         # The runner's own checks: out name, nozzle/process_set/filament/plate_type against the config.
         build_command(
@@ -581,6 +594,9 @@ class SliceAgent:
                 job.job_id, status, time.monotonic() - t0, body.get("file") or body.get("detail"),
             )
             return JSONResponse(body, status_code=status)
+        except SlicedFileBusy:
+            log.warning("slice job %s: %s stayed open, the earlier file is kept", job.job_id, job.out_name)
+            return _error(409, "busy", what="sliced_file", detail="the previous sliced file is being downloaded")
         except Exception:
             log.exception("slice job %s failed unexpectedly", job.job_id)
             return _error(500, "slice_failed", detail="internal error in slice-agent", log_tail="")
@@ -616,6 +632,8 @@ class SliceAgent:
             or not isinstance(body.get("values", {}), dict)
         ):
             return _error(422, "bad_request", detail="expected {name: str, base: str, values: object}")
+        if not self.busy.acquire(blocking=False):  # the export flattens its base into profiles_dir
+            return _error(409, "busy", detail="a slice is running, try again when it is done")
         try:
             path = await anyio.to_thread.run_sync(
                 studio_presets.export, self.cfg, body["name"], body["base"], body.get("values", {})
@@ -624,6 +642,8 @@ class SliceAgent:
             return _error(400, _detail(f"bad filament override: {e}"), detail=_detail(str(e)))
         except ValueError as e:
             return _error(409, "export_refused", detail=_detail(self.redact(str(e))))
+        finally:
+            self.busy.release()
         return JSONResponse({"name": body["name"], "account": path.parent.parent.name, "file": path.name})
 
     def _failed(self, detail: str, log_tail: str) -> dict:
@@ -679,9 +699,10 @@ class SliceAgent:
             **job.filament_kwargs(),
             **({"directive": job.directive} if job.directive is not None else {}),
             **({"layer_temps": job.layer_temps} if job.layer_temps else {}),
+            **({"arrange": job.arrange} if job.arrange is not None else {}),
         )
         if final is None:
-            if run.error_string and run.error_string.lower() != "success":
+            if run.error_string and run.error_string.rstrip(".").lower() != "success":  # Studio: "Success."
                 detail = run.error_string
             elif run.return_code:
                 detail = f"exit code {run.return_code}"
@@ -754,7 +775,7 @@ class SliceAgent:
         return JSONResponse({"models": [
             {"id": m.id, "name": m.name, "folder": m.folder, "built_at": m.built_at,
              "preview_bytes": m.preview_bytes, "has_png": m.png is not None,
-             "printable": m.manifest is not None, "file_sha256": m.file_sha256}
+             "printable": m.manifest is not None, "file_sha256": m.file_sha256, "derived": m.derived}
             for m in found
         ]})
 
@@ -775,6 +796,8 @@ class SliceAgent:
         # sibling would be put at risk, so a kit folder builds only while none of its kits prints.
         if model.manifest is not None or kit and any(m.folder == model.folder and m.manifest for m in found):
             return _error(409, "printable", detail="the model (or a kit beside it) has a print manifest already")
+        if model.derived is not None:  # the build would write another model's manifest, never this one's
+            return _error(409, "not_buildable", detail=DERIVED_BUILD_NOTES[model.derived])
         try:
             build_id = self.builds.start(model)
         except BuildBusy:

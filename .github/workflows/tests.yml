@@ -12,6 +12,15 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv run pytest -q
 
+  # slice-agent runs on the owner's Windows PC: its own tests (runner included) on Windows too.
+  # No Studio on the runner: the tests fake the CLI.
+  slice-agent-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run pytest -q tests/slice_agent
+
   tab:
     runs-on: ubuntu-24.04
     steps:

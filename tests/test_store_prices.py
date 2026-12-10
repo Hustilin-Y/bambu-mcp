@@ -27,11 +27,11 @@ def test_migration_21_to_22_keeps_data(tmp_path: Path):
     conn.executescript(
         "BEGIN; ALTER TABLE jobs DROP COLUMN compile_json; DROP TABLE scans; ALTER TABLE prints DROP COLUMN start_flags; ALTER TABLE prints DROP COLUMN firmware;"
         " ALTER TABLE prints DROP COLUMN slice_json; DROP TABLE price_offers; DROP TABLE price_checks; DROP TABLE price_links;"
-        " PRAGMA user_version = 21; COMMIT;"
+        " ALTER TABLE prints DROP COLUMN failure; ALTER TABLE prints DROP COLUMN failure_note; PRAGMA user_version = 21; COMMIT;"
     )
     s.migrate()
-    assert _SCHEMA_VERSION == 25
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
+    assert _SCHEMA_VERSION == 26
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 26
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.price_uah) == (sid, "SUNLU", 700)
     assert s.price_links() == []

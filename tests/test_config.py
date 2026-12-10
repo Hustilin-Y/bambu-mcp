@@ -1,8 +1,9 @@
+import re
 from pathlib import Path
 
 import pytest
 
-from bambu_mcp.config import Secrets, Settings
+from bambu_mcp.config import PlateCheckSettings, PricesSettings, Secrets, Settings
 
 
 def test_secrets_load_requires_access_code_and_serial(tmp_path):
@@ -149,6 +150,26 @@ def test_example_config_matches_defaults(tmp_path):
     empty = tmp_path / "empty.toml"
     empty.write_text("")
     assert Settings.load(example) == Settings.load(empty)
+
+
+def test_example_config_names_every_key():
+    """Every key Settings accepts is shown in config.example.toml, set or commented out."""
+    text = (Path(__file__).parent.parent / "config.example.toml").read_text(encoding="utf-8")
+
+    def shown(key: str, body: str) -> bool:
+        return re.search(rf"^(# )?{key} =", body, re.MULTILINE) is not None
+
+    def table(name: str) -> str:
+        match = re.search(rf"^(# )?\[{name}\]\n(.*?)(?=^(# )?\[|\Z)", text, re.MULTILINE | re.DOTALL)
+        assert match, f"[{name}] is not in the example"
+        return match.group(2)
+
+    tables = {"plate_check": PlateCheckSettings, "prices": PricesSettings, "power_w": None}
+    top = set(Settings.__dataclass_fields__) - {"timezone_explicit", *tables}
+    assert not [key for key in sorted(top) if not shown(key, text)]
+    for name, fields in tables.items():
+        body = table(name)
+        assert not [key for key in sorted(fields.__dataclass_fields__ if fields else ()) if not shown(key, body)], name
 
 
 def test_secrets_load_requires_host(tmp_path):
@@ -305,7 +326,7 @@ def test_drying_reminder_settings(tmp_path):
 
 
 def test_ask_fit_setting(tmp_path):
-    assert Settings().ask_fit is False
+    assert Settings().ask_fit == "fits"
     toml = tmp_path / "config.toml"
     toml.write_text("ask_fit = true\n")
     assert Settings.load(toml).ask_fit is True
@@ -431,3 +452,69 @@ def test_roles_default_setting(tmp_path):
     toml.write_text('roles_default = "yes"\n')
     with pytest.raises(ValueError, match="roles_default"):
         Settings.load(toml)
+
+
+@pytest.mark.parametrize("entry, parsed", [
+    ("[::1]:8765", ("::1", 8765)),
+    ("[fd00::10]:9000", ("fd00::10", 9000)),
+    ("::1:8765", ("::1", 8765)),
+    ("192.0.2.10:8765", ("192.0.2.10", 8765)),
+])
+def test_listen_ipv6_in_brackets(tmp_path, entry, parsed):
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    assert Settings.load(toml).listen == [parsed]
+
+
+@pytest.mark.parametrize("entry", ["0.0.0.0:8765", "[::]:8765", ":::8765", "[0:0::0]:8765"])
+def test_listen_refuses_wildcard_addresses(tmp_path, entry):
+    """The Host allowlist is built from the listen addresses: a wildcard would refuse every client."""
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    with pytest.raises(ValueError, match="real LAN address"):
+        Settings.load(toml)
+
+
+@pytest.mark.parametrize("entry", ["[::1:8765", "[::1]8765", "[]:8765", "[::1]:", "host:http"])
+def test_listen_refuses_malformed_entries(tmp_path, entry):
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    with pytest.raises(ValueError, match="listen entries"):
+        Settings.load(toml)
+
+
+# -- auto resume (owner 2026-12-10) ------------------------------------------------------
+
+
+def test_auto_resume_defaults(tmp_path):
+    s = Settings.load(tmp_path / "missing.toml")
+    assert s.auto_resume is True
+    assert s.auto_resume_stages == ()
+
+
+def test_auto_resume_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("auto_resume = false\nauto_resume_stages = [0, 99]\n", encoding="utf-8")
+    s = Settings.load(path)
+    assert s.auto_resume is False
+    assert s.auto_resume_stages == (0, 99)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'auto_resume = "yes"',
+        "auto_resume_stages = 0",
+        'auto_resume_stages = ["0"]',
+        "auto_resume_stages = [true]",
+        "auto_resume_stages = [16]",  # the owner's own pause
+        "auto_resume_stages = [30]",  # a pause from the owner's G-code
+        "auto_resume_stages = [6]",  # filament runout: an emergency
+        "auto_resume_stages = [35]",  # nozzle clog: an emergency
+    ],
+)
+def test_auto_resume_bad_values(tmp_path, line):
+    path = tmp_path / "config.toml"
+    path.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="auto_resume"):
+        Settings.load(path)

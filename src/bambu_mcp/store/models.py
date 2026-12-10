@@ -115,12 +115,14 @@ class PrintRow:
     start_flags: str | None = None  # JSON of the print_flags sent with project_file (a print we started)
     firmware: str | None = None  # the printer's firmware (ota sw_ver) at the start, None when not reported
     slice_json: str | None = None  # JSON snapshot of the printed slice (settings, presets, lint of the plate)
+    failure: str | None = None  # why it failed or was cancelled (journal.FAILURE_REASONS), None: not said
+    failure_note: str | None = None  # the owner's words, for "other" mostly
 
 
 @dataclass(frozen=True)
 class OutboxRow:
     id: int
-    kind: str  # event kind, "auth", "fit", "spool" or "tariff": for logs, never the text
+    kind: str  # event kind, "auth", "fit", "failure", "spool" or "tariff": for logs, never the text
     text: str
     buttons: list[list[dict[str, str]]] | None  # rows of {"id", "text"}
     snapshot: bool  # attach a camera snapshot taken at the first attempt

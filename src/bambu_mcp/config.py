@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from bambu_mcp.pause_reason import NEVER_STAGES
 from bambu_mcp.plate_check import PlateCheckSettings
 from bambu_mcp.prices.settings import PricesSettings
 from bambu_profiles import PROFILE_NAMES, PrinterProfile, load_profile
@@ -108,6 +110,33 @@ def _prefixed(env: dict[str, str], prefix: str) -> dict[str, str]:
     return {k[len(prefix):].lower(): v for k, v in env.items() if k.startswith(prefix) and len(k) > len(prefix) and v}
 
 
+def _listen_entry(item: object) -> tuple[str, int]:
+    """``host:port`` (an IPv6 host in brackets, ``[::1]:8765``) as (host without brackets, port).
+
+    A wildcard address is refused: the Host allowlist is built from these addresses, so a client
+    would have to send ``Host: 0.0.0.0``, and every real one would be refused.
+    """
+    text = str(item)
+    if text.startswith("["):
+        host, sep, port = text[1:].partition("]:")
+        if "]" in host or "[" in host:
+            sep = ""
+    else:
+        host, sep, port = text.rpartition(":")
+    if not sep or not host or not port.isascii() or not port.isdigit():
+        raise ValueError(f"listen entries must look like 'host:port' or '[ipv6]:port', got {item!r}")
+    try:
+        unspecified = ipaddress.ip_address(host).is_unspecified
+    except ValueError:  # a host name
+        unspecified = False
+    if unspecified:
+        raise ValueError(
+            f"listen entry {item!r} is a wildcard address: list the real LAN address of the server "
+            "(and 127.0.0.1:8765 for local clients), the Host allowlist is built from these entries"
+        )
+    return host, int(port)
+
+
 def _default_listen() -> list[tuple[str, int]]:
     # Loopback only: a LAN address is set in config.toml (deploy/README.md).
     return [("127.0.0.1", 8765)]
@@ -138,7 +167,10 @@ class Settings:
     service_url: str | None = None  # default --url of `bambu-mcp upload`
     halfway_message: bool = True  # one Telegram message with a camera frame at 50% of a print
     halfway_min_left: int = 15  # ...unless fewer minutes than this are left then (a short print)
-    ask_fit: bool = False  # after a finished print, ask «Как села деталь» with fit buttons (off: owner, 2026-12-05)
+    # after a finished print, ask «Как села деталь» with fit buttons: "fits" (default) only for a part whose
+    # role map has mating or thread faces or whose goal is fit, true for every print, false never
+    # (owner 2026-12-05: off, it came after every coupon; 2026-12-09: back for parts with fits)
+    ask_fit: bool | str = "fits"
     roles_default: bool = False  # part compiler roles on for a cad-workshop part with no choice made (off until the gate)
     dry_remind_days_high: int = 7  # daily drying reminder: days since drying for a high-hygroscopic spool
     dry_remind_days_medium: int = 21  # ...and for a medium one
@@ -148,6 +180,10 @@ class Settings:
     plate_check: PlateCheckSettings = field(default_factory=PlateCheckSettings)  # [plate_check]
     prices: PricesSettings = field(default_factory=PricesSettings)  # [prices]
     low_stock_g: int = 150  # one Telegram notice when a spool's remaining falls to this many grams, 0 = off
+    # Resume a pause that is neither the owner's nor an emergency at once, and tell the owner (2026-12-10).
+    # Only the stg_cur codes listed resume: the P2S power-loss pause is not known yet (deploy/README.md).
+    auto_resume: bool = True
+    auto_resume_stages: tuple[int, ...] = ()
     # True when config.toml names the timezone: the country's default then does not apply.
     timezone_explicit: bool = field(default=False, compare=False, repr=False)
 
@@ -183,12 +219,7 @@ class Settings:
 
         listen = defaults.listen
         if "listen" in raw:
-            listen = []
-            for item in raw["listen"]:
-                host, sep, port = str(item).rpartition(":")
-                if not sep or not host or not port.isdigit():
-                    raise ValueError(f"listen entries must look like 'host:port', got {item!r}")
-                listen.append((host, int(port)))
+            listen = [_listen_entry(item) for item in raw["listen"]]
 
         power_w = {k: float(v) for k, v in raw.get("power_w", profile.power_w).items()}
         if "PLA" not in power_w:
@@ -217,11 +248,15 @@ class Settings:
         if not isinstance(halfway_message, bool):
             raise ValueError("halfway_message must be true or false")
         ask_fit = raw.get("ask_fit", defaults.ask_fit)
-        if not isinstance(ask_fit, bool):
-            raise ValueError("ask_fit must be true or false")
+        if not isinstance(ask_fit, bool) and ask_fit != "fits":
+            raise ValueError('ask_fit must be true, false or "fits"')
         roles_default = raw.get("roles_default", defaults.roles_default)
         if not isinstance(roles_default, bool):
             raise ValueError("roles_default must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
+        auto_resume = raw.get("auto_resume", defaults.auto_resume)
+        if not isinstance(auto_resume, bool):
+            raise ValueError("auto_resume must be true or false")  # noqa: TRY004 -- a bad config.toml value, as its neighbours
+        auto_resume_stages = _auto_resume_stages(raw.get("auto_resume_stages", list(defaults.auto_resume_stages)))
         halfway_min_left = raw.get("halfway_min_left", defaults.halfway_min_left)
         if isinstance(halfway_min_left, bool) or not isinstance(halfway_min_left, int) or halfway_min_left < 0:
             raise ValueError("halfway_min_left must be a whole number of minutes, 0 or more")
@@ -270,10 +305,25 @@ class Settings:
             ask_fit=ask_fit,
             roles_default=roles_default,
             halfway_min_left=halfway_min_left,
+            auto_resume=auto_resume,
+            auto_resume_stages=auto_resume_stages,
             **remind,
             **factors,
             **urls,
         )
+
+
+def _auto_resume_stages(raw: Any) -> tuple[int, ...]:
+    """``auto_resume_stages``: stg_cur codes, never one of the owner's pauses or an emergency."""
+    if not isinstance(raw, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in raw):
+        raise ValueError("auto_resume_stages must be a list of whole numbers (stg_cur codes)")
+    never = sorted(set(raw) & NEVER_STAGES)
+    if never:
+        raise ValueError(
+            f"auto_resume_stages must not list {', '.join(map(str, never))}: the owner's own pauses "
+            "and the emergencies are never resumed automatically"
+        )
+    return tuple(raw)
 
 
 def _plate_check(raw: Any) -> PlateCheckSettings:

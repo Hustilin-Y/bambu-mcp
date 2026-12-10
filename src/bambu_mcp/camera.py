@@ -8,8 +8,10 @@ inside this module: it is passed to the worker thread as an argument, never put
 in an argv (no ffmpeg subprocess) and never in an exception or log line that
 leaves this module. Failures return None after a redacted warning.
 
-TLS: ``tls_verify=0`` is accepted for phase 1. The stream is RTSPS on the LAN
-and verifying it against the Bambu CA through ffmpeg is out of scope.
+TLS: the RTSPS stream is not TLS-verified (``tls_verify=0``), whatever ``tls_mode``
+says, so a device on the LAN that takes the printer's address could inject frames
+(and would get the access code in the URL). The owner accepted that risk on
+2026-12-10 (deploy/README.md, step 3). MQTT and FTPS keep their checks.
 
 PyAV is blocking, so it runs in a worker thread under ``asyncio.wait_for``. A
 timed-out worker cannot be cancelled and may keep running until PyAV's own

@@ -11,16 +11,18 @@ printer = "p2s"
 # (hms_en_<prefix>.json, see scripts/extract_hms.py) and the CA bundle.
 data_dir = "data"
 
-# "host:port" entries. PC client on the LAN address, assistant on loopback.
+# "host:port" entries ("[ipv6]:port" for IPv6). PC client on the LAN address, assistant on loopback.
+# A wildcard (0.0.0.0, ::) is refused: list the real addresses.
 # MCP clients must connect by one of these addresses (Host header allowlist).
 # Default: loopback only. Add the LAN address for clients on other machines (the PC):
 # listen = ["192.0.2.10:8765", "127.0.0.1:8765"]
 listen = ["127.0.0.1:8765"]
 
 # "ca": verify chain against the Bambu root bundle, check CN == serial
-#       (needs ca_file and BAMBU_SERIAL).
-# "ca-no-hostname": chain only (needs ca_file).
-# "pin": compare cert_sha256.
+#       (needs ca_file and BAMBU_SERIAL). The only mode that prints: the start
+#       and upload_to_printer upload over FTPS and refuse any other mode.
+# "ca-no-hostname": chain only (needs ca_file). Monitoring only, no printing.
+# "pin": compare cert_sha256. Monitoring only, no printing.
 tls_mode = "ca"
 # ca_file = "/srv/bambu/data/bambu.cert"
 # cert_sha256 = "<hex sha256 of the printer certificate>"
@@ -29,12 +31,37 @@ tls_mode = "ca"
 # Without notify_url and NOTIFY_TOKEN notifications go to the log only.
 # notify_url = "http://127.0.0.1:8790"
 
+# After a finished print, «Как села деталь» with fit buttons: "fits" asks only for a part whose role
+# map has mating or thread faces or whose goal is fit (coupons, kits and prints started elsewhere are
+# not asked), true asks after every print, false never. A failed or cancelled print is always asked
+# why (adhesion, spaghetti, layer shift, ...), the answer goes to the print journal.
+ask_fit = "fits"
+
+# Auto resume: a pause that is neither the owner's nor an emergency is resumed at once, without a
+# question, and the owner is told in Telegram (at most 3 times per print, 10 minutes apart). The
+# owner's pauses (the Pause button, pause_print, stg_cur 16 from the screen, G-code pauses 5 and 30),
+# the emergencies (filament runout, clog, temperatures, ...) and any pause with an HMS or a print_error
+# always wait for the owner's press. false: every pause waits, as before.
+auto_resume = true
+# The printer's stg_cur codes that are resumed. The P2S power-loss pause is not known yet: after the
+# next power cut take its stg_cur from the pause message (or the "printer paused:" log line) and add it
+# here. The owner's and the emergency codes are refused.
+# auto_resume_stages = []
+
+# One Telegram message with a camera frame at 50 % of a print, unless fewer than halfway_min_left
+# minutes are left then (a short print).
+# halfway_message = true
+# halfway_min_left = 15
+
 # -- phase 2: print jobs -------------------------------------------------------
 # Absolute path of the folder on this machine that MCP create_job(manifest_path)
 # may read from (a relative path is refused). Both the
 # manifest and its 3MF must resolve inside it (links included). Unset: path intake
 # is off and jobs arrive only through POST /jobs (`bambu-mcp upload`).
 # jobs_root_allowed = "/srv/cad-workshop/out"
+# The cad-workshop folder on this machine whose models the Print tab's 3D catalog lists; absolute path.
+# Unset: the jobs_root_allowed folder.
+# models_root = "/srv/cad-workshop"
 # Ready 3MF files (MakerWorld etc.) for create_job_from_3mf: off unless set; absolute path.
 # ready_3mf_root = "/srv/prints"
 # Scans of printed reference coupons for attach_scan: off unless set; absolute path. The assistant saves
@@ -69,6 +96,19 @@ timezone = "Europe/Kyiv"
 # effect (silk, matte, wood...) is warned about for a part that must be strong.
 # ams_humidity_warn_pct = 40.0
 # effect_warn_factor = 0.85
+
+# A weighing (MCP weigh_spool) warns when it is off the book by more than drift_warn_g grams or
+# drift_warn_pct percent of the book's grams, whichever is larger.
+# drift_warn_g = 15.0
+# drift_warn_pct = 5.0
+
+# Daily drying reminder: days since the last drying after which a high or a medium hygroscopic spool is
+# named, and the local hour (owner's timezone, 0 to 23) at which the reminder may go out.
+# dry_remind_days_high = 7
+# dry_remind_days_medium = 21
+# dry_remind_hour = 10
+# One Telegram notice when a spool's remaining grams fall to this (a spool's own low_stock_g wins), 0 = off.
+# low_stock_g = 150
 
 # Average power draw per filament type, watts. Default from the profile; when set,
 # it must have a PLA entry (the fallback for other materials).

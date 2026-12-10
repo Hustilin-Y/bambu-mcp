@@ -87,9 +87,11 @@ fi
 
 if [ -z "$SYSTEM_UNIT" ] && [ ! -f "$CONFIG" ]; then
   models=$(cd "$BAMBU_HOME/src/bambu_profiles" && ls ./*.toml | sed 's|^\./||; s|\.toml$||' | tr '\n' ' ')
-  printf 'Printer model, one of: %s[a1]: ' "$models" >&2
-  IFS= read -r model < "$INPUT" || true
-  model=${model:-a1}
+  model=
+  while [ -z "$model" ]; do  # no default: an empty answer asks again
+    printf 'Printer model, one of: %s: ' "${models% }" >&2
+    IFS= read -r model < "$INPUT" || [ -n "$model" ] || die "no printer model given"
+  done
   [ -f "$BAMBU_HOME/src/bambu_profiles/$model.toml" ] || die "no printer profile '$model' (known: $models)"
 fi
 

@@ -16,6 +16,7 @@ import copy
 import functools
 import io
 import json
+import math
 import re
 import shutil
 import xml.etree.ElementTree as ET
@@ -262,10 +263,23 @@ def _matrix(text: str | None) -> list[float]:
     """A 3MF 3x4 transform as 12 numbers (identity when absent)."""
     if not text:
         return [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
-    vals = [float(v) for v in text.split()]
-    if len(vals) != 12:
+    try:
+        vals = [float(v) for v in text.split()]
+    except ValueError:
+        vals = []
+    if len(vals) != 12 or not all(math.isfinite(v) for v in vals):
         raise ReadyError("bad transform", "в файле испорчено положение объекта")
     return vals
+
+
+def _int(text: str | None, default: int, what: str) -> int:
+    """A whole number from the settings (``default`` when absent), else ``ReadyError``."""
+    if not text:
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        raise ReadyError(f"bad {what} {text[:20]!r}", "в файле испорчены настройки объектов") from None
 
 
 def _apply(m: list[float], p: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -418,6 +432,9 @@ class _ModelReader:
         except ValueError as exc:
             self.error = exc
             return
+        if not all(math.isfinite(v) for v in point):
+            self.error = ValueError("vertex is not finite")
+            return
         for mesh in self._open_meshes:
             mesh.verts.extend(point)
 
@@ -552,7 +569,7 @@ def read_3mf(data: bytes) -> ReadyInfo:
         if reader is None:
             reader = mesh_files[path] = _read_model(z, path)
         if reader.error is not None:
-            raise reader.error
+            raise ReadyError(f"bad mesh in {path}: {reader.error}", "в файле испорчена сетка объекта")
         return reader.meshes
 
     object_settings = {o.get("id", ""): o for o in settings.findall("object")}
@@ -567,15 +584,15 @@ def read_3mf(data: bytes) -> ReadyInfo:
     plates: list[ReadyPlate] = []
     used_all: set[int] = set()
     for pos, plate in enumerate(settings.findall("plate"), 1):
-        index = int(_meta(plate).get("plater_id") or pos)
+        index = _int(_meta(plate).get("plater_id"), pos, "plater_id")
         objects, used = [], set()
         for inst in plate.findall("model_instance"):
             oid = _meta(inst).get("object_id", "")
             obj_set = object_settings.get(oid)
             meta = _meta(obj_set) if obj_set is not None else {}
-            obj_ext = int(meta.get("extruder") or 1)
+            obj_ext = _int(meta.get("extruder"), 1, "extruder")
             part_ext = {
-                p.get("id", ""): (int(_meta(p).get("extruder") or obj_ext), p.get("subtype", "normal_part"))
+                p.get("id", ""): (_int(_meta(p).get("extruder"), obj_ext, "extruder"), p.get("subtype", "normal_part"))
                 for p in (obj_set.findall("part") if obj_set is not None else [])
             }
             parts = parts_of(oid)

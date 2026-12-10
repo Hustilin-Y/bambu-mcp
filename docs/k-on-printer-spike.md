@@ -64,7 +64,7 @@ Sources: `src/slic3r/GUI/DeviceCore/DevCalib.cpp`, `DevNozzleSystem.cpp`, `Devic
 
 ## Part B: the live probe (owner's go, printer idle)
 
-`spike/k_probe.py` (throwaway, like `spike/probe.py`, secrets from `spike/.env`, never printed):
+`spike/k_probe.py` (throwaway, secrets from `spike/.env`, never printed):
 
 1. Connect, subscribe to `device/<serial>/report`, also try `device/<serial>/request` (the
    broker may refuse it: that is a result too).

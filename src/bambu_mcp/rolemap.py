@@ -3,7 +3,7 @@
 cad-workshop writes the 3MF's triangles in role order, so each role is one `[start, end)` run of
 triangle indices. `parse_sidecar` checks the sidecar against the job's manifest, `role_facts` derives a
 few geometric facts from the 3MF in one streaming pass (never the whole model text, never a Python
-object per triangle: bambu-service runs under a 150 MB memory limit), `save` and `load` keep both
+object per triangle: bambu-service runs under a 200 MB memory limit, `MemoryMax` in deploy/bambu-service.service), `save` and `load` keep both
 beside the job.
 """
 
@@ -42,6 +42,27 @@ _ON_PLANE_MM = 0.05  # how far from the bed or the top a flat face may sit and s
 _SEAM_WALL = 0.5  # a seam triangle counts for the seam cover when |n_z| is below this
 _COVER_STEP_MM = 0.01  # z resolution of the seam cover
 _COVER_MAX_STEPS = 100_000
+
+
+FIT_ROLES = ("mating", "thread")  # cad-workshop roles whose faces meet another part
+
+
+def part_has_fits(manifest, load) -> bool:
+    """A part (not a kit, not a calibration coupon) with mating or thread faces in its role map, or whose
+    goal names fit. ``load`` reads the job's kept role map (``load(folder)``), called only when needed."""
+    if manifest.kind == "kit" or getattr(manifest, "calibration", None) is not None:
+        return False
+    goal = (manifest.hints or {}).get("goal") if isinstance(manifest.hints, dict) else None
+    goals = goal if isinstance(goal, (list, tuple)) else [goal]
+    if "fit" in goals:
+        return True
+    if manifest.roles is None:
+        return False
+    loaded = load()
+    if loaded is None:
+        return False
+    rm = loaded[0]
+    return any(rm.ranges.get(role) for role in FIT_ROLES) or any(z.role in FIT_ROLES for z in rm.zones)
 
 
 class RoleMapError(ValueError):
@@ -183,23 +204,28 @@ def parse_sidecar(data: bytes, manifest: Manifest) -> RoleMap:
 _IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 
 
-def _identity(transform: str | None) -> bool:
+def _identity(transform: str | None, *, move: bool = False) -> bool:
     """Whether a build item's ``transform`` leaves the part where cad-workshop wrote it: none or the
-    identity matrix (the rule of slice_agent's ``compile._check_item``)."""
+    identity matrix (the rule of slice_agent's ``compile._check_item``). ``move``: a translation is
+    allowed too (each copy of a part with copies is moved to its place, never turned)."""
     if transform is None:
         return True
     try:
-        return [float(v) for v in transform.split()] == _IDENTITY
+        values = [float(v) for v in transform.split()]
     except ValueError:
         return False
+    if move and len(values) == 12 and all(math.isfinite(v) for v in values[9:]):
+        return values[:9] == _IDENTITY[:9]
+    return values == _IDENTITY
 
 
 class _FactsReader:
     """Feeds on the model's chunks (see `readymade._scan`): vertices go into three arrays, each
     triangle is measured as it streams and dropped, every element leaves the tree as it ends."""
 
-    def __init__(self, rm: RoleMap) -> None:
-        self.rm = rm
+    def __init__(self, rm: RoleMap, copies: int = 1) -> None:
+        self.rm, self.copies = rm, copies
+        self.copy_vertices = self.copy_triangles = 0  # of the copy being read past the first
         self.runs = sorted((start, end, role) for role, (start, end) in rm.ranges.items())
         self.run = 0
         self.xs, self.ys, self.zs = array("d"), array("d"), array("d")
@@ -250,17 +276,43 @@ class _FactsReader:
     def _start(self, elem: ET.Element) -> None:
         tag = elem.tag
         if tag == _VERTEX:
-            self._vertex(elem)
+            self._vertex(elem) if self.meshes <= 1 else self._copy_vertex()
         elif tag == _TRIANGLE:
-            self._triangle(elem)
+            self._triangle(elem) if self.meshes <= 1 else self._copy_triangle(elem)
         elif tag in (_COMPONENTS, _COMPONENT):
             raise RoleMapError("the model has components: roles need one plain mesh")
         elif tag == _MESH:
+            self._end_copy()
             self.meshes += 1
-            if self.meshes > 1:
-                raise RoleMapError("the model has more than one mesh: roles need exactly one")
-        elif tag == _ITEM and not _identity(elem.get("transform")):
+            if self.meshes > self.copies:
+                if self.copies == 1:
+                    raise RoleMapError("the model has more than one mesh: roles need exactly one")
+                raise RoleMapError(f"the model has more meshes than the manifest's {self.copies} copies")
+        elif tag == _ITEM and not _identity(elem.get("transform"), move=self.copies > 1):
             raise RoleMapError("the model's build item is transformed: roles need the part as written")
+
+    def _copy_vertex(self) -> None:
+        """A vertex of a copy past the first: only counted, the first copy stands for all."""
+        if self.copy_triangles:
+            raise RoleMapError("the model lists a vertex after its triangles")
+        self.copy_vertices += 1
+
+    def _copy_triangle(self, elem: ET.Element) -> None:
+        self.copy_triangles += 1
+        if self.copy_triangles > self.rm.triangles:
+            raise RoleMapError(f"a copy has more triangles than the role map's {self.rm.triangles}")
+        try:
+            ids = [int(elem.get(a, -1)) for a in ("v1", "v2", "v3")]
+        except ValueError:
+            raise RoleMapError("the model has a triangle that is not a vertex index") from None
+        if any(not 0 <= i < self.copy_vertices for i in ids):
+            raise RoleMapError("the model has a triangle with a vertex index out of range")
+
+    def _end_copy(self) -> None:
+        """Check the copy read so far (past the first) has the role map's triangles, then start the next."""
+        if self.meshes > 1 and self.copy_triangles != self.rm.triangles:
+            raise RoleMapError(f"a copy has {self.copy_triangles} triangles, the role map {self.rm.triangles}")
+        self.copy_vertices = self.copy_triangles = 0
 
     def _vertex(self, elem: ET.Element) -> None:
         if self.count:
@@ -326,6 +378,9 @@ class _FactsReader:
     def facts(self) -> RoleFacts:
         if self.count != self.rm.triangles:
             raise RoleMapError(f"the model has {self.count} triangles, the role map {self.rm.triangles}")
+        self._end_copy()
+        if self.copies > 1 and self.meshes != self.copies:
+            raise RoleMapError(f"the model has {self.meshes} meshes for the manifest's {self.copies} copies")
         covered = sum(self.cover) * self.step
         return RoleFacts(
             height_mm=self.height,
@@ -337,13 +392,15 @@ class _FactsReader:
         )
 
 
-def role_facts(model_3mf: Path, rm: RoleMap) -> RoleFacts:
+def role_facts(model_3mf: Path, rm: RoleMap, copies: int = 1) -> RoleFacts:
     """Height, cosmetic share, seam cover and the cosmetic areas on the bed and on top, in one pass.
 
     Raises RoleMapError for a model with components, more than one mesh, or a triangle count other
     than the role map's. The seam cover is on a z grid of 0.01 mm (coarser above 1000 mm of height).
+    ``copies`` (the manifest's): the model holds that many meshes, one per copy, each with the role
+    map's triangle count and its build item only moved; the facts are the first copy's (one copy's).
     """
-    reader = _FactsReader(rm)
+    reader = _FactsReader(rm, copies)
     try:
         with zipfile.ZipFile(model_3mf) as z:
             _scan(z, _MODEL, reader)

@@ -21,6 +21,7 @@ from bambu_mcp.slicer import (
 )
 from slice_agent.app import create_app
 from slice_agent.config import AgentConfig
+from slice_agent.profiles import base_file
 from slice_agent.runner import SliceRun
 
 GATEWAY = "http://192.0.2.10:8780"
@@ -160,7 +161,7 @@ async def test_wake_without_gateway_only_probes():
 
 
 def make_cfg(tmp_path: Path) -> AgentConfig:
-    return AgentConfig(
+    cfg = AgentConfig(
         studio_exe=Path("C:/BS/bambu-studio.exe"),
         studio_data=tmp_path / "data",
         studio_resources=tmp_path / "res",
@@ -168,6 +169,10 @@ def make_cfg(tmp_path: Path) -> AgentConfig:
         sliced_dir=tmp_path / "sliced",
         slice_token=TOKEN,
     )
+    cfg.profiles_dir.mkdir(parents=True, exist_ok=True)
+    for name in cfg.filaments:  # as `slice-agent flatten` leaves them: no Studio presets needed
+        base_file(cfg, name).write_text(json.dumps({"inherits": name}), encoding="utf-8")
+    return cfg
 
 
 def write_sliced(path: Path, plates=(1,)) -> Path:
@@ -304,6 +309,8 @@ async def test_slice_sends_bearer_and_multipart():
     ("response", "status", "detail"),
     [
         (httpx.Response(409, json={"error": "busy"}), "busy", ""),
+        (httpx.Response(409, json={"error": "busy", "what": "sliced_file", "detail": "x"}), "busy", "sliced_file"),
+        (httpx.Response(409, text=""), "busy", ""),
         (httpx.Response(422, json={"error": "bad_request", "detail": "plates must be [1]"}), "failed",
          "plates must be [1]"),
         (httpx.Response(500, json={"error": "slice_failed", "detail": "plate 2 is not in the sliced file",
@@ -440,6 +447,46 @@ async def test_streamed_body_over_the_cap_is_cut_off():
     agent = Agent(httpx.Response(200, content=stream()))
     outcome = await agent.client().slice(request(), UPLOAD)
     assert outcome.detail == "slice-agent answered with an oversized body"
+    assert len(chunks_read) < 100  # stopped reading at the cap
+
+
+def _endless(status: int, chunks_read: list) -> httpx.Response:
+    """A JSON-looking answer of 100 chunks of 64 KB: far over every JSON cap."""
+
+    async def stream():
+        yield b'{"padding": "'
+        for _ in range(100):
+            chunks_read.append(1)
+            yield b"x" * (64 * 1024)
+
+    return httpx.Response(status, content=stream())
+
+
+async def _call(client: SliceClient, method: str):
+    if method == "list_models":
+        return await client.list_models()
+    if method == "export_preset":
+        return await client.export_preset("BMCP x", "Generic PETG @BBL P2S", {})
+    if method == "start_build":
+        return await client.start_build("0" * 16)
+    if method == "start_calibration_build":
+        return await client.start_calibration_build({"test": "temp_tower"})
+    return await client.build_status("0" * 16)
+
+
+@pytest.mark.parametrize("method, status", [
+    ("list_models", 200), ("export_preset", 200), ("export_preset", 409), ("start_build", 202),
+    ("start_build", 409), ("start_calibration_build", 202), ("build_status", 200),
+])
+async def test_json_answers_over_the_cap_are_refused_unread(method, status):
+    """Every JSON answer is read streamed up to its cap: an oversized one is cut off, never held whole."""
+    chunks_read: list = []
+    agent = Agent(_endless(status, chunks_read))
+    try:
+        result = await _call(agent.client(), method)
+    except FetchError:
+        result = "refused"
+    assert result in (None, "refused")
     assert len(chunks_read) < 100  # stopped reading at the cap
 
 
@@ -670,6 +717,29 @@ def _printable_app(tmp_path, *, manifest=True, run=None):
 
     cfg = replace(make_cfg(tmp_path), models_dir=models)
     return create_app(cfg, slicer=FakeStudio(), pc_agent=no_pc_agent(), build_run=run or built)
+
+
+async def test_slice_client_says_a_derived_preview_is_not_built(tmp_path):
+    app = _printable_app(tmp_path, manifest=False)
+    (tmp_path / "cad/parts/lamp/out/lamp-a.preview.bin").write_bytes(b"CWPVpiece")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        client = SliceClient(AGENT, TOKEN, http)
+        piece = next(m for m in await client.list_models() if m["name"] == "lamp-a")
+        assert piece["derived"] == "piece"
+        with pytest.raises(FetchError) as info:
+            await client.start_build(piece["id"])
+    assert "piece" in str(info.value) and "собери саму модель" in info.value.text
+
+
+async def test_slice_client_fetches_a_manifest_up_to_the_intake_cap():
+    """A PC model's manifest is fetched up to the size the job intake takes (1 MiB), refused past it."""
+    from bambu_mcp.manifest import MAX_MANIFEST_BYTES
+
+    body = b'{"file": "kit.3mf", "padding": "' + b"x" * (300 * 1024) + b'"}'
+    assert await Agent(httpx.Response(200, content=body)).client().fetch_model_manifest("0" * 16) == body
+    over = b"x" * (MAX_MANIFEST_BYTES + 1)
+    with pytest.raises(FetchError):
+        await Agent(httpx.Response(200, content=over)).client().fetch_model_manifest("0" * 16)
 
 
 async def test_slice_client_fetches_a_printable_model(tmp_path):

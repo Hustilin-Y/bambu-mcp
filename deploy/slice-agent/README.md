@@ -66,15 +66,15 @@ Start from `slice-agent.example.toml`. Without the file every key takes its defa
 | `uv_path` | `uv` | the `uv` that runs `cad.py` when the Print tab asks for a build (`POST /models/<id>/build`). The scheduled task's PATH may lack it: then give the full path to `uv.exe` |
 | `studio_user_dir` | none | the Studio account folder under `<studio_data>\user\` that `export_presets` writes into. Without it the only numeric folder is used, with two or more the export is refused |
 | `listen` | `["0.0.0.0", 11436]` | `[host, port]` |
-| `filaments` | `["Generic PETG @BBL P2S"]` | filament presets to flatten |
+| `filaments` | `["Generic PETG @BBL P2S"]` | filament presets `slice-agent flatten` writes ahead. Any other preset named with the printer's suffix (` @BBL P2S` on a P2S) is flattened on its first slice and cached |
 | `[machine]` | `"0.4" = "Bambu Lab P2S 0.4 nozzle"` | nozzle -> machine preset |
 | `[process_sets]` | `standard = "0.20mm Standard @BBL P2S"` | name -> process preset; `"<name>@<nozzle>"` is that set's preset for one nozzle (the A1 profile has `"standard@0.6"`) |
 
 TOML does not expand `%VARIABLES%`: write absolute paths, in single quotes so backslashes stay literal. Unknown keys are ignored without a warning, so check the spelling.
 
-Every preset name must be a Bambu **system** preset name. User presets (`%APPDATA%\BambuStudio\user\...`) are not supported: flattening marks the result as inheriting a system preset of the same name.
+Preset names are looked up in Studio's system presets (`<studio_data>\system\BBL`) first, then in the owner's user presets (`<studio_data>\user\<account>\`), then in `studio_resources`, so a user preset with a system preset's name is never used. A user preset resolves through its `inherits` chain like a system one, but flattening marks the result as inheriting a system preset of its own name, which Studio does not have: slicing with a user preset by name is not checked against the CLI. Keep `[machine]` and `[process_sets]` on system presets, and carry a user filament preset's values over with `studio_presets_scan` and `studio_preset_import` instead.
 
-The service always asks for the `standard` process set: a named set from the conversation travels as overrides of the whitelisted settings, so the PC needs no other entry in `[process_sets]`. The service sends the filament preset recorded on the spool in the chosen AMS slot (`filament_preset` of the spool), and the agent refuses any name that is not in `filaments`. Keep the two lists in step.
+The service always asks for the `standard` process set: a named set from the conversation travels as overrides of the whitelisted settings, so the PC needs no other entry in `[process_sets]`. The service sends the filament preset recorded on the spool in the chosen AMS slot (`filament_preset` of the spool), or, for a spool linked to a catalogue line, the base of its generated `BMCP ...` preset with the override values (see below). The agent takes a name in `filaments` or any name that ends with the printer's suffix, and refuses others (`unknown filament`). A suffixed name the Studio presets cannot resolve fails the slice with 400 (`unknown filament base`).
 
 ## 3. Flatten the presets
 
@@ -82,7 +82,7 @@ The service always asks for the `standard` process set: a named set from the con
 uv run slice-agent flatten
 ```
 
-It resolves each preset from `studio_data` and `studio_resources` and writes `machine-<nozzle>.json`, `process-<set>.json` and `filament-<slug>.json` into `profiles_dir`. It checks the machine (bed 256 x 256, height 256, nozzle as configured) and prints `assertions OK`. Then one line per filament:
+It resolves each preset from `studio_data` and `studio_resources` and writes `machine-<nozzle>.json`, `process-<set>.json` and `filament-<slug>-<hash>.json` into `profiles_dir` (the short hash of the exact preset name keeps names with one slug, such as `Bambu PLA Tough` and `Bambu PLA Tough+`, apart). A configured preset still in an older agent's `filament-<slug>.json` is used from there (renamed on first use) until the next flatten removes the old file. It checks the machine (bed 256 x 256, height 256, nozzle as configured) and prints `assertions OK`. Then one line per filament:
 
 ```
 filament Generic PETG @BBL P2S: tray_info_idx=<id> nozzle_temp_min=<C> nozzle_temp_max=<C> material=PETG
@@ -136,11 +136,13 @@ Waking: bambu-service sends `POST /wake` to orchestra-gateway, then polls slice-
 
 One slice at a time: a second request gets 409 `busy`, and the service retries once. The Studio CLI gets 300 s, then the agent kills its process tree.
 
-Several colours: a multi-colour job sends one filament preset and one colour per filament the 3MF declares (`filaments`, `colors`). The agent writes copies of those presets into the slice's work dir with the slot's colour as `filament_colour` (Studio computes the flush volumes from them), and a copy of the process with `enable_prime_tower` on and `support_filament` / `support_interface_filament` 0, then passes them to `--load-filaments` joined by `;`. Every preset named must be in `filaments` of `slice-agent.toml` and flattened. An agent older than this refuses the request with "unknown job field", and bambu-service tells the owner to update it.
+Several colours: a multi-colour job sends one filament preset and one colour per filament the 3MF declares (`filaments`, `colors`). The agent writes copies of those presets into the slice's work dir with the slot's colour as `filament_colour` (Studio computes the flush volumes from them), and a copy of the process with `enable_prime_tower` on and `support_filament` / `support_interface_filament` 0, then passes them to `--load-filaments` joined by `;`. Every preset named must be in `filaments` of `slice-agent.toml` or end with the printer's suffix, as for a single filament. An agent older than this refuses the request with "unknown job field", and bambu-service tells the owner to update it.
 
 Filament knowledge base (stage 2): a spool linked to a catalogue line is sliced with a generated `BMCP ...` filament preset. The agent resolves any filament preset named with the printer's suffix (e.g. `Generic PLA @BBL P2S`) from `studio_data` on demand, caches the flattened result in `profiles_dir` until `slice-agent flatten` drops it, and applies the override values of the request (`filament_overrides`, `filament_names`) to a copy in the slice's work dir (on a multi-variant base the value goes to the `Direct Drive Standard` position, the other variants keep the base's values). Such bases need no entry in `filaments`. `GET /filament-bases` lists the bases it can resolve, `GET /studio-presets` the owner's Studio user filament presets, `POST /studio-presets/export` writes a `BMCP *.json` preset into the Studio account folder (never another file, never a deletion, no `.info` file). An agent older than this fails a linked spool with "обнови slice-agent на ПК", unlinked spools still slice.
 
-Update to a new version: `git pull` in the repo root, then the restart below. Nothing to flatten unless the filament list changed. After a stage 2 update an unauthenticated `GET /filament-bases` answers 401 when the new code serves and 404 when the old process still holds the port.
+Copies of a part (a cad-workshop part with `COPIES`): the job carries `"arrange": false`, so the CLI runs with `--arrange 0` and keeps each copy where cad-workshop placed it, and the compiled copy gets an object per copy on plate 1, each with the role paint and modifiers. Studio then labels every copy and lists it in `slice_info.config`, so the printer can skip one. An agent older than this refuses the field with "unknown job field: arrange", and bambu-service tells the owner to update it.
+
+Update to a new version: `git pull` in the repo root, then the restart below. Nothing to flatten unless `filaments`, `[machine]` or `[process_sets]` changed. After a stage 2 update an unauthenticated `GET /filament-bases` answers 401 when the new code serves and 404 when the old process still holds the port.
 
 Output: `<name>-<job id>-p1.gcode.3mf` for a part, `<name>-<job id>-kit.gcode.3mf` for a kit (one file with all plates). Open it in Bambu Studio and print from there. Do **not** rename it: the service matches the print to the job by this name (Studio sends it as the print's subtask name, without `.gcode.3mf`). A re-slice overwrites the file of the same name.
 

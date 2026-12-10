@@ -1,6 +1,6 @@
 # bambu
 
-One person's assistant runs their Bambu Lab printer through [bambu-mcp](https://github.com/Hustilin-Y/bambu-mcp): status, camera, spools, print jobs from CAD Workshop, slicing, cost estimates. A print starts, resumes or stops only when that person presses the service's button, in Telegram or in the chat Mini App's Print tab.
+One person's assistant runs their Bambu Lab printer through [bambu-mcp](https://github.com/Hustilin-Y/bambu-mcp): status, camera, spools, print jobs from CAD Workshop, slicing, cost estimates. A print starts or stops only when that person presses the service's button, in Telegram or in the chat Mini App's Print tab. It resumes on that press too, or by the service itself after a pause that is neither the owner's nor an emergency, and the owner is told.
 
 With the chat add-in on, the owner gets a **Печать** tab in the Mini App: the printer, slots, jobs, history, what the system can do, and Pause, Resume, Stop and Print. `install.sh` puts its router module into multiclaude (`lib/multiclaude/addons/bambu/`, and one line adding `bambu` at the end of the add-in list), `setup` writes `~/.config/bambu/miniapp.json` (mode 600) with the tab's own token, which reaches only the service's `/v1/` API. Run `assistant relay deploy` after installing so the relay serves the tab's page. That one line is in a tracked file of the multiclaude checkout, so before a `git pull` there run `multiclaude/install.sh --uninstall`, pull, then `multiclaude/install.sh` again.
 
@@ -16,7 +16,7 @@ With the chat add-in on, the owner gets a **Печать** tab in the Mini App: 
 ```sh
 git clone https://github.com/Hustilin-Y/bambu-mcp ~/bambu-mcp
 ~/bambu-mcp/multiclaude/install.sh          # --user <name>; the owner by default
-assistant addon enable bambu                 # asks for IP, serial, access code (hidden), model
+assistant addon enable bambu                 # asks for IP, serial, access code (hidden), model (no default)
 ```
 
 `setup` never runs sudo. It writes `~/.config/bambu/.env` (mode 600) and `config.toml`, downloads the Bambu CA bundle into `~/.local/share/bambu`, issues the service-notify key, installs and starts the `bambu-service` user unit, and adds the `bambu` MCP server to the owner's workspace in `~/.claude.json`. Run it again any time: it keeps what is there. `assistant addon disable bambu` stops the service, revokes the key and removes the MCP entry. Settings and data stay.

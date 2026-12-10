@@ -41,7 +41,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 25
+_SCHEMA_VERSION = 26
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -313,6 +313,9 @@ _MIGRATIONS = {
     "    created_at TEXT NOT NULL\n"
     ");\n"
     "CREATE INDEX IF NOT EXISTS fit_results_key ON fit_results (material, nozzle_diameter, feature, active);",
+    # Why a print failed or was cancelled (journal.FAILURE_REASONS), and the owner's words for "other".
+    26: "ALTER TABLE prints ADD COLUMN failure TEXT;\n"
+    "ALTER TABLE prints ADD COLUMN failure_note TEXT;",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
@@ -368,6 +371,8 @@ _PRINT_FIELDS = frozenset(
         "start_flags",
         "firmware",
         "slice_json",
+        "failure",
+        "failure_note",
     }
 )
 _JOB_FIELDS = frozenset({
@@ -581,6 +586,9 @@ def _print(row: sqlite3.Row) -> PrintRow:
         start_flags=row["start_flags"],
         firmware=row["firmware"],
         slice_json=row["slice_json"],
+        # absent in a database stopped at an older migration (tests open those)
+        failure=row["failure"] if "failure" in row.keys() else None,
+        failure_note=row["failure_note"] if "failure_note" in row.keys() else None,
     )
 
 
@@ -1452,7 +1460,7 @@ class Store:
     ) -> None:
         """Set one filament of a multi-colour print to ``spool_id`` and ``grams``, moving its own
         deduction as ``rebook_print_grams`` does, then the print's totals: grams and plastic cost
-        summed, the spool of its first filament."""
+        summed (the cost unknown when a used filament's is), the spool of its first filament."""
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM prints WHERE id = ?", (print_id,)).fetchone() is None:
                 raise KeyError(f"no print {print_id}")
@@ -1482,8 +1490,11 @@ class Store:
                 " deducted_spool_id = excluded.deducted_spool_id",
                 (print_id, filament_index, spool_id, grams, cost_uah, deducted, deducted_spool),
             )
+            # The plastic cost is unknown when one filament's is: an unused filament (0 g) costs nothing.
             totals = conn.execute(
-                "SELECT SUM(grams) AS g, SUM(cost_uah) AS c,"
+                "SELECT SUM(grams) AS g,"
+                " CASE WHEN SUM(cost_uah IS NULL AND (grams IS NULL OR grams <> 0)) > 0 THEN NULL"
+                " ELSE TOTAL(cost_uah) END AS c,"
                 " (SELECT spool_id FROM print_spools WHERE print_id = ? ORDER BY filament_index LIMIT 1) AS s"
                 " FROM print_spools WHERE print_id = ?",
                 (print_id, print_id),

@@ -141,3 +141,54 @@ def test_load_of_damaged_files_is_none(tmp_path):
     save(tmp_path / "job", sidecar, facts)
     (tmp_path / "job" / "roles-facts.json").write_text("{", encoding="utf-8")
     assert load(tmp_path / "job") is None
+
+
+# -- a part with copies: the role map describes one copy, every object is that copy ------------------
+
+
+def test_facts_of_copies_are_one_copys(tmp_path):
+    from roles_fixtures import copies_part
+
+    one, one_sidecar, one_manifest = part(tmp_path, cosmetic_bottom=True)
+    expected = role_facts(one, parse_sidecar(one_sidecar, parse_manifest(one_manifest)))
+    path, sidecar, manifest = copies_part(tmp_path, 3, cosmetic_bottom=True)
+    m = parse_manifest(manifest)
+    assert role_facts(path, parse_sidecar(sidecar, m), copies=m.copies) == expected
+
+
+def test_facts_of_copies_refuse_a_copy_that_differs(tmp_path):
+    import zipfile
+
+    from roles_fixtures import copies_part
+
+    path, sidecar, manifest = copies_part(tmp_path, 2)
+    m = parse_manifest(manifest)
+    rm = parse_sidecar(sidecar, m)
+    with zipfile.ZipFile(path) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    last = model.rindex("</triangles>")
+    odd = tmp_path / "odd.3mf"
+    with zipfile.ZipFile(odd, "w") as z:
+        z.writestr("3D/3dmodel.model", model[:last] + '<triangle v1="0" v2="1" v3="2"/>' + model[last:])
+    with pytest.raises(RoleMapError, match="triangles"):
+        role_facts(odd, rm, copies=2)
+    with pytest.raises(RoleMapError, match="more than one mesh"):
+        role_facts(path, rm)                                   # without copies: one mesh, as before
+    with pytest.raises(RoleMapError, match="3 copies"):
+        role_facts(path, rm, copies=3)
+
+
+def test_facts_of_copies_refuse_a_turned_copy(tmp_path):
+    import zipfile
+
+    from roles_fixtures import copies_part
+
+    path, sidecar, manifest = copies_part(tmp_path, 2)
+    rm = parse_sidecar(sidecar, parse_manifest(manifest))
+    with zipfile.ZipFile(path) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    turned = tmp_path / "turned.3mf"
+    with zipfile.ZipFile(turned, "w") as z:
+        z.writestr("3D/3dmodel.model", model.replace('transform="1 0 0 0 1 0 0 0 1 60', 'transform="0 1 0 -1 0 0 0 0 1 60'))
+    with pytest.raises(RoleMapError, match="transformed"):
+        role_facts(turned, rm, copies=2)

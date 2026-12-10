@@ -13,6 +13,7 @@ import pytest
 
 from slice_agent.compile import COMPILED_NAME, parse_directive
 from slice_agent.config import AgentConfig
+from slice_agent.profiles import base_file
 from slice_agent import runner
 from slice_agent.runner import Overrides, SliceRun, build_command, run_slice, slice_isolated, taskkill_exe
 
@@ -140,7 +141,7 @@ def test_build_command_matches_recipe(tmp_path):
         str(cfg.studio_exe), "--slice", "0", "--arrange", "1", "--orient", "0",
         "--curr-bed-type", "Textured PEI Plate",
         "--load-settings", f"{prof / 'machine-0.4.json'};{prof / 'process-standard.json'}",
-        "--load-filaments", str(prof / "filament-generic-petg-bbl-p2s.json"),
+        "--load-filaments", str(base_file(cfg, "Generic PETG @BBL P2S")),
         "--export-3mf", "part-j1-p1.gcode.3mf", "--outputdir", str(cfg.sliced_dir), str(Path("C:/in/part.3mf")),
     ]
     kit = cmd(cfg, kit=True, out_name="k-j1-kit", overrides=Overrides.parse({"wall_loops": 4}, "0.4"))
@@ -461,9 +462,9 @@ def test_build_command_refuses_bad_filament_lists(tmp_path, filaments, colors):
 def test_write_multi_profiles(tmp_path):
     cfg = multi_cfg(tmp_path)
     cfg.profiles_dir.mkdir(parents=True)
-    (cfg.profiles_dir / "filament-generic-pla-bbl-p2s.json").write_text(
+    base_file(cfg, PLA).write_text(
         json.dumps({"name": PLA, "filament_colour": ["#000000"], "filament_type": ["PLA"]}))
-    (cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json").write_text(
+    base_file(cfg, PETG).write_text(
         json.dumps({"name": PETG, "filament_colour": ["#000000"], "filament_type": ["PETG"]}))
     (cfg.profiles_dir / "process-standard.json").write_text(
         json.dumps({"name": "P", "enable_prime_tower": "0", "wall_loops": "2"}))
@@ -529,3 +530,10 @@ def test_slice_isolated_bad_directive_is_a_failed_slice(tmp_path):
                                 **{**iso_kwargs(), "input_3mf": src})
     assert final is None and run.return_code != 0 and "not the uploaded file" in run.error_string
     assert "argv" not in fake.calls and list(cfg.sliced_dir.iterdir()) == []
+
+
+def test_a_part_whose_copies_are_placed_is_not_arranged(tmp_path):
+    cfg = make_cfg(tmp_path)
+    placed = cmd(cfg, arrange=False)
+    assert placed[placed.index("--arrange") + 1] == "0"
+    assert cmd(cfg, arrange=None) == cmd(cfg)                      # unset: a part is arranged, as before

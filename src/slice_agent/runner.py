@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent import layer_temps as layer_temps_module
 from slice_agent.config import AgentConfig
 from slice_agent.profiles import (
+    adopt_legacy_base,
     base_file,
     flatten_filament,
     preset_suffix,
@@ -53,6 +55,15 @@ _LOG_TAIL_LINES = 20
 _LOG_TAIL_BYTES = 8192
 _KILL_WAIT_S = 10
 TASKKILL_FALLBACK = r"C:\Windows\System32\taskkill.exe"  # never a bare name: no PATH lookup
+# Windows refuses to replace a file another process has open (bambu-service downloading the earlier
+# slice of the same name): the replace is tried again for this long, then the slice is busy.
+REPLACE_WAIT_S = 10.0
+REPLACE_POLL_S = 0.25
+
+
+class SlicedFileBusy(Exception):
+    """The earlier sliced file of this name stayed open (a download) past ``REPLACE_WAIT_S``: the new
+    slice is dropped and the earlier file is left whole."""
 
 
 def _is_int(v: object) -> bool:
@@ -169,8 +180,17 @@ def check_filament_name(cfg: AgentConfig, name: str) -> None:
 
 
 def base_path(cfg: AgentConfig, name: str) -> Path:
-    """The flattened base: a configured one as ``slice-agent flatten`` wrote it, others on demand."""
-    return base_file(cfg, name) if name in cfg.filaments else flatten_filament(cfg, name)
+    """The flattened base: a configured one as ``slice-agent flatten`` wrote it, others on demand.
+
+    A configured one without its file yet (flattened by an agent that named files by slug only)
+    takes that older file when it holds this preset, else it is flattened on demand.
+    """
+    if name not in cfg.filaments:
+        return flatten_filament(cfg, name)
+    path = base_file(cfg, name)
+    if not path.is_file() and not adopt_legacy_base(cfg, name):
+        flatten_filament(cfg, name)
+    return path
 
 
 def check_filaments(cfg: AgentConfig, filaments: Sequence[str], colors: Sequence[str]) -> None:
@@ -268,8 +288,12 @@ def build_command(
     colors: Sequence[str] = (),
     filament_overrides: Sequence[Mapping[str, object] | None] = (),
     filament_names: Sequence[str | None] = (),
+    arrange: bool | None = None,
 ) -> list[str]:
     """argv for the Studio CLI. Names are checked against the config before they reach a path.
+
+    ``arrange``: whether Studio arranges the objects on the plate; None arranges a part and keeps a
+    kit where cad-workshop placed it. False keeps a part's objects too (a part with copies).
 
     ``filaments`` (2..16, one per declared filament, with ``colors``) slice with the copies
     ``write_multi_profiles`` puts in ``out_dir``; one filament or none is today's command, unless
@@ -299,7 +323,7 @@ def build_command(
     return [
         str(cfg.studio_exe),
         "--slice", "0",
-        "--arrange", "0" if kit else "1",
+        "--arrange", "0" if kit or arrange is False else "1",
         "--orient", "0",
         "--curr-bed-type", plate_type,
         "--load-settings", f"{prof / f'machine-{nozzle}.json'};{process_file}",
@@ -317,6 +341,20 @@ class SliceRun:
     error_string: str = ""
     log_tail: str = ""
     timed_out: bool = False
+
+
+def _replace_when_free(produced: Path, final: Path) -> None:
+    """``produced.replace(final)``, waiting up to ``REPLACE_WAIT_S`` while ``final`` is held open
+    (PermissionError on Windows). ``SlicedFileBusy`` past that, any other error at once."""
+    deadline = time.monotonic() + REPLACE_WAIT_S
+    while True:
+        try:
+            produced.replace(final)
+            return
+        except PermissionError as e:
+            if time.monotonic() >= deadline:
+                raise SlicedFileBusy(final.name) from e
+            time.sleep(REPLACE_POLL_S)
 
 
 def _tail_file(path: Path) -> str:
@@ -406,9 +444,8 @@ def run_slice(
     return SliceRun(code or 0, err, _tail_file(log))
 
 
-def write_layered_copy(
+def write_layer_temps(
     cfg: AgentConfig,
-    src: Path,
     dst: Path,
     items: Sequence[tuple[float, int]],
     *,
@@ -417,11 +454,11 @@ def write_layered_copy(
     overrides: Overrides,
     **_rest: object,
 ) -> None:
-    """``src`` with the per-layer temperatures, at the layer heights of the job's process."""
+    """The ``--load-custom-gcodes`` file for the per-layer temperatures, at the job's layer heights."""
     process = nozzle_process_set(cfg, process_set, nozzle)
     data = json.loads((cfg.profiles_dir / f"process-{process}.json").read_text(encoding="utf-8-sig"))
     first, layer = layer_temps_module.process_heights(data, overrides.values)
-    layer_temps_module.inject(src, dst, items, first, layer)
+    layer_temps_module.write_json(dst, items, first, layer)
 
 
 def slice_isolated(
@@ -439,9 +476,9 @@ def slice_isolated(
 
     With a compile ``directive`` the CLI slices the compiled copy of ``input_3mf`` (``COMPILED_NAME`` in
     the work dir); a directive that does not fit the part is a failed run with its text as the error.
-    With ``layer_temps`` ((z_from_mm, temp), ...) the CLI slices a further copy (``LAYERED_NAME``): the
-    compiled copy, else the upload, with the per-layer ``M104`` G-code added (slice_agent.layer_temps).
-    The compiler rebuilds the archive and never writes that member, so the two compose in this order.
+    With ``layer_temps`` ((z_from_mm, temp), ...) the CLI also gets ``--load-custom-gcodes`` with the
+    per-layer ``M104`` events (``JSON_NAME`` in the work dir, slice_agent.layer_temps); the input it
+    slices (the compiled copy, else the upload) is unchanged.
     Returns (run, final_path). The work dir (plate gcode, result.json, log) is always removed.
     """
     from slice_agent.compile import (  # compile imports runner
@@ -454,10 +491,9 @@ def slice_isolated(
     source = build_kwargs.get("input_3mf")
     if directive is not None:
         build_kwargs = {**build_kwargs, "input_3mf": work / COMPILED_NAME}
-    layered_from = build_kwargs.get("input_3mf")
-    if layer_temps:
-        build_kwargs = {**build_kwargs, "input_3mf": work / layer_temps_module.LAYERED_NAME}
     cmd = build_command(cfg, out_name=out_name, out_dir=work, **build_kwargs)  # validates out_name first
+    if layer_temps:  # before the input, which stays the last argument
+        cmd = [*cmd[:-1], "--load-custom-gcodes", str(work / layer_temps_module.JSON_NAME), cmd[-1]]
     try:
         if work.exists():
             shutil.rmtree(work)  # a leftover from a crashed run; failure propagates (OSError)
@@ -484,8 +520,7 @@ def slice_isolated(
                 return SliceRun(1, str(e)), None
         if layer_temps:
             try:
-                write_layered_copy(cfg, Path(layered_from), work / layer_temps_module.LAYERED_NAME, layer_temps,
-                                   **build_kwargs)
+                write_layer_temps(cfg, work / layer_temps_module.JSON_NAME, layer_temps, **build_kwargs)
             except (OSError, ValueError) as e:
                 return SliceRun(1, f"layer temperatures: {e}"), None
         run = run_slice(cmd, work, timeout_s, popen, killer)
@@ -493,7 +528,7 @@ def slice_isolated(
         if run.return_code != 0 or not produced.is_file():
             return run, None
         final = cfg.sliced_dir / produced.name
-        produced.replace(final)
+        _replace_when_free(produced, final)
         return run, final
     finally:
         shutil.rmtree(work, ignore_errors=True)

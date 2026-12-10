@@ -242,8 +242,10 @@ Accuracy and an honest record come before convenience.
 
 Facts that shaped it (Bambu Studio master source, OrcaSlicer wiki, local Studio profiles):
 
-- The CLI honours per-layer custom G-code stored in the 3MF (`Metadata/custom_gcode_per_layer.xml`)
-  unless `--skip-modified-gcodes` or `--load-custom-gcodes` is passed (neither is today).
+- The CLI takes per-layer custom G-code from a `--load-custom-gcodes <json>` file, which replaces the
+  plate's per-layer map. It ignores `Metadata/custom_gcode_per_layer.xml` in a 3MF that Studio did not
+  write (checked live with Studio 02.08, 2026-12-07: print 62 ran at one temperature). The source
+  read that said the CLI honours the XML was wrong for our inputs.
 - Per-object, per-part and height-range settings carry process keys only. `nozzle_temperature`,
   `retraction_length`, `filament_flow_ratio`, `pressure_advance` are global or per filament.
 - Studio's own temperature, retraction and PA towers are slicer "calib modes" set only by the GUI
@@ -257,9 +259,9 @@ Decisions:
 1. **Tests in scope**: temperature tower, retraction test, fit set. No flow or PA test: the printer
    calibrates K itself (stage 3 territory) and Studio's flow-rate wizard covers flow (non-goal: do not
    reimplement Studio wizards).
-2. **Temperature tower: one print, per-layer `M104`** (owner's choice A). The slice-agent writes
-   `custom_gcode_per_layer.xml` into its work copy of the input 3MF from the manifest's sections
-   before calling the CLI. The CAD repo stays slicer-agnostic. Only `M104 S<int>` in the registry
+2. **Temperature tower: one print, per-layer `M104`** (owner's choice A). The slice-agent writes a
+   `--load-custom-gcodes` JSON file from the manifest's sections and passes it to the CLI with the
+   input 3MF. The CAD repo stays slicer-agnostic. Only `M104 S<int>` in the registry
    range of `nozzle_temperature` is accepted as a section command. The job's `nozzle_temperature` and
    `nozzle_temperature_initial_layer` are set to the first (bottom) section's value, so the first
    layer prints at it. Each later section's command sits at the first layer whose bottom is at or

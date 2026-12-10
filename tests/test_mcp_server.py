@@ -114,6 +114,10 @@ TOOL_NAMES = {
 DESTRUCTIVE_TOOLS = {
     "prepare_print", "pause_print", "set_bed_temp", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
     "remove_price_link",
+    # They replace what cannot be got back: the plate type's only reference frame, a same-named
+    # BMCP preset in Studio, a same-named file on the printer's storage, the owner's explicit
+    # settings of a job, a calibration run (a cancelled one never reopens).
+    "remember_empty_plate", "export_presets", "upload_to_printer", "reset_settings", "calibration_run_cancel",
 }
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
@@ -134,7 +138,6 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "calibration_resolve",
     "calibration_runs",
     "fit_results",
-    "studio_presets_scan",
     "check_plate",
     "price_links",
     "price_history",
@@ -336,6 +339,13 @@ def test_rejects_foreign_host_header(h):
     assert r.status_code == 421
 
 
+def test_host_allowlist_from_ipv6_listen():
+    """An IPv6 listen address appears once in brackets in the Host allowlist, never doubled."""
+    allowed = mcp_server._allowed([("::1", 8765), ("192.0.2.10", 8765)])
+    assert allowed.allowed_hosts == ["[::1]:8765", "localhost:8765", "192.0.2.10:8765"]
+    assert "http://[::1]:8765" in allowed.allowed_origins
+
+
 # -- tool list ---------------------------------------------------------------------
 
 
@@ -364,7 +374,7 @@ IDEMPOTENT_WRITES = {
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
     "reset_settings", "pause_print", "set_bed_temp", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
-    "calibration_run_cancel",
+    "calibration_run_cancel", "studio_presets_scan",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 # Tools that reach beyond the owner's printer, PC, database and chat: they fetch public shop pages.
@@ -383,6 +393,15 @@ def test_every_tool_declares_all_four_hints(h):
             assert hints["idempotentHint"] is True, name
         else:
             assert hints["idempotentHint"] is (name in IDEMPOTENT_WRITES), name
+
+
+def test_every_tool_is_in_the_assistant_rules_and_the_readme(h):
+    """A tool the rules don't name is one the assistant uses without its owner rule."""
+    root = Path(__file__).resolve().parents[1]
+    for doc in ("multiclaude/addon/rules.md", "README.md"):
+        text = (root / doc).read_text(encoding="utf-8")
+        missing = [t["name"] for t in h.rpc("tools/list")["tools"] if not re.search(rf"`{t['name']}[`(]", text)]
+        assert not missing, f"{doc} does not name {missing}"
 
 
 def test_tool_list_has_no_start_print(h):
@@ -571,6 +590,71 @@ def test_spool_inventory(h):
     assert missing["isError"] is True and "no spool 999" in missing["content"][0]["text"]
 
 
+def _error_text(h, tool: str, **arguments) -> str:
+    result = h.call_raw(tool, **arguments)
+    assert result.get("isError"), result
+    return result["content"][0]["text"]
+
+
+def _plain_spool(h, **extra) -> dict:
+    return h.call("add_spool", brand="Elegoo", material="PETG", color_name="Black",
+                  color_hex="#000000", price_uah=550.0, net_g=1000, **extra)
+
+
+@pytest.mark.parametrize("remaining", [1000.5, "inf", "nan", -1])
+def test_set_spool_weight_stays_within_the_spool(h, remaining):
+    """The grams check before a start trusts remaining_g: never above the spool's net, never inf."""
+    spool = _plain_spool(h)
+    assert "remaining_g" in _error_text(h, "set_spool_weight", spool_id=spool["id"], remaining_g=remaining)
+    assert h.call("spools")["spools"][0]["remaining_g"] == 1000
+    assert h.call("set_spool_weight", spool_id=spool["id"], remaining_g=1000)["remaining_g"] == 1000
+
+
+@pytest.mark.parametrize("field, value", [
+    ("price_uah", -1.0), ("price_uah", "inf"), ("price_uah", "nan"),
+    ("net_g", "inf"), ("net_g", "nan"), ("net_g", 0),
+])
+def test_update_spool_refuses_bad_numbers(h, field, value):
+    spool = _plain_spool(h)
+    assert field in _error_text(h, "update_spool", spool_id=spool["id"], **{field: value})
+    listed = h.call("spools")["spools"][0]
+    assert (listed["price_uah"], listed["net_g"]) == (550.0, 1000)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("price_uah", "inf"), ("price_uah", -1.0), ("net_g", "nan"), ("net_g", "inf"),
+])
+def test_add_spool_refuses_bad_numbers(h, field, value):
+    args = {"brand": "Elegoo", "material": "PETG", "color_name": "Black", "color_hex": "#000000",
+            "price_uah": 550.0, "net_g": 1000, field: value}
+    assert field in _error_text(h, "add_spool", **args)
+    assert h.call("spools")["spools"] == []
+
+
+BAD_LABELS = ["Black\nСтоп печати", "Black\rx", "tab\there", "x" * 41, "   ", "a\u2028b"]
+
+
+@pytest.mark.parametrize("field", ["brand", "color_name", "material", "seller", "batch"])
+@pytest.mark.parametrize("value", BAD_LABELS)
+def test_spool_text_is_one_short_line(h, field, value):
+    """Text that reaches Telegram: 1..40 characters, no newline or control character."""
+    spool = _plain_spool(h)
+    text = _error_text(h, "update_spool", spool_id=spool["id"], **{field: value})
+    assert field in text
+    args = {"brand": "Elegoo", "material": "PETG", "color_name": "Black", "color_hex": "#000000",
+            "price_uah": 550.0, "net_g": 1000, field: value}
+    if field == "batch" and not value.strip():
+        return  # add_spool takes a blank batch as none, as before
+    assert field in _error_text(h, "add_spool", **args)
+    assert len(h.call("spools")["spools"]) == 1
+
+
+def test_spool_text_is_stripped_and_kept(h):
+    spool = _plain_spool(h, seller=" Rozetka ", batch=" B-12 ")
+    got = h.call("update_spool", spool_id=spool["id"], color_name="  Jet Black  ", brand="Сунлу")
+    assert (got["color_name"], got["brand"]) == ("Jet Black", "Сунлу")
+
+
 def _line_spool(h, **extra):
     return h.call("add_spool", line_id="sunlu-petg", spool_kind="plastic", color_name="Blue",
                   color_hex="#0000FF", price_uah=700.0, **extra)
@@ -736,6 +820,20 @@ def test_spool_tools_reject_bad_tray_metadata(h, fields):
                        price_uah=1, net_g=1000, **{"nozzle_temp_min": 200, "nozzle_temp_max": 220, **fields})
     assert added["isError"] is True
     assert len(h.call("spools")["spools"]) == 1
+
+
+def test_spool_tools_take_the_nozzle_range_from_the_printer_profile(tmp_path):
+    """The A1's nozzle goes to 300 C: a spool range above it would only fail later, at load_spool."""
+    harness = Harness(tmp_path, printer="a1")
+    with harness.client:
+        added = harness.call_raw("add_spool", brand="X", material="PLA", color_name="Y", color_hex="#FFFFFF",
+                                 price_uah=1, net_g=1000, nozzle_temp_min=200, nozzle_temp_max=310)
+        assert added["isError"] is True and "150..300" in added["content"][0]["text"]
+        spool = harness.call("add_spool", brand="X", material="PLA", color_name="Y", color_hex="#FFFFFF",
+                             price_uah=1, net_g=1000, nozzle_temp_min=200, nozzle_temp_max=300)
+        updated = harness.call_raw("update_spool", spool_id=spool["id"], nozzle_temp_max=301)
+        assert updated["isError"] is True and "150..300" in updated["content"][0]["text"]
+    harness.store.close()
 
 
 # -- load_spool ----------------------------------------------------------------------
@@ -1945,6 +2043,33 @@ def test_create_job_from_3mf_inside_the_root(tmp_path):
                                      {"index": 3, "material": "PLA", "color": "#792B36"}]}
     assert "это не 3MF" in bad
     assert "absolute" in relative
+
+
+def test_create_job_from_3mf_parses_off_the_event_loop(tmp_path, monkeypatch):
+    """A 3MF of up to 256 MB is parsed in a worker thread: presses and the start watch go on."""
+    from test_readymade import build_3mf
+
+    real = mcp_server.create_job_from_3mf_file
+    in_loop = []
+
+    def spy(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            in_loop.append(True)
+        except RuntimeError:
+            in_loop.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_server, "create_job_from_3mf_file", spy)
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "paw.3mf").write_bytes(build_3mf(paint={0: "4"}))
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", ready_root=root)
+    with harness.client:
+        assert harness.call("create_job_from_3mf", path=str(root / "paw.3mf"))["name"] == "paw"
+    harness.store.close()
+    assert in_loop == [False]
 
 
 def test_propose_job_takes_slots_for_a_multi_colour_job(jh):
