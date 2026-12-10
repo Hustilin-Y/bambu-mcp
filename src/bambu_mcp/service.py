@@ -237,7 +237,6 @@ PRICES_META_KEY = "prices_run_on"  # ISO date (owner's time) of the last daily p
 PRICES_TICK_S = 3600  # the price loop wakes at least this often, so clock and timezone changes count
 DRY_REMIND_META_KEY = "dry_remind_on"  # ISO date the daily drying reminder was last queued
 DEDUPE_MAX = 128  # service-notify limit for a dedupe key
-MAX_BUTTONS = 24  # service-notify limit per message
 MAX_SPOOL_BUTTONS = MAX_BUTTONS - 1  # plus "не списывать"
 NO_SPOOL_TEXT = "🚫 Не списывать"
 # Outbox retries: 30 s doubling to 30 min. The add-in keeps dedupe keys for 7 days, so a
@@ -280,8 +279,8 @@ PLATE_FRAMES_KEEP_S = 3600.0  # older ones are swept at the next start question 
 # Printing (phase 3).
 PRINT_CACHE_DIR = "print-cache"  # data_dir/<this>/<sliced file>, fetched from the PC
 BUILD_POLL_S = 3.0  # a PC build's status is read this often
-BUILD_WAIT_S = 660.0
-BUILD_MISSES = 3  # status reads in a row that may fail before the service gives up on a build  # slice-agent kills a build at 600 s: past this the service gives up on it
+BUILD_WAIT_S = 660.0  # slice-agent kills a build at 600 s: past this the service gives up on it
+BUILD_MISSES = 3  # status reads in a row that may fail before the service gives up on a build
 MODEL_TASK_KEEP_S = 600.0  # a finished build or job creation stays in the snapshot this long
 BUILD_ERRORS = {
     "timeout": "сборка не уложилась в 10 минут",
@@ -402,6 +401,8 @@ class Link(Protocol):
     ) -> None: ...
 
     def pause(self) -> None: ...
+
+    def resume(self) -> None: ...
 
     def set_bed_temp(self, target: int) -> dict: ...
 
@@ -618,7 +619,7 @@ def _tray_slot(report: dict) -> Slot | None:
         tray = int(raw)
     except (TypeError, ValueError):
         return None
-    if tray == EXTERNAL_TRAY:  # 255 means nothing is feeding
+    if tray == EXTERNAL_TRAY:  # 254: the external spool (255 means nothing is feeding)
         return EXTERNAL_AMS, EXTERNAL_TRAY
     if not 0 <= tray <= _MAX_AMS_TRAY:
         return None
@@ -1273,9 +1274,6 @@ class Service:
     def hms_text(self, code: str) -> str | None:
         """The HMS table's (English) text for a code like 0300_0100_0001_0007, None when it has none."""
         return self._hms_texts.text(code)
-
-    def sync_models_soon(self) -> None:
-        self._models_wake.set()
 
     # -- models to jobs (design 2026-11-28, 14.4 and 14.5) ------------------------
 

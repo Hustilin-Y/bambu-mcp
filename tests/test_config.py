@@ -1,8 +1,9 @@
+import re
 from pathlib import Path
 
 import pytest
 
-from bambu_mcp.config import Secrets, Settings
+from bambu_mcp.config import PlateCheckSettings, PricesSettings, Secrets, Settings
 
 
 def test_secrets_load_requires_access_code_and_serial(tmp_path):
@@ -149,6 +150,26 @@ def test_example_config_matches_defaults(tmp_path):
     empty = tmp_path / "empty.toml"
     empty.write_text("")
     assert Settings.load(example) == Settings.load(empty)
+
+
+def test_example_config_names_every_key():
+    """Every key Settings accepts is shown in config.example.toml, set or commented out."""
+    text = (Path(__file__).parent.parent / "config.example.toml").read_text(encoding="utf-8")
+
+    def shown(key: str, body: str) -> bool:
+        return re.search(rf"^(# )?{key} =", body, re.MULTILINE) is not None
+
+    def table(name: str) -> str:
+        match = re.search(rf"^(# )?\[{name}\]\n(.*?)(?=^(# )?\[|\Z)", text, re.MULTILINE | re.DOTALL)
+        assert match, f"[{name}] is not in the example"
+        return match.group(2)
+
+    tables = {"plate_check": PlateCheckSettings, "prices": PricesSettings, "power_w": None}
+    top = set(Settings.__dataclass_fields__) - {"timezone_explicit", *tables}
+    assert not [key for key in sorted(top) if not shown(key, text)]
+    for name, fields in tables.items():
+        body = table(name)
+        assert not [key for key in sorted(fields.__dataclass_fields__ if fields else ()) if not shown(key, body)], name
 
 
 def test_secrets_load_requires_host(tmp_path):

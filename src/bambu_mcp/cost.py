@@ -86,20 +86,6 @@ def power_cost(
     return cost
 
 
-def filament_cost(
-    grams: float,
-    spool: Spool | None,
-    fallback_per_kg: dict[str, float],
-    material: str,
-) -> float | None:
-    if spool is not None:
-        return grams * spool.price_per_kg_uah / 1000
-    per_kg = fallback_per_kg.get(material)
-    if per_kg is None:
-        return None
-    return grams * per_kg / 1000
-
-
 def tariff_check_due(last_reminded: date | None, today: date) -> bool:
     return last_reminded is None or (today - last_reminded).days >= TARIFF_CHECK_DAYS
 

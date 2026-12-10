@@ -114,6 +114,10 @@ TOOL_NAMES = {
 DESTRUCTIVE_TOOLS = {
     "prepare_print", "pause_print", "set_bed_temp", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
     "remove_price_link",
+    # They replace what cannot be got back: the plate type's only reference frame, a same-named
+    # BMCP preset in Studio, a same-named file on the printer's storage, the owner's explicit
+    # settings of a job, a calibration run (a cancelled one never reopens).
+    "remember_empty_plate", "export_presets", "upload_to_printer", "reset_settings", "calibration_run_cancel",
 }
 WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "printer_status",
@@ -134,7 +138,6 @@ WRITE_TOOLS = TOOL_NAMES - DESTRUCTIVE_TOOLS - {
     "calibration_resolve",
     "calibration_runs",
     "fit_results",
-    "studio_presets_scan",
     "check_plate",
     "price_links",
     "price_history",
@@ -371,7 +374,7 @@ IDEMPOTENT_WRITES = {
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
     "reset_settings", "pause_print", "set_bed_temp", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
-    "calibration_run_cancel",
+    "calibration_run_cancel", "studio_presets_scan",
 }
 HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 # Tools that reach beyond the owner's printer, PC, database and chat: they fetch public shop pages.
@@ -390,6 +393,15 @@ def test_every_tool_declares_all_four_hints(h):
             assert hints["idempotentHint"] is True, name
         else:
             assert hints["idempotentHint"] is (name in IDEMPOTENT_WRITES), name
+
+
+def test_every_tool_is_in_the_assistant_rules_and_the_readme(h):
+    """A tool the rules don't name is one the assistant uses without its owner rule."""
+    root = Path(__file__).resolve().parents[1]
+    for doc in ("multiclaude/addon/rules.md", "README.md"):
+        text = (root / doc).read_text(encoding="utf-8")
+        missing = [t["name"] for t in h.rpc("tools/list")["tools"] if not re.search(rf"`{t['name']}[`(]", text)]
+        assert not missing, f"{doc} does not name {missing}"
 
 
 def test_tool_list_has_no_start_print(h):
@@ -808,6 +820,20 @@ def test_spool_tools_reject_bad_tray_metadata(h, fields):
                        price_uah=1, net_g=1000, **{"nozzle_temp_min": 200, "nozzle_temp_max": 220, **fields})
     assert added["isError"] is True
     assert len(h.call("spools")["spools"]) == 1
+
+
+def test_spool_tools_take_the_nozzle_range_from_the_printer_profile(tmp_path):
+    """The A1's nozzle goes to 300 C: a spool range above it would only fail later, at load_spool."""
+    harness = Harness(tmp_path, printer="a1")
+    with harness.client:
+        added = harness.call_raw("add_spool", brand="X", material="PLA", color_name="Y", color_hex="#FFFFFF",
+                                 price_uah=1, net_g=1000, nozzle_temp_min=200, nozzle_temp_max=310)
+        assert added["isError"] is True and "150..300" in added["content"][0]["text"]
+        spool = harness.call("add_spool", brand="X", material="PLA", color_name="Y", color_hex="#FFFFFF",
+                             price_uah=1, net_g=1000, nozzle_temp_min=200, nozzle_temp_max=300)
+        updated = harness.call_raw("update_spool", spool_id=spool["id"], nozzle_temp_max=301)
+        assert updated["isError"] is True and "150..300" in updated["content"][0]["text"]
+    harness.store.close()
 
 
 # -- load_spool ----------------------------------------------------------------------

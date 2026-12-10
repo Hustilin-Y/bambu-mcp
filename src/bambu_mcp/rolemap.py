@@ -3,7 +3,7 @@
 cad-workshop writes the 3MF's triangles in role order, so each role is one `[start, end)` run of
 triangle indices. `parse_sidecar` checks the sidecar against the job's manifest, `role_facts` derives a
 few geometric facts from the 3MF in one streaming pass (never the whole model text, never a Python
-object per triangle: bambu-service runs under a 150 MB memory limit), `save` and `load` keep both
+object per triangle: bambu-service runs under a 200 MB memory limit, `MemoryMax` in deploy/bambu-service.service), `save` and `load` keep both
 beside the job.
 """
 

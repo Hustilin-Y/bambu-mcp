@@ -3,9 +3,10 @@
 The only network path to the printer. It sends the two read commands in
 ``READ_COMMANDS``, since phase 2 ``ams_filament_setting`` built by ``tray_setting``
 (AMS slot material and colour), and since phase 3 ``project_file`` built by
-``project_file``, ``PAUSE_PRINT`` and ``STOP_PRINT``, and one ``gcode_line``:
-``M140 S<n>`` built by ``bed_temp_setting`` (the bed target, as Handy and Studio
-set it). Every write is checked structurally before it is published: exact key
+``project_file``, ``PAUSE_PRINT``, ``RESUME_PRINT`` and ``STOP_PRINT``,
+``ams_filament_drying`` built by ``drying_setting`` and ``drying_stop``, and one
+``gcode_line``: ``M140 S<n>`` built by ``bed_temp_setting`` (the bed target, as Handy
+and Studio set it). Every write is checked structurally before it is published: exact key
 set, exact types, rebuilt and compared as JSON. Any other ``gcode_line`` and
 everything else are refused.
 Nothing is published until the peer is verified as the configured printer, and
@@ -44,7 +45,7 @@ GET_VERSION: Final = {"info": {"sequence_id": "0", "command": "get_version"}}
 PUSH_ALL: Final = {"pushing": {"sequence_id": "0", "command": "pushall"}}
 READ_COMMANDS: Final = (GET_VERSION, PUSH_ALL)
 
-# The one write: field set of ha-bambulab's AMS_FILAMENT_SETTING_TEMPLATE.
+# The AMS slot setting: field set of ha-bambulab's AMS_FILAMENT_SETTING_TEMPLATE.
 AMS_FILAMENT_SETTING: Final = "ams_filament_setting"
 AMS_FILAMENT_DRYING: Final = "ams_filament_drying"  # Bambu Studio DevDryer.cpp, checked live on the P2S 2026-12-01
 DRY_COOLING_MIN: Final = 45  # a lower cooling_temp makes the printer ignore the command (ha-bambulab #1448)
@@ -52,9 +53,6 @@ DRY_COOLING_MIN: Final = 45  # a lower cooling_temp makes the printer ignore the
 DRY_COOLING_MAX: Final = 150
 # Bambu filament_type spellings; support material is PLA-S (no bare "SUPPORT" type exists).
 TRAY_TYPES: Final = ("PLA", "PETG", "ABS", "ASA", "TPU", "PC", "PA", "PLA-CF", "PETG-CF", "PVA", "PLA-S")
-AMS_UNITS: Final = range(4)  # the P2S geometry; a printer's own comes from its profile
-AMS_SLOTS: Final = range(4)
-NOZZLE_TEMP_RANGE: Final = (150, 320)
 EXTERNAL: Final = (EXTERNAL_AMS, EXTERNAL_TRAY)
 _TRAY_KEYS: Final = frozenset(
     {
