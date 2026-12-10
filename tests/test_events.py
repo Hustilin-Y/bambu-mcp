@@ -182,6 +182,24 @@ def test_unknown_state_does_not_replace_last_known_state():
 
 
 @pytest.mark.synthetic
+def test_end_across_a_link_drop_is_not_announced():
+    """After link_lost the first known state ends no print: the service closes it as after a restart."""
+    d = EventDetector(FakeSeen())
+    running = fx("running_layer2")
+    unknown = replace(running, gcode_state="UNKNOWN")
+    run(d, [running])
+    d.link_lost()
+    assert d.feed(running, unknown, AT) == []
+    assert d.feed(unknown, fx("finish"), AT) == []
+    # The gap is over: a later print ends live again.
+    again = replace(running, task_id="2")
+    assert kinds(run(d, [again, replace(again, gcode_state="FINISH")], start=fx("finish"))) == [
+        EventKind.STARTED,
+        EventKind.FINISHED,
+    ]
+
+
+@pytest.mark.synthetic
 def test_unknown_blip_does_not_restart_the_print_even_with_fresh_dedupe():
     d = EventDetector(FakeSeen())
     running = fx("running_layer2")

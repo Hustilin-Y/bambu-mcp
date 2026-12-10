@@ -11,7 +11,7 @@ from bambu_mcp.events import CANCEL_ERROR
 from bambu_mcp.journal import FAILURE_REASONS
 from bambu_mcp.messages import FAILURE_BUTTONS, failure_buttons, failure_question
 from bambu_mcp.rolemap import RoleMap, Zone, part_has_fits
-from test_service import harness, report  # noqa: F401 - the service harness fixture
+from test_service import harness, report, row_of  # noqa: F401 - the service harness fixture
 
 
 def test_buttons_cover_every_reason_two_a_row():
@@ -91,7 +91,7 @@ async def test_failed_or_cancelled_print_asks_why(harness, error, word):
     assert len(ids) == len(FAILURE_REASONS) and ids[0].startswith("fail:")
     assert not any(m["text"].startswith("Как села деталь") for m in harness.notifier.sent)
 
-    row = harness.store.print_by_identity(("cube", "1795385329", None))
+    row = row_of(harness.store)
     text = harness.service._journal.on_press(SimpleNamespace(button_id=f"fail:{row.id}:adhesion", message_id=1))
     assert text == "Причина: 🧲 Отлипла от стола"
     assert harness.store.print_by_id(row.id).failure == "adhesion"

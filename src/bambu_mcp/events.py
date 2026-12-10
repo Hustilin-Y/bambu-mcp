@@ -72,14 +72,31 @@ class EventDetector:
         self._last_known: PrinterState | None = None  # last state that was not UNKNOWN
         self._deferred_start = False  # a start whose job identity may still be the old job's
         self._ended_identity: tuple[str, str, str] | None = None  # the job that last ended
+        self._gap = False  # the link dropped: the next known state may follow unseen changes
+
+    def link_lost(self) -> None:
+        """The link dropped. A print that ended during the gap is not announced live from the
+        next known state: the service closes it as after a restart (end unknown, or lost)."""
+        self._gap = True
+
+    def _before(self, prev: PrinterState) -> PrinterState:
+        # An unrecognised gcode_state is not a state change: compare with the last known one.
+        if prev.gcode_state == "UNKNOWN" and self._last_known is not None:
+            return self._last_known
+        return prev
+
+    def starts(self, prev: PrinterState, new: PrinterState) -> bool:
+        """Whether feeding ``new`` after ``prev`` announces a new print. Changes nothing: the service
+        asks first, to stamp a print the printer gives no start time (``service._stamp_start``)."""
+        return self._start(self._before(prev), new)[0]
 
     def feed(self, prev: PrinterState, new: PrinterState, at: datetime) -> list[Event]:
-        # An unrecognised gcode_state is not a state change: compare with the last known one.
-        before = prev
-        if prev.gcode_state == "UNKNOWN" and self._last_known is not None:
-            before = self._last_known
+        before = self._before(prev)
+        gap = self._gap and new.gcode_state != "UNKNOWN"
         out: list[Event] = []
         for kind, hms, state in self._detect(before, prev, new):
+            if gap and kind in (EventKind.FINISHED, EventKind.FAILED, EventKind.CANCELLED):
+                continue
             event = Event(kind, event_identity(state), at, state, hms)
             key = event.dedupe_key
             if self._seen.seen_contains(key):
@@ -88,7 +105,27 @@ class EventDetector:
             out.append(event)
         if new.gcode_state != "UNKNOWN":
             self._last_known = new
+            self._gap = False
         return out
+
+    def _start(self, before_state: PrinterState, new: PrinterState) -> tuple[bool, bool]:
+        """(a new print starts, its start waits one report) for ``new`` after ``before_state``."""
+        before, now = before_state.gcode_state, new.gcode_state
+        if not (new.subtask_name or new.task_id):
+            return False, False
+        new_identity = event_identity(new)
+        if before != now and now in ("PREPARE", "RUNNING") and before in _START_FROM:
+            ended = self._ended_identity if self._ended_identity is not None else event_identity(before_state)
+            if before in _ENDED and new_identity == ended:
+                # The printer may report RUNNING one report before the new job's name and
+                # task id: wait one report rather than announce the old job again.
+                return False, True
+            return True, False
+        if now in _ACTIVE and (
+            (before in _ACTIVE and new_identity != event_identity(before_state)) or self._deferred_start
+        ):
+            return True, False  # a new job while active, or the deferred start
+        return False, False
 
     def _detect(
         self, before_state: PrinterState, prev: PrinterState, new: PrinterState
@@ -97,28 +134,16 @@ class EventDetector:
         before, now = before_state.gcode_state, new.gcode_state
         changed = before != now
         has_job = bool(new.subtask_name or new.task_id)
-        new_identity = event_identity(new)
-        identity_changed = new_identity != event_identity(before_state)
 
         # The job that ended: its identity on the first FINISH/FAILED report. A later report in that
         # state may already carry the next job's task id (2026-12-06), which is not the ended job.
         if now in _ENDED and (before not in _ENDED or self._ended_identity is None):
-            self._ended_identity = new_identity
-        ended = self._ended_identity if self._ended_identity is not None else event_identity(before_state)
+            self._ended_identity = event_identity(new)
 
-        start = False
-        if changed and now in ("PREPARE", "RUNNING") and before in _START_FROM and has_job:
-            if before in _ENDED and new_identity == ended:
-                # The printer may report RUNNING one report before the new job's name and
-                # task id: wait one report rather than announce the old job again.
-                self._deferred_start = True
-            else:
-                start = True
-        elif now in _ACTIVE and has_job and (
-            (before in _ACTIVE and identity_changed) or self._deferred_start
-        ):
-            start = True  # a new job while active, or the deferred start
-        if start or now not in _ACTIVE:
+        start, defer = self._start(before_state, new)
+        if defer:
+            self._deferred_start = True
+        elif start or now not in _ACTIVE:
             self._deferred_start = False
         if start:
             found.append((EventKind.STARTED, None, new))
