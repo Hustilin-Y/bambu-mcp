@@ -26,7 +26,7 @@ from typing import Any, Protocol
 from bambu_mcp.config import Settings
 from bambu_mcp.jobs import job_dir
 from bambu_mcp.store.db import Store
-from slice_agent.models import scan_models
+from slice_agent.models import DERIVED_BUILD_NOTES, scan_models
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,12 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _JOB_ID = re.compile(r"[1-9][0-9]{0,9}")
 KINDS = ("preview.bin", "png")
+DERIVED_KINDS = frozenset(DERIVED_BUILD_NOTES)  # what a PC preview may say it is (slice_agent.models)
+
+
+def _derived(value: object) -> str | None:
+    """A PC preview's ``derived`` kind as the agent sent it, None for anything else."""
+    return value if isinstance(value, str) and value in DERIVED_KINDS else None
 
 
 class ModelSource(Protocol):
@@ -73,7 +79,7 @@ class Catalog:
                 if path.is_file():
                     found.append({"id": f"j-{job.id}", "name": job.name, "folder": None, "source": "job",
                                   "built_at": path.stat().st_mtime, "has_png": False, "synced_at": None,
-                                  "printable": False, "file_sha256": None})
+                                  "printable": False, "file_sha256": None, "derived": None})
         return sorted(found, key=lambda e: e["built_at"] or 0, reverse=True)
 
     def file(self, model: str, kind: str) -> Path | None:
@@ -113,13 +119,14 @@ class Catalog:
     def _server_entry(m: Any) -> dict[str, Any]:
         return {"id": f"s-{m.id}", "name": m.name, "folder": m.folder, "source": "server", "built_at": m.built_at,
                 "has_png": m.png is not None, "synced_at": None, "printable": m.manifest is not None,
-                "file_sha256": m.file_sha256}
+                "file_sha256": m.file_sha256, "derived": m.derived}
 
     @staticmethod
     def _pc_entry(m: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]:
         return {"id": f"p-{m['id']}", "name": m["name"], "folder": m["folder"], "source": "pc",
                 "built_at": m["built_at"], "has_png": bool(m.get("has_png")), "synced_at": index.get("synced_at"),
-                "printable": bool(m.get("printable")), "file_sha256": m.get("file_sha256")}
+                "printable": bool(m.get("printable")), "file_sha256": m.get("file_sha256"),
+                "derived": _derived(m.get("derived"))}
 
     def job_model_id(self, job_id: int) -> str | None:
         path = job_dir(self._settings, job_id) / JOB_PREVIEW
@@ -163,6 +170,8 @@ async def sync_pc(catalog: Catalog, agent: ModelSource) -> bool:
             "id": entry["id"], "name": str(entry.get("name", ""))[:120], "folder": str(entry.get("folder", ""))[:200],
             "built_at": float(entry.get("built_at") or 0), "preview_bytes": size, "has_png": bool(entry.get("has_png")),
             "printable": entry.get("printable") is True,
+            # an older agent sends none: its previews stay buildable as before
+            "derived": _derived(entry.get("derived")),
             "file_sha256": sha if isinstance(sha := entry.get("file_sha256"), str) and _SHA256.fullmatch(sha) else None,
         }
     old = {m["id"]: m for m in catalog._pc_index().get("models", []) if isinstance(m, dict)}

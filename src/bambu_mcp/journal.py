@@ -372,6 +372,8 @@ class Journal:
         except LookupError:
             two_zone = False
         spool = self._spool_by_id(row.spool_id)
+        if any(r.spool_id != row.spool_id for r in self._store.print_spools(row.id) if r.grams):
+            spool = None  # plastic from several spools: no single "g × per kg" line adds up
         plastic = None if row.cost_filament_uah is None else Money(row.cost_filament_uah, currency)
         power = Money(row.cost_power_uah, currency)
         amort = None if row.cost_amort is None else Money(row.cost_amort, currency)

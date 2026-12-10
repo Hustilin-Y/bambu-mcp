@@ -11,7 +11,8 @@ printer = "p2s"
 # (hms_en_<prefix>.json, see scripts/extract_hms.py) and the CA bundle.
 data_dir = "data"
 
-# "host:port" entries. PC client on the LAN address, assistant on loopback.
+# "host:port" entries ("[ipv6]:port" for IPv6). PC client on the LAN address, assistant on loopback.
+# A wildcard (0.0.0.0, ::) is refused: list the real addresses.
 # MCP clients must connect by one of these addresses (Host header allowlist).
 # Default: loopback only. Add the LAN address for clients on other machines (the PC):
 # listen = ["192.0.2.10:8765", "127.0.0.1:8765"]

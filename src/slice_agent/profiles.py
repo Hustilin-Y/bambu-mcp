@@ -8,6 +8,7 @@ Generated files live outside the repo (Bambu presets are AGPL data).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -176,8 +177,28 @@ def preset_suffix(profile: PrinterProfile) -> str:
 
 
 def base_file(cfg: AgentConfig, name: str) -> Path:
-    """Where the flattened filament preset ``name`` lives in profiles_dir."""
-    return cfg.profiles_dir / f"filament-{_slug(name)}.json"
+    """Where the flattened filament preset ``name`` lives in profiles_dir.
+
+    The slug plus a short hash of the exact name: Studio names can share a slug ("Bambu PLA Tough"
+    and "Bambu PLA Tough+"), and one must never overwrite the other's file.
+    """
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return cfg.profiles_dir / f"filament-{_slug(name)}-{digest}.json"
+
+
+def adopt_legacy_base(cfg: AgentConfig, name: str) -> bool:
+    """Copy the configured base ``name`` from its pre-hash file ``filament-<slug>.json`` to
+    ``base_file`` when that file was flattened from ``name``: the presets stay as the owner pinned
+    them. False when there is none (or it holds another preset of the same slug)."""
+    legacy = cfg.profiles_dir / f"filament-{_slug(name)}.json"
+    try:
+        data = json.loads(legacy.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("inherits") != name:
+        return False
+    _write_json(base_file(cfg, name), data)
+    return True
 
 
 def _machine_keys(cfg: AgentConfig, idx: Index) -> tuple[dict[str, dict], set[str]]:
@@ -197,7 +218,7 @@ def _write_json(path: Path, data: dict) -> None:
 def flatten_filament(cfg: AgentConfig, name: str) -> Path:
     """The flattened filament preset ``name`` in profiles_dir, flattened on first use and cached.
 
-    A cached file is reused only when it was flattened from ``name`` (two names can share a slug).
+    A cached file is reused only when it was flattened from ``name``.
     ``UnknownFilament`` when the Studio presets cannot resolve it.
     """
     path = base_file(cfg, name)
@@ -236,7 +257,7 @@ def filament_bases(cfg: AgentConfig) -> list[str]:
 
 
 def flatten_all(cfg: AgentConfig) -> list[Path]:
-    """Write machine-<nozzle>, process-<set> and filament-<slug> JSON files; return their paths.
+    """Write machine-<nozzle>, process-<set> and filament-<slug>-<hash> JSON files; return their paths.
 
     Filament files flattened on demand earlier are removed, so they are rebuilt from the current
     Studio presets on their next use.

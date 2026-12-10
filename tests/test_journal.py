@@ -735,6 +735,40 @@ def test_rebook_one_filament(store):
     assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 6 * 0.8)
 
 
+def test_multi_print_cost_is_unknown_when_one_filament_cost_is(store):
+    """A filament without a cost (its spool unknown) makes the print's plastic cost unknown,
+    not the sum of the others."""
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    store.rebook_print_spool(print_id, 3, None, 5.0, None)
+    row = store.print_by_id(print_id)
+    assert row.grams == pytest.approx(12.0)
+    assert row.cost_filament_uah is None
+    store.rebook_print_spool(print_id, 3, red, 5.0, 5.0 * 0.8)
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6 + 5 * 0.8)
+    store.rebook_print_spool(print_id, 3, None, 0.0, None)  # an unused filament costs nothing
+    assert store.print_by_id(print_id).cost_filament_uah == pytest.approx(7 * 0.6)
+
+
+def test_multi_print_cost_line_has_no_single_spool_formula(store):
+    white, red = two_spools(store)
+    job_id = multi_job(store, white, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, f"paw-{job_id}-p1"))
+    store.close_print(print_id, "finished", LATER, 60.0)
+    store.set_print_fields(print_id, kwh=0.1, cost_power_uah=0.5)
+    cost = journal.cost_line(store.print_by_id(print_id))
+    assert cost.plastic.amount == pytest.approx(7 * 0.6 + 5 * 0.8)
+    assert cost.price_per_kg is None  # 12 g × 600/kg would not add up
+    assert cost.grams == pytest.approx(12.0)
+    store.rebook_print_spool(print_id, 3, white, 5.0, 5.0 * 0.6)  # both filaments from one spool
+    cost = journal.cost_line(store.print_by_id(print_id))
+    assert cost.price_per_kg == pytest.approx(600.0)
+    assert cost.plastic.amount == pytest.approx(12 * 0.6)
+
+
 def test_single_print_writes_no_spool_rows(store):
     spool = add_spool(store)
     job_id = sliced_job(store, spool_id=spool)

@@ -5,7 +5,7 @@ import pytest
 
 from slice_agent import app as app_mod
 from slice_agent.config import AgentConfig
-from slice_agent.profiles import filament_tray_info, flatten_all, preset_roots, resolve_preset
+from slice_agent.profiles import base_file, filament_tray_info, flatten_all, preset_roots, resolve_preset
 
 BED = ["0x0", "256x0", "256x256", "0x256"]
 BED_200 = ["0x0", "200x0", "200x200", "0x200"]
@@ -103,9 +103,9 @@ def test_settings_ids_and_inherits_set(tmp_path):
     cfg = make_cfg(tmp_path, build_tree(tmp_path))
     paths = flatten_all(cfg)
     names = {p.name for p in paths}
-    assert names == {"machine-0.4.json", "process-standard.json", "filament-generic-petg-bbl-p2s.json"}
+    assert names == {"machine-0.4.json", "process-standard.json", base_file(cfg, FILAMENT).name}
     load = lambda n: json.loads((cfg.profiles_dir / n).read_text(encoding="utf-8"))  # noqa: E731
-    m, p, f = load("machine-0.4.json"), load("process-standard.json"), load("filament-generic-petg-bbl-p2s.json")
+    m, p, f = load("machine-0.4.json"), load("process-standard.json"), load(base_file(cfg, FILAMENT).name)
     assert (m["from"], p["from"], f["from"]) == ("User",) * 3
     assert m["inherits"] == MACHINE and p["inherits"] == PROCESS and f["inherits"] == FILAMENT
     assert m["printer_settings_id"] == MACHINE
@@ -119,7 +119,7 @@ def test_machine_keys_removed_from_process_and_filament(tmp_path):
     cfg = make_cfg(tmp_path, build_tree(tmp_path))
     flatten_all(cfg)
     p = json.loads((cfg.profiles_dir / "process-standard.json").read_text(encoding="utf-8"))
-    f = json.loads((cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json").read_text(encoding="utf-8"))
+    f = json.loads(base_file(cfg, FILAMENT).read_text(encoding="utf-8"))
     for d in (p, f):
         assert "retraction_length" not in d
         assert "printable_area" not in d
@@ -168,7 +168,7 @@ def test_flatten_cli_prints_the_spool_fields_per_filament(tmp_path, capsys):
     out = capsys.readouterr().out
     assert f"filament {FILAMENT}: tray_info_idx=GFG99 nozzle_temp_min=220 nozzle_temp_max=260 material=PETG" in out
     assert "assertions OK" in out
-    f = json.loads((cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json").read_text(encoding="utf-8"))
+    f = json.loads(base_file(cfg, FILAMENT).read_text(encoding="utf-8"))
     assert f["filament_id"] == "GFG99"
     assert f["nozzle_temperature_range_low"] == ["220"]
 

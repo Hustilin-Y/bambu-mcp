@@ -211,6 +211,38 @@ def test_refusals(kwargs, words):
     assert words in e.value.text
 
 
+def _patched(member: str, old: str, new: str) -> bytes:
+    """``build_3mf`` with ``old`` replaced by ``new`` in one member."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(build_3mf())) as src, zipfile.ZipFile(out, "w") as dst:
+        for info in src.infolist():
+            data = src.read(info)
+            if info.filename == member:
+                assert old.encode() in data
+                data = data.replace(old.encode(), new.encode())
+            dst.writestr(info, data)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "member, old, new",
+    [
+        ("3D/3dmodel.model", 'transform="1 0 0 0 1 0 0 0 1 40 0 0"', 'transform="1 0 0 0 1 0 0 0 1 4O 0 0"'),
+        ("3D/3dmodel.model", 'transform="1 0 0 0 1 0 0 0 1 40 0 0"', 'transform="1 0 0 0 1 0 0 0 1 nan 0 0"'),
+        ("3D/3dmodel.model", 'transform="1 0 0 0 1 0 0 0 1 0 0 0"', 'transform="1 0 0 0 1 0 0 0 1 x 0 0"'),
+        ("3D/Objects/object_1.model", 'x="10"', 'x="1O"'),
+        ("3D/Objects/object_1.model", 'v1="0"', 'v1="O"'),
+        ("Metadata/model_settings.config", '<metadata key="plater_id" value="1"/>', '<metadata key="plater_id" value="one"/>'),
+        ("Metadata/model_settings.config", '<metadata key="extruder" value="3"/>', '<metadata key="extruder" value="three"/>'),
+    ],
+)
+def test_bad_numbers_are_ready_errors(member, old, new):
+    """A malformed number anywhere in the file is a ReadyError (a clear refusal), never a bare ValueError."""
+    with pytest.raises(ReadyError) as e:
+        read_3mf(_patched(member, old, new))
+    assert e.value.text and str(e.value)
+
+
 @pytest.mark.parametrize("kind", ["3", "4"])
 def test_refuses_custom_layer_gcode(kind):
     gcode = f'<custom_gcodes_per_layer><plate><layer top_z="1.4" type="{kind}" extruder="1" extra="M104 S300"/></plate></custom_gcodes_per_layer>'

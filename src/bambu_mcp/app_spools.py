@@ -24,18 +24,13 @@ from bambu_mcp.printer.state import EXTERNAL_AMS, EXTERNAL_TRAY
 from bambu_mcp.proposal import slot_number, slot_position
 from bambu_mcp.prices.track import PriceIndex
 from bambu_mcp.spool_card import BadgeReader, card, spool_entry
-from bambu_mcp.spool_edit import KbRefused, check_kb_fields
+from bambu_mcp.spool_edit import NET_MAX, NET_MIN, PRICE_MAX, KbRefused, check_kb_fields, finite_number, label_text
 from bambu_mcp.spools import RU, SPOOL_HEX_RE, SpoolRefused, load_tray
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Spool
 from bambu_mcp.weighing import WeighRefused, weigh
 
 log = logging.getLogger(__name__)
-
-TEXT_MAX = 40
-NET_MIN = 1.0
-NET_MAX = 10_000.0
-PRICE_MAX = 1_000_000.0
 
 
 def slot_in_use(state: Any, settings: Settings) -> int | None:
@@ -82,20 +77,8 @@ async def _body(request: Request) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def _number(value: object, low: float, high: float) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    number = float(value)
-    if number != number or number > high or number < low:
-        return None
-    return number
-
-
-def _text(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    return text if 0 < len(text) <= TEXT_MAX else None
+_number = finite_number  # the checks the MCP spool tools share (spool_edit)
+_text = label_text
 
 
 class _Bad(Exception):

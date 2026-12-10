@@ -206,6 +206,25 @@ async def test_pc_entries_keep_printable_and_a_valid_sha(env):
     assert catalog.resolve("p-" + "c" * 16)["printable"] is True
 
 
+async def test_entries_say_what_a_derived_preview_is(env):
+    """A piece, assembly, name list or probe preview is marked, so the tab offers no build for it."""
+    root, settings, store = env
+    _model(root, "parts/drawer", "drawer")
+    _model(root, "parts/drawer", "drawer-a")
+    _model(root, "parts/drawer", "drawer.assembly")
+    agent = FakeAgent({
+        "a" * 16: ({**_pc_entry("a" * 16, "tag-names"), "derived": "names"}, b"CWPVt", b"PNG"),
+        "b" * 16: ({**_pc_entry("b" * 16, "odd"), "derived": ["piece"]}, b"CWPVo", b"PNG"),
+        "c" * 16: ({**_pc_entry("c" * 16, "new-kind"), "derived": "something"}, b"CWPVn", b"PNG"),
+        "d" * 16: (_pc_entry("d" * 16, "old-agent"), b"CWPVd", b"PNG"),
+    })
+    catalog = Catalog(settings, store)
+    await sync_pc(catalog, agent)
+    found = {e["name"]: e["derived"] for e in catalog.entries()}
+    assert found == {"drawer": None, "drawer-a": "piece", "drawer.assembly": "assembly", "tag-names": "names",
+                     "odd": None, "new-kind": None, "old-agent": None}
+
+
 def test_job_entries_are_not_printable(env):
     root, settings, store = env
     job_id = store.add_job("bracket", "part", "{}", "a" * 64, T0)

@@ -1460,7 +1460,7 @@ class Store:
     ) -> None:
         """Set one filament of a multi-colour print to ``spool_id`` and ``grams``, moving its own
         deduction as ``rebook_print_grams`` does, then the print's totals: grams and plastic cost
-        summed, the spool of its first filament."""
+        summed (the cost unknown when a used filament's is), the spool of its first filament."""
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM prints WHERE id = ?", (print_id,)).fetchone() is None:
                 raise KeyError(f"no print {print_id}")
@@ -1490,8 +1490,11 @@ class Store:
                 " deducted_spool_id = excluded.deducted_spool_id",
                 (print_id, filament_index, spool_id, grams, cost_uah, deducted, deducted_spool),
             )
+            # The plastic cost is unknown when one filament's is: an unused filament (0 g) costs nothing.
             totals = conn.execute(
-                "SELECT SUM(grams) AS g, SUM(cost_uah) AS c,"
+                "SELECT SUM(grams) AS g,"
+                " CASE WHEN SUM(cost_uah IS NULL AND (grams IS NULL OR grams <> 0)) > 0 THEN NULL"
+                " ELSE TOTAL(cost_uah) END AS c,"
                 " (SELECT spool_id FROM print_spools WHERE print_id = ? ORDER BY filament_index LIMIT 1) AS s"
                 " FROM print_spools WHERE print_id = ?",
                 (print_id, print_id),

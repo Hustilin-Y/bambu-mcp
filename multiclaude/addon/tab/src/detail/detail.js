@@ -3,7 +3,7 @@
 import { grams, minutes, money } from "../format.js";
 
 /* The catalog's helpers live with «Модели» (print tab v2 step 5), re-exported for the detail and its tests. */
-export { buildsDone, modelsOf } from "../models/models.js";
+export { buildsDone, DERIVED_NOTES, modelsOf } from "../models/models.js";
 
 /* The job a detail shows: the job itself, or for a model its newest job, so a model opened from «Модели» looks the
  * same as its job opened from «Принтер». detail: {kind: "job" | "model", id}. jobs: printerView's. */

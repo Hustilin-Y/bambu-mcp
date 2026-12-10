@@ -4697,16 +4697,22 @@ class Service:
         """Set the bed target (0 turns the heater off) while no print runs. Sent once.
 
         The printer holds it until it is changed or a print's own G-code sets another. Raises
-        ``ControlRefused`` (English) when nothing was sent: a print is under way (its G-code owns
-        the bed), the link is down, or the value is out of range.
+        ``ControlRefused`` (English) when nothing was sent: the printer is not in one of the
+        profile's idle states (a print's G-code may own the bed), the state is not fresh, the link
+        is down, or the value is out of range.
         """
         if not self.state_fresh:
             await self._refresh_state()
-        link = self._control_link()
+        link = self._control_link()  # refuses a stale state too
         state = self._state
         if state.gcode_state in ACTIVE_STATES:
             raise ControlRefused(
                 f"the printer is {state.gcode_state}: the print's G-code sets the bed, nothing was sent"
+            )
+        if state.gcode_state not in self._settings.profile.idle_states:
+            idle = ", ".join(sorted(self._settings.profile.idle_states))
+            raise ControlRefused(
+                f"the printer is {state.gcode_state}: the bed is set only in {idle}, nothing was sent"
             )
         try:
             link.set_bed_temp(target)

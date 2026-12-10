@@ -98,7 +98,18 @@ from bambu_mcp.passport import UnknownPrint, passport as print_passport_of
 from bambu_mcp.scans import ScanError, locked, attach_scan as attach_scan_file, report_text
 from bambu_mcp.slicer import OLD_AGENT_STUDIO_TEXT, FetchError
 from bambu_mcp.proposal import MAX_SLOT_NUMBER, NAMED_SETS, slot_number
-from bambu_mcp.spool_edit import KbRefused, check_bought_on, check_colour_slug, check_kb_fields, check_low_stock_g
+from bambu_mcp.spool_edit import (
+    NET_MAX,
+    NET_MIN,
+    PRICE_MAX,
+    KbRefused,
+    check_bought_on,
+    check_colour_slug,
+    check_kb_fields,
+    check_label,
+    check_low_stock_g,
+    check_number,
+)
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spool_links import link_candidates
 from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
@@ -489,12 +500,24 @@ _COUNTRY_RE = re.compile(r"[A-Z]{2}", re.ASCII)
 _SYMBOL_MAX = 8
 
 
-def _kb(check: Callable[..., object], *args: object) -> None:
-    """Run a shared spool edit check (spool_edit), its refusal as the model's English ToolError."""
+def _kb(check: Callable[..., Any], *args: object) -> Any:
+    """Run a shared spool edit check (spool_edit): its value, its refusal as the model's English ToolError."""
     try:
-        check(*args)
+        return check(*args)
     except KbRefused as exc:
         raise ToolError(exc.en) from None
+
+
+def _label(value: str | None, ru_name: str, en_name: str) -> str | None:
+    """A spool text field as stored (stripped), None when not given. The tab's check."""
+    return None if value is None else _kb(check_label, value, ru_name, en_name)
+
+
+def _spool_numbers(price_uah: float | None, net_g: float | None) -> tuple[float | None, float | None]:
+    """Price and net weight as the tab checks them: finite, price 0.., net 1..10000 g. None: not given."""
+    price = None if price_uah is None else _kb(check_number, price_uah, 0, PRICE_MAX, "цена", "price_uah")
+    net = None if net_g is None else _kb(check_number, net_g, NET_MIN, NET_MAX, "вес катушки", "net_g")
+    return price, net
 
 
 def _check_low_stock_g(value: float | None) -> None:
@@ -1144,6 +1167,8 @@ def build_mcp(
         bought_on is an ISO date. colour_slug (e.g. jet-black) picks the line's colour calibrations.
         low_stock_g: this spool's low-stock threshold in grams (one Telegram notice when its
         remaining falls to it); 0 turns the notice off, omitted uses the service default.
+        Text fields (brand, material, color_name, batch, seller) are 1..40 characters on one line;
+        price_uah is 0 or more, net_g 1..10000 g.
         """
         _check_low_stock_g(low_stock_g)
         tare: dict[str, Any] = {}
@@ -1168,8 +1193,12 @@ def build_mcp(
             nozzle_temp_min = nozzle_temp_min if nozzle_temp_min is not None else low
             nozzle_temp_max = nozzle_temp_max if nozzle_temp_max is not None else high
         assert brand is not None and material is not None and net_g is not None
-        if net_g <= 0 or price_uah < 0:
-            raise ToolError("net_g must be positive and price_uah non-negative")
+        brand = _label(brand, "бренд", "brand")
+        material = _label(material, "материал", "material")
+        color_name = _label(color_name, "название цвета", "color_name")
+        seller = _label(seller, "продавец", "seller")
+        batch = _label(batch, "партия", "batch") if batch is not None and batch.strip() else None
+        price_uah, net_g = _spool_numbers(price_uah, net_g)
         _check_color_hex(color_hex)
         _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max)
         _check_bought_on(bought_on)
@@ -1187,7 +1216,7 @@ def build_mcp(
             nozzle_temp_max=nozzle_temp_max,
             line_id=line_id,
             spool_kind=spool_kind,
-            batch=(batch.strip() or None) if batch is not None else None,
+            batch=batch,
             seller=seller,
             bought_on=bought_on,
             colour_slug=colour_slug,
@@ -1221,6 +1250,7 @@ def build_mcp(
         clear: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change spool fields; omitted fields stay as they are. active=false retires a spool.
+        Text fields, price_uah and net_g are checked as in add_spool.
 
         A new price_uah is in the current currency (see set_currency), and so becomes the spool's.
 
@@ -1237,6 +1267,10 @@ def build_mcp(
         given and cleared together.
         """
         current = _spool_by_id(store, spool_id)
+        brand = _label(brand, "бренд", "brand")
+        material = _label(material, "материал", "material")
+        color_name = _label(color_name, "название цвета", "color_name")
+        price_uah, net_g = _spool_numbers(price_uah, net_g)
         kb = {"line_id": line_id, "spool_kind": spool_kind, "batch": batch, "seller": seller,
               "bought_on": bought_on, "colour_slug": colour_slug, "low_stock_g": low_stock_g, "clear": clear}
         try:
@@ -1261,8 +1295,6 @@ def build_mcp(
             if v is not None
         }
         fields.update(kb_fields)
-        if net_g is not None and net_g <= 0:
-            raise ToolError("net_g must be positive")
         _check_color_hex(color_hex)
         _check_tray_metadata(  # the values as they will be stored, the other bound included
             fields.get("tray_info_idx", current.tray_info_idx),
@@ -1346,9 +1378,9 @@ def build_mcp(
 
     @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def set_spool_weight(spool_id: int, remaining_g: float) -> dict[str, Any]:
-        """Set the remaining filament weight of a spool, in grams."""
-        if remaining_g < 0:
-            raise ToolError("remaining_g must not be negative")
+        """Set the remaining filament weight of a spool, in grams: 0 up to the spool's net_g."""
+        spool = _spool_by_id(store, spool_id)
+        remaining_g = _kb(check_number, remaining_g, 0, spool.net_g, "осталось", "remaining_g")
         with _tool_errors():
             store.set_spool_weight(spool_id, remaining_g)
         service.check_low_stock()
@@ -1615,8 +1647,9 @@ def build_mcp(
         file = Path(path)
         if not file.is_absolute():
             raise ToolError("path must be an absolute path")
+        # In a worker thread: a 3MF of up to 256 MB must not hold the event loop (presses, start watch).
         try:
-            job = create_job_from_3mf_file(store, settings, file, root, name)
+            job = await asyncio.to_thread(create_job_from_3mf_file, store, settings, file, root, name)
         except JobError as exc:
             raise ToolError(str(exc)) from None
         manifest = parse_manifest(json.loads(job.manifest_json))
@@ -1630,6 +1663,7 @@ def build_mcp(
         """Create a print job from a CAD Workshop manifest, by its absolute path on the service machine.
 
         Works only when the service allows a jobs root; otherwise upload with `bambu-mcp upload`.
+        A manifest marked `checks.failed` (the model or a kit plate failed its checks) is refused.
         `role_map_note` says why the role map the manifest names was not kept (null: kept or none named).
         """
         root = settings.jobs_root_allowed
@@ -1942,7 +1976,8 @@ def build_mcp(
     async def set_bed_temp(target: int) -> dict[str, Any]:
         """Set the bed's target temperature in whole C (0 turns the heater off): only when the owner asks.
 
-        Only while no print runs (a print's G-code owns the bed). The printer keeps heating until
+        Only while the printer is idle (its profile's idle states, IDLE, FINISH or FAILED on a P2S)
+        and its state is fresh: a print's G-code owns the bed. The printer keeps heating until
         it is set again or a print starts and finishes. Sent once: printer_status shows bed_temp
         rising within a minute.
         """

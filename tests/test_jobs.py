@@ -92,6 +92,29 @@ def test_create_job_stores_files_and_row(store, settings):
     assert _incoming_left(settings) == []
 
 
+def _kit_bytes(**plate_checks) -> bytes:
+    data = json.loads((FIX / "kit.print.json").read_text(encoding="utf-8"))
+    data["file_sha256"] = hashlib.sha256(THREE_MF).hexdigest()
+    for index, failed in plate_checks.items():
+        data["plates"][int(index[1:]) - 1]["checks"]["failed"] = failed
+    return json.dumps(data).encode("utf-8")
+
+
+def test_manifest_that_failed_its_checks_is_refused(store, settings):
+    """cad-workshop marks a model that failed its checks with checks.failed: it is not printed."""
+    data = json.loads(manifest_bytes())
+    data["checks"]["failed"] = True
+    with pytest.raises(JobError) as exc:
+        create_job_from_bytes(store, settings, json.dumps(data).encode("utf-8"), THREE_MF)
+    assert "failed its checks in cad-workshop" in str(exc.value)
+    with pytest.raises(JobError) as exc:
+        create_job_from_bytes(store, settings, _kit_bytes(p2=True), THREE_MF)  # one kit plate failed
+    assert "failed its checks in cad-workshop" in str(exc.value) and "plate 2" in str(exc.value)
+    assert store.jobs(10) == []
+    assert _job_dirs(settings) == [] and _incoming_left(settings) == []
+    assert create_job_from_bytes(store, settings, _kit_bytes(p2=False), THREE_MF).kind == "kit"
+
+
 def test_job_name_is_the_manifest_name_unchanged(store, settings):
     job = create_job_from_bytes(store, settings, manifest_bytes(name="Lamp Arm v2"), THREE_MF)
     assert job.name == "Lamp Arm v2"
@@ -506,6 +529,35 @@ def test_ready_3mf_refusal_is_russian(store, settings, tmp_path):
     assert "это не 3MF" in str(e.value)
     assert str(tmp_path) not in str(e.value)
     assert store.jobs(10) == []
+
+
+def test_ready_3mf_bad_transform_is_a_job_error(store, settings, tmp_path):
+    from test_readymade import _patched
+
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "bad.3mf").write_bytes(_patched(
+        "3D/3dmodel.model", 'transform="1 0 0 0 1 0 0 0 1 40 0 0"', 'transform="1 0 0 0 1 0 0 0 1 4O 0 0"'))
+    with pytest.raises(JobError) as e:
+        create_job_from_3mf(store, settings, root / "bad.3mf", root)
+    assert "положение объекта" in str(e.value)
+    assert store.jobs(10) == []
+
+
+def test_ready_3mf_unnamed_bad_value_is_a_job_error(store, settings, tmp_path, monkeypatch):
+    """A ValueError the reader does not turn into a ReadyError still reaches the client as a refusal."""
+    from test_readymade import build_3mf
+
+    def broken(_data):
+        raise ValueError("could not convert string to float: 'x'")
+
+    monkeypatch.setattr(jobs, "read_and_clean_3mf", broken)
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "a.3mf").write_bytes(build_3mf())
+    with pytest.raises(JobError) as e:
+        create_job_from_3mf(store, settings, root / "a.3mf", root)
+    assert "испорчен" in str(e.value) and "float" not in str(e.value)
 
 
 # -- the role map of a cad-workshop part ---------------------------------------------------

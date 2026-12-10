@@ -3695,6 +3695,28 @@ async def test_bed_temp_only_while_no_print_runs(harness):
     assert harness.events.count("bed:55") == 1
 
 
+async def test_bed_temp_refused_outside_the_idle_states(harness):
+    """Only the profile's idle states let the bed command out: a state the service does not know
+    (a new firmware state, SLICING, INIT) or a stale one after a reconnect may hide a print."""
+    service, _job, printer = await print_harness(harness)
+    for state in ("SLICING", "INIT", "HEATBED_PREHEATING"):  # the last one is not known: UNKNOWN
+        await running(harness, printer, state=state)
+        assert service.state_fresh
+        with pytest.raises(ControlRefused) as info:
+            await service.set_bed_temp(0)
+        assert service.state.gcode_state in str(info.value) and "nothing was sent" in str(info.value)
+    assert service.state.gcode_state == "UNKNOWN"
+    await _status(harness, LinkStatus.DISCONNECTED)
+    await _status(harness, LinkStatus.CONNECTED)
+    assert not service.state_fresh  # no report since the reconnect
+    with pytest.raises(ControlRefused) as info:
+        await service.set_bed_temp(0)
+    assert "nothing was sent" in str(info.value)
+    assert not any(event.startswith("bed:") for event in harness.events)
+    await running(harness, printer, state="IDLE")
+    assert (await service.set_bed_temp(0))["target_c"] == 0
+
+
 async def test_pause_only_while_running(harness):
     service, _job, printer = await print_harness(harness)
     link = harness.links[-1]

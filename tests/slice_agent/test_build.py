@@ -156,6 +156,17 @@ def test_run_process_kills_a_build_past_its_timeout(tmp_path):
     assert code is None and time.monotonic() - started < 15
 
 
+def test_run_process_kills_through_the_runners_kill_tree(tmp_path, monkeypatch):
+    """One kill path for slices and builds: runner.kill_tree, which runs taskkill by absolute path."""
+    from slice_agent import runner
+
+    killed = []
+    real = runner.kill_tree
+    monkeypatch.setattr(runner, "kill_tree", lambda proc: (killed.append(proc.pid), real(proc)))
+    code, _output = run_process([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, 1)
+    assert code is None and len(killed) == 1
+
+
 def test_run_process_returns_code_and_output(tmp_path):
     code, output = run_process([sys.executable, "-c", "print('built'); raise SystemExit(3)"], tmp_path, 30)
     assert code == 3 and "built" in output
@@ -210,6 +221,56 @@ def test_build_routes(tmp_path):
         assert client.post("/models/0000000000000000/build", headers=AUTH).status_code == 404
         assert client.get("/builds/0000000000000000", headers=AUTH).status_code == 404
         assert client.post(f"/models/{entry['id']}/build").status_code == 401
+
+
+def test_derived_previews_are_not_buildable(tmp_path):
+    """`cad.py build <folder>` writes <NAME>.print.json only: a piece, an assembly, a name list or a probe
+    preview never becomes printable by it, so they are listed with what they are and refused a build."""
+    root = tmp_path / "cad"
+    out = _model(root, "parts/drawer", "drawer-base")
+    for name in ("drawer-base-a", "drawer-base-b", "drawer-base.assembly", "drawer-base-probe"):
+        _model(root, "parts/drawer", name)
+    _model(root, "parts/tags", "tag-names")
+    _model(root, "parts/hook", "hook-probe")  # no hook preview beside it: still a probe
+    assert (out / "drawer-base.preview.bin").is_file()
+    found = {m.name: m.derived for m in scan_models(root)}
+    assert found == {"drawer-base": None, "drawer-base-a": "piece", "drawer-base-b": "piece",
+                     "drawer-base.assembly": "assembly", "drawer-base-probe": "probe", "tag-names": "names",
+                     "hook-probe": "probe"}
+    run = FakeRun()
+    with _client(tmp_path, root, run) as client:
+        listed = {m["name"]: m for m in client.get("/models", headers=AUTH).json()["models"]}
+        assert listed["drawer-base"]["derived"] is None and listed["drawer-base-a"]["derived"] == "piece"
+        refused = client.post(f"/models/{listed['drawer-base-a']['id']}/build", headers=AUTH)
+        assert refused.status_code == 409 and refused.json()["error"] == "not_buildable"
+        assert "piece" in refused.json()["detail"]
+        assert client.post(f"/models/{listed['drawer-base']['id']}/build", headers=AUTH).status_code == 202
+    assert len(run.calls) == 1
+
+
+def test_a_kit_folder_never_has_pieces(tmp_path):
+    """`cad.py kit` builds every kit of the folder: a kit named like another plus a dash is a kit of its own."""
+    root = tmp_path / "cad"
+    _model(root, "kits/desk", "desk-kit", kit=True)
+    _model(root, "kits/desk", "desk-kit-small")
+    assert {m.name: m.derived for m in scan_models(root)} == {"desk-kit": None, "desk-kit-small": None}
+
+
+def test_a_manifest_up_to_the_services_cap_is_printable(tmp_path):
+    """The agent reads manifests up to the size bambu-service takes at intake (1 MiB), not less."""
+    from bambu_mcp.manifest import MAX_MANIFEST_BYTES
+
+    root = tmp_path / "cad"
+    big = {"file": "kit.3mf", "file_sha256": SHA, "padding": "x" * (200 * 1024)}
+    _model(root, "parts/kit", "kit", manifest=big)
+    over = {"file": "huge.3mf", "file_sha256": SHA, "padding": "x" * MAX_MANIFEST_BYTES}
+    _model(root, "parts/huge", "huge", manifest=over)
+    found = {m.name: m for m in scan_models(root)}
+    assert found["kit"].manifest is not None and found["huge"].manifest is None
+    with _client(tmp_path, root) as client:
+        models = {m["name"]: m["id"] for m in client.get("/models", headers=AUTH).json()["models"]}
+        served = client.get(f"/models/{models['kit']}/manifest", headers=AUTH)
+        assert served.status_code == 200 and len(served.content) > 200 * 1024
 
 
 def test_a_second_build_route_call_is_409(tmp_path):
