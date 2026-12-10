@@ -88,6 +88,7 @@ from slice_agent import layer_temps, studio_presets
 from slice_agent.runner import (
     OUT_SUFFIX,
     Overrides,
+    SlicedFileBusy,
     base_path,
     build_command,
     check_out_name,
@@ -591,6 +592,9 @@ class SliceAgent:
                 job.job_id, status, time.monotonic() - t0, body.get("file") or body.get("detail"),
             )
             return JSONResponse(body, status_code=status)
+        except SlicedFileBusy:
+            log.warning("slice job %s: %s stayed open, the earlier file is kept", job.job_id, job.out_name)
+            return _error(409, "busy", detail="the previous sliced file is being downloaded")
         except Exception:
             log.exception("slice job %s failed unexpectedly", job.job_id)
             return _error(500, "slice_failed", detail="internal error in slice-agent", log_tail="")
