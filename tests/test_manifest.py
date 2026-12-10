@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -277,9 +278,46 @@ def _profile(tmp_path: Path, **profile_changes) -> Path:
     return path
 
 
-def test_layer_fields_are_optional_and_read():
-    old = load_manifest(FIX / "part.print.json")
+def test_layer_fields_are_optional_and_read(tmp_path):
+    data = json.loads((FIX / "part.print.json").read_text(encoding="utf-8"))
+    for key in ("layer_mm", "layer_locked"):
+        del data["profile"][key]  # an older CAD build wrote neither
+    path = tmp_path / "part.print.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    old = load_manifest(path)
     assert old.layer_mm is None and old.layer_locked == ()
+
+
+# Every manifest fixture as cad-workshop writes it now: the real parser takes each one, the layer
+# fields included. part and kit are copies of cad-workshop's tests/fixtures/manifest.
+FIXTURE_NAMES = sorted(p.name for p in FIX.glob("*.print.json"))
+
+
+def test_fixture_set_is_complete():
+    assert FIXTURE_NAMES == [
+        "coupon_press.print.json", "kit.print.json", "part.print.json",
+        "retraction.print.json", "temp_tower.print.json",
+    ]
+
+
+@pytest.mark.parametrize("name", FIXTURE_NAMES)
+def test_every_fixture_loads_with_its_layer_fields(name):
+    raw = json.loads((FIX / name).read_text(encoding="utf-8"))
+    assert {"layer_mm", "layer_locked"} <= raw["profile"].keys()
+    m = load_manifest(FIX / name)
+    assert m.layer_mm == raw["profile"]["layer_mm"] == 0.2
+    assert m.layer_locked == tuple(raw["profile"]["layer_locked"]) == ()
+
+
+CAD_WORKSHOP_FIXTURES = os.environ.get("CAD_WORKSHOP_DIR")
+
+
+@pytest.mark.skipif(not CAD_WORKSHOP_FIXTURES, reason="set CAD_WORKSHOP_DIR to a cad-workshop checkout")
+@pytest.mark.parametrize("name", ["part.print.json", "kit.print.json"])
+def test_shared_fixtures_match_cad_workshop(name):
+    """Run by hand with CAD_WORKSHOP_DIR: our copies of cad-workshop's fixtures have not drifted."""
+    theirs = Path(CAD_WORKSHOP_FIXTURES) / "tests" / "fixtures" / "manifest" / name
+    assert json.loads(theirs.read_text(encoding="utf-8")) == json.loads((FIX / name).read_text(encoding="utf-8"))
 
 
 def test_layer_lock_is_read(tmp_path):
@@ -294,7 +332,7 @@ def test_layer_lock_is_read(tmp_path):
     ({"layer_mm": "0.2"}, "layer_mm"),
     ({"layer_mm": 0.2, "layer_locked": "magnets"}, "layer_locked"),
     ({"layer_mm": 0.2, "layer_locked": [""]}, "layer_locked"),
-    ({"layer_locked": ["magnets"]}, "layer_mm"),
+    ({"layer_mm": None, "layer_locked": ["magnets"]}, "layer_mm"),
 ])
 def test_bad_layer_fields_are_refused(tmp_path, changes, match):
     with pytest.raises(ManifestError, match=match):

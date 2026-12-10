@@ -31,6 +31,9 @@ FAILURE_REASONS = ("adhesion", "spaghetti", "layer_shift", "extrusion", "warping
 FAILURE_NOTE_MAX = 200
 DEFAULT_MATERIAL = "PLA"
 NO_SPOOL = "none"
+# A multi-colour print's filaments the spool question answered (they had no spool): meta key plus the
+# print id, the filament indexes comma-separated. A later answer moves or gives back only these.
+SPOOL_ANSWER_META = "spool_answer:"
 
 Slot = tuple[int, int]  # (AMS unit, slot in the unit)
 
@@ -480,26 +483,36 @@ class Journal:
             log.warning("spool press for unknown print %d ignored", print_id)
             return None
         filaments = self._store.print_spools(print_id)
-        if value == NO_SPOOL:
-            if not filaments:  # a multi-colour print's unknown filaments carry no deduction already
-                rebook_grams(self._store, print_id, None, row.grams)
-            return "Катушка: не списывать"
-        try:
-            spool_id = int(value)
-        except ValueError:
-            return None
-        spool = next((s for s in self._store.spools(active_only=False) if s.id == spool_id), None)
-        if spool is None:
-            log.warning("spool press for unknown spool %d ignored", spool_id)
-            return None
+        spool: Spool | None = None
+        if value != NO_SPOOL:
+            try:
+                spool_id = int(value)
+            except ValueError:
+                return None
+            spool = next((s for s in self._store.spools(active_only=False) if s.id == spool_id), None)
+            if spool is None:
+                log.warning("spool press for unknown spool %d ignored", spool_id)
+                return None
         if filaments:
-            # A multi-colour print: only the filaments without a spool, never the sum (the others are booked).
+            # A multi-colour print: only the filaments the question is about (no spool at the end, or
+            # answered before), never the sum: the others were booked at the start and keep their spool.
+            key = f"{SPOOL_ANSWER_META}{print_id}"
+            answered = _indexes(self._store.get_meta(key)) | {r.filament_index for r in filaments if r.spool_id is None}
             for r in filaments:
-                if r.spool_id is None and r.grams:
+                if r.filament_index in answered and r.grams:
                     self._rebook_spool(print_id, r.filament_index, spool, r.grams, row.currency)
+            if answered:
+                self._store.set_meta(key, ",".join(str(i) for i in sorted(answered)))
         else:
             rebook_grams(self._store, print_id, spool, row.grams)
+        if spool is None:
+            return "Катушка: не списывать"
         return f"Катушка: {spool_label(spool.brand, spool.material, spool.color_name)}"
+
+
+def _indexes(text: str | None) -> set[int]:
+    """The filament indexes of a ``SPOOL_ANSWER_META`` value."""
+    return {int(part) for part in (text or "").split(",") if part.isdigit()}
 
 
 def match_job(store: Store, state: PrinterState) -> JobMatch | None:

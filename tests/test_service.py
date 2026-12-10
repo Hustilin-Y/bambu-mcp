@@ -22,7 +22,7 @@ from bambu_mcp import service as service_module
 from bambu_mcp.compiler import Small
 from bambu_mcp.config import Secrets, Settings
 from bambu_mcp.evaluation import GOALS
-from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced
+from bambu_mcp.messages import md_literal, render_cost, render_proposal, render_sliced, unseen_end_question
 from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Press, SendError, ServiceNotifyClient
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
@@ -1183,6 +1183,168 @@ async def test_finish_or_failed_after_a_restart_asks_nothing_new(harness, state)
     assert not any(b.startswith("end:") for i in range(len(harness.notifier.sent)) for b in harness.notifier.button_ids(i))
     row = row_of(harness.store)
     assert row.outcome == ("finished" if state == "FINISH" else "failed") and row.actual_min is None
+
+
+# -- link drops over a print with booked grams: one row each, the right message, no double booking --
+
+
+async def _sliced_print_then_drop_link(harness) -> tuple[int, str]:
+    """A sliced job's print (12.5 g booked at its start) seen running, then an MQTT drop and a
+    reconnect without a report yet. Returns (spool id, the print's file name)."""
+    spool, _job_id, name = _sliced_lamp_arm(harness.store)
+    await harness.start()
+    await _status(harness, LinkStatus.CONNECTED)
+    await harness.feed_report(_named("running_layer0", name))
+    await harness.feed_report(_named("running_layer2", name))
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)
+    await _status(harness, LinkStatus.DISCONNECTED)
+    await _status(harness, LinkStatus.CONNECTED)
+    return spool, name
+
+
+def _spool_buttons(notifier: RecordingNotifier, start: int = 0) -> list[str]:
+    return [b.id for m in notifier.sent[start:] for r in m["buttons"] for b in r if b.id.startswith("spool:")]
+
+
+async def test_sliced_print_idle_after_a_link_drop_gives_its_grams_back_once(harness):
+    spool, name = await _sliced_print_then_drop_link(harness)
+    sent = len(harness.notifier.sent)
+    await harness.feed_report(IDLE_NO_JOB, minutes=60)
+    await harness.feed_report(IDLE_NO_JOB)
+    new = harness.notifier.sent[sent:]
+    assert [m["text"] for m in new] == [unseen_end_question(name)]
+    (row,) = harness.store.history(None, 10)
+    assert (row.outcome, row.actual_min, row.spool_id, row.deducted_g) == ("failed", None, None, None)
+    assert harness.store.spools()[0].remaining_g == pytest.approx(1000.0)
+
+    await harness.notifier.press_queue.put(Press(1, f"m{sent + 1}", f"end:{row.id}:finished", T0))
+    await until(lambda: harness.store.print_by_id(row.id).outcome == "finished")
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert harness.store.print_by_id(row.id).spool_id == spool
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)  # booked once again, not twice
+    assert _spool_buttons(harness.notifier, sent) == []
+
+
+async def test_sliced_print_finish_after_a_link_drop_keeps_its_one_booking(harness):
+    spool, name = await _sliced_print_then_drop_link(harness)
+    sent = len(harness.notifier.sent)
+    await harness.feed_report(_named("finish", name), minutes=60)
+    await harness.feed_report(_named("finish", name))
+    heads = heads_of(harness.notifier)[sent:]
+    assert heads.count("✅ Печать завершена") == 1
+    assert unseen_questions(harness.notifier) == [] and _spool_buttons(harness.notifier) == []
+    (row,) = harness.store.history(None, 10)
+    assert (row.outcome, row.actual_min, row.spool_id) == ("finished", None, spool)
+    assert row.grams == pytest.approx(12.5)
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5)
+    assert harness.store.open_prints() == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"task_id": "999"}, {"subtask_name": "bracket"}],
+    ids=["same-file-other-task-id", "other-file-same-task-id"],
+)
+async def test_another_print_after_a_link_drop_closes_the_old_row_and_books_only_its_own(harness, change):
+    spool, name = await _sliced_print_then_drop_link(harness)
+    other = _named("running_layer2", name)
+    other["print"].update(change)
+    sent = len(harness.notifier.sent)
+    await harness.feed_report(other, minutes=60)
+    assert heads_of(harness.notifier)[sent:] == [unseen_end_question(name), "▶️ Печать началась"]
+    old = row_of(harness.store, name)
+    assert (old.outcome, old.actual_min, old.spool_id, old.deducted_g) == ("failed", None, None, None)
+    (new,) = harness.store.open_prints()
+    assert new.id != old.id and new.identity[:2] == (other["print"]["subtask_name"], other["print"]["task_id"])
+    same_job = "subtask_name" not in change  # the job's file again: its grams booked at this start
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5 if same_job else 1000.0)
+
+    done = _named("finish", name)
+    done["print"].update(change)
+    await harness.feed_report(done, minutes=30)
+    await harness.feed_report(done)
+    assert heads_of(harness.notifier)[sent:].count("✅ Печать завершена") == 1
+    assert len(harness.store.history(None, 10)) == 2
+    assert harness.store.print_by_id(old.id).outcome == "failed"
+    assert harness.store.print_by_id(new.id).outcome == "finished"
+    assert harness.store.spools()[0].remaining_g == pytest.approx(987.5 if same_job else 1000.0)
+    # Only the print with no known spool is asked about, and only for its own row.
+    asked = _spool_buttons(harness.notifier, sent)
+    assert asked == ([] if same_job else [f"spool:{new.id}:none", f"spool:{new.id}:{spool}"])
+
+
+# -- spools: the one in the slot at the start, a multi-colour question, a reprint from the screen --
+
+
+async def test_spool_swapped_after_slicing_is_the_one_checked_and_booked(harness):
+    """map_slot after the slice, no re-slice: the pre-flight shows the spool in the slot now, and
+    the start books that spool, the sliced one keeps its grams."""
+    service, job, _printer = await print_harness(harness)
+    sliced_for = harness.spool
+    now_in_slot = harness.store.add_spool("Elegoo", "petg", "чёрный", "#000000", PRESET, 800.0, 1000.0)
+    harness.store.map_slot(0, 0, now_in_slot)
+    result = await service.prepare_print(job.id)
+    lines = result.text.split("\n")
+    assert lines[1].startswith("слот 1 PETG чёрный")
+    assert "🧵 пластик 11.20 грн (14 г × 800 грн/кг)" in lines
+    assert any(w.startswith("Цвет в слоте 1 не тот, что при нарезке (белый)") for w in result.warnings)
+    await until(lambda: harness.store.outbox_count() == 0)
+    await press(harness, f"start:{result.confirm_id}:go")
+    assert await pressed_to_the_end(harness, result.confirm_id) == "started"
+    (row,) = harness.store.history(None, 10)
+    assert (row.spool_id, row.deducted_spool_id) == (now_in_slot, now_in_slot)
+    assert row.cost_filament_uah == pytest.approx(14 * 0.8)
+    left = {s.id: s.remaining_g for s in harness.store.spools()}
+    assert left == {sliced_for: pytest.approx(1000.0), now_in_slot: pytest.approx(986.0)}
+
+
+async def test_multi_print_spool_question_books_only_the_filament_without_a_spool(harness):
+    """Filament 1's spool was retired after the slice: the finish asks once, the answer books its
+    7 g only, filament 3 keeps its 5 g. A second answer moves those 7 g, «Не списывать» gives them back."""
+    store = harness.store
+    white = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    red = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    job_id = store.add_job("Paw", "part", "{}", "a" * 64, T0)
+    result = {
+        "plates": [{"index": 1, "minutes": 30.0, "grams": {"1": 7.0, "3": 5.0}}],
+        "slot": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA", "color": "white"},
+        "slots": {"1": {"ams": 0, "slot": 2, "spool_id": white, "tray_type": "PLA"},
+                  "3": {"ams": 0, "slot": 3, "spool_id": red, "tray_type": "PLA"}},
+        "declared": 4,
+    }
+    store.update_job(job_id, status="sliced", result_json=json.dumps(result))
+    store.update_spool(white, active=False)
+    black = store.add_spool("Elegoo", "PLA", "Black", "#000000", None, 500.0, 1000.0)
+    name = f"paw-{job_id}-p1"
+    await harness.start()
+    for fixture in ("running_layer0", "running_layer2", "finish"):
+        await harness.feed_report(_named(fixture, name))
+    (row,) = store.history(None, 10)
+    (asked,) = [i for i, m in enumerate(harness.notifier.sent) if m["text"].startswith("С какой катушки")]
+    assert f"spool:{row.id}:{black}" in harness.notifier.button_ids(asked)
+    assert f"spool:{row.id}:{white}" not in harness.notifier.button_ids(asked)  # retired
+
+    def left() -> dict[int, float]:
+        return {s.id: s.remaining_g for s in store.spools(active_only=False)}
+
+    assert left() == {white: 1000.0, red: pytest.approx(995.0), black: 1000.0}
+    queue = harness.notifier.press_queue
+    await queue.put(Press(1, f"m{asked + 1}", f"spool:{row.id}:{black}", T0))
+    await until(lambda: store.print_spools(row.id)[0].spool_id == black)
+    assert left() == {white: 1000.0, red: pytest.approx(995.0), black: pytest.approx(993.0)}
+    await queue.put(Press(2, f"m{asked + 1}", f"spool:{row.id}:{red}", T0))  # a second answer
+    await queue.put(Press(3, "m1", f"fit:{row.id}:ok", T0))  # a marker: handled after it
+    await until(lambda: store.print_by_id(row.id).fit == "ok")
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(row.id)] == [(1, red), (3, red)]
+    assert left() == {white: 1000.0, red: pytest.approx(988.0), black: 1000.0}
+    edits = len(harness.notifier.edits)
+    await queue.put(Press(4, f"m{asked + 1}", f"spool:{row.id}:none", T0))
+    await until(lambda: len(harness.notifier.edits) > edits)
+    assert harness.notifier.edits[-1] == (f"m{asked + 1}", "Катушка: не списывать")
+    assert [(p.filament_index, p.spool_id) for p in store.print_spools(row.id)] == [(1, None), (3, red)]
+    assert left() == {white: 1000.0, red: pytest.approx(995.0), black: 1000.0}
+    after = store.print_by_id(row.id)
+    assert after.grams == pytest.approx(12.0) and after.cost_filament_uah is None
 
 
 async def test_print_of_a_sliced_job_books_its_spool_without_a_question(harness):
@@ -4465,6 +4627,39 @@ async def test_stop_press_on_the_same_screen_print_still_stops(harness):
     await press(harness, f"stop:{cid}:go", "m99")
     assert await pressed_to_the_end(harness, cid) == "sent"
     assert harness.events.count("stop") == 1
+
+
+async def test_reprint_of_a_screen_file_books_its_grams_on_its_own_row(harness):
+    """The same file from the printer screen twice (task id "0"): two rows, each with its own start
+    stamp and its own 20 g from the file, never merged into the first row."""
+    service, _job, printer = await print_harness(harness)
+    service._fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))})
+    printer["print"]["ams"]["tray_now"] = "0"  # slot 1, the harness spool
+    rows = []
+    for again in (False, True):
+        printer["print"].update(sdcard=True, mc_percent=10)
+        await _printing(harness, printer, task_id="0", name="Spool Ring")
+        if again:
+            await _printing(harness, printer, task_id="0", name="Spool Ring")  # the start waits one report
+        row = harness.store.history(None, 1)[0]
+        await until(lambda: harness.store.print_by_id(row.id).plan_g is not None)
+        await until(lambda: not service._plan_tasks)
+        printer["print"].update(mc_percent=100)
+        await running(harness, printer, task_id="0", name="Spool Ring", state="FINISH")
+        await until(lambda: harness.store.outbox_count() == 0)
+        rows.append(harness.store.print_by_id(row.id))
+    first, second = rows
+    assert first.id != second.id and len(harness.store.history(None, 10)) == 2
+    assert first.identity[:2] == second.identity[:2] == ("Spool Ring", "0")
+    assert first.identity[2].startswith("svc:") and second.identity[2].startswith("svc:")
+    assert first.identity[2] != second.identity[2]
+    for row in rows:
+        row = harness.store.print_by_id(row.id)
+        assert (row.outcome, row.spool_id) == ("finished", harness.spool)
+        assert row.grams == pytest.approx(20.0)
+    assert harness.store.spools()[0].remaining_g == pytest.approx(960.0)
+    heads = heads_of(harness.notifier)
+    assert heads.count("▶️ Печать началась") == 2 and heads.count("✅ Печать завершена") == 2
 
 
 async def test_printer_start_time_is_kept(harness):

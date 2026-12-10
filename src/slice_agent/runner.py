@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,15 @@ _LOG_TAIL_LINES = 20
 _LOG_TAIL_BYTES = 8192
 _KILL_WAIT_S = 10
 TASKKILL_FALLBACK = r"C:\Windows\System32\taskkill.exe"  # never a bare name: no PATH lookup
+# Windows refuses to replace a file another process has open (bambu-service downloading the earlier
+# slice of the same name): the replace is tried again for this long, then the slice is busy.
+REPLACE_WAIT_S = 10.0
+REPLACE_POLL_S = 0.25
+
+
+class SlicedFileBusy(Exception):
+    """The earlier sliced file of this name stayed open (a download) past ``REPLACE_WAIT_S``: the new
+    slice is dropped and the earlier file is left whole."""
 
 
 def _is_int(v: object) -> bool:
@@ -333,6 +343,20 @@ class SliceRun:
     timed_out: bool = False
 
 
+def _replace_when_free(produced: Path, final: Path) -> None:
+    """``produced.replace(final)``, waiting up to ``REPLACE_WAIT_S`` while ``final`` is held open
+    (PermissionError on Windows). ``SlicedFileBusy`` past that, any other error at once."""
+    deadline = time.monotonic() + REPLACE_WAIT_S
+    while True:
+        try:
+            produced.replace(final)
+            return
+        except PermissionError as e:
+            if time.monotonic() >= deadline:
+                raise SlicedFileBusy(final.name) from e
+            time.sleep(REPLACE_POLL_S)
+
+
 def _tail_file(path: Path) -> str:
     try:
         with path.open("rb") as f:
@@ -504,7 +528,7 @@ def slice_isolated(
         if run.return_code != 0 or not produced.is_file():
             return run, None
         final = cfg.sliced_dir / produced.name
-        produced.replace(final)
+        _replace_when_free(produced, final)
         return run, final
     finally:
         shutil.rmtree(work, ignore_errors=True)
