@@ -139,6 +139,7 @@ from bambu_mcp.names import slug
 from bambu_mcp.notify import Button, LogNotifier, Notifier, Press, SendError, ServiceNotifyClient, paragraphs
 from bambu_mcp.printer import ftps
 from bambu_mcp.printer.ftps import StorageReadError, UploadError
+from bambu_mcp.pause_reason import classify, raw_fields
 from bambu_mcp.printer.hms import HmsTexts
 from bambu_mcp.printer.link import (
     GCODE_3MF_SUFFIX,
@@ -333,6 +334,17 @@ STOP_OVER_TEXT = "Эта печать уже не идёт, останавлив
 STOP_UNSURE_TEXT = "⚠️ Не знаю, дошла ли команда остановки. Посмотри на принтер, повторно она не отправляется"
 APP_NOTES_KEPT = 5
 RESUME_RETRY_S = 60  # a resume the printer didn't act on may be pressed again after this
+# Auto resume (owner 2026-12-10): a pause neither the owner's nor an emergency is resumed at once.
+AUTO_RESUME_META = "auto_resume"  # the print's auto resumes and the service's own pause, kept across restarts
+AUTO_RESUME_MAX = 3  # auto resumes per print
+AUTO_RESUME_GAP_S = 600  # no auto resume this soon after the previous one
+AUTO_RESUMED_SAY_S = 600  # the printer's resume this soon after an auto resume is announced as automatic
+OWNER_PAUSE_WAIT_S = 60  # a pause the service sent that the printer did not take by then is forgotten
+PAUSE_TITLE = "⏸ Пауза"
+AUTO_RESUMED_TITLE = "▶️ Печать продолжена автоматически"
+AUTO_RESUME_SENT_TEXT = "Продолжаю автоматически."
+AUTO_RESUME_HELD_TEXT = "Сам не продолжаю: {why}. Продолжить можно кнопкой «Продолжить»."
+PAUSE_UNKNOWN_TEXT = "Причина паузы не распознана: {raw}. Сам не продолжаю."
 SNAPSHOT_TEXT = "📷 Снимок"
 CONTROL_NOT_RUNNING_TEXT = "Печать не идёт, ставить на паузу нечего"
 CONTROL_NOT_PAUSED_TEXT = "Печать не на паузе, продолжать нечего"
@@ -712,6 +724,10 @@ class Service:
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
         self._control_restored = False  # the running print's control message was looked up after start
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
+        self._auto: dict[str, Any] = _load_auto_resume(store)  # AUTO_RESUME_META: key, count, last, owner_at
+        self._auto_resumed: dict[str, tuple[str, float]] = {}  # key -> (reason, when) of an auto resume sent
+        # (identity, title, extra line) for the PAUSED message of the pause just seen, None: as before
+        self._pause_note: tuple[tuple, str | None, str | None] | None = None
         # A print without a usable task id (the printer screen reports "0"): its control key, kept
         # in meta so its buttons keep working after a restart. (identity, key) or None.
         self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
@@ -1750,6 +1766,15 @@ class Service:
             identity = event_identity(new)
             if self._job_seen is None or self._job_seen[0] != identity:
                 self._job_seen = (identity, at)
+        # Into PAUSE as the service sees it: also the first report after a start or a link drop.
+        pause_in = state_report and new.gcode_state == "PAUSE" and prev.gcode_state != "PAUSE"
+        if state_report:
+            self._forget_owner_pause(prev, new, at)
+        if pause_in:
+            try:
+                self._on_pause(new, at)
+            except Exception:
+                log.exception("handling a pause failed")
         # Seen keys, journal rows and outbox messages of one report commit together.
         with self._store.transaction():
             self._track_presence(prev, new, at)
@@ -1770,6 +1795,8 @@ class Service:
             ):
                 self._set_feed(self._slot)
             ended = {e.identity for e in events if e.kind in TERMINAL_KINDS}
+            if pause_in and prev.gcode_state == "UNKNOWN" and self._settings.auto_resume:
+                events.extend(self._pause_seen_late(new, at, events))
             for event in [*self._unseen_ends(new, at, ended), *events]:
                 try:
                     with self._store.transaction():
@@ -1925,6 +1952,10 @@ class Service:
 
         code, symbol = self._store.currency()
         text = render_event(event, self._hms_texts, cost, duration, tz=self._tz, symbol=symbol, code=code)
+        if event.kind is EventKind.PAUSED:
+            text = self._pause_text(event, text)
+        elif event.kind is EventKind.RESUMED:
+            text = self._resumed_text(event, text)
         if event.kind is EventKind.HALFWAY and not self._halfway_wanted(event.state):
             self.check_low_stock()
             return
@@ -4673,7 +4704,8 @@ class Service:
             await self._put_control(key)
 
     async def pause_print(self) -> dict[str, str | None]:
-        """Pause the running print, once. Only while ``RUNNING``. Resume is the owner's button only.
+        """Pause the running print, once. Only while ``RUNNING``. The service never resumes this pause
+        by itself (it is the owner's): resume is the owner's button.
 
         Raises ``ControlRefused`` (English) when nothing was sent.
         """
@@ -4690,6 +4722,7 @@ class Service:
             link.pause()
         except PrinterNotConnected:
             raise ControlRefused("the printer link is not connected, nothing was sent") from None
+        self._mark_owner_pause(state)
         log.info("pause sent")
         return {"task_id": state.task_id, "job_name": state.subtask_name}
 
@@ -4906,6 +4939,7 @@ class Service:
             try:
                 if action == "pause":
                     link.pause()
+                    self._mark_owner_pause(self._state)
                 else:
                     link.resume()
                     self._resumed[task_id] = self._clock().timestamp()
@@ -4938,6 +4972,121 @@ class Service:
             if sent_at is not None and self._clock().timestamp() - sent_at < RESUME_RETRY_S:
                 return CONTROL_RESUME_SENT_TEXT
         return None
+
+    # -- auto resume (owner 2026-12-10) ------------------------------------------------
+
+    def _on_pause(self, state: PrinterState, at: datetime) -> None:
+        """A report brought PAUSE: log the printer's reason, and with ``auto_resume`` on resume at once a
+        pause that is neither the owner's nor an emergency (``pause_reason.classify``). The owner learns
+        it from the pause message (``_pause_note``) and the printer's resume (``_resumed_text``)."""
+        log.info("printer paused: %s", raw_fields(state))
+        self._pause_note = None
+        if not self._settings.auto_resume:
+            return
+        key = self.print_key(state)
+        record = self._auto if key is not None and self._auto.get("key") == key else {}
+        reason = classify(state, self._settings.auto_resume_stages, owner_pause=record.get("owner_at") is not None)
+        identity = event_identity(state)
+        if reason.kind == "unknown":
+            log.info("pause not resumed automatically: its reason is not known")
+            self._pause_note = (identity, None, PAUSE_UNKNOWN_TEXT.format(raw=md_literal(reason.text)))
+            return
+        title = f"{PAUSE_TITLE}: {md_literal(reason.text)}"
+        if reason.kind != "resumable":
+            log.info("pause not resumed automatically: %s's pause", reason.kind)
+            self._pause_note = (identity, title, None)
+            return
+        now = at.timestamp()
+        held = self._auto_resume_held(key, record, now)
+        if held is None:
+            link = self._link
+            assert link is not None and key is not None  # _auto_resume_held
+            before = self._auto
+            count = int(record.get("count", 0)) + 1
+            # Counted before the send: a resume that may have left is never sent past the limits.
+            self._save_auto({"key": key, "count": count, "last": now, "owner_at": None})
+            try:
+                link.resume()
+            except PrinterNotConnected:
+                self._save_auto(before)
+                held = ("the link is not connected", "принтер не на связи")
+        if held is not None:
+            log.info("auto resume held: %s", held[0])
+            self._pause_note = (identity, title, AUTO_RESUME_HELD_TEXT.format(why=held[1]))
+            return
+        assert key is not None  # _auto_resume_held
+        self._resumed[key] = now  # the owner's Resume press right after says it was sent
+        self._auto_resumed[key] = (reason.text, now)
+        log.info("auto resume sent (%d of %d for this print)", count, AUTO_RESUME_MAX)
+        self._pause_note = (identity, title, AUTO_RESUME_SENT_TEXT)
+
+    def _auto_resume_held(self, key: str | None, record: Mapping[str, Any], now: float) -> tuple[str, str] | None:
+        """Why the auto resume may not be sent now (English for the log, Russian for the owner), None when it may."""
+        if key is None:
+            return "the print has no control key", "не могу отличить эту печать от другой"
+        if self._link is None or not self.state_fresh:
+            return "the link is not connected", "принтер не на связи"
+        if int(record.get("count", 0)) >= AUTO_RESUME_MAX:
+            return f"{AUTO_RESUME_MAX} auto resumes for this print already", f"уже {AUTO_RESUME_MAX} раза за эту печать"
+        last = record.get("last")
+        if isinstance(last, int | float) and now - last < AUTO_RESUME_GAP_S:
+            minutes = max(1, int((now - last) // 60))
+            return f"the last auto resume was {minutes} min ago", f"прошлое автопродолжение было {minutes} мин назад"
+        return None
+
+    def _mark_owner_pause(self, state: PrinterState) -> None:
+        """The service sent this print's pause (the owner's button or pause_print): never resumed by itself."""
+        key = self.print_key(state)
+        if key is None:
+            return
+        record = self._auto if self._auto.get("key") == key else {"key": key, "count": 0, "last": None}
+        self._save_auto({**record, "owner_at": self._clock().timestamp()})
+
+    def _forget_owner_pause(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
+        """The service's pause is over once the printer leaves PAUSE, or runs on without taking it."""
+        owner_at = self._auto.get("owner_at")
+        if not isinstance(owner_at, int | float) or new.gcode_state in ("PAUSE", "UNKNOWN"):
+            return
+        if prev.gcode_state == "PAUSE" or at.timestamp() - owner_at > OWNER_PAUSE_WAIT_S:
+            self._save_auto({**self._auto, "owner_at": None})
+
+    def _save_auto(self, record: dict[str, Any]) -> None:
+        self._auto = record
+        self._store.set_meta(AUTO_RESUME_META, json.dumps(record))
+
+    def _pause_seen_late(self, state: PrinterState, at: datetime, events: Sequence[Event]) -> list[Event]:
+        """A PAUSE first seen after a start of the service or a link drop: its message with the reason,
+        unless the detector announces it or it went out before."""
+        if any(e.kind is EventKind.PAUSED for e in events) or not (state.subtask_name or state.task_id):
+            return []
+        event = Event(EventKind.PAUSED, event_identity(state), at, state)
+        if self._store.seen_contains(event.dedupe_key):
+            return []
+        self._store.seen_add(event.dedupe_key)
+        return [event]
+
+    def _pause_text(self, event: Event, text: str) -> str:
+        """The pause message with its reason and what the service did about it."""
+        note = self._pause_note
+        if note is None or note[0] != event.identity:
+            return text
+        _identity, title, line = note
+        lines = text.split("\n")
+        if title is not None:
+            lines[0] = title
+        if line is not None:
+            lines.append(line)
+        return "\n".join(lines)
+
+    def _resumed_text(self, event: Event, text: str) -> str:
+        """The printer's resume after an auto resume: «продолжена автоматически» and the pause's reason."""
+        key = self.print_key(event.state)
+        sent = self._auto_resumed.pop(key, None) if key is not None else None
+        if sent is None or event.at.timestamp() - sent[1] > AUTO_RESUMED_SAY_S:
+            return text
+        lines = text.split("\n")
+        lines[0] = f"{AUTO_RESUMED_TITLE}: {md_literal(sent[0])}"
+        return "\n".join(lines)
 
     async def _put_control(self, task_id: str) -> None:
         """Put a print's control message back as it was sent, with the buttons for the printer's
@@ -5051,6 +5200,20 @@ def _load_issued_tasks(store: Store) -> list[str]:
     if not isinstance(data, list):
         return []
     return [t for t in data if isinstance(t, str) and t.isascii() and t.isdigit() and len(t) <= 18]
+
+
+def _load_auto_resume(store: Store) -> dict[str, Any]:
+    """The auto resume record kept in meta, {} when absent or unreadable."""
+    try:
+        data = json.loads(store.get_meta(AUTO_RESUME_META) or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("key"), str):
+        return {}
+    count, last, owner_at = data.get("count"), data.get("last"), data.get("owner_at")
+    if type(count) is not int or not all(v is None or type(v) in (int, float) for v in (last, owner_at)):
+        return {}
+    return {"key": data["key"], "count": count, "last": last, "owner_at": owner_at}
 
 
 def _load_local_key(store: Store) -> tuple[tuple[str, str, str], str] | None:

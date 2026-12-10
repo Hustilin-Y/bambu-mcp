@@ -142,6 +142,7 @@ class PrinterState:
     # stg_cur: what the printer is doing within a print. 0 printing, -1 / 255 idle, else a preparation step
     # (heating, levelling, plate check, ...) or a mid-print stop (filament change, pause). None until said.
     stage: int | None = None
+    sub_stage: int | None = None  # mc_print_sub_stage, logged with every pause (its meaning is not known)
     chamber_light: bool | None = None  # lights_report's chamber_light: on, off, None until a report says
     firmware: str | None = None  # the ota module's sw_ver from the get_version reply, None until it says
     nozzle_kind: NozzleKind | None = None  # parsed nozzle_type, None until a report says or when unparseable
@@ -470,6 +471,7 @@ def apply(state: PrinterState, report: dict) -> PrinterState:
         ("gcode_start_time", "gcode_start_time", _str),
         ("gcode_file", "gcode_file", _str),
         ("stg_cur", "stage", _int),
+        ("mc_print_sub_stage", "sub_stage", _int),
     ):
         if key in p:
             changes[field] = conv(p[key])

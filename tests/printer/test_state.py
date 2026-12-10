@@ -380,6 +380,15 @@ def test_a_delta_without_stg_cur_keeps_the_stage():
     assert apply(s, {"print": {"stg_cur": "x"}}).stage is None
 
 
+def test_sub_stage_from_mc_print_sub_stage():
+    """mc_print_sub_stage is kept for the pause log (auto resume, owner 2026-12-10)."""
+    assert apply(PrinterState.empty(), load("running_mid")).sub_stage == 0
+    assert PrinterState.empty().sub_stage is None
+    s = apply(PrinterState.empty(), {"print": {"mc_print_sub_stage": 3}})
+    assert s.sub_stage == 3
+    assert apply(s, {"print": {"mc_percent": 1}}).sub_stage == 3
+
+
 def test_chamber_light_on_from_pushall():
     assert apply(PrinterState.empty(), load("pushall_idle")).chamber_light is True
 

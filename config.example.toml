@@ -36,6 +36,17 @@ tls_mode = "ca"
 # why (adhesion, spaghetti, layer shift, ...), the answer goes to the print journal.
 ask_fit = "fits"
 
+# Auto resume: a pause that is neither the owner's nor an emergency is resumed at once, without a
+# question, and the owner is told in Telegram (at most 3 times per print, 10 minutes apart). The
+# owner's pauses (the Pause button, pause_print, stg_cur 16 from the screen, G-code pauses 5 and 30),
+# the emergencies (filament runout, clog, temperatures, ...) and any pause with an HMS or a print_error
+# always wait for the owner's press. false: every pause waits, as before.
+auto_resume = true
+# The printer's stg_cur codes that are resumed. The P2S power-loss pause is not known yet: after the
+# next power cut take its stg_cur from the pause message (or the "printer paused:" log line) and add it
+# here. The owner's and the emergency codes are refused.
+# auto_resume_stages = []
+
 # -- phase 2: print jobs -------------------------------------------------------
 # Absolute path of the folder on this machine that MCP create_job(manifest_path)
 # may read from (a relative path is refused). Both the
