@@ -309,6 +309,8 @@ async def test_slice_sends_bearer_and_multipart():
     ("response", "status", "detail"),
     [
         (httpx.Response(409, json={"error": "busy"}), "busy", ""),
+        (httpx.Response(409, json={"error": "busy", "what": "sliced_file", "detail": "x"}), "busy", "sliced_file"),
+        (httpx.Response(409, text=""), "busy", ""),
         (httpx.Response(422, json={"error": "bad_request", "detail": "plates must be [1]"}), "failed",
          "plates must be [1]"),
         (httpx.Response(500, json={"error": "slice_failed", "detail": "plate 2 is not in the sliced file",

@@ -1820,6 +1820,21 @@ async def test_slice_agent_busy_retries_once_after_30s(tmp_path):
     store.close()
 
 
+async def test_a_held_sliced_file_says_so_not_another_slice(tmp_path):
+    sleeps = Sleeps()
+    slicer = FakeSlicer(SliceOutcome("busy", detail="sliced_file"))
+    service, store, notifier = job_service(tmp_path, slicer, sleep=sleeps)
+    add_spool(store)
+    job = add_job(store, service._settings)
+    done = await service.slice_job(job.id)
+    assert sleeps.calls == [30.0] and len(slicer.requests) == 2
+    assert done.status == "slice_failed" and "earlier sliced file" in done.error
+    await drain(service)
+    assert "прошлый нарезанный файл" in notifier.sent[0]["text"]
+    assert "другой нарезкой" not in notifier.sent[0]["text"]
+    store.close()
+
+
 async def test_slice_agent_busy_twice_fails(tmp_path):
     sleeps = Sleeps()
     slicer = FakeSlicer(SliceOutcome("busy"))

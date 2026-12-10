@@ -189,6 +189,7 @@ from bambu_mcp.proposal import (
 )
 from bambu_mcp.redact import install_redaction
 from bambu_mcp.slicer import (
+    SLICED_FILE_HELD,
     WAKE_BUDGET_S,
     FetchError,
     GatewayWaker,
@@ -2919,6 +2920,11 @@ class Service:
             log.info("job %d: slice-agent busy, one retry in %.0f s", job.id, BUSY_RETRY_S)
             await self._sleep(BUSY_RETRY_S)
             outcome = await slicer.slice(request, data)
+        if outcome.status == "busy" and outcome.detail == SLICED_FILE_HELD:
+            raise _SliceFailed(
+                "the job's earlier sliced file is still being downloaded from the PC",
+                "прошлый нарезанный файл этого задания ещё забирается с ПК, попробуй через минуту",
+            )
         if outcome.status == "busy":
             raise _SliceFailed(
                 "slice-agent is busy with another slice", "слайсер на ПК занят другой нарезкой, попробуй позже"
