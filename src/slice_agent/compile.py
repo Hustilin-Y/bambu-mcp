@@ -1,5 +1,10 @@
 """Compile a part's work copy: the slice job's `compile` directive applied to a cad-workshop 3MF.
 
+A part with copies (cad-workshop COPIES: an object per copy, each the same mesh in the same triangle
+order, its build item moved to its place) gets the paint and the modifier boxes on every copy, each copy
+its own object placed where cad-workshop laid it (the slice runs with `--arrange 0`). The directive
+describes one copy; its own `copies` and `tower` stay off for such a part.
+
 The directive comes from bambu_mcp.compiler (`plan_roles`):
 {"file_sha256": hex, "triangles": int | null, "paint": {"enforce": [[s, e], ...], "block": [[s, e], ...]},
  "modifiers": [{"min": [x, y, z], "max": [x, y, z], "wall_loops": int}], "copies": int,
@@ -37,6 +42,7 @@ MAX_PAINT_RANGES = 12  # enforce and block together
 MAX_MODIFIERS = 64
 MAX_COPIES = 4
 MAX_TRIANGLES = 2**31 - 1
+MAX_PART_COPIES = 50  # objects of a part with copies (bambu_mcp.manifest.MAX_COPIES)
 COORD_LIMIT_MM = 1000.0
 TOWER_SIZE_MM = (5.0, 30.0)
 TOWER_HEIGHT_MM = (1.0, 400.0)
@@ -231,6 +237,8 @@ class _Part:
     triangles: int = 0
     lo: list[float] | None = None
     hi: list[float] | None = None
+    oid: str | None = None  # the input's object id
+    mesh_id: int = 1  # the object's id in the work copy's sub-model
 
 
 def _paint_runs(paint: Paint) -> list[tuple[int, int, str]]:
@@ -245,9 +253,12 @@ class _PartReader:
     so memory holds neither the mesh nor the XML. Stops as soon as the part has more triangles than
     ``max_triangles``."""
 
-    def __init__(self, out: _Writer, paint: Paint, max_triangles: int | None) -> None:
+    def __init__(self, out: _Writer, paint: Paint, max_triangles: int | None, ids_per_copy: int = 1) -> None:
         self.out, self.max_triangles = out, max_triangles
         self.part = _Part()
+        self.parts: list[_Part] = []  # one per input object: a part with copies has several
+        self.items: dict[str, str | None] = {}  # input object id -> its build item's transform
+        self.ids_per_copy = ids_per_copy  # sub-model ids a copy takes: its mesh and its modifier boxes
         self.runs, self.run = _paint_runs(paint), 0
         self.parser = ET.XMLPullParser(events=("start", "end"))
         self.stack: list[ET.Element] = []
@@ -274,17 +285,23 @@ class _PartReader:
             if event == "start":
                 self.stack.append(elem)
                 if tag == _CORE + "object":
-                    part.objects += 1
-                    if part.objects > 1:
-                        raise DirectiveError("the part's model has more than one object")
+                    if len(self.parts) >= MAX_PART_COPIES:
+                        raise DirectiveError(f"the part's model has more than {MAX_PART_COPIES} objects")
+                    if self.parts and self.parts[-1].triangles == 0:
+                        raise DirectiveError("the part's model has an object without a mesh")
+                    self.part = part = _Part(application=part.application, oid=elem.get("id"),
+                                             mesh_id=1 + len(self.parts) * self.ids_per_copy)
+                    self.parts.append(part)
+                    part.objects = len(self.parts)
                     part.name = elem.get("name") or part.name
+                    self.run = 0
                 elif tag == _CORE + "component":
                     raise DirectiveError("the part's model has components, not a mesh")
                 elif tag == _CORE + "item":
-                    _check_item(elem)
+                    self._item(elem)
                 elif tag == _CORE + "mesh":
                     self.in_mesh = True
-                    out.write('  <object id="1" type="model">\n   <mesh>\n')
+                    out.write(f'  <object id="{part.mesh_id}" type="model">\n   <mesh>\n')
                 elif tag == _CORE + "vertices" and self.in_mesh:
                     out.write("    <vertices>\n")
                 elif tag == _CORE + "triangles" and self.in_mesh:
@@ -305,8 +322,23 @@ class _PartReader:
                 out.write("   </mesh>\n  </object>\n")
             elif tag == _CORE + "metadata" and len(self.stack) == 1 and elem.get("name") == "Application":
                 part.application = (elem.text or "").strip()
+                for other in self.parts:
+                    other.application = part.application
             if parent is not None:
                 del parent[:]  # the handled element leaves the tree
+
+    def _item(self, elem: ET.Element) -> None:
+        """One object: its build item places it as written (cad-workshop places a part in model
+        coordinates). Several (a part with copies): each item moves its copy, never turns it."""
+        transform = elem.get("transform")
+        if len(self.parts) <= 1:
+            _check_item(elem)
+        elif not _moves_only(transform):
+            raise DirectiveError("a copy's build item has a transform that turns it, a cad-workshop copy is only moved")
+        oid = elem.get("objectid") or ""
+        if oid in self.items:
+            raise DirectiveError("the part's model places an object by two build items")
+        self.items[oid] = transform
 
     def _triangle(self, elem: ET.Element) -> None:
         runs, i = self.runs, self.part.triangles
@@ -329,6 +361,17 @@ def _check_item(elem: ET.Element) -> None:
         values = []
     if values != _IDENTITY:
         raise DirectiveError("the part's build item has a transform, a cad-workshop part has none")
+
+
+def _moves_only(transform: str | None) -> bool:
+    """A build item's transform that only moves (the identity's rotation, finite offsets)."""
+    if transform is None:
+        return True
+    try:
+        values = [float(v) for v in transform.split()]
+    except ValueError:
+        return False
+    return len(values) == 12 and values[:9] == _IDENTITY[:9] and all(math.isfinite(v) for v in values[9:])
 
 
 def _vertex(elem: ET.Element, part: _Part, out: _Writer) -> None:
@@ -383,6 +426,21 @@ def _box_xml(obj_id: int, lo: tuple[float, float, float], hi: tuple[float, float
     out += [f'     <triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in tris]
     out.append("    </triangles>\n   </mesh>\n  </object>\n")
     return "".join(out)
+
+
+def _check_copies(parts: list[_Part], items: dict[str, str | None], d: Directive) -> None:
+    """A part with copies: every object placed by one build item, no compile copies or tower on top."""
+    if d.copies != 1:
+        raise DirectiveError(f"the part holds {len(parts)} copies already: compile copies must be 1")
+    if d.tower is not None:
+        raise DirectiveError("the part holds copies: no cooling tower beside them")
+    if sorted(items) != sorted(p.oid or "" for p in parts):
+        raise DirectiveError("each copy of the part needs one build item")
+
+
+def _moved(transform: str | None) -> str:
+    values = [float(v) for v in transform.split()] if transform is not None else _IDENTITY
+    return " ".join(_num(v) if i >= 9 else ("1" if v == 1.0 else "0") for i, v in enumerate(values))
 
 
 def _translate(x: float, y: float) -> str:
@@ -449,7 +507,7 @@ def _write(src: Path, d: Directive, dest: Path) -> None:
         with zout.open(SUB_MODEL, "w", force_zip64=True) as fout:
             out = _Writer(fout)
             out.write(_MODEL_HEAD + " <resources>\n")
-            reader = _PartReader(out, d.paint, d.triangles)
+            reader = _PartReader(out, d.paint, d.triangles, 1 + len(d.modifiers))
             try:
                 # readymade's checks: UTF-8 without NUL bytes, no DOCTYPE or ENTITY, the member size cap
                 _scan(zin, _MAIN, reader)
@@ -457,18 +515,23 @@ def _write(src: Path, d: Directive, dest: Path) -> None:
                 raise DirectiveError(f"the part's model: {e}") from None
             except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError):
                 raise DirectiveError("the part is not a readable 3MF") from None
-            part = reader.part
-            if part.objects != 1 or part.lo is None:
+            parts, part = reader.parts, reader.part
+            if not parts or any(p.lo is None for p in parts):
                 raise DirectiveError("the part's model has no mesh object")
             if part.application and part.application.startswith(_STUDIO_APP):
                 raise DirectiveError("the part is a Bambu Studio project, not a cad-workshop part")
-            if d.triangles is not None and part.triangles != d.triangles:
-                raise DirectiveError(f"the part has {part.triangles} triangles, the directive {d.triangles}")
-            # Sub-model ids: 1 the part, then the modifiers, then the tower's box. Root ids follow.
-            mod_ids = list(range(2, 2 + len(d.modifiers)))
-            for oid, m in zip(mod_ids, d.modifiers):
-                out.write(_box_xml(oid, m.min, m.max))
-            last = 1 + len(d.modifiers)
+            for p in parts:
+                if d.triangles is not None and p.triangles != d.triangles:
+                    raise DirectiveError(f"the part has {p.triangles} triangles, the directive {d.triangles}")
+            if len(parts) > 1:
+                _check_copies(parts, reader.items, d)
+            # Sub-model ids: per copy its mesh, then its modifiers (one copy: 1, then 2, 3, ...); then the
+            # tower's box. Root ids follow.
+            mod_ids = {p.mesh_id: list(range(p.mesh_id + 1, p.mesh_id + 1 + len(d.modifiers))) for p in parts}
+            for p in parts:
+                for oid, m in zip(mod_ids[p.mesh_id], d.modifiers):
+                    out.write(_box_xml(oid, m.min, m.max))
+            last = len(parts) * (1 + len(d.modifiers))
             tower_mesh = tower_id = None
             if d.tower is not None:
                 tower_mesh = last = last + 1
@@ -476,9 +539,10 @@ def _write(src: Path, d: Directive, dest: Path) -> None:
                 out.write(_box_xml(tower_mesh, (0.0, 0.0, 0.0), (size, size, d.tower.height_mm)))
             out.write(" </resources>\n <build/>\n</model>\n")
             out.flush()
-        root_id = last + 1
+        root_ids = [last + 1 + k for k in range(len(parts))]
+        root_id = root_ids[0]
         if d.tower is not None:
-            tower_id = root_id + 1
+            tower_id = root_ids[-1] + 1
 
         assert part.lo is not None and part.hi is not None
         step = part.hi[0] - part.lo[0] + COPY_GAP_MM
@@ -486,33 +550,50 @@ def _write(src: Path, d: Directive, dest: Path) -> None:
         if part.application:
             root.append(f' <metadata name="Application">{escape(part.application)}</metadata>\n')
         root.append(' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n')
-        root.append(f'  <object id="{root_id}" type="model">\n   <components>\n')
-        root += [_component(oid) for oid in [1, *mod_ids]]
-        root.append("   </components>\n  </object>\n")
+        for rid, p in zip(root_ids, parts):
+            root.append(f'  <object id="{rid}" type="model">\n   <components>\n')
+            root += [_component(oid) for oid in [p.mesh_id, *mod_ids[p.mesh_id]]]
+            root.append("   </components>\n  </object>\n")
         if tower_id is not None and tower_mesh is not None:
             root.append(f'  <object id="{tower_id}" type="model">\n   <components>\n')
             root.append(_component(tower_mesh))
             root.append("   </components>\n  </object>\n")
         root.append(" </resources>\n <build>\n")
-        root += [f'  <item objectid="{root_id}" transform="{_translate(i * step, 0.0)}" printable="1"/>\n'
-                 for i in range(d.copies)]
+        if len(parts) > 1:   # each copy where cad-workshop placed it
+            root += [f'  <item objectid="{rid}" transform="{_moved(reader.items[p.oid or ""])}" printable="1"/>\n'
+                     for rid, p in zip(root_ids, parts)]
+        else:
+            root += [f'  <item objectid="{root_id}" transform="{_translate(i * step, 0.0)}" printable="1"/>\n'
+                     for i in range(d.copies)]
         if tower_id is not None:
             x = part.lo[0] + d.copies * step
             root.append(f'  <item objectid="{tower_id}" transform="{_translate(x, part.lo[1])}" printable="1"/>\n')
         root.append(" </build>\n</model>\n")
 
         # No print key on the objects (owner decision D1): role settings are global CLI overrides.
-        cfg = ['<?xml version="1.0" encoding="UTF-8"?>\n<config>\n', f'  <object id="{root_id}">\n',
-               _meta("name", part.name, "    "), _meta("extruder", "1", "    "),
-               '    <part id="1" subtype="normal_part">\n', _meta("name", part.name, "      "), "    </part>\n"]
-        for n, (oid, m) in enumerate(zip(mod_ids, d.modifiers), 1):
-            cfg += [f'    <part id="{oid}" subtype="modifier_part">\n', _meta("name", f"zone-{n}", "      "),
-                    _meta("wall_loops", str(m.wall_loops), "      "), "    </part>\n"]
-        cfg.append("  </object>\n")
+        cfg = ['<?xml version="1.0" encoding="UTF-8"?>\n<config>\n']
+        for rid, p in zip(root_ids, parts):
+            cfg += [f'  <object id="{rid}">\n', _meta("name", p.name, "    "), _meta("extruder", "1", "    "),
+                    f'    <part id="{p.mesh_id}" subtype="normal_part">\n', _meta("name", p.name, "      "),
+                    "    </part>\n"]
+            for n, (oid, m) in enumerate(zip(mod_ids[p.mesh_id], d.modifiers), 1):
+                cfg += [f'    <part id="{oid}" subtype="modifier_part">\n', _meta("name", f"zone-{n}", "      "),
+                        _meta("wall_loops", str(m.wall_loops), "      "), "    </part>\n"]
+            cfg.append("  </object>\n")
         if tower_id is not None:
             cfg += [f'  <object id="{tower_id}">\n', _meta("name", "tower", "    "), _meta("extruder", "1", "    "),
                     f'    <part id="{tower_mesh}" subtype="normal_part">\n', _meta("name", "tower", "      "),
                     "    </part>\n", "  </object>\n"]
+        if len(parts) > 1:
+            # Studio lists the copies in slice_info.config, the printer's list of objects it can skip,
+            # only when they stand on a plate of the settings file (as cad-workshop's own file has them).
+            cfg += ["  <plate>\n", _meta("plater_id", "1", "    "), _meta("plater_name", "", "    "),
+                    _meta("locked", "false", "    ")]
+            for rid in root_ids:
+                cfg += ["    <model_instance>\n", _meta("object_id", str(rid), "      "),
+                        _meta("instance_id", "0", "      "), _meta("identify_id", str(rid), "      "),
+                        "    </model_instance>\n"]
+            cfg.append("  </plate>\n")
         cfg.append("</config>\n")
 
         zout.writestr(_TYPES, _content_types(zin))

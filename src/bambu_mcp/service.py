@@ -2766,6 +2766,8 @@ class Service:
             filament_overrides=tuple(None if r is None else r.overrides() for r in plan.resolutions),
             filament_names=tuple(None if r is None else r.preset_name for r in plan.resolutions),
             compile=role_plan.directive if role_plan is not None else None,
+            # A part with copies: cad-workshop placed an object per copy, Studio must not rearrange them.
+            arrange=False if plan.manifest.kind == "part" and plan.manifest.copies > 1 else None,
         )
         request = self._run_request(job, plan, request)
         log.info("job %d: slicing as %s", job.id, request.out_file)
@@ -2791,6 +2793,10 @@ class Service:
                 raise _SliceFailed(detail, OLD_AGENT_COMPILE_TEXT)
             if request.layer_temps and re.search(r"unknown job field: layer_temps", detail):
                 raise _SliceFailed(detail, OLD_AGENT_LAYERS_TEXT)
+            if request.arrange is not None and re.search(r"unknown job field: arrange", detail):
+                raise _SliceFailed(detail, OLD_AGENT_COPIES_TEXT)
+            if plan.manifest.copies > 1 and re.search(r"more than one object", detail):
+                raise _SliceFailed(detail, OLD_AGENT_COPIES_TEXT)
             # An agent older than the role keys refuses them as overrides, with or without a directive.
             unknown = re.search(r"unknown override: (\w+)", detail)
             if role_plan is not None and unknown and unknown.group(1) in role_plan.overrides:
@@ -5307,7 +5313,7 @@ def _proposal(
     if plan.choices:
         colours = {f.index: f.color for f in used_filaments(plan.manifest)}
         text = "\n".join([text, *filament_lines(plan.choices, colours)])
-    text = "\n".join([text, *_source_lines(plan), *_layer_lock_lines(plan), *tip_lines(tips)])
+    text = "\n".join([text, *_copies_lines(plan), *_source_lines(plan), *_layer_lock_lines(plan), *tip_lines(tips)])
     for warning in (goal_warning(plan.goal[0], plan.settings), _preset_warning(plan)):
         if warning:
             text = f"{text}\n{warning}"
@@ -5346,6 +5352,12 @@ def _proposal(
         return text, rows
     rows = [head, *slot_buttons(job.id, plan.usable, chosen, room), *goals, *evaluate, *variants, *reset]
     return text, rows
+
+
+def _copies_lines(plan: SlicePlan) -> list[str]:
+    """A line for a part with copies: each is its own object, so the printer can skip one."""
+    n = plan.manifest.copies if plan.manifest.kind == "part" else 1
+    return [f"🧩 Копий на столе: {n}, любую можно пропустить на принтере"] if n > 1 else []
 
 
 def _layer_lock_lines(plan: SlicePlan) -> list[str]:
@@ -5458,6 +5470,8 @@ OLD_AGENT_TEXT = "обнови slice-agent на ПК: он не знает мн�
 OLD_AGENT_KB_TEXT = "обнови slice-agent на ПК: он не знает пресеты из базы"
 OLD_AGENT_COMPILE_TEXT = "slice-agent на ПК старый: обнови его, чтобы применить роли детали, копии или башню"
 OLD_AGENT_LAYERS_TEXT = "обнови slice-agent на ПК: он не умеет температуры по слоям для башни"
+OLD_AGENT_COPIES_TEXT = "обнови slice-agent на ПК: он не умеет нарезать копии детали на своих местах"
+COPIES_NO_SMALL_TEXT = "у детали уже несколько копий на столе: копии и башня здесь не нужны"
 TOWER_NO_HEIGHT_TEXT = "высота детали неизвестна, башню для охлаждения не построить"
 SMALL_SHARE = 0.3  # the summary offers copies or a tower when this share of the layers is slowed for cooling
 
@@ -5489,6 +5503,8 @@ def _with_small(job: Job, small: Small, settings: Settings) -> str:
         manifest = parse_manifest(json.loads(job.manifest_json))
         if manifest.kind == "kit" or manifest.roles is None:
             raise ValueError("copies and a cooling tower apply to a cad-workshop part (a manifest with a role map)")
+        if manifest.copies > 1:
+            raise ValueError(COPIES_NO_SMALL_TEXT)
         if needs_mapping(manifest):
             raise ValueError("copies and a cooling tower apply to a part printed with one filament")
         if small.tower and _known_height(settings, job, manifest) <= 0:
@@ -5545,7 +5561,7 @@ def _small_offer(job: Job, manifest: Manifest, lint: Mapping | None) -> Mapping 
     Only for a part the compiler can change (its manifest names a role map), printed with one filament,
     with no copies or tower chosen yet, whose share of cooling-slowed layers is at least SMALL_SHARE.
     A choice is the owner's press: nothing is applied unasked."""
-    if manifest.kind == "kit" or manifest.roles is None or needs_mapping(manifest):
+    if manifest.kind == "kit" or manifest.roles is None or needs_mapping(manifest) or manifest.copies > 1:
         return None
     if _small_choice(job) != Small() or not isinstance(lint, Mapping) or len(lint) != 1:
         return None

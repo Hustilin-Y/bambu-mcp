@@ -300,3 +300,77 @@ def test_a_build_item_that_moves_the_part_is_refused(tmp_path):
     src = _with_model(tmp_path, same.encode(), "same.3mf")
     write_work_copy(src, parse_directive({**OK, "file_sha256": sha(src)}), tmp_path / "c.3mf")
     assert (tmp_path / "c.3mf").is_file()
+
+
+# -- a part with copies (cad-workshop COPIES): an object per copy, each painted and reinforced ---------
+
+
+def _copies_src(tmp_path: Path, n: int) -> Path:
+    from roles_fixtures import copies_part
+
+    return copies_part(tmp_path, n)[0]
+
+
+def _copies_compiled(tmp_path: Path, n: int, **kw) -> Path:
+    src = _copies_src(tmp_path, n)
+    dest = tmp_path / "c.3mf"
+    write_work_copy(src, parse_directive(directive_for(src, **kw)), dest)
+    return dest
+
+
+def test_each_copy_gets_the_paint_and_the_modifiers(tmp_path):
+    out = _copies_compiled(tmp_path, 3, enforce=[[10, 12]], block=[[2, 10]], modifiers=[BOX])
+    root = xml(out, "3D/3dmodel.model")
+    roots = objects(root)
+    items = list(root.iter(CORE + "item"))
+    assert len(items) == 3
+    moves = [[float(v) for v in i.get("transform").split()] for i in items]
+    assert moves == [[1, 0, 0, 0, 1, 0, 0, 0, 1, 30.0 * k, 50.0, 0] for k in (1, 2, 3)]  # placed as cad-workshop laid them
+    cfg = {o.get("id"): o for o in xml(out, "Metadata/model_settings.config").findall("object")}
+    seen_meshes = set()
+    for k, item in enumerate(items, 1):
+        comps = roots[item.get("objectid")].findall(f"{CORE}components/{CORE}component")
+        mesh_id, mod_id = (c.get("objectid") for c in comps)
+        seen_meshes.add(mesh_id)
+        assert [t[3] for t in triangles_of(out, mesh_id)] == [None, None] + ["8"] * 8 + ["4", "4"]
+        assert bbox(out, mod_id) == ([4.0, 4.0, 0.0], [10.0, 10.0, 30.0])   # in the copy's own coordinates
+        obj = cfg[item.get("objectid")]
+        assert {m.get("key"): m.get("value") for m in obj.findall("metadata")}["name"] == f"box #{k}"
+        parts = {p.get("id"): p.get("subtype") for p in obj.findall("part")}
+        assert parts == {mesh_id: "normal_part", mod_id: "modifier_part"}
+    assert len(seen_meshes) == 3
+    # Studio lists the objects in slice_info.config (the printer's skip list) only for objects on a plate.
+    (plate,) = xml(out, "Metadata/model_settings.config").findall("plate")
+    on_plate = [{m.get("key"): m.get("value") for m in inst.findall("metadata")}["object_id"]
+                for inst in plate.findall("model_instance")]
+    assert on_plate == [i.get("objectid") for i in items]
+
+
+def test_copies_without_paint_keep_their_places(tmp_path):
+    src = _copies_src(tmp_path, 2)
+    dest = tmp_path / "c.3mf"
+    write_work_copy(src, parse_directive({**OK, "file_sha256": sha(src), "triangles": None}), dest)
+    items = list(xml(dest, "3D/3dmodel.model").iter(CORE + "item"))
+    assert [float(i.get("transform").split()[9]) for i in items] == [30.0, 60.0]
+
+
+def test_copies_refuse_compile_copies_and_a_tower(tmp_path):
+    src = _copies_src(tmp_path, 2)
+    for kw, match in (({"copies": 2}, "copies"), ({"tower": {"size_mm": 15, "height_mm": 30}}, "tower")):
+        with pytest.raises(DirectiveError, match=match):
+            write_work_copy(src, parse_directive(directive_for(src, **kw)), tmp_path / "c.3mf")
+        assert not (tmp_path / "c.3mf").exists()
+
+
+def test_copies_refuse_a_copy_that_differs_or_is_turned(tmp_path):
+    src = _copies_src(tmp_path, 2)
+    with zipfile.ZipFile(src) as z:
+        model = z.read("3D/3dmodel.model").decode()
+    last = model.rindex("</triangles>")
+    longer = _with_model(tmp_path, model[:last] + '<triangle v1="0" v2="1" v3="2"/>' + model[last:], "longer.3mf")
+    _refused(longer, tmp_path / "c.3mf", "triangles")
+    turned = _with_model(tmp_path, model.replace('transform="1 0 0 0 1 0 0 0 1 60', 'transform="0 1 0 -1 0 0 0 0 1 60'),
+                         "turned.3mf")
+    _refused(turned, tmp_path / "c.3mf", "transform")
+    unplaced = _with_model(tmp_path, model.replace('<item objectid="2"', '<item objectid="1"'), "unplaced.3mf")
+    _refused(unplaced, tmp_path / "c.3mf", "item")

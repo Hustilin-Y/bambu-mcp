@@ -204,6 +204,9 @@ class SliceRequest:
     # A temperature tower's (z_from_mm, temp) per section above the first (filament KB stage 5B),
     # left out of the JSON when empty: a job without them is the request an older agent knows.
     layer_temps: tuple[tuple[float, int], ...] = ()
+    # False: a part whose objects cad-workshop placed (a part with copies), sliced where they lie.
+    # Left out of the JSON when None: a job without it is the request an older agent knows.
+    arrange: bool | None = None
 
     @property
     def has_copy(self) -> bool:
@@ -247,6 +250,7 @@ class SliceRequest:
                     if self.layer_temps
                     else {}
                 ),
+                **({"arrange": self.arrange} if self.arrange is not None else {}),
             }
         ).encode("utf-8")
 
