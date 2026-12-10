@@ -47,7 +47,7 @@ class JobMatch:
     job_id: int
     plate: int | None  # None: a kit whose plate the printer did not report (ruling R2)
     grams: float  # the plate's predicted grams from the job's current result
-    spool_id: int | None  # the spool the job was sliced for
+    spool_id: int | None  # the spool in the job's slot at the start, else the one it was sliced for
 
 
 def _utc(at: datetime) -> datetime:
@@ -90,7 +90,7 @@ class Journal:
         return self._open_row(event, event.at)
 
     def _open_row(self, event: Event, started_at: datetime) -> int:
-        """A new row, matched to the sliced job its file name names (booked to the job's spool)."""
+        """A new row, matched to the sliced job its file name names (booked to the spool in its slot)."""
         print_id = self._store.open_print(event.identity, _utc(started_at), "external")
         # The row's costs are in the currency of its start: a later switch does not relabel them.
         self._store.set_print_fields(print_id, currency=self._store.currency()[0])
@@ -106,7 +106,7 @@ class Journal:
     def _book(self, print_id: int, match: JobMatch) -> None:
         self._store.set_print_fields(print_id, source="job", job_id=match.job_id, plate=match.plate)
         job = self._store.job(match.job_id)
-        per_filament = _result_filaments(job, match.plate or 1) if job is not None else None
+        per_filament = _result_filaments(job, match.plate or 1, self._store) if job is not None else None
         if per_filament:
             self._book_spools(print_id, per_filament)
             return
@@ -153,9 +153,12 @@ class Journal:
         job = self._store.job(row.job_id) if row.job_id is not None else None
         if job is None or job.kind != "kit":
             return
-        per_filament = _result_filaments(job, plate)
+        per_filament = _result_filaments(job, plate, self._store)
         if not per_filament:
             return
+        # A filament booked at the start keeps its spool: a slot remapped since does not move it.
+        booked = {r.filament_index: r.spool_id for r in self._store.print_spools(row.id)}
+        per_filament = [(index, grams, booked.get(index, spool_id)) for index, grams, spool_id in per_filament]
         self._store.set_print_fields(row.id, plate=plate)
         self._book_spools(row.id, per_filament)
         used = {index for index, _g, _s in per_filament}
@@ -455,8 +458,10 @@ class Journal:
         if row is None:
             log.warning("spool press for unknown print %d ignored", print_id)
             return None
+        filaments = self._store.print_spools(print_id)
         if value == NO_SPOOL:
-            rebook_grams(self._store, print_id, None, row.grams)
+            if not filaments:  # a multi-colour print's unknown filaments carry no deduction already
+                rebook_grams(self._store, print_id, None, row.grams)
             return "Катушка: не списывать"
         try:
             spool_id = int(value)
@@ -466,7 +471,13 @@ class Journal:
         if spool is None:
             log.warning("spool press for unknown spool %d ignored", spool_id)
             return None
-        rebook_grams(self._store, print_id, spool, row.grams)
+        if filaments:
+            # A multi-colour print: only the filaments without a spool, never the sum (the others are booked).
+            for r in filaments:
+                if r.spool_id is None and r.grams:
+                    self._rebook_spool(print_id, r.filament_index, spool, r.grams, row.currency)
+        else:
+            rebook_grams(self._store, print_id, spool, row.grams)
         return f"Катушка: {spool_label(spool.brand, spool.material, spool.color_name)}"
 
 
@@ -497,7 +508,27 @@ def match_job(store: Store, state: PrinterState) -> JobMatch | None:
     if found is None:
         return None
     grams, spool_id = found
-    return JobMatch(job.id, plate, grams, spool_id)
+    try:
+        result = json.loads(job.result_json or "null")
+    except (ValueError, RecursionError):
+        result = None
+    slot = _sliced_slot(result.get("slot")) if isinstance(result, dict) else None
+    return JobMatch(job.id, plate, grams, _spool_at_start(store, slot, spool_id))
+
+
+def _sliced_slot(entry: object) -> Slot | None:
+    """(AMS unit, slot) a slice result's slot entry names, None without one."""
+    if not isinstance(entry, dict):
+        return None
+    ams, number = entry.get("ams"), entry.get("slot")
+    return (ams, number) if type(ams) is int and type(number) is int else None
+
+
+def _spool_at_start(store: Store, slot: Slot | None, sliced_id: int | None) -> int | None:
+    """The spool a print books: the one mapped to its slot now (the pre-flight checked that one),
+    else, with the slot empty, the one the job was sliced for."""
+    spool = store.slot_spool(*slot) if slot is not None else None
+    return spool.id if spool is not None else sliced_id
 
 
 def _result_plate(job: Job, plate: int) -> tuple[float, int | None] | None:
@@ -524,9 +555,10 @@ def _result_plate(job: Job, plate: int) -> tuple[float, int | None] | None:
     return float(sum(grams.values())), spool_id if type(spool_id) is int else None
 
 
-def _result_filaments(job: Job, plate: int) -> list[tuple[int, float, int | None]] | None:
+def _result_filaments(job: Job, plate: int, store: Store) -> list[tuple[int, float, int | None]] | None:
     """(filament index, grams, spool id) per filament of a multi-colour slice's ``plate``,
-    None for a single-colour job (no ``slots`` in its result)."""
+    None for a single-colour job (no ``slots`` in its result). The spool is the one in the
+    filament's slot now, else the one it was sliced for."""
     try:
         result = json.loads(job.result_json or "null")
     except (ValueError, RecursionError):
@@ -545,7 +577,8 @@ def _result_filaments(job: Job, plate: int) -> list[tuple[int, float, int | None
             return None
         slot = result["slots"].get(str(key))
         spool_id = slot.get("spool_id") if isinstance(slot, dict) else None
-        out.append((int(key), float(g), spool_id if type(spool_id) is int else None))
+        sliced_id = spool_id if type(spool_id) is int else None
+        out.append((int(key), float(g), _spool_at_start(store, _sliced_slot(slot), sliced_id)))
     return out or None
 
 

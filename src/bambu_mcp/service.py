@@ -213,6 +213,14 @@ DEFAULT_ENV = "/srv/bambu/.env"
 DB_NAME = "bambu.db"
 SNAPSHOT_NAME = "snapshot.jpg"
 LOCAL_KEY_META = "control_local"
+# A print start time the service records itself, for a printer that reports none (the P2S never sends
+# gcode_start_time). The prefix keeps it apart from any value a printer sends.
+SERVICE_START_PREFIX = "svc:"
+# The start time of a print this service started: its task id is the epoch second of the start
+# (``_new_task_id``), and the printer echoes the task id in every report.
+TASK_START_PREFIX = "task:"
+ISSUED_TASKS_META = "issued_task_ids"  # the task ids this service sent, newest last (JSON list)
+ISSUED_TASKS_KEPT = 200
 FOREIGN_FETCH_TIMEOUT_S = 300.0
 SNAPSHOT_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY, EventKind.FINISHED, EventKind.FAILED})
 SNAP_KINDS = frozenset({EventKind.FIRST_LAYER_DONE, EventKind.HALFWAY})  # their message has "📷 Снимок сейчас"
@@ -331,6 +339,9 @@ CONTROL_NOT_PAUSED_TEXT = "Печать не на паузе, продолжат
 CONTROL_OTHER_TEXT = "Сейчас идёт другая печать, а кнопка была для прежней. Ничего не отправлено"
 CONTROL_RESUME_SENT_TEXT = "Команда продолжить уже отправлена, жду принтер"
 STOP_OTHER_TEXT = "Сейчас идёт другая печать, а кнопка была для прежней. Остановка не отправлена"
+STOP_UNVERIFIED_TEXT = (
+    "Не могу проверить, что это та же печать, а не её повтор. Остановка не отправлена, запроси её заново"
+)
 _STOP_SPENT_TEXTS = {
     "used": "Эта кнопка уже нажата, остановка второй раз не отправляется",
     "expired": "⌛ Подтверждение истекло, остановка не отправлена. Запроси её заново, если нужно",
@@ -662,7 +673,7 @@ class Service:
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
-        self._first_report = True  # the first state after start is checked against the journal
+        self._first_report = True  # the first state after start or a link drop is checked against the journal
         self._auth_alerted = False
         self._head_image: tuple[int, bytes | None] | None = None  # outbox head's snapshot
         self._quiet = Throttle(log)
@@ -699,11 +710,13 @@ class Service:
         self._model_tasks: dict[str, dict[str, Any]] = {}  # model id -> its build or job creation (14.4, 14.5)
         self._model_job_lock = asyncio.Lock()  # one start_model_job at a time
         self._control: dict[str, bool] = {}  # task id -> paused variant last put on its control message
+        self._control_restored = False  # the running print's control message was looked up after start
         self._resumed: dict[str, float] = {}  # task id -> when resume was sent, the printer not yet out of PAUSE
         # A print without a usable task id (the printer screen reports "0"): its control key, kept
         # in meta so its buttons keep working after a restart. (identity, key) or None.
         self._local_key: tuple[tuple[str, str, str], str] | None = _load_local_key(store)
         self._last_task_id = 0
+        self._issued_tasks: list[str] = _load_issued_tasks(store)  # kept in meta: a restart still knows them
         # Shop prices: the one client comes from _amain (prices.fetch.new_client), None: nothing is fetched.
         self.runs = RunDriver(self)  # calibration runs (filament KB stage 5B)
         self.prices = price_track.PriceTracker(
@@ -1660,6 +1673,10 @@ class Service:
             forget = {"gcode_state": "UNKNOWN", "raw_unknown_state": None, "sdcard": None}
             if any(getattr(self._state, key) != value for key, value in forget.items()):
                 self._state = replace(self._state, **forget)
+            # A print may have ended unseen: the first report after the drop is checked against
+            # the journal as after a restart, and ends found then are not announced live.
+            self._first_report = True
+            self._detector.link_lost()
         if status is LinkStatus.AUTH_FAILED and not self._auth_alerted:
             self._auth_alerted = True
             at = self._clock().astimezone(UTC)
@@ -1723,6 +1740,7 @@ class Service:
         if new is prev:  # gcode_line and other non-state messages (the version reply passes once the firmware changes)
             return
         at = self._clock()
+        new = self._stamp_start(prev, new, at)
         self._state = new
         body = report.get("print")
         state_report = isinstance(body, dict) and "gcode_state" in body
@@ -1759,6 +1777,9 @@ class Service:
                 except Exception:
                     log.exception("handling a %s event failed", event.kind)
         if state_report:
+            if not self._control_restored and new.gcode_state != "UNKNOWN":
+                self._control_restored = True
+                self._restore_control(new)
             self._sync_control(new)
         # After the events: a STARTED message for our task is queued before the press goes on.
         if state_report:
@@ -1767,6 +1788,49 @@ class Service:
         watch = self._watch
         if watch is not None and new.task_id == watch.task_id and new.gcode_state in START_REPORTED:
             watch.event.set()
+
+    def _stamp_start(self, prev: PrinterState, new: PrinterState, at: datetime) -> PrinterState:
+        """``new`` with the print's start time, the third part of its identity (dedupe keys, journal
+        row, control key, stop confirmation), when the printer reports none.
+
+        A new print (what the event detector will announce as started) gets the time the service
+        first sees it, so a reprint of the same file from the screen (task id "0") is another print.
+        A print the service already knows keeps its time: the reports carry it on (``apply`` keeps a
+        field a report lacks, a link drop keeps it too), and after a restart it comes back from the
+        open journal row with the same name and task id. A row from before this stamp has an empty
+        start, so its print keeps the identity (and the dedupe keys) it had. A printer's own value
+        is never replaced. A print this service started takes its time from its task id instead
+        (``task:``), which every report echoes: no lookup needed after a restart or a drop.
+        """
+        own = new.gcode_start_time or ""
+        if own and not own.startswith((SERVICE_START_PREFIX, TASK_START_PREFIX)):
+            return new
+        if not (new.subtask_name or new.task_id) or new.gcode_state == "UNKNOWN":
+            return new
+        stamp = _task_start(new.task_id) if new.task_id in self._issued_tasks else None
+        if stamp is not None:  # a print this service started: its start from the report alone
+            return new if stamp == own else replace(new, gcode_start_time=stamp)
+        if self._detector.starts(prev, new):
+            stamp = self._open_start(new)
+            if stamp is None:
+                stamp = SERVICE_START_PREFIX + at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif not own and (
+            prev.gcode_state == "UNKNOWN"
+            or (prev.subtask_name, prev.task_id) != (new.subtask_name, new.task_id)
+        ):
+            stamp = self._open_start(new)  # first seen after a restart: the print's open row
+            if stamp is None:
+                return new
+        else:
+            return new
+        return new if stamp == own else replace(new, gcode_start_time=stamp or None)
+
+    def _open_start(self, state: PrinterState) -> str | None:
+        """The start of the open journal row with the state's name and task id ("" for a row
+        without one), None without such a row."""
+        want = (state.subtask_name or "", state.task_id or "")
+        rows = [r for r in self._store.open_prints() if (r.identity[0] or "", r.identity[1] or "") == want]
+        return (rows[-1].identity[2] or "") if rows else None
 
     def _track_presence(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
         """Keep each AMS slot's presence in the store. A slot that held nothing and now holds
@@ -1793,7 +1857,7 @@ class Service:
     def _unseen_ends(self, new: PrinterState, at: datetime, ended: set[tuple]) -> list[Event]:
         """Close journal rows of prints whose end the service did not see.
 
-        Checked on the first report after start and on every non-active report. The
+        Checked on the first report after start or after a link drop, and on every non-active report. The
         printer still naming the job in FINISH/FAILED gives the outcome; IDLE or another
         job means it was interrupted. The dedupe key is the normal event's, so a print
         whose end was already announced is closed without a second message.
@@ -4479,6 +4543,9 @@ class Service:
         if self._state.task_id == str(candidate):
             candidate += 1
         self._last_task_id = candidate
+        # Kept before the send: a report naming it is one of ours even if the service restarts right after.
+        self._issued_tasks = [*self._issued_tasks, str(candidate)][-ISSUED_TASKS_KEPT:]
+        self._store.set_meta(ISSUED_TASKS_META, json.dumps(self._issued_tasks))
         return str(candidate)
 
     async def _watch_start(self, confirm_id: str, target: _PrintTarget, watch: _StartWatch) -> str:
@@ -4676,10 +4743,14 @@ class Service:
             )
         return link
 
-    def _stop_problem(self, task_id: str | None = None, name: str | None = None) -> _StopProblem | None:
+    def _stop_problem(
+        self, task_id: str | None = None, name: str | None = None, bound: Mapping[str, Any] | None = None
+    ) -> _StopProblem | None:
         """Why the current print cannot be stopped now, None when it can.
 
         ``task_id`` and ``name``, when given, are the print the confirmation was asked for.
+        ``bound`` is the rest of the confirmation's payload: the print's control key and start
+        (``_ask_stop``), which tell a reprint of the same file apart when task_id is "0".
         """
         if self._link is None or self._link_status is not LinkStatus.CONNECTED:
             return _StopProblem(
@@ -4703,12 +4774,30 @@ class Service:
             name is not None and (state.subtask_name or "") != name
         ):
             return _StopProblem("print_changed", "another print is running now", STOP_OTHER_TEXT)
+        if bound is not None and "gcode_start_time" in bound:
+            if (
+                bound.get("gcode_start_time") != (state.gcode_start_time or "")
+                or bound.get("key") != self.print_key(state)
+            ):
+                return _StopProblem("print_changed", "another print is running now", STOP_OTHER_TEXT)
+        elif bound is not None and not _control_task(task_id):
+            # Stored before the confirmation carried the print's start: a reprint looks the same.
+            return _StopProblem(
+                "print_unverified", "the confirmation cannot tell this print from a reprint", STOP_UNVERIFIED_TEXT
+            )
         return None
 
     def _ask_stop(self) -> StopRequest:
         """Store a stop confirmation bound to the current print and queue its message."""
         state = self._state
         task_id, name = state.task_id or "", state.subtask_name or ""
+        # The print's start and control key too: task_id "0" is the same for a reprint of the file.
+        payload = {
+            "task_id": task_id,
+            "subtask_name": name,
+            "gcode_start_time": state.gcode_start_time or "",
+            "key": self.print_key(state),
+        }
         text = render_stop_confirmation(name)
         with self._store.transaction():
             confirmation = self._store.add_confirmation(
@@ -4717,7 +4806,7 @@ class Service:
                 job_id=None,
                 plate=None,
                 gate_hash=None,
-                payload_json=json.dumps({"task_id": task_id, "subtask_name": name}),
+                payload_json=json.dumps(payload),
                 now=self._clock().timestamp(),
             )
             self._enqueue(
@@ -4781,7 +4870,7 @@ class Service:
         if not self.state_fresh:
             await self._refresh_state()
         # Synchronous from here on: no await between the checks and the one send.
-        problem = self._stop_problem(task_id, name)
+        problem = self._stop_problem(task_id, name, payload)
         if problem is not None:
             return f"refused:{problem.reason}", problem.text
         link = self._link
@@ -4862,6 +4951,16 @@ class Service:
             buttons = []
         await self._notifier.edit(sent.message_id, sent.text, buttons=buttons)
 
+    def _restore_control(self, state: PrinterState) -> None:
+        """After a start of the service mid-print: follow the print's control message again. It was
+        tracked in memory from its STARTED, which a restart does not announce again. Taken as sent
+        (Pause), so ``_sync_control`` puts Resume on it now if the printer is paused."""
+        key = self.print_key(state)
+        if key is None or key in self._control or state.gcode_state not in self._settings.profile.stoppable_states:
+            return
+        if self._store.sent_message(f"control:{key}") is not None:
+            self._control[key] = False
+
     def _sync_control(self, state: PrinterState) -> None:
         """After a state report: control messages whose buttons no longer fit the printer get
         them changed (a pause from the printer's screen shows Resume, an ended print none)."""
@@ -4926,6 +5025,26 @@ def _snap_press(button_id: str) -> str | None:
     """The print key of a ``snap:<key>`` button, else None."""
     match = _SNAP_PRESS_RE.fullmatch(button_id)
     return match.group(1) if match else None
+
+
+def _task_start(task_id: str | None) -> str | None:
+    """``task:`` and the UTC second a task id of ``_new_task_id`` stands for, None if it is no such second."""
+    try:
+        at = datetime.fromtimestamp(int(task_id or ""), UTC)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return TASK_START_PREFIX + at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_issued_tasks(store: Store) -> list[str]:
+    """The task ids this service sent (``_new_task_id``), [] when absent or unreadable."""
+    try:
+        data = json.loads(store.get_meta(ISSUED_TASKS_META) or "[]")
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [t for t in data if isinstance(t, str) and t.isascii() and t.isdigit() and len(t) <= 18]
 
 
 def _load_local_key(store: Store) -> tuple[tuple[str, str, str], str] | None:

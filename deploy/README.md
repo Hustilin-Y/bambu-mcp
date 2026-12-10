@@ -112,6 +112,8 @@ Put the printed key into `.env` as `NOTIFY_TOKEN`, set `notify_url` in `config.t
 
 Messages wait in an outbox table in `bambu.db` and are sent in order by one task: a router restart, a Telegram or ISP outage or a service restart only delays them. Retries back off from 30 s to 30 min, and every message carries a dedupe key the add-in honours for 7 days, so a retry never shows twice. A message still not delivered after 24 h is dropped with a warning in the log, as is one the add-in refuses for good (400, 403, 413, 500 `not_kept`, 502 `telegram_refused`). A 401 is retried, so pending messages go out once the token is fixed. Repeated identical warnings (presses poll failures, printer reconnects, outbox retries) are logged once, then at most once an hour with a count.
 
+A print is told apart from the others by its file name, task id and start time: the print messages' dedupe keys, its journal row (`prints.name`, `task_id`, `gcode_start`), its control buttons and its stop confirmation all carry them. The P2S reports no start time, so the service supplies one. A print it started itself has a task id that is the epoch second of its start (the printer repeats it in every report), so its start comes from the report alone: `task:` and that second, e.g. `task:2026-12-09T20:54:58Z`. The service keeps the task ids it sent in `meta` (`issued_task_ids`, the last 200), so this holds after a restart. Any other print (Bambu Studio, the printer screen, a cloud task id) gets `svc:` and the UTC time the service first saw it start, e.g. `svc:2026-12-10T08:15:03Z`. Without it a print from the printer screen (task id "0") restarted with the same file would be the same print. A `svc:` print the service already knows keeps its time across a link drop and across a restart (it comes back from the open journal row with the same name and task id). Rows written before this have an empty `gcode_start` and their print keeps it. A printer that does report `gcode_start_time` keeps its own value. After a restart mid-print the print's control message follows the printer again (Resume on a pause from the screen, no buttons once it ends).
+
 ## 6. Register the MCP
 
 Clients connect by IP: the Host allowlist accepts only the `listen` addresses, so a hostname is rejected. The owner types the token.
@@ -197,7 +199,7 @@ How a slice runs: the service sends `POST /wake` to the gateway with `GATEWAY_KE
 
 ### Booking a sliced print
 
-A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool chosen at slicing, **without asking** the spool question. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
+A print whose file name matches a sliced job (`<name>-<job id>-p1` or `-kit`, as Studio reports it) books that job's predicted grams to the spool mapped to the job's slot when the print starts (the one the pre-flight checked, so a `map_slot` after slicing counts), or to the spool chosen at slicing when that slot has none, **without asking** the spool question. A multi-colour print does this per filament, and the spool question then books only the grams of the filaments whose spool is unknown. A failed or cancelled one keeps the printed share of the grams when the printer reported a percentage, and otherwise refunds the booking and asks the usual phase 1 question. A print under any other name is handled as in phase 1.
 
 ### Filament knowledge base, stage 2
 
@@ -258,7 +260,7 @@ The service never deletes anything from the stick. Every printed file stays at i
 ### Pause and stop
 
 - `pause_print()` sends `pause` once, only while the printer is `RUNNING`. There is no resume tool and no resume button: resume on the printer screen or in Bambu Studio.
-- `request_stop()` and the "Остановить…" button stop nothing themselves. They send "Остановить печать …?" with "Да, остановить" and "Отмена" (10 minutes, once). The press sends `stop` once, and only while the same print (task id and name) is still `PREPARE` (heating, levelling), `RUNNING` or `PAUSE`. Otherwise it says why and sends nothing.
+- `request_stop()` and the "Остановить…" button stop nothing themselves. They send "Остановить печать …?" with "Да, остановить" and "Отмена" (10 minutes, once). The press sends `stop` once, and only while the same print (task id, name and start time, see step 5: a print from the printer screen, task id "0", is never confused with a reprint of its file) is still `PREPARE` (heating, levelling), `RUNNING` or `PAUSE`. Otherwise it says why and sends nothing.
 - A restart in the middle of a start (during the upload or the 30 s watch) is reported at the next start of the service: the owner is asked to look at the printer, and the command is never sent again.
 
 ### Never exposed
