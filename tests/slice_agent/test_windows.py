@@ -128,7 +128,8 @@ def test_a_busy_sliced_file_is_a_409_not_a_500(tmp_path):
     _cfg, _slicer, _pc, client = harness(tmp_path, slicer=held)
     r = client.post("/slice", files=files(), headers=AUTH)
     assert r.status_code == 409
-    assert r.json() == {"error": "busy", "detail": "the previous sliced file is being downloaded"}
+    assert r.json() == {"error": "busy", "what": "sliced_file",
+                        "detail": "the previous sliced file is being downloaded"}
     assert "Users" not in r.text
 
 

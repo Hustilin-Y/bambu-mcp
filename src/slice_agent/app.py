@@ -35,6 +35,8 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   when the name is not `BMCP *`, the account folder is ambiguous or missing, the target is not an own
   BMCP preset or the base does not resolve, 409 {"error": "busy", detail} while a slice runs, 422 for
   a malformed body. Nothing is written on a refusal.
+  /slice answers 409 {"error": "busy"} while another slice runs, and 409 {"error": "busy", "what":
+  "sliced_file", detail} when the job's earlier sliced file stays open (the service is downloading it).
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
@@ -594,7 +596,7 @@ class SliceAgent:
             return JSONResponse(body, status_code=status)
         except SlicedFileBusy:
             log.warning("slice job %s: %s stayed open, the earlier file is kept", job.job_id, job.out_name)
-            return _error(409, "busy", detail="the previous sliced file is being downloaded")
+            return _error(409, "busy", what="sliced_file", detail="the previous sliced file is being downloaded")
         except Exception:
             log.exception("slice job %s failed unexpectedly", job.job_id)
             return _error(500, "slice_failed", detail="internal error in slice-agent", log_tail="")

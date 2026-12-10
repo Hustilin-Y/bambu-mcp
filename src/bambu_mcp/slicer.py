@@ -100,6 +100,9 @@ def _json(data: bytes) -> object:
 _TOO_LARGE_TEXT = "нарезанный файл с ПК больше допустимого размера"
 
 
+SLICED_FILE_HELD = "sliced_file"  # a 409's `what`: the job's earlier sliced file is still open on the PC
+
+
 class FetchError(Exception):
     """A sliced file could not be fetched. The message is English, safe to show: no token, no URL.
 
@@ -266,7 +269,8 @@ class SliceOutcome:
     sliced again before it is printed).
     ``toolpath``: the name of the file's toolpaths on the PC (spec 18.4), None when the agent
     wrote none (an older agent, nothing to draw, or it failed).
-    ``busy``: another slice runs on the PC. ``failed``: the agent refused or the slice
+    ``busy``: another slice runs on the PC, or (``detail`` ``SLICED_FILE_HELD``) the job's earlier
+    sliced file is still open there, being downloaded. ``failed``: the agent refused or the slice
     failed, ``detail`` says why. ``unreachable``: no answer (``detail`` is the error type).
     """
 
@@ -558,7 +562,7 @@ class SliceClient:
                 "POST", f"{self._url}/slice", files=files, headers=_bearer(self._token), timeout=SLICE_TIMEOUT
             ) as resp:
                 status = resp.status_code
-                if status in (401, 409):
+                if status == 401:
                     data = b""  # the answer is in the status
                 else:
                     data = await _read_capped(resp, MAX_JSON_BYTES)
@@ -569,7 +573,9 @@ class SliceClient:
             log.warning("slice-agent /slice failed: %s", type(exc).__name__)
             return SliceOutcome("unreachable", detail=type(exc).__name__)
         if status == 409:
-            return SliceOutcome("busy")
+            body = _json(data)
+            held = isinstance(body, dict) and body.get("what") == SLICED_FILE_HELD
+            return SliceOutcome("busy", detail=SLICED_FILE_HELD if held else "")
         if status == 401:
             return SliceOutcome("failed", detail="slice-agent refused the token")
         if status != 200:
