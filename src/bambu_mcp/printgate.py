@@ -35,7 +35,6 @@ __all__ = [
 ]
 
 SPOOL_MARGIN = 1.15  # the spool must hold the plate's grams plus 15 %
-START_STATES = load_profile().idle_states  # the P2S default; preflight reads its profile's
 # Storage kind -> (about it, without it), in the genitive the sentences need.
 _STORAGE = {"usb": ("флешке", "флешки"), "sd": ("microSD-карте", "microSD-карты")}
 BLOCKING_HMS = {"fatal": "критическая", "serious": "серьёзная"}

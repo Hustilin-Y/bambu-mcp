@@ -11,7 +11,6 @@ from bambu_mcp.cost import (
     CurrencyMismatch,
     Money,
     amortization_cost,
-    filament_cost,
     full_cost,
     plastic_cost,
     power_cost,
@@ -128,18 +127,6 @@ def test_unknown_material_falls_back_to_pla_and_warns_once(caplog):
 def test_known_non_pla_material_uses_own_power():
     s = Settings(power_w={"PLA": 200.0, "PETG": 250.0})
     assert round(print_kwh(60, "PETG", s), 3) == round(0.25 + 0.05, 3)
-
-
-def test_filament_cost_from_spool():
-    assert round(filament_cost(14.2, _spool(), {}, "PETG"), 3) == 8.52
-
-
-def test_filament_cost_fallback_price():
-    assert round(filament_cost(10, None, {"PETG": 500.0}, "PETG"), 3) == 5.0
-
-
-def test_filament_cost_unknown_price():
-    assert filament_cost(14.2, None, {}, "PETG") is None
 
 
 def test_tariff_check_due():

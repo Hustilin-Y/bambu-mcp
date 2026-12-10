@@ -85,7 +85,6 @@ from bambu_mcp.manifest import (
 from bambu_mcp.messages import render_variants
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
-    NOZZLE_TEMP_RANGE,
     TRAY_INFO_IDX_RE,
     LinkStatus,
 )
@@ -202,6 +201,8 @@ STOP_NOTE = (
 # reach only the owner's printer, PC, database and Telegram chat, the WRITE_OPEN ones also fetch
 # public shop pages (add_price_link, check_prices). Idempotent: the same call again changes
 # nothing more (the plain WRITE and DESTRUCTIVE ones add rows, start work or send a new message).
+# Destructive: a printer action, or a write that replaces or deletes what cannot be got back. Read-only:
+# no effect at all, so a tool that wakes the PC is not one.
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 WRITE_OPEN = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
@@ -895,14 +896,14 @@ def _spool_by_id(store: Store, spool_id: int) -> Spool:
 
 
 def _check_tray_metadata(
-    tray_info_idx: str | None, nozzle_temp_min: int | None, nozzle_temp_max: int | None
+    tray_info_idx: str | None, nozzle_temp_min: int | None, nozzle_temp_max: int | None, profile: PrinterProfile
 ) -> None:
-    """The spool's load_spool fields as they will be stored (None = not set)."""
+    """The spool's load_spool fields as they will be stored (None = not set), the nozzle range the printer's."""
     if tray_info_idx is not None and not TRAY_INFO_IDX_RE.fullmatch(tray_info_idx):
         raise ToolError(
             "tray_info_idx must be the preset's filament_id: 3..8 upper-case letters or digits, e.g. GFA00"
         )
-    low, high = NOZZLE_TEMP_RANGE
+    low, high = profile.nozzle_temp_range
     for name, temp in (("nozzle_temp_min", nozzle_temp_min), ("nozzle_temp_max", nozzle_temp_max)):
         if temp is not None and not low <= temp <= high:
             raise ToolError(f"{name} must be {low}..{high} °C")
@@ -1200,7 +1201,7 @@ def build_mcp(
         batch = _label(batch, "партия", "batch") if batch is not None and batch.strip() else None
         price_uah, net_g = _spool_numbers(price_uah, net_g)
         _check_color_hex(color_hex)
-        _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max)
+        _check_tray_metadata(tray_info_idx, nozzle_temp_min, nozzle_temp_max, profile)
         _check_bought_on(bought_on)
         _check_colour_slug(colour_slug)
         spool_id = store.add_spool(
@@ -1300,6 +1301,7 @@ def build_mcp(
             fields.get("tray_info_idx", current.tray_info_idx),
             fields.get("nozzle_temp_min", current.nozzle_temp_min),
             fields.get("nozzle_temp_max", current.nozzle_temp_max),
+            profile,
         )
         with _tool_errors():
             store.update_spool(spool_id, **fields)
@@ -1438,7 +1440,8 @@ def build_mcp(
     @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def load_spool(spool_id: int, ams: int, slot: int) -> dict[str, Any]:
         """Tell the printer which filament is in an AMS slot (material, colour, nozzle range)
-        and map the spool to that slot. The only tool that writes to the printer.
+        and map the spool to that slot. One of the printer writes, beside prepare_print and
+        request_stop (through the owner's press), pause_print, set_bed_temp, dry_ams and stop_drying.
 
         Needs an idle printer (IDLE, FINISH or FAILED), ams and slot 0..3 of a reported
         AMS unit (or ams 255, slot 254: the external spool, unverified on the printer), and a spool with material, color_hex, tray_info_idx and nozzle_temp_min/max.
@@ -1853,7 +1856,7 @@ def build_mcp(
             raise ToolError(str(exc)) from None
         return {"job_id": job_id, "text": text}
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def reset_settings(job_id: int, keys: list[str] | None = None) -> dict[str, Any]:
         """Clear the owner's explicit settings of a job (those slice_job or evaluate_job stored),
         when the owner asks to drop them: all of them, or only `keys` (setting names, as in
@@ -1921,7 +1924,7 @@ def build_mcp(
             "note": PREPARE_NOTE,
         }
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     async def remember_empty_plate(plate_type: str | None = None) -> dict[str, Any]:
         """Record a fresh camera frame of the empty bed as the reference of `plate_type` (the default plate's
         when omitted), replacing the previous one, for the empty-plate check before a print start. Only while
@@ -1945,7 +1948,7 @@ def build_mcp(
             content.append(Image(data=image, format="jpeg"))
         return content
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     async def upload_to_printer(job_id: int, plate: int = 1) -> dict[str, Any]:
         """Copy a sliced job to the printer's storage (microSD or USB stick) after the same checks as
         prepare_print, and start nothing. For a printer kept in cloud mode, where Bambu's lock refuses a
@@ -1965,7 +1968,8 @@ def build_mcp(
     async def pause_print() -> dict[str, Any]:
         """Pause the current print. Works only while the printer is RUNNING, sent once.
 
-        There is no resume tool: only the owner resumes, with the Resume button.
+        There is no resume tool: the owner resumes with the Resume button, and the service resumes by
+        itself only a pause that is neither the owner's nor an emergency (auto_resume).
         """
         try:
             paused = await service.pause_print()
@@ -2360,7 +2364,7 @@ def build_mcp(
             text += " Не печатались: " + ", ".join(f"{v:g}" for v in unprinted) + "."
         return {"run": run_view(run_or_error(run.id)), "record": record, "unprinted": unprinted, "text": text}
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def calibration_run_cancel(run_id: int) -> dict[str, Any]:
         """Cancel a building or ready run: a building run stops after the current step, its jobs are
         refused at print. Cancelling a cancelled run changes nothing, a done or failed one is refused."""
@@ -2424,7 +2428,7 @@ def build_mcp(
             answer["note"] = BASES_UNKNOWN_NOTE
         return answer
 
-    @mcp.tool(annotations=READ)
+    @mcp.tool(annotations=WRITE_IDEMPOTENT)
     async def studio_presets_scan() -> dict[str, Any]:
         """The owner's Bambu Studio user filament presets on the PC (wakes it): name, base (inherits),
         account folder, the registry values they set and the other keys by name only."""
@@ -2469,7 +2473,7 @@ def build_mcp(
             )
         return answer
 
-    @mcp.tool(annotations=WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
     async def export_presets(spool_id: int | None = None, line_id: str | None = None) -> dict[str, Any]:
         """Write the generated BMCP presets into Bambu Studio on the PC (wakes it), for the printer's
         current nozzle: of one spool (spool_id) or of a line (line_id: its line preset and each active

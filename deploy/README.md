@@ -213,7 +213,7 @@ Catalogue tips, the daily drying reminder and low-stock notices. Server: restart
 
 Spool records have three new fields for `load_spool`: `tray_info_idx`, `nozzle_temp_min` and `nozzle_temp_max`. Copy them from the `slice-agent flatten` output on the PC (one line per filament preset) with `add_spool` or `update_spool`. `update_spool` can set or change them but **cannot clear** them.
 
-`load_spool(spool_id, ams, slot)` sets the AMS slot's material, colour and nozzle range on the printer and maps the spool to the slot. In phase 2 it is the only printer write: the link sends exactly one kind of write, `ams_filament_setting`, besides the phase 1 `get_version` and `pushall` requests. Phase 3 adds `project_file`, `pause` and `stop` (step 8). It refuses, sending nothing, unless all of these hold:
+`load_spool(spool_id, ams, slot)` sets the AMS slot's material, colour and nozzle range on the printer and maps the spool to the slot: it sends `ams_filament_setting`. The link's other writes are listed in step 8, "Never exposed". It refuses, sending nothing, unless all of these hold:
 
 - the printer is connected and has sent a fresh report since it (re)connected,
 - the printer is idle (`IDLE`, `FINISH` or `FAILED`),
@@ -251,7 +251,7 @@ Phase 3 starts prints on the printer, pauses them and stops them. There is no `s
 
 ### The print cache
 
-Sliced files are streamed from the PC to `data_dir/print-cache/` (`/srv/bambu/data/print-cache/`) and from there to the printer, never held whole in memory. The cache keeps the last 3 `*.gcode.3mf` files. Names starting with a dot (`.part` from a fetch, `.upload` from a press) are temporary. A crash can leave one behind: delete it while the service is stopped.
+Sliced files are streamed from the PC to `data_dir/print-cache/` (`/srv/bambu/data/print-cache/`) and from there to the printer, never held whole in memory. The cache keeps the last 20 `*.gcode.3mf` files. Names starting with a dot (`.part` from a fetch, `.upload` from a press) are temporary. A crash can leave one behind: delete it while the service is stopped.
 
 ### The USB stick
 
@@ -268,7 +268,17 @@ The service never deletes anything from the stick. Every printed file stays at i
 ### Never exposed
 
 - `resume` is sent only on the owner's Resume press and by the auto resume above, never by a tool or a client token.
-- Printer commands not reachable from any tool or button: raw G-code, axis moves, heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings. The link sends only `get_version`, `pushall`, `ams_filament_setting`, `project_file`, `pause`, `resume` and `stop`, each checked field by field before it leaves.
+- The printer writes, all over MQTT, each checked field by field before it leaves:
+  - the start (`project_file`), only on the owner's press on "Стол чистый, печатать" (`prepare_print` and the Print button only ask),
+  - `pause`: `pause_print` and the Pause button, only while `RUNNING`,
+  - `resume`: the owner's Resume button and the auto resume above,
+  - `stop`, only on the owner's press on "Да, остановить" (`request_stop` and the stop button only ask),
+  - the bed target `M140 S<n>` as a `gcode_line`, the only one the link sends: `set_bed_temp`, only while the printer is idle and its state fresh,
+  - AMS drying start and stop (`ams_filament_drying`): `dry_ams` (idle printer only), `stop_drying` and the Mini App's drying buttons,
+  - the AMS slot setting `ams_filament_setting`: `load_spool` and the Mini App's slot send, idle printer only.
+
+  Beside them the link sends only the reads `get_version` and `pushall`. Files reach the printer's storage over FTPS: the start press and `upload_to_printer`, which starts nothing.
+- Printer commands not reachable from any tool or button: any other G-code, axis moves, nozzle or chamber heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings.
 - Tool results and Telegram texts carry file and job names only: no server paths, printer address, serial, access code or tokens. Confirmation ids stay out of the log, and the outbox dedupe keys carry a hash of them. `prepare_print` and `request_stop` return the id to the client, but it confirms nothing: presses come only from the service-notify add-in.
 
 ### Not yet checked on the printer
