@@ -336,6 +336,13 @@ def test_rejects_foreign_host_header(h):
     assert r.status_code == 421
 
 
+def test_host_allowlist_from_ipv6_listen():
+    """An IPv6 listen address appears once in brackets in the Host allowlist, never doubled."""
+    allowed = mcp_server._allowed([("::1", 8765), ("192.0.2.10", 8765)])
+    assert allowed.allowed_hosts == ["[::1]:8765", "localhost:8765", "192.0.2.10:8765"]
+    assert "http://[::1]:8765" in allowed.allowed_origins
+
+
 # -- tool list ---------------------------------------------------------------------
 
 
@@ -569,6 +576,71 @@ def test_spool_inventory(h):
 
     missing = h.call_raw("set_spool_weight", spool_id=999, remaining_g=1)
     assert missing["isError"] is True and "no spool 999" in missing["content"][0]["text"]
+
+
+def _error_text(h, tool: str, **arguments) -> str:
+    result = h.call_raw(tool, **arguments)
+    assert result.get("isError"), result
+    return result["content"][0]["text"]
+
+
+def _plain_spool(h, **extra) -> dict:
+    return h.call("add_spool", brand="Elegoo", material="PETG", color_name="Black",
+                  color_hex="#000000", price_uah=550.0, net_g=1000, **extra)
+
+
+@pytest.mark.parametrize("remaining", [1000.5, "inf", "nan", -1])
+def test_set_spool_weight_stays_within_the_spool(h, remaining):
+    """The grams check before a start trusts remaining_g: never above the spool's net, never inf."""
+    spool = _plain_spool(h)
+    assert "remaining_g" in _error_text(h, "set_spool_weight", spool_id=spool["id"], remaining_g=remaining)
+    assert h.call("spools")["spools"][0]["remaining_g"] == 1000
+    assert h.call("set_spool_weight", spool_id=spool["id"], remaining_g=1000)["remaining_g"] == 1000
+
+
+@pytest.mark.parametrize("field, value", [
+    ("price_uah", -1.0), ("price_uah", "inf"), ("price_uah", "nan"),
+    ("net_g", "inf"), ("net_g", "nan"), ("net_g", 0),
+])
+def test_update_spool_refuses_bad_numbers(h, field, value):
+    spool = _plain_spool(h)
+    assert field in _error_text(h, "update_spool", spool_id=spool["id"], **{field: value})
+    listed = h.call("spools")["spools"][0]
+    assert (listed["price_uah"], listed["net_g"]) == (550.0, 1000)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("price_uah", "inf"), ("price_uah", -1.0), ("net_g", "nan"), ("net_g", "inf"),
+])
+def test_add_spool_refuses_bad_numbers(h, field, value):
+    args = {"brand": "Elegoo", "material": "PETG", "color_name": "Black", "color_hex": "#000000",
+            "price_uah": 550.0, "net_g": 1000, field: value}
+    assert field in _error_text(h, "add_spool", **args)
+    assert h.call("spools")["spools"] == []
+
+
+BAD_LABELS = ["Black\nСтоп печати", "Black\rx", "tab\there", "x" * 41, "   ", "a\u2028b"]
+
+
+@pytest.mark.parametrize("field", ["brand", "color_name", "material", "seller", "batch"])
+@pytest.mark.parametrize("value", BAD_LABELS)
+def test_spool_text_is_one_short_line(h, field, value):
+    """Text that reaches Telegram: 1..40 characters, no newline or control character."""
+    spool = _plain_spool(h)
+    text = _error_text(h, "update_spool", spool_id=spool["id"], **{field: value})
+    assert field in text
+    args = {"brand": "Elegoo", "material": "PETG", "color_name": "Black", "color_hex": "#000000",
+            "price_uah": 550.0, "net_g": 1000, field: value}
+    if field == "batch" and not value.strip():
+        return  # add_spool takes a blank batch as none, as before
+    assert field in _error_text(h, "add_spool", **args)
+    assert len(h.call("spools")["spools"]) == 1
+
+
+def test_spool_text_is_stripped_and_kept(h):
+    spool = _plain_spool(h, seller=" Rozetka ", batch=" B-12 ")
+    got = h.call("update_spool", spool_id=spool["id"], color_name="  Jet Black  ", brand="Сунлу")
+    assert (got["color_name"], got["brand"]) == ("Jet Black", "Сунлу")
 
 
 def _line_spool(h, **extra):
@@ -1945,6 +2017,33 @@ def test_create_job_from_3mf_inside_the_root(tmp_path):
                                      {"index": 3, "material": "PLA", "color": "#792B36"}]}
     assert "это не 3MF" in bad
     assert "absolute" in relative
+
+
+def test_create_job_from_3mf_parses_off_the_event_loop(tmp_path, monkeypatch):
+    """A 3MF of up to 256 MB is parsed in a worker thread: presses and the start watch go on."""
+    from test_readymade import build_3mf
+
+    real = mcp_server.create_job_from_3mf_file
+    in_loop = []
+
+    def spy(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            in_loop.append(True)
+        except RuntimeError:
+            in_loop.append(False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_server, "create_job_from_3mf_file", spy)
+    root = tmp_path / "prints"
+    root.mkdir()
+    (root / "paw.3mf").write_bytes(build_3mf(paint={0: "4"}))
+    (tmp_path / "data").mkdir()
+    harness = JobHarness(tmp_path / "data", ready_root=root)
+    with harness.client:
+        assert harness.call("create_job_from_3mf", path=str(root / "paw.3mf"))["name"] == "paw"
+    harness.store.close()
+    assert in_loop == [False]
 
 
 def test_propose_job_takes_slots_for_a_multi_colour_job(jh):

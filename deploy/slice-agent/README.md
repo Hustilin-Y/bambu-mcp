@@ -82,7 +82,7 @@ The service always asks for the `standard` process set: a named set from the con
 uv run slice-agent flatten
 ```
 
-It resolves each preset from `studio_data` and `studio_resources` and writes `machine-<nozzle>.json`, `process-<set>.json` and `filament-<slug>.json` into `profiles_dir`. It checks the machine (bed 256 x 256, height 256, nozzle as configured) and prints `assertions OK`. Then one line per filament:
+It resolves each preset from `studio_data` and `studio_resources` and writes `machine-<nozzle>.json`, `process-<set>.json` and `filament-<slug>-<hash>.json` into `profiles_dir` (the short hash of the exact preset name keeps names with one slug, such as `Bambu PLA Tough` and `Bambu PLA Tough+`, apart). A configured preset still in an older agent's `filament-<slug>.json` is used from there (renamed on first use) until the next flatten removes the old file. It checks the machine (bed 256 x 256, height 256, nozzle as configured) and prints `assertions OK`. Then one line per filament:
 
 ```
 filament Generic PETG @BBL P2S: tray_info_idx=<id> nozzle_temp_min=<C> nozzle_temp_max=<C> material=PETG

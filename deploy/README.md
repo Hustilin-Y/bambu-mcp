@@ -114,7 +114,7 @@ Messages wait in an outbox table in `bambu.db` and are sent in order by one task
 
 ## 6. Register the MCP
 
-Clients connect by IP: the Host allowlist accepts only the `listen` addresses, so a hostname is rejected. The owner types the token.
+Clients connect by IP: the Host allowlist accepts only the `listen` addresses, so a hostname is rejected. A wildcard `listen` entry (`0.0.0.0`, `::`) fails the start: list the real LAN address. An IPv6 entry goes in brackets (`[fd00::10]:8765`). The owner types the token.
 
 Claude Code on the PC:
 

@@ -74,7 +74,7 @@ def test_flatten_on_demand_writes_once_and_reuses(tmp_path, monkeypatch):
     real = profiles._index
     monkeypatch.setattr(profiles, "_index", lambda roots: (calls.append(1), real(roots))[1])
     path = profiles.flatten_filament(cfg, SUNLU)
-    assert path == cfg.profiles_dir / "filament-sunlu-petg-bbl-p2s.json"
+    assert path == profiles.base_file(cfg, SUNLU)
     data = load(path)
     assert data["inherits"] == SUNLU and data["from"] == "User"
     assert data["filament_settings_id"] == [SUNLU]
@@ -87,9 +87,59 @@ def test_flatten_on_demand_writes_once_and_reuses(tmp_path, monkeypatch):
 def test_cached_file_of_another_preset_is_not_reused(tmp_path):
     cfg = make_cfg(tmp_path)
     cfg.profiles_dir.mkdir(parents=True)
-    path = cfg.profiles_dir / "filament-sunlu-petg-bbl-p2s.json"
+    path = profiles.base_file(cfg, SUNLU)
     path.write_text(json.dumps({"inherits": "Sunlu-PETG @BBL P2S"}), encoding="utf-8")  # same slug
     assert load(profiles.flatten_filament(cfg, SUNLU))["inherits"] == SUNLU
+
+
+TOUGH, TOUGH_PLUS = "Bambu PLA Tough @BBL P2S", "Bambu PLA Tough+ @BBL P2S"
+SILK, SILK_PLUS = "Bambu PLA Silk @BBL P2S", "Bambu PLA Silk+ @BBL P2S"
+
+
+def _colliding_cfg(tmp_path) -> AgentConfig:
+    """Real Studio names whose slugs collide: Tough and Tough+, Silk and Silk+."""
+    cfg = make_cfg(tmp_path)
+    sysroot = cfg.studio_data / "system" / "BBL"
+    for name, temp in ((TOUGH, "220"), (TOUGH_PLUS, "230"), (SILK, "225"), (SILK_PLUS, "235")):
+        put(sysroot, "filament", name, inherits="fdm_filament_pet", nozzle_temperature=[temp])
+    return replace(cfg, filaments=[PETG, TOUGH, SILK])
+
+
+def test_names_with_one_slug_get_their_own_files(tmp_path):
+    cfg = _colliding_cfg(tmp_path)
+    assert profiles._slug(TOUGH) == profiles._slug(TOUGH_PLUS) and profiles._slug(SILK) == profiles._slug(SILK_PLUS)
+    profiles.flatten_all(cfg)
+    for configured, other in ((TOUGH, TOUGH_PLUS), (SILK, SILK_PLUS)):
+        assert profiles.base_file(cfg, configured) != profiles.base_file(cfg, other)
+        on_demand = runner.base_path(cfg, other)
+        assert load(on_demand)["inherits"] == other
+        assert load(runner.base_path(cfg, configured))["inherits"] == configured  # not overwritten
+    assert load(runner.base_path(cfg, TOUGH))["nozzle_temperature"] == ["220"]
+
+
+def test_configured_base_keeps_its_older_slug_only_file(tmp_path):
+    """A configured base flattened by an older agent (slug-only file name) keeps the values the
+    owner pinned then: the file moves to the new name, Studio's current presets are not read."""
+    cfg = _colliding_cfg(tmp_path)
+    cfg.profiles_dir.mkdir(parents=True)
+    old = cfg.profiles_dir / f"filament-{profiles._slug(TOUGH)}.json"  # an older agent's name
+    old.write_text(json.dumps({"inherits": TOUGH, "nozzle_temperature": ["218"]}), encoding="utf-8")
+    path = runner.base_path(cfg, TOUGH)
+    assert path == profiles.base_file(cfg, TOUGH) and load(path)["nozzle_temperature"] == ["218"]
+    profiles.flatten_all(cfg)
+    assert not old.exists()  # the next deliberate flatten clears it
+    assert load(path)["nozzle_temperature"] == ["220"]
+
+
+def test_configured_base_never_takes_an_older_file_of_another_preset(tmp_path):
+    """The older slug-only file may hold the colliding preset (the bug this naming fixes): the
+    configured base is flattened from Studio instead."""
+    cfg = _colliding_cfg(tmp_path)
+    cfg.profiles_dir.mkdir(parents=True)
+    old = cfg.profiles_dir / f"filament-{profiles._slug(TOUGH)}.json"
+    old.write_text(json.dumps({"inherits": TOUGH_PLUS, "nozzle_temperature": ["230"]}), encoding="utf-8")
+    path = runner.base_path(cfg, TOUGH)
+    assert load(path)["inherits"] == TOUGH and load(path)["nozzle_temperature"] == ["220"]
 
 
 @pytest.mark.parametrize("name", ["Nope PETG @BBL P2S", "Broken @BBL P2S"])
@@ -109,7 +159,7 @@ def test_flatten_all_drops_stale_on_demand_bases(tmp_path):
     on_demand = profiles.flatten_filament(cfg, SUNLU)
     profiles.flatten_all(cfg)
     assert not on_demand.exists()  # rebuilt from the current Studio presets on the next use
-    assert (cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json").is_file()
+    assert (profiles.base_file(cfg, PETG)).is_file()
 
 
 # -- runner --------------------------------------------------------------------------------
@@ -131,7 +181,7 @@ def recorded_argv(cfg):
         str(cfg.studio_exe), "--slice", "0", "--arrange", "1", "--orient", "0",
         "--curr-bed-type", "Textured PEI Plate",
         "--load-settings", f"{prof / 'machine-0.4.json'};{prof / 'process-standard.json'}",
-        "--load-filaments", str(prof / "filament-generic-petg-bbl-p2s.json"),
+        "--load-filaments", str(profiles.base_file(cfg, PETG)),
         "--export-3mf", "part-j1-p1.gcode.3mf", "--outputdir", str(cfg.sliced_dir), str(Path("C:/in/part.3mf")),
     ]
 
@@ -153,7 +203,7 @@ def test_single_with_override_loads_the_work_copy(tmp_path):
 def test_any_suffix_base_passes_the_name_check(tmp_path):
     cfg = make_cfg(tmp_path)
     argv = cmd(cfg, filament=SUNLU)
-    assert argv[argv.index("--load-filaments") + 1] == str(cfg.profiles_dir / "filament-sunlu-petg-bbl-p2s.json")
+    assert argv[argv.index("--load-filaments") + 1] == str(profiles.base_file(cfg, SUNLU))
     for bad in ("Other", X1C):
         with pytest.raises(ValueError, match="unknown filament"):
             cmd(cfg, filament=bad)
@@ -186,7 +236,7 @@ def test_multi_with_a_null_entry_keeps_the_plain_base(tmp_path):
     one, two = runner.write_filament_copies(
         cfg, [PETG, SUNLU], [None, {"filament_flow_ratio": 0.9}], [None, "BMCP S"], ["#ffffff", "#792B36"], work,
     )
-    plain = load(cfg.profiles_dir / "filament-generic-petg-bbl-p2s.json")
+    plain = load(profiles.base_file(cfg, PETG))
     assert load(one) == {**plain, "filament_colour": ["#FFFFFF"]}
     second = load(two)
     assert second["filament_flow_ratio"] == ["0.9"] and second["name"] == "BMCP S"
@@ -311,7 +361,7 @@ def test_on_demand_base_and_overrides_reach_the_slicer(tmp_path):
     assert call["filament"] == SUNLU
     assert call["filament_overrides"] == ({"filament_flow_ratio": 0.97},)
     assert call["filament_names"] == ("BMCP S",)
-    assert (cfg.profiles_dir / "filament-sunlu-petg-bbl-p2s.json").is_file()
+    assert (profiles.base_file(cfg, SUNLU)).is_file()
 
 
 def test_without_the_new_fields_the_slicer_call_is_todays(tmp_path):

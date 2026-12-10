@@ -14,9 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import secrets
-import signal
 import subprocess
 import sys
 import time
@@ -26,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from slice_agent import runner
 from slice_agent.models import MANIFEST_SUFFIX, PREVIEW_SUFFIX, ModelFile, model_id
 
 log = logging.getLogger(__name__)
@@ -168,23 +167,11 @@ def run_process(argv: list[str], cwd: Path, timeout_s: float) -> tuple[int | Non
         output, _ = proc.communicate(timeout=timeout_s)
         return proc.returncode, output or ""
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        runner.kill_tree(proc)  # taskkill by absolute path, as for a slice
         with contextlib.suppress(subprocess.TimeoutExpired):
             output, _ = proc.communicate(timeout=10)
             return None, output or ""
         return None, ""
-
-
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if sys.platform == "win32":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],  # noqa: S603, S607
-                           capture_output=True, timeout=10, check=False)
-    else:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    with contextlib.suppress(OSError):
-        proc.kill()
 
 
 @dataclass

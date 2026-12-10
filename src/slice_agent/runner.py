@@ -20,6 +20,7 @@ from bambu_profiles.filament_keys import check_values, preset_values
 from slice_agent import layer_temps as layer_temps_module
 from slice_agent.config import AgentConfig
 from slice_agent.profiles import (
+    adopt_legacy_base,
     base_file,
     flatten_filament,
     preset_suffix,
@@ -169,8 +170,17 @@ def check_filament_name(cfg: AgentConfig, name: str) -> None:
 
 
 def base_path(cfg: AgentConfig, name: str) -> Path:
-    """The flattened base: a configured one as ``slice-agent flatten`` wrote it, others on demand."""
-    return base_file(cfg, name) if name in cfg.filaments else flatten_filament(cfg, name)
+    """The flattened base: a configured one as ``slice-agent flatten`` wrote it, others on demand.
+
+    A configured one without its file yet (flattened by an agent that named files by slug only)
+    takes that older file when it holds this preset, else it is flattened on demand.
+    """
+    if name not in cfg.filaments:
+        return flatten_filament(cfg, name)
+    path = base_file(cfg, name)
+    if not path.is_file() and not adopt_legacy_base(cfg, name):
+        flatten_filament(cfg, name)
+    return path
 
 
 def check_filaments(cfg: AgentConfig, filaments: Sequence[str], colors: Sequence[str]) -> None:

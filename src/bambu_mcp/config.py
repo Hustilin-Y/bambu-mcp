@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -108,6 +109,33 @@ def _prefixed(env: dict[str, str], prefix: str) -> dict[str, str]:
     return {k[len(prefix):].lower(): v for k, v in env.items() if k.startswith(prefix) and len(k) > len(prefix) and v}
 
 
+def _listen_entry(item: object) -> tuple[str, int]:
+    """``host:port`` (an IPv6 host in brackets, ``[::1]:8765``) as (host without brackets, port).
+
+    A wildcard address is refused: the Host allowlist is built from these addresses, so a client
+    would have to send ``Host: 0.0.0.0``, and every real one would be refused.
+    """
+    text = str(item)
+    if text.startswith("["):
+        host, sep, port = text[1:].partition("]:")
+        if "]" in host or "[" in host:
+            sep = ""
+    else:
+        host, sep, port = text.rpartition(":")
+    if not sep or not host or not port.isascii() or not port.isdigit():
+        raise ValueError(f"listen entries must look like 'host:port' or '[ipv6]:port', got {item!r}")
+    try:
+        unspecified = ipaddress.ip_address(host).is_unspecified
+    except ValueError:  # a host name
+        unspecified = False
+    if unspecified:
+        raise ValueError(
+            f"listen entry {item!r} is a wildcard address: list the real LAN address of the server "
+            "(and 127.0.0.1:8765 for local clients), the Host allowlist is built from these entries"
+        )
+    return host, int(port)
+
+
 def _default_listen() -> list[tuple[str, int]]:
     # Loopback only: a LAN address is set in config.toml (deploy/README.md).
     return [("127.0.0.1", 8765)]
@@ -186,12 +214,7 @@ class Settings:
 
         listen = defaults.listen
         if "listen" in raw:
-            listen = []
-            for item in raw["listen"]:
-                host, sep, port = str(item).rpartition(":")
-                if not sep or not host or not port.isdigit():
-                    raise ValueError(f"listen entries must look like 'host:port', got {item!r}")
-                listen.append((host, int(port)))
+            listen = [_listen_entry(item) for item in raw["listen"]]
 
         power_w = {k: float(v) for k, v in raw.get("power_w", profile.power_w).items()}
         if "PLA" not in power_w:

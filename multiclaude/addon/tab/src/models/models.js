@@ -7,14 +7,24 @@ export const SOURCE_CHIPS = [["all", "Все"], ["server", "Сервер"], ["pc
 export const SOURCE_WORDS = { server: "сервер", pc: "с ПК", job: "задание" };
 const THUMBS_ASKED = 12;  // names in one thumbs request (the router's limit)
 
+/* What a derived preview is (the service's `derived`): `cad.py build` of its folder never makes it printable. */
+export const DERIVED_NOTES = {
+  piece: "Это кусок модели. Собрать и напечатать можно всю модель, её карточка рядом.",
+  assembly: "Это вид сборки, его не печатают.",
+  names: "Это список имён, его собирает ассистент.",
+  probe: "Это проба, её собирает ассистент.",
+};
+
 /* The catalog with where each model comes from and what it takes to print it: a job at once, a build on the PC
- * first, or the assistant. tasks: the snapshot's running builds and job creations by model id. null: not read yet. */
+ * first, the assistant, or nothing here (a derived preview). tasks: the snapshot's running builds and job creations
+ * by model id. null: not read yet. */
 export function modelsOf(models, tasks = {}) {
   if (!Array.isArray(models)) return null;
   return models.map((m) => ({
     ...m,
     badge: m.source === "pc" && m.synced_at ? `с ПК, синхронизировано ${clock(m.synced_at)}` : SOURCE_WORDS[m.source] || m.source,
-    next: m.source === "job" ? null : m.printable ? "job" : m.source === "pc" ? "build" : "assistant",
+    next: m.source === "job" ? null : m.printable ? "job" : DERIVED_NOTES[m.derived] ? "derived"
+      : m.source === "pc" ? "build" : "assistant",
     task: tasks?.[m.id] || null,
   }));
 }

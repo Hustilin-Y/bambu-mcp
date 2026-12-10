@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SOURCE_CHIPS, SOURCE_WORDS, catalogAfterPush, createCatalog, createModelThumbs, cutNote, emptyText, filterModels,
-  modelsOf, thumbName,
+  DERIVED_NOTES, modelsOf, thumbName,
 } from "../../multiclaude/addon/tab/src/models/models.js";
 import { modelsOf as detailModelsOf } from "../../multiclaude/addon/tab/src/detail/detail.js";
 import { ICON_NAMES } from "../../multiclaude/addon/tab/src/icons.js";
@@ -27,6 +27,15 @@ test("modelsOf is one function, the detail's is the same", () => {
   assert.equal(detailModelsOf, modelsOf);
   assert.equal(modelsOf(null), null);
   assert.equal(modelsOf(MODELS)[1].badge.startsWith("с ПК, синхронизировано "), true);
+});
+
+test("a derived preview offers no build: it says what it is instead (piece, assembly, names, probe)", () => {
+  const derived = (kind, extra = {}) => ({ ...MODELS[1], id: `p-${kind}`, derived: kind, printable: false, ...extra });
+  const models = modelsOf([derived("piece"), derived("assembly"), derived("names"), derived("probe"),
+    derived("odd"), derived("piece", { printable: true }), { ...MODELS[0], derived: "assembly" }]);
+  assert.deepEqual(models.map((m) => m.next), ["derived", "derived", "derived", "derived", "build", "job", "derived"]);
+  for (const kind of ["piece", "assembly", "names", "probe"]) assert.ok(DERIVED_NOTES[kind], kind);
+  assert.ok(!Object.values(DERIVED_NOTES).some((t) => /[—;]/.test(t)));
 });
 
 test("filterModels matches name or folder, any case, trimmed, in catalog order", () => {

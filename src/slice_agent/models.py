@@ -11,13 +11,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from bambu_mcp.manifest import MAX_MANIFEST_BYTES
 
 PREVIEW_SUFFIX = ".preview.bin"
 PATTERNS = ("*/out/*" + PREVIEW_SUFFIX, "*/*/out/*" + PREVIEW_SUFFIX)
 MANIFEST_SUFFIX = ".print.json"
-MANIFEST_MAX = 64 * 1024
+MANIFEST_MAX = MAX_MANIFEST_BYTES  # bambu-service's intake cap: a manifest it takes is listed printable
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -32,6 +34,32 @@ class ModelFile:
     preview_bytes: int
     manifest: Path | None = None  # out/<name>.print.json when it reads as a manifest: the model is printable
     file_sha256: str | None = None  # the 3MF's sha256 the manifest names
+    # What a preview `cad.py build <folder>` does not make printable: "piece" (<name>-<piece> beside
+    # <name>), "assembly" (<name>.assembly), "names" (<name>-names) or "probe" (<name>-probe). None: the model.
+    derived: str | None = None
+
+
+DERIVED_BUILD_NOTES = {
+    "piece": "a piece of a model in pieces: build the whole model, its manifest is <name>.print.json",
+    "assembly": "an assembly preview: it is never printed",
+    "names": "a name list: `cad.py names` writes its manifest, not a build",
+    "probe": "a probe: `cad.py probe` writes its manifest, not a build",
+}
+
+
+def derived_kind(name: str, siblings: set[str], kit_folder: bool) -> str | None:
+    """What kind of derived preview ``name`` is (see ``ModelFile.derived``), None for a model's own.
+    ``siblings``: the preview names in the same out folder. A kit folder has no pieces: `cad.py kit`
+    builds every kit in it, whatever its name."""
+    if name.endswith(".assembly"):
+        return "assembly"
+    if name.endswith("-names"):
+        return "names"
+    if name.endswith("-probe"):
+        return "probe"
+    if not kit_folder and any(name.startswith(other + "-") for other in siblings if other != name):
+        return "piece"
+    return None
 
 
 def model_id(relative: str) -> str:
@@ -70,6 +98,14 @@ def scan_models(root: Path | None) -> list[ModelFile]:
                 preview_bytes=stat.st_size,
                 **_manifest(real.with_name(name + MANIFEST_SUFFIX)),
             )
+    by_out: dict[str, set[str]] = {}
+    for relative, m in found.items():
+        by_out.setdefault(str(Path(relative).parent), set()).add(m.name)
+    for relative, m in found.items():
+        kit_folder = (base / m.folder / "kit.py").is_file()
+        kind = derived_kind(m.name, by_out[str(Path(relative).parent)], kit_folder)
+        if kind is not None:
+            found[relative] = replace(m, derived=kind)
     return sorted(found.values(), key=lambda m: m.built_at, reverse=True)
 
 

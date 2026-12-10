@@ -431,3 +431,32 @@ def test_roles_default_setting(tmp_path):
     toml.write_text('roles_default = "yes"\n')
     with pytest.raises(ValueError, match="roles_default"):
         Settings.load(toml)
+
+
+@pytest.mark.parametrize("entry, parsed", [
+    ("[::1]:8765", ("::1", 8765)),
+    ("[fd00::10]:9000", ("fd00::10", 9000)),
+    ("::1:8765", ("::1", 8765)),
+    ("192.0.2.10:8765", ("192.0.2.10", 8765)),
+])
+def test_listen_ipv6_in_brackets(tmp_path, entry, parsed):
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    assert Settings.load(toml).listen == [parsed]
+
+
+@pytest.mark.parametrize("entry", ["0.0.0.0:8765", "[::]:8765", ":::8765", "[0:0::0]:8765"])
+def test_listen_refuses_wildcard_addresses(tmp_path, entry):
+    """The Host allowlist is built from the listen addresses: a wildcard would refuse every client."""
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    with pytest.raises(ValueError, match="real LAN address"):
+        Settings.load(toml)
+
+
+@pytest.mark.parametrize("entry", ["[::1:8765", "[::1]8765", "[]:8765", "[::1]:", "host:http"])
+def test_listen_refuses_malformed_entries(tmp_path, entry):
+    toml = tmp_path / "config.toml"
+    toml.write_text(f'listen = ["{entry}"]\n')
+    with pytest.raises(ValueError, match="listen entries"):
+        Settings.load(toml)

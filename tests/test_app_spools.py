@@ -73,9 +73,18 @@ def test_unknown_material_422(api):
 
 
 @pytest.mark.parametrize("bad", [{"brand": ""}, {"color_hex": "blue"}, {"price": -1}, {"net_g": 0},
-                                 {"net_g": 20000}, {"color_name": "x" * 41}])
+                                 {"net_g": 20000}, {"color_name": "x" * 41}, {"color_name": "Black\nСтоп"},
+                                 {"brand": "a\tb"}])
 def test_create_refuses_odd_fields(api, bad):
     assert api.post("/v1/spools", headers=APP, json={**PETG, **bad}).status_code == 422
+
+
+@pytest.mark.parametrize("bad", [{"seller": "Rozetka\nx"}, {"seller": "x" * 41}, {"batch": "B1\rB2"},
+                                 {"color_name": "a\u2028b"}])
+def test_edit_refuses_text_off_one_line(api, bad):
+    """The spool's text reaches Telegram: 1..40 characters on one line, as the MCP tools check."""
+    spool = create(api)
+    assert api.post(f"/v1/spools/{spool['id']}", headers=APP, json=bad).status_code == 422
 
 
 def test_edit_spool_fields_and_material(api):

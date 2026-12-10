@@ -31,7 +31,8 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   `<account>/filament/<name>.json` (studio_presets.export). 200 {name, account, file}, 400
   {"error": "bad filament override: <key>..."} for a bad value, 409 {"error": "export_refused", detail}
   when the name is not `BMCP *`, the account folder is ambiguous or missing, the target is not an own
-  BMCP preset or the base does not resolve, 422 for a malformed body. Nothing is written on a refusal.
+  BMCP preset or the base does not resolve, 409 {"error": "busy", detail} while a slice runs, 422 for
+  a malformed body. Nothing is written on a refusal.
 - GET /sliced/{name}: a sliced file from sliced_dir, only names the agent itself produces.
 - GET /sliced/{name}/plate/{n}.png: the plate preview inside that file.
 - GET /toolpaths/{name}: the toolpaths of a sliced file, `<out>.toolpath.bin`, built on the first request
@@ -74,7 +75,7 @@ from starlette.routing import Route
 from bambu_mcp.manifest import NAME_RE
 from bambu_profiles.filament_keys import FilamentKeyError, check_values
 from slice_agent.build import BuildBusy, BuildRunner, ProcessRun, calibration_command, run_process
-from slice_agent.models import ModelFile, read_manifest, scan_models
+from slice_agent.models import DERIVED_BUILD_NOTES, ModelFile, read_manifest, scan_models
 from slice_agent.compile import Directive, parse_directive, write_work_copy
 from slice_agent.config import AgentConfig, load_config
 from slice_agent.lease import PC_AGENT_URL, RENEW_S, Lease
@@ -617,6 +618,8 @@ class SliceAgent:
             or not isinstance(body.get("values", {}), dict)
         ):
             return _error(422, "bad_request", detail="expected {name: str, base: str, values: object}")
+        if not self.busy.acquire(blocking=False):  # the export flattens its base into profiles_dir
+            return _error(409, "busy", detail="a slice is running, try again when it is done")
         try:
             path = await anyio.to_thread.run_sync(
                 studio_presets.export, self.cfg, body["name"], body["base"], body.get("values", {})
@@ -625,6 +628,8 @@ class SliceAgent:
             return _error(400, _detail(f"bad filament override: {e}"), detail=_detail(str(e)))
         except ValueError as e:
             return _error(409, "export_refused", detail=_detail(self.redact(str(e))))
+        finally:
+            self.busy.release()
         return JSONResponse({"name": body["name"], "account": path.parent.parent.name, "file": path.name})
 
     def _failed(self, detail: str, log_tail: str) -> dict:
@@ -682,7 +687,7 @@ class SliceAgent:
             **({"layer_temps": job.layer_temps} if job.layer_temps else {}),
         )
         if final is None:
-            if run.error_string and run.error_string.lower() != "success":
+            if run.error_string and run.error_string.rstrip(".").lower() != "success":  # Studio: "Success."
                 detail = run.error_string
             elif run.return_code:
                 detail = f"exit code {run.return_code}"
@@ -755,7 +760,7 @@ class SliceAgent:
         return JSONResponse({"models": [
             {"id": m.id, "name": m.name, "folder": m.folder, "built_at": m.built_at,
              "preview_bytes": m.preview_bytes, "has_png": m.png is not None,
-             "printable": m.manifest is not None, "file_sha256": m.file_sha256}
+             "printable": m.manifest is not None, "file_sha256": m.file_sha256, "derived": m.derived}
             for m in found
         ]})
 
@@ -776,6 +781,8 @@ class SliceAgent:
         # sibling would be put at risk, so a kit folder builds only while none of its kits prints.
         if model.manifest is not None or kit and any(m.folder == model.folder and m.manifest for m in found):
             return _error(409, "printable", detail="the model (or a kit beside it) has a print manifest already")
+        if model.derived is not None:  # the build would write another model's manifest, never this one's
+            return _error(409, "not_buildable", detail=DERIVED_BUILD_NOTES[model.derived])
         try:
             build_id = self.builds.start(model)
         except BuildBusy:

@@ -213,6 +213,7 @@ def _create_locked(
         # Windows drops trailing dots and spaces and ignores case.
         if manifest.file.rstrip(". ").lower() == MANIFEST_NAME:
             raise JobError(f"manifest file may not be named {MANIFEST_NAME}")
+        _refuse_failed_checks(manifest)
         file_bytes = read_file(manifest)
         if len(file_bytes) > MAX_FILE_BYTES:
             raise JobTooLarge(f"{manifest.file} is too large (max {_size(MAX_FILE_BYTES)})")
@@ -247,6 +248,17 @@ def _create_locked(
     job = store.job(job_id)
     assert job is not None
     return job
+
+
+def _refuse_failed_checks(manifest: Manifest) -> None:
+    """A model cad-workshop marked ``checks.failed`` (the whole model or one kit plate) is not printed."""
+    where = ""
+    if manifest.checks.get("failed") is not True:
+        failed = [p.index for p in manifest.plates if p.checks.get("failed") is True]
+        if not failed:
+            return
+        where = " (plate " + ", ".join(str(i) for i in failed) + ")"
+    raise JobError(f"the model failed its checks in cad-workshop{where}: fix and rebuild")
 
 
 def create_job_from_bytes(
@@ -482,6 +494,9 @@ def ready_job_parts(data: bytes, original_name: str, name: str | None = None) ->
         info, clean = read_and_clean_3mf(data)
     except ReadyError as exc:
         raise JobError(exc.text) from None
+    except ValueError as exc:  # a malformed value the reader did not name: a refusal, never a traceback
+        log.warning("ready 3MF %s refused: %s", original_name, exc)
+        raise JobError("файл 3MF испорчен: в нём неверное значение") from None
     title = name or Path(original_name).stem
     file = f"{ascii_name(title)}.3mf"
     manifest = manifest_for(
