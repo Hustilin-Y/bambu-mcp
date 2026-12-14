@@ -96,6 +96,7 @@ Every tool declares all four MCP hints (read-only, destructive, idempotent, open
 | `upload_to_printer` | copies a checked, sliced job to the printer's storage, starts nothing: for cloud mode |
 | `pause_print` | pauses, only while `RUNNING` |
 | `set_bed_temp` | the bed target as `M140`, 0 to 110 °C, 0 = off, only while the printer is idle (`IDLE`, `FINISH` or `FAILED`) with a fresh state: the one `gcode_line` the link sends |
+| `set_print_speed` | the running or paused print's speed level as `print_speed`: `silent` 50 %, `standard` 100 %, `sport` 124 %, `ludicrous` 166 %, for this print only |
 | `dry_ams` | starts drying an AMS unit, idle printer only |
 | `stop_drying` | stops drying an AMS unit |
 | `request_stop` | sends the stop confirmation, stops nothing |

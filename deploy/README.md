@@ -276,6 +276,7 @@ The service never deletes anything from the stick. Every printed file stays at i
   - `resume`: the owner's Resume button and the auto resume above,
   - `stop`, only on the owner's press on "Да, остановить" (`request_stop` and the stop button only ask),
   - the bed target `M140 S<n>` as a `gcode_line`, the only one the link sends: `set_bed_temp`, only while the printer is idle and its state fresh,
+  - the speed level `print_speed` with param `"1"`..`"4"`: `set_print_speed`, only while a print is `RUNNING` or `PAUSE` and the state fresh,
   - AMS drying start and stop (`ams_filament_drying`): `dry_ams` (idle printer only), `stop_drying` and the Mini App's drying buttons,
   - the AMS slot setting `ams_filament_setting`: `load_spool` and the Mini App's slot send, idle printer only.
 
