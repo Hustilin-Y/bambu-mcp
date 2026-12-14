@@ -4,10 +4,10 @@ The only network path to the printer. It sends the two read commands in
 ``READ_COMMANDS``, since phase 2 ``ams_filament_setting`` built by ``tray_setting``
 (AMS slot material and colour), and since phase 3 ``project_file`` built by
 ``project_file``, ``PAUSE_PRINT``, ``RESUME_PRINT`` and ``STOP_PRINT``,
-``ams_filament_drying`` built by ``drying_setting`` and ``drying_stop``, and one
+``ams_filament_drying`` built by ``drying_setting`` and ``drying_stop``, one
 ``gcode_line``: ``M140 S<n>`` built by ``bed_temp_setting`` (the bed target, as Handy
-and Studio set it). Every write is checked structurally before it is published: exact key
-set, exact types, rebuilt and compared as JSON. Any other ``gcode_line`` and
+and Studio set it), and ``print_speed`` built by ``speed_setting`` (the speed level).
+Every write is checked structurally before it is published: exact key set, exact types, rebuilt and compared as JSON. Any other ``gcode_line`` and
 everything else are refused.
 Nothing is published until the peer is verified as the configured printer, and
 no write is ever retried or replayed.
@@ -79,6 +79,9 @@ STOP_PRINT: Final = {"print": {"sequence_id": "0", "command": "stop", "param": "
 # The bed target, as Bambu Studio's and Handy's temperature field sends it. The only gcode_line allowed.
 GCODE_LINE: Final = "gcode_line"
 BED_TEMP_RANGE: Final = (0, 110)  # 0 turns the bed heater off; the P2S bed reaches 110 C
+# The speed level of the running print, as Handy and ha-bambulab send it: param "1".."4".
+PRINT_SPEED: Final = "print_speed"
+SPEED_LEVELS: Final = {1: "silent", 2: "standard", 3: "sport", 4: "ludicrous"}
 PROJECT_FILE: Final = "project_file"
 GCODE_3MF_SUFFIX: Final = ".gcode.3mf"
 PLATES: Final = range(1, 51)
@@ -500,13 +503,34 @@ def _is_bed_temp(payload: Any) -> bool:
     return _same_json(rebuilt, payload)
 
 
+def speed_setting(level: int) -> dict:
+    """``print_speed`` with ``level`` 1 silent (50 %), 2 standard (100 %), 3 sport (124 %), 4 ludicrous (166 %)."""
+    if not (_is_int(level) and level in SPEED_LEVELS):
+        raise ValueError(f"speed level must be a whole number {min(SPEED_LEVELS)}..{max(SPEED_LEVELS)}")
+    return {"print": {"sequence_id": "0", "command": PRINT_SPEED, "param": str(level)}}
+
+
+def _is_speed(payload: Any) -> bool:
+    """True only for a payload ``speed_setting`` builds itself."""
+    body = payload.get("print") if isinstance(payload, dict) and set(payload) == {"print"} else None
+    if not isinstance(body, dict) or body.get("command") != PRINT_SPEED or not isinstance(body.get("param"), str):
+        return False
+    if not re.fullmatch(r"[1-9]", body["param"], re.ASCII):
+        return False
+    try:
+        rebuilt = speed_setting(int(body["param"]))
+    except ValueError:
+        return False
+    return _same_json(rebuilt, payload)
+
+
 def _is_allowed(payload: Any, profile: PrinterProfile) -> bool:
     """The whole write allowlist: the reads, a tray setting, project_file, pause, resume,
-    stop, AMS drying start and stop, each as built for ``profile``, and the bed target."""
+    stop, AMS drying start and stop, each as built for ``profile``, the bed target and the speed level."""
     if any(_same_json(payload, fixed) for fixed in (*READ_COMMANDS, PAUSE_PRINT, RESUME_PRINT, STOP_PRINT)):
         return True
     return (_is_tray_setting(payload, profile) or _is_project_file(payload, profile)
-            or _is_drying(payload, profile) or _is_bed_temp(payload))
+            or _is_drying(payload, profile) or _is_bed_temp(payload) or _is_speed(payload))
 
 
 class LinkStatus(Enum):
@@ -753,6 +777,13 @@ class PrinterLink:
         log.info("sent bed target %d C", target)
         return payload
 
+    def set_speed(self, level: int) -> dict:
+        """Set the running print's speed level (1..4, ``SPEED_LEVELS``). Returns the payload. Never retried."""
+        payload = speed_setting(level)
+        self._send_once(payload)
+        log.info("sent print speed %d (%s)", level, SPEED_LEVELS[level])
+        return payload
+
     def pause(self) -> None:
         """Pause the running print. ``PrinterNotConnected`` when nothing was sent."""
         self._send_once(PAUSE_PRINT)
@@ -785,8 +816,8 @@ class PrinterLink:
         """Publish an allowed payload. False when the link is not verified or paho refuses it."""
         if not _is_allowed(payload, self._profile):
             raise ValueError(
-                "only the read commands, a valid tray setting, project_file, pause, resume, stop, AMS drying"
-                " and the bed target may be sent"
+                "only the read commands, a valid tray setting, project_file, pause, resume, stop, AMS drying,"
+                " the bed target and the speed level may be sent"
             )
         if not self._verified:
             log.debug("printer link not verified, request dropped")

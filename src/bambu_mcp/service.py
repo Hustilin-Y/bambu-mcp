@@ -149,6 +149,7 @@ from bambu_mcp.printer.link import (
     TASK_ID_RE,
     LinkStatus,
     PrinterLink,
+    SPEED_LEVELS,
     PrinterNotConnected,
     print_flags_sent,
 )
@@ -421,6 +422,8 @@ class Link(Protocol):
     def resume(self) -> None: ...
 
     def set_bed_temp(self, target: int) -> dict: ...
+
+    def set_speed(self, level: int) -> dict: ...
 
     def dry(self, ams: int, filament: str, temp: int, hours: int, cooling_temp: int) -> dict: ...
 
@@ -4890,6 +4893,34 @@ class Service:
             raise ControlRefused("the printer link is not connected, nothing was sent") from None
         log.info("bed target %d C sent", target)
         return {"target_c": target, "bed_c": state.bed_temp, "state": state.gcode_state}
+
+    async def set_print_speed(self, level: int) -> dict[str, Any]:
+        """Set the speed level of the current print (1 silent .. 4 ludicrous), sent once.
+
+        Only while ``RUNNING`` or ``PAUSE`` with a fresh state: the printer keeps the level for this
+        print only. Raises ``ControlRefused`` (English) when nothing was sent.
+        """
+        if not self.state_fresh:
+            await self._refresh_state()
+        link = self._control_link()  # refuses a stale state too
+        state = self._state
+        if state.gcode_state not in ("RUNNING", "PAUSE"):
+            raise ControlRefused(
+                f"the printer is {state.gcode_state}: the speed is set only while RUNNING or PAUSE, nothing was sent"
+            )
+        try:
+            link.set_speed(level)
+        except ValueError as exc:
+            raise ControlRefused(f"{exc}, nothing was sent") from None
+        except PrinterNotConnected:
+            raise ControlRefused("the printer link is not connected, nothing was sent") from None
+        log.info("print speed %d sent", level)
+        return {
+            "level": SPEED_LEVELS[level],
+            "was": SPEED_LEVELS.get(state.speed_level) if state.speed_level is not None else None,
+            "state": state.gcode_state,
+            "remaining_min_before": state.remaining_min,
+        }
 
     async def request_stop(self) -> StopRequest:
         """Send the stop confirmation for the current print to Telegram. Stops nothing itself.

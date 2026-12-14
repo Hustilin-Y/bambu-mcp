@@ -3232,6 +3232,15 @@ class PrintLink(FakeLink):
             raise PrinterNotConnected("printer link is not connected, nothing was sent")
         self.events.append("pause")
 
+    def set_speed(self, level: int) -> dict:
+        if self.refuse:
+            raise PrinterNotConnected("printer link is not connected, nothing was sent")
+        from bambu_mcp.printer.link import speed_setting
+
+        payload = speed_setting(level)  # ValueError out of range, as the real link
+        self.events.append(f"speed:{level}")
+        return payload
+
     def set_bed_temp(self, target: int) -> dict:
         if self.refuse:
             raise PrinterNotConnected("printer link is not connected, nothing was sent")
@@ -4099,6 +4108,46 @@ async def test_bed_temp_only_while_no_print_runs(harness):
         await service.set_bed_temp(55)
     assert "not connected" in str(info.value)
     assert harness.events.count("bed:55") == 1
+
+
+async def test_print_speed_only_while_a_print_runs_or_pauses(harness):
+    service, _job, printer = await print_harness(harness)
+    link = harness.links[-1]
+    for state in ("IDLE", "PREPARE", "FINISH"):
+        await running(harness, printer, state=state)
+        with pytest.raises(ControlRefused) as info:
+            await service.set_print_speed(2)
+        assert state in str(info.value) and "nothing was sent" in str(info.value)
+    assert not any(event.startswith("speed:") for event in harness.events)
+    printer["print"].update(spd_lvl=1, spd_mag=50, mc_remaining_time=1042)
+    await running(harness, printer)
+    result = await service.set_print_speed(2)
+    assert result == {"level": "standard", "was": "silent", "state": "RUNNING", "remaining_min_before": 1042}
+    await running(harness, printer, state="PAUSE")
+    assert (await service.set_print_speed(1))["level"] == "silent"
+    assert [e for e in harness.events if e.startswith("speed:")] == ["speed:2", "speed:1"]
+    with pytest.raises(ControlRefused) as info:
+        await service.set_print_speed(5)
+    assert "nothing was sent" in str(info.value)
+    link.refuse = True
+    with pytest.raises(ControlRefused) as info:
+        await service.set_print_speed(2)
+    assert "not connected" in str(info.value)
+    assert harness.events.count("speed:2") == 1
+
+
+async def test_print_speed_reads_the_printer_again_after_a_reconnect(harness):
+    """A RUNNING seen before a link drop is not trusted: the print may have finished meanwhile."""
+    service, _job, printer = await print_harness(harness)
+    await running(harness, printer)
+    await _status(harness, LinkStatus.DISCONNECTED)
+    printer["print"]["gcode_state"] = "FINISH"  # the printer's answer to the next pushall
+    await _status(harness, LinkStatus.CONNECTED)
+    assert not service.state_fresh
+    with pytest.raises(ControlRefused) as info:
+        await service.set_print_speed(2)
+    assert "nothing was sent" in str(info.value)
+    assert not any(event.startswith("speed:") for event in harness.events)
 
 
 async def test_bed_temp_refused_outside_the_idle_states(harness):

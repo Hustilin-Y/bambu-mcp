@@ -82,6 +82,7 @@ TOOL_NAMES = {
     "prepare_print",
     "pause_print",
     "set_bed_temp",
+    "set_print_speed",
     "request_stop",
     "dry_ams",
     "stop_drying",
@@ -112,7 +113,7 @@ TOOL_NAMES = {
     "price_history",
 }
 DESTRUCTIVE_TOOLS = {
-    "prepare_print", "pause_print", "set_bed_temp", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
+    "prepare_print", "pause_print", "set_bed_temp", "set_print_speed", "request_stop", "load_spool", "dry_ams", "stop_drying", "remove_catalogue_line",
     "remove_price_link",
     # They replace what cannot be got back: the plate type's only reference frame, a same-named
     # BMCP preset in Studio, a same-named file on the printer's storage, the owner's explicit
@@ -226,6 +227,12 @@ class FakeService:
 
         self.calls.append(("check_plate", plate_type))
         return PlateVerdict("occupied", None, 40.0, 2.0, (0, 0), ((9, 5),)), self.plate_frame
+
+    async def set_print_speed(self, level: int) -> dict:
+        self.calls.append(("set_print_speed", level))
+        if self.control_error is not None:
+            raise self.control_error
+        return {"level": "standard", "was": "silent", "state": "RUNNING", "remaining_min_before": 1042}
 
     async def set_bed_temp(self, target: int) -> dict:
         self.calls.append(("set_bed_temp", target))
@@ -372,7 +379,7 @@ def test_lists_exact_tool_names(h):
 IDEMPOTENT_WRITES = {
     "update_spool", "set_spool_weight", "map_slot", "load_spool", "set_default_plate",
     "set_tariff", "set_amortization", "set_currency", "set_country", "update_print",
-    "reset_settings", "pause_print", "set_bed_temp", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
+    "reset_settings", "pause_print", "set_bed_temp", "set_print_speed", "stop_drying", "mark_dried", "add_catalogue_line", "set_spool_tare",
     "remove_catalogue_line", "calibration_set_active", "export_presets",
     "calibration_run_cancel", "studio_presets_scan",
 }
@@ -489,6 +496,19 @@ def test_set_bed_temp_tool(h):
     h.service.control_error = ControlRefused("the printer is RUNNING: the print's G-code sets the bed")
     refused = h.call_raw("set_bed_temp", target=55)
     assert refused.get("isError") is True and "RUNNING" in refused["content"][0]["text"]
+
+
+def test_set_print_speed_tool(h):
+    sent = h.call("set_print_speed", level="standard")
+    assert sent == {"sent": "print_speed", "level": "standard", "was": "silent", "state": "RUNNING",
+                    "remaining_min_before": 1042}
+    assert h.call("set_print_speed", level="ludicrous")["sent"] == "print_speed"
+    assert h.service.calls == [("set_print_speed", 2), ("set_print_speed", 4)]
+    assert h.call_raw("set_print_speed", level="fast").get("isError") is True
+    assert h.service.calls == [("set_print_speed", 2), ("set_print_speed", 4)]
+    h.service.control_error = ControlRefused("the printer is IDLE: the speed is set only while RUNNING or PAUSE")
+    refused = h.call_raw("set_print_speed", level="standard")
+    assert refused.get("isError") is True and "IDLE" in refused["content"][0]["text"]
 
 
 @pytest.mark.parametrize(

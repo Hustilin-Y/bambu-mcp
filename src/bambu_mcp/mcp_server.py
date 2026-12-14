@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, fields
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 import uvicorn
@@ -85,6 +85,7 @@ from bambu_mcp.manifest import (
 from bambu_mcp.messages import render_variants
 from bambu_mcp.printer.hms import hms_code, severity
 from bambu_mcp.printer.link import (
+    SPEED_LEVELS,
     TRAY_INFO_IDX_RE,
     LinkStatus,
 )
@@ -276,6 +277,8 @@ class StatusSource(Protocol):
     async def pause_print(self) -> dict[str, str | None]: ...
 
     async def set_bed_temp(self, target: int) -> dict[str, Any]: ...
+
+    async def set_print_speed(self, level: int) -> dict[str, Any]: ...
 
     async def request_stop(self) -> Any: ...
 
@@ -584,6 +587,8 @@ def _status(state: PrinterState, link: LinkStatus) -> dict[str, Any]:
         "hms": [{"code": hms_code(h), "severity": severity(h)} for h in state.hms],
         "nozzle_diameter": state.nozzle_diameter,
         "bed_temp": state.bed_temp,
+        "speed_level": SPEED_LEVELS.get(state.speed_level) if state.speed_level is not None else None,
+        "speed_percent": state.speed_percent,
         "nozzle_kind": (
             {"material": state.nozzle_kind.material, "flow": state.nozzle_kind.flow} if state.nozzle_kind else None
         ),
@@ -1991,6 +1996,22 @@ def build_mcp(
         except ControlRefused as exc:
             raise ToolError(str(exc)) from None
         return {"sent": "bed_temp", **sent}
+
+    @mcp.tool(annotations=DESTRUCTIVE_IDEMPOTENT)
+    async def set_print_speed(level: Literal["silent", "standard", "sport", "ludicrous"]) -> dict[str, Any]:
+        """Set the current print's speed level: silent (50 %), standard (100 %), sport (124 %),
+        ludicrous (166 %). Only when the owner asks, and only while the printer is RUNNING or PAUSE.
+
+        The level holds for this print only. Sent once: the printer recalculates remaining_min in its
+        next report, so read printer_status a minute later. remaining_min_before is the estimate
+        at the old level. sport and ludicrous can cost quality on tall or thin parts: say so.
+        """
+        number = next(n for n, name in SPEED_LEVELS.items() if name == level)
+        try:
+            sent = await service.set_print_speed(number)
+        except ControlRefused as exc:
+            raise ToolError(str(exc)) from None
+        return {"sent": "print_speed", **sent}
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def dry_ams(ams: int, temp: int | None = None, hours: int | None = None) -> dict[str, Any]:
