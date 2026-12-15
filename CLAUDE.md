@@ -45,6 +45,7 @@ A Python service that monitors and drives a Bambu Lab printer (the owner's P2S) 
 Several Claude Code sessions may work on this repo at the same time. One of them is the lead. This section is the same in all the owner's repos: change it only in workshop-backup's `shared/multi-session-section.md` and run `tools/check_shared_rules.py` there.
 
 - One session = one git worktree = one branch cut from `dev` = one PR into `dev`. Never two writing sessions in one checkout. Each worktree has its own ports, `.env` copy and test data.
+- Worktrees made by hand live in `E:\Projects\_wt\<repo>-<topic>`. Worktrees the desktop app makes stay in its `<repo>\.claude\worktrees\`.
 - A worker session commits and pushes its own work branch and opens or updates its PR into `dev` without asking. It brings the PR to green CI and stops there: it never merges.
 - The lead session splits the work, writes the briefs, reviews and merges PRs into `dev`, one at a time, after the owner's OK.
 - The owner's OK in the current session (the lead may relay it, quoting the owner's words) is needed for: merging, pushing to `dev`, `main` or any other shared branch, force-pushing, releases, deploys and GitHub settings. `main` and `dev` take changes only through PRs, and branch protection applies to admins too. A repo without a remote: the branch stands in for the PR and the lead merges it into `dev` locally after the owner's OK.
