@@ -1,0 +1,2 @@
+### Added
+- Contract check with cad-workshop: `python -m bambu_mcp.contract PATH...` feeds real `<name>.print.json` manifests through the job intake (parse, `checks.failed`, 3MF sha256, role map, preview) and fails on anything the intake would refuse or drop. `contract/cad_samples.py` builds one sample per manifest shape from cad-workshop's own examples. CI workflow `contract.yml` runs both against cad-workshop's `dev`; cad-workshop's CI runs them against this repository's `dev`.
