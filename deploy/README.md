@@ -30,6 +30,16 @@ ssh workshop 'cd /srv/bambu/app && uv sync --frozen --no-dev'
 
 Repeat the `tar` and `uv sync` lines for an update, then restart the unit.
 
+**The owner's workshop** deploys differently, by the one rule for that server (the private
+`workshop-ops` repo, `python workshop_deploy.py plan|deploy|rollback bambu` on the PC): since
+2026-12-15 `/srv/bambu/app` is a git checkout of this repo. Only a commit on a GitHub branch is
+deployed (the server fetches it itself, normally the tip of `dev`), the server records it in
+`/srv/deploy/state/bambu.json`, backs up `bambu.db` when `src/bambu_mcp/store/` changes, runs
+`uv sync --frozen --no-dev` when the lock changes, restarts the unit, re-installs the add-in when
+`multiclaude/` changes (only while the assistant is asleep), and ends with a smoke check. A PR branch
+may go out before its merge with `--urgent`; deploy `dev` again once it is merged. Never copy a working
+tree there with `tar` or `git archive` again.
+
 ## 2. Secrets: `/srv/bambu/.env`
 
 Create it on the server, typing the values yourself (do not pass them on a command line):

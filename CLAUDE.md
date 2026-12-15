@@ -31,7 +31,7 @@ A Python service that monitors and drives a Bambu Lab printer (the owner's P2S) 
 - The owner's tab logo (`tab-logo.*`) lives only on the server, never in the repo or `relay-public/`.
 - No owner values in code or tests (IPs, serials, access codes, tokens): `tests/test_no_owner_values.py` checks it.
 - The store schema has numbered versions (`store/db.py`). When two branches add a migration, the one merged second renumbers.
-- Deploying to workshop (the server) and restarting `bambu-service` or the PC's slice-agent need the owner's OK. Check that no print is in its preparation stage first.
+- Deploying to workshop (the server) and restarting `bambu-service` or the PC's slice-agent need the owner's OK. Check that no print is in its preparation stage first. Deploy only pushed commits, with `workshop-ops` (`python workshop_deploy.py plan bambu`, then `deploy`), see `deploy/README.md`, section 1.
 - Update `docs/roadmap.md` status in the same PR that changes it.
 
 ## Git
