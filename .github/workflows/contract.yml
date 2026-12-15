@@ -9,7 +9,7 @@ on:
   pull_request:
 
 env:
-  CAD_WORKSHOP_REPO: Hustilin-Y/cad-workshop
+  CAD_WORKSHOP_REPO: ${{ github.repository_owner }}/cad-workshop
   CAD_WORKSHOP_REF: dev  # what the server runs
 
 jobs:

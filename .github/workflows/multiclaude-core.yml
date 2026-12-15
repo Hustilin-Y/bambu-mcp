@@ -9,7 +9,7 @@ on:
   pull_request:
 
 env:
-  MULTICLAUDE_REPO: https://github.com/Hustilin-Y/multi-claude-eco.git
+  MULTICLAUDE_REPO: https://github.com/${{ github.repository_owner }}/multi-claude-eco.git  # the owner's fork
   MULTICLAUDE_REF: live
 
 jobs:
