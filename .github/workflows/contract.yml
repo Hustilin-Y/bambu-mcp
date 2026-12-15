@@ -1,0 +1,39 @@
+name: contract
+
+# The seam with cad-workshop: real manifests built by cad-workshop go through this service's real
+# job intake (bambu_mcp.contract). cad-workshop's own CI runs the same job with its PR head against
+# this repository's dev, so a change on either side that breaks the other fails a PR.
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+env:
+  CAD_WORKSHOP_REPO: ${{ github.repository_owner }}/cad-workshop
+  CAD_WORKSHOP_REF: dev  # what the server runs
+
+jobs:
+  cad-workshop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CAD_WORKSHOP_REPO }}
+          ref: ${{ env.CAD_WORKSHOP_REF }}
+          path: .cad-workshop
+      - name: System libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgl1
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            .cad-workshop/uv.lock
+      - name: Build the samples in cad-workshop
+        run: |
+          echo "cad-workshop $(git -C .cad-workshop rev-parse --short HEAD)"
+          uv run --project .cad-workshop --frozen python contract/cad_samples.py .cad-workshop "$RUNNER_TEMP/samples"
+      - name: Feed them to the job intake
+        run: uv run --frozen python -m bambu_mcp.contract "$RUNNER_TEMP/samples"

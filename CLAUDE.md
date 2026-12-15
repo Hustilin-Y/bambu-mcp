@@ -13,6 +13,8 @@ A Python service that monitors and drives a Bambu Lab printer (the owner's P2S) 
 - slice-agent tests alone: `uv run pytest -q tests/slice_agent` (CI also runs them on Windows).
 - The tab (Preact, `multiclaude/addon/tab`): `npm ci && npm run build`, tests `node --test "tests/tab/*.test.mjs"`. `multiclaude/addon/relay-public/print.js` is committed build output and CI checks it is a fresh build. A build on Windows can differ from CI's Linux build: rebuild on Linux (workshop, Node 22) when CI says it is stale.
 - CI: `.github/workflows/tests.yml` (pytest on Linux, slice-agent on Windows, the tab).
+- The seam with cad-workshop: `.github/workflows/contract.yml` builds cad-workshop's example manifests (`contract/cad_samples.py`, run in a cad-workshop checkout's environment) and feeds them to the real job intake (`uv run python -m bambu_mcp.contract DIR`). cad-workshop's CI runs the same against this repo's `dev`. When the intake changes what it accepts, run it locally against a cad-workshop checkout first. A new manifest shape gets a sample in `contract/cad_samples.py`.
+- The seam with multiclaude: `multiclaude/test.sh [CHECKOUT_OR_URL] [--branch NAME]` installs the add-in into a throwaway clone of a multiclaude core and runs `multiclaude/tests/` there (Linux, WSL on the PC). CI (`multiclaude-core.yml`) runs it against the fork's `live`, and the pre-deploy check of a new `live` runs it against the candidate. When the router module starts using another core function or hook, add a test there.
 
 ## Layout
 
