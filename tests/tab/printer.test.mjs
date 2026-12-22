@@ -58,6 +58,12 @@ test("down keeps the data and offers no button, no state yet is loading", () => 
   assert.deepEqual(view({ down: "x" }).down, "x");
 });
 
+test("a note is shown until its time is over, also from a state the router kept while the tab was closed", () => {
+  const s = state("FINISH", { notes: [{ at: NOW - 200, until: NOW, text: "Печать началась" },
+    { at: NOW - 200, until: NOW + 3400, text: "Старт не подтвердился, проверь принтер" }] });
+  assert.deepEqual(view(s, NOW).notes, ["Старт не подтвердился, проверь принтер"]);
+});
+
 test("a1 state shows one external slot, notes and the confirmation flag", () => {
   const v = view(state("IDLE", { slots: [{ slot: "external", tray_type: "PLA", color_rgba: "FFFFFFFF", spool: null }],
     notes: [{ at: 1, text: "Печать не подготовлена: принтер занят" }], pending: [control(["a"])] }));

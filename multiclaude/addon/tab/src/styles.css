@@ -54,7 +54,7 @@
 .bambu-tab .bt-compact { min-height: 40px; padding: 0 14px; }
 
 .bambu-tab .bt-card {
-  padding: 14px 16px; border-radius: var(--bt-r-xl); background: var(--bt-card); color: var(--bt-text);
+  margin: 0; padding: 14px 16px; border-radius: var(--bt-r-xl); background: var(--bt-card); color: var(--bt-text);
   box-shadow: var(--bt-shadow);
 }
 

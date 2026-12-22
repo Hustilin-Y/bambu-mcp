@@ -345,6 +345,8 @@ STOP_NOT_FRESH_TEXT = "Принтер ещё не прислал свежий о
 STOP_OVER_TEXT = "Эта печать уже не идёт, останавливать нечего"
 STOP_UNSURE_TEXT = "⚠️ Не знаю, дошла ли команда остановки. Посмотри на принтер, повторно она не отправляется"
 APP_NOTES_KEPT = 5
+NOTE_DONE_S = 120  # how long the tab shows that a press worked (an open tab reads every 30 s at worst)
+NOTE_FAILED_S = 3600  # and that something didn't: a refused prepare is told nowhere else
 RESUME_RETRY_S = 60  # a resume the printer didn't act on may be pressed again after this
 # A print closed as interrupted unseen whose end the owner is asked about: meta key plus the row id,
 # "asked" until the first «Допечаталась» / «Прервана» press, then the answer (a second press is ignored).
@@ -4558,7 +4560,10 @@ class Service:
                 self._note_press(press, f"Печать не началась: {INTERNAL_TEXT}")
             else:
                 log.info("print start %s (press via %s)", outcome, press.via)
-                self._note_press(press, "Печать началась" if outcome == "started" else "Старт не подтвердился, проверь принтер")
+                if outcome == "started":
+                    self._note_press(press, "Печать началась", done=True)
+                else:
+                    self._note_press(press, "Старт не подтвердился, проверь принтер")
         finally:
             self._start_lock.release()
 
@@ -4788,13 +4793,22 @@ class Service:
             log.exception("job %d: preparing for the Mini App failed", job_id)
             self._app_note(f"Печать не подготовлена: {INTERNAL_TEXT}")
 
-    def _app_note(self, text: str) -> None:
-        self.app_notes.append({"at": self._clock().timestamp(), "text": text})
+    def _app_note(self, text: str, *, done_since: float | None = None) -> None:
+        """Add a line for the tab until its time is over. It replaces its own repeat and any "it worked"
+        line. ``done_since``: this one is such a line, for a press made then: the failures the tab
+        already showed before that press go too, one that came later stays."""
+        now = self._clock().timestamp()
+        done = done_since is not None
+        kept = [n for n in self.app_notes if not n["done"] and n["text"] != text and not (done and n["at"] < done_since)]
+        self.app_notes.clear()
+        self.app_notes.extend(kept)
+        self.app_notes.append({"at": now, "until": now + (NOTE_DONE_S if done else NOTE_FAILED_S), "done": done, "text": text})
 
-    def _note_press(self, press: Press, text: str) -> None:
-        """What became of a press made in the Mini App, for the tab too (Telegram shows it anyway)."""
+    def _note_press(self, press: Press, text: str, *, done: bool = False) -> None:
+        """What became of a press made in the Mini App, for the tab too (Telegram shows it anyway).
+        ``done``: the press did what it says, so the line is a short one."""
         if press.via == "miniapp":
-            self._app_note(_plain(text))
+            self._app_note(_plain(text), done_since=press.at.timestamp() if done else None)
 
     def print_key(self, state: PrinterState | None = None) -> str | None:
         """The control key of the print ``state`` names (the current one by default): its task id
@@ -5060,7 +5074,7 @@ class Service:
             log.exception("recording a stop outcome failed")
         log.info("stop press: %s (via %s)", outcome, press.via)
         await self._notifier.edit(press.message_id, text)
-        self._note_press(press, text)
+        self._note_press(press, text, done=outcome == "sent")
 
     async def _stop_claimed(self, confirmation: Any) -> tuple[str, str]:
         """(outcome, the owner's answer) of a claimed stop. Sends ``stop`` at most once."""

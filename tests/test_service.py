@@ -5060,6 +5060,78 @@ async def test_tab_stop_outcome_becomes_a_note(harness):
     assert "остановки отправлена" in service.app_notes[-1]["text"]
 
 
+def _app_press(at: datetime) -> Press:
+    return Press(1, "m1", "start:x:go", at, "miniapp")
+
+
+def _tab_notes(service: Service, store: Store, clock: Clock) -> list[str]:
+    """The notes the tab gets now."""
+    snapshot = app_api.build_snapshot(service, store, Settings(data_dir=Path(".")), clock().timestamp())
+    return [n["text"] for n in snapshot["notes"]]
+
+
+async def test_start_notes_do_not_pile_up_in_the_tab(harness):
+    """2026-12-22: five «Печать началась», one per print started from the app, over an idle printer."""
+    service, job, printer = await print_harness(harness)
+    for n in range(1, 4):
+        cid = (await service.prepare_print(job.id)).confirm_id
+        await until(lambda: harness.store.outbox_count() == 0)
+        await harness.notifier.press_queue.put(Press(n, "m1", f"start:{cid}:go", harness.clock(), "miniapp"))
+        assert await pressed_to_the_end(harness, cid) == "started"
+        await until(lambda: not service._start_lock.locked())
+        assert _tab_notes(service, harness.store, harness.clock) == ["Печать началась"]
+        harness.clock.advance(seconds=30)
+        printer["print"].update(gcode_state="FINISH", task_id=harness.links[-1].projects[-1]["task_id"])
+        await harness.feed_report(copy.deepcopy(printer))
+    harness.clock.advance(minutes=2)
+    assert _tab_notes(service, harness.store, harness.clock) == []  # gone, whenever the tab is opened again
+
+
+async def test_a_failure_note_stays_long_and_once(tmp_path):
+    clock = Clock(T0)
+    service, store = bare_service(tmp_path, RecordingNotifier(), clock)
+    service._note_press(_app_press(clock()), "Печать не началась: принтер занят")
+    clock.advance(minutes=30)
+    service._note_press(_app_press(clock()), "Печать не началась: принтер занят")
+    clock.advance(minutes=59)
+    assert _tab_notes(service, store, clock) == ["Печать не началась: принтер занят"]
+    clock.advance(minutes=2)
+    assert _tab_notes(service, store, clock) == []
+    store.close()
+
+
+async def test_a_start_takes_down_only_the_failures_from_before_its_press(tmp_path):
+    clock = Clock(T0)
+    service, store = bare_service(tmp_path, RecordingNotifier(), clock)
+    service._app_note("Печать не подготовлена: старая")
+    clock.advance(minutes=1)
+    pressed = clock()
+    clock.advance(minutes=3)  # the upload; meanwhile another prepare is refused
+    service._app_note("Печать не подготовлена: принтер занят")
+    clock.advance(seconds=1)
+    service._note_press(_app_press(pressed), "Печать началась", done=True)
+    assert _tab_notes(service, store, clock) == ["Печать не подготовлена: принтер занят", "Печать началась"]
+    service._note_press(_app_press(clock()), "Печать не идёт, ставить на паузу нечего")
+    assert _tab_notes(service, store, clock) == [
+        "Печать не подготовлена: принтер занят", "Печать не идёт, ставить на паузу нечего"]
+    store.close()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_tab_start_outcome_becomes_a_note(harness, confirmed):
+    """A confirmed start is a short note, one nobody confirmed stays like a failure."""
+    service, job, _printer = await print_harness(harness, watch_s=2.0 if confirmed else 0.05)
+    if not confirmed:
+        harness.links[-1].answer = None
+    cid = (await service.prepare_print(job.id)).confirm_id
+    await until(lambda: harness.store.outbox_count() == 0)
+    await harness.notifier.press_queue.put(Press(1, "m1", f"start:{cid}:go", T0, "miniapp"))
+    await until(lambda: service.app_notes, timeout=5)
+    (note,) = service.app_notes
+    assert note["text"] == ("Печать началась" if confirmed else "Старт не подтвердился, проверь принтер")
+    assert note["until"] - note["at"] == (120 if confirmed else 3600)
+
+
 async def test_tab_start_refusal_becomes_a_note(harness):
     service, job, printer = await print_harness(harness)
     cid = (await service.prepare_print(job.id)).confirm_id
