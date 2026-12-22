@@ -203,9 +203,11 @@ def test_pending_control_by_the_print_key(api_env):
     assert control["message_id"] == "m9" and control["labels"] == ["⏸ Пауза", "Остановить…"]
 
 
-def test_notes_are_listed(api_env):
-    api_env.service.app_notes = [{"at": NOW, "text": "Печать не подготовлена: принтер занят"}]
-    assert build_snapshot(*api_env, now=NOW)["notes"] == [{"at": NOW, "text": "Печать не подготовлена: принтер занят"}]
+def test_notes_are_listed_until_their_time_is_over(api_env):
+    note = {"at": NOW - 60, "until": NOW + 1, "text": "Печать не подготовлена: принтер занят"}
+    api_env.service.app_notes = [{"at": NOW - 200, "until": NOW, "text": "Печать началась"}, note]
+    assert build_snapshot(*api_env, now=NOW)["notes"] == [note]
+    assert build_snapshot(*api_env, now=NOW + 1)["notes"] == []
 
 
 async def test_capabilities_lists_every_tool(api_env):

@@ -69,7 +69,8 @@ export function printerView(state, now = Date.now() / 1000) {
       name: h.name, outcome: OUTCOMES[h.outcome] || h.outcome || "идёт", grams: h.grams, cost: h.cost,
       gramsNote: h.grams == null && h.grams_note ? `граммы неизвестны: ${h.grams_note}` : null,
     })),
-    notes: (snap.notes || []).map((n) => n.text),
+    // the router keeps the last state while the tab is closed: a note over since then is not shown again
+    notes: (snap.notes || []).filter((n) => !(n.until <= now)).map((n) => n.text),
     symbol: snap.currency?.symbol || "",
     bed: Array.isArray(printer.bed_mm) ? printer.bed_mm.slice(0, 2) : null,
     truncated: Boolean(snap.truncated),

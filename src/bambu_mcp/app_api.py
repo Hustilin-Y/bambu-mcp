@@ -66,7 +66,7 @@ def build_snapshot(service: Any, store: Store, settings: Settings, now: float) -
         "history": [_history(r) for r in store.history(None, HISTORY_SHOWN)],
         "pending": _pending(state, store, settings, now, service.print_key(state)),
         "preparing": preparing() if callable(preparing := getattr(service, "app_preparing", None)) else None,
-        "notes": list(getattr(service, "app_notes", ()))[-NOTES_SHOWN:],
+        "notes": [n for n in getattr(service, "app_notes", ()) if n["until"] > now][-NOTES_SHOWN:],
         "currency": {"code": code, "symbol": symbol},
         "truncated": False,
     }
