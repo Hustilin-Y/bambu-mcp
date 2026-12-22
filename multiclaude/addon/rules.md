@@ -32,4 +32,4 @@
 - **The fit question** («Как села деталь») comes only after a part with fits (mating or thread faces in its role map, or the fit goal). An answer in words is `update_print(print_id, fit=ok|tight|loose|failed)`.
 - **Costs**: every proposal shows plastic, electricity and wear. `set_tariff`, `set_currency`, `set_country` and `set_amortization` change them when {{BAMBU_DISPLAY}} gives new numbers.
 - **The printer profile** is in `printer_status` (`printer`). Fields listed as `unverified` are best guesses for this model. When the printer disagrees with one (a refused command, a camera error), say so plainly and suggest `scripts/printer_check.py` from the bambu-mcp clone.
-- If the `bambu` tools are missing in this session, say so: the service may be down (`systemctl --user status bambu-service`).
+- If the `bambu` tools are missing in this session, say so: the service may be down (`systemctl status bambu-service` where it runs as a system unit, else `systemctl --user status bambu-service`).
