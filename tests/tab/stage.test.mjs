@@ -279,7 +279,7 @@ const foreign = (extra = {}, paths = {}) => busy("RUNNING", { jobs: [],
   ...extra });
 
 test("modes: a print started elsewhere with toolpaths, too big ones, without them", () => {
-  assert.deepEqual(stageMode(foreign(), NOW), { kind: "paths", jobId: null, printId: 12, plate: 1, modelId: null, bigMb: null });
+  assert.deepEqual(stageMode(foreign(), NOW), { kind: "paths", jobId: null, printId: 12, plate: 1, modelId: null, bigMb: null, version: 5 });
   assert.equal(stageMode(foreign({}, { plate: 3 }), NOW).plate, 3);
   const huge = foreign({}, { kb: 3000 });
   assert.deepEqual([stageMode(huge, NOW).kind, stageMode(huge, NOW).bigMb], ["frame", 2.9]);  // no model to show
@@ -359,4 +359,24 @@ test("the step chip: while preparing or stopped mid-print, never while printing 
   assert.equal(stepChip(busy("RUNNING", { running: { jobId: 7, layer: 5 } })), null, "an older service: as before");
   assert.equal(stepChip(busy("RUNNING", { running: prep(), down: "x" })), null);
   assert.equal(stepChip(busy("IDLE", { running: prep() })), null);
+});
+
+test("a job sliced again asks its new toolpaths and never draws the old ones", async () => {
+  const r = rig();
+  const stage = r.make();
+  const sliced = (version, at) => withFile(busy("RUNNING", { jobs: [job(7, { toolpath: version, toolpathKb: 100 })] }),
+    { "tp:7": { key: `k${at}`, at } });
+  stage.update(sliced(1_000_000, 1001));
+  await ticks();
+  assert.equal(stage.get().threeD, "paths");
+  stage.update(sliced(2_000_000, 1001));  // sliced again, the router still has the old file
+  await ticks();
+  assert.equal(r.requests.length, 2);
+  assert.equal(stage.get().threeD, null);
+  stage.update(sliced(2_000_000, 2001));
+  await ticks();
+  assert.equal(stage.get().threeD, "paths");
+  assert.deepEqual(r.log.filter(([w]) => w === "bytes").map(([, u]) => u), ["blob:k1001", "blob:k2001"]);
+  assert.equal(r.requests.length, 2);
+  stage.destroy();
 });

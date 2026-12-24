@@ -354,6 +354,17 @@ def _with_tare(api, spool_id, tare=250.0):
     api.store.update_spool(spool_id, tare_g=tare, tare_source="measured")
 
 
+def test_a_repeated_add_with_one_key_makes_one_spool(api):
+    """The tab gives up after 5 s while the service still adds: the second tap is the same request."""
+    first = api.post("/v1/spools", headers=APP, json={**PETG, "key": "abc-123"}).json()["id"]
+    again = api.post("/v1/spools", headers=APP, json={**PETG, "key": "abc-123"})
+    assert (again.status_code, again.json()["id"]) == (200, first)
+    assert api.post("/v1/spools", headers=APP, json={**PETG, "key": "abc-124"}).json()["id"] != first
+    assert api.post("/v1/spools", headers=APP, json=PETG).status_code == 200
+    assert len(api.store.spools()) == 3
+    assert api.post("/v1/spools", headers=APP, json={**PETG, "key": "x" * 65}).status_code == 422
+
+
 def test_weigh_happy_path(api):
     spool_id = create(api)["id"]
     _with_tare(api, spool_id)

@@ -46,7 +46,7 @@ export function printerView(state, now = Date.now() / 1000) {
     down,
     status: { state: gcode, link: status.link || null, label: STATES[gcode] || gcode },
     buttons,
-    resume: control && gcode === "PAUSE" ? { message_id: control.message_id, index: 0 } : null,
+    resume: control && gcode === "PAUSE" ? { message_id: control.message_id, index: 0, label: control.labels?.[0] || "" } : null,
     confirmOpen: pending.some((p) => p.kind === "start" || p.kind === "stop"),
     slots: (snap.slots || []).map((s) => slotOf(s, stoppable.includes(gcode) ? status.slot_in_use : null)),
     idleStates: printer.idle_states || IDLE,

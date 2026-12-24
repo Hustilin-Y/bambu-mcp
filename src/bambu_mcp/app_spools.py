@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -156,6 +157,20 @@ def _raise(reason: str) -> Any:
     raise _Bad(reason)
 
 
+# The tab's last «Добавить» requests, {the sheet's key: spool id}: one repeated after a late answer adds nothing.
+ADD_KEYS_META = "spool_add_keys"
+ADD_KEYS_KEPT = 20
+ADD_KEY_RE = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
+
+
+def _made_spools(store: Store) -> dict[str, int]:
+    try:
+        made = json.loads(store.get_meta(ADD_KEYS_META) or "{}")
+    except ValueError:
+        return {}
+    return made if isinstance(made, dict) else {}
+
+
 def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
     profile = settings.profile
 
@@ -185,10 +200,25 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
             f = _fields(body, store, settings, None)
         except _Bad as exc:
             return _refused(422, str(exc))
-        spool_id = store.add_spool(
-            f["brand"], f["material"], f["color_name"], f["color_hex"], f["filament_preset"], f["price_uah"],
-            f["net_g"], tray_info_idx=f["tray_info_idx"], nozzle_temp_min=f["nozzle_temp_min"],
-            nozzle_temp_max=f["nozzle_temp_max"])
+        key = body.get("key")
+        if key is not None and not (isinstance(key, str) and ADD_KEY_RE.fullmatch(key)):
+            return _refused(422, "не понял запрос")
+        with store.transaction():
+            made = _made_spools(store)
+            if key in made:  # the tab gave up waiting and asked again, maybe with a field changed
+                current = next(s for s in store.spools(active_only=False) if s.id == made[key])
+                changed = {k: v for k, v in f.items() if getattr(current, k) != v}
+                if "net_g" in changed:
+                    changed["remaining_g"] = changed["net_g"]
+                store.update_spool(current.id, **changed)
+                return JSONResponse(entry(current.id))
+            spool_id = store.add_spool(
+                f["brand"], f["material"], f["color_name"], f["color_hex"], f["filament_preset"], f["price_uah"],
+                f["net_g"], tray_info_idx=f["tray_info_idx"], nozzle_temp_min=f["nozzle_temp_min"],
+                nozzle_temp_max=f["nozzle_temp_max"])
+            if key is not None:
+                recent = [*made.items(), (key, spool_id)][-ADD_KEYS_KEPT:]
+                store.set_meta(ADD_KEYS_META, json.dumps(dict(recent)))
         return JSONResponse(entry(spool_id))
 
     async def edit(request: Request) -> Response:

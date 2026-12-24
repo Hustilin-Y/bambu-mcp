@@ -35,7 +35,7 @@ test("pause only while running, resume needs a control pending, stop follows the
   assert.ok(!view(state("PAUSE")).buttons.includes("resume"));
   const v = view(state("PAUSE", { pending: [control(["▶️ Продолжить", "Остановить…"])] }));
   assert.ok(v.buttons.includes("resume"));
-  assert.deepEqual(v.resume, { message_id: "9", index: 0 });
+  assert.deepEqual(v.resume, { message_id: "9", index: 0, label: "▶️ Продолжить" });
   assert.ok(view(state("PREPARE")).buttons.includes("stop"));
   assert.ok(!view(state("FINISH")).buttons.includes("stop"));
   const a1 = state("PREPARE");

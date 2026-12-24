@@ -10,13 +10,13 @@ import { Bar } from "./StatusStrip.jsx";
 /* The status card (plan 2026-12-03-print-tab-visual): the stage, the running job's row (thumbnail, percent, time
  * left, layer) or the state's word, and the buttons in one row: the primary, «Снимок», Стоп as an icon apart.
  * Pause is a POST, Продолжить presses the service's own button, Печатать asks the service to prepare (its buttons
- * follow), as step 4 had them. «Снимок» asks a new frame and turns the stage to it. */
+ * follow), as step 4 had them. The label goes along: the same button is Пауза once the print runs again. «Снимок» asks a new frame and turns the stage to it. */
 export function Hero({ v }) {
   const [flipped, setFlipped] = usePageState("printer.stageFrame", false);
   const stage = useStage(v);
   const h = v.hero;
   const t = v.task;
-  const resume = v.resume ? { message_id: String(v.resume.message_id), index: String(v.resume.index) } : {};
+  const resume = v.resume ? { message_id: String(v.resume.message_id), index: String(v.resume.index), label: v.resume.label } : {};
   const buttons = [
     ...h.actions.map((b) => (b === "pause"
       ? { col: "1fr", el: <Act key="pause" action="pause" kind="primary" icon="pause">Пауза</Act> }

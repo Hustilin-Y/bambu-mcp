@@ -50,6 +50,7 @@ LOGO_TYPES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg
 CAMERA_EVERY = 60  # seconds between frames while printing with the page open (design 15.6)
 CAMERA_STATES = ("RUNNING", "PAUSE")
 FAST_FOR = 60  # seconds of quick reads after an action: its outcome shows soon, not at the next idle read
+STALE_BUTTON = "Эта кнопка уже неактуальна, обнови вкладку."
 PRESS_REFUSALS = {"answered": "Уже нажато.", "expired": "Кнопка истекла, нажми «Печать» снова."}
 POSTS = {  # action -> (path, what the tab shows when the service took it)
     "pause": ("/v1/pause", "Пауза отправлена."),
@@ -736,6 +737,8 @@ def _spool_action(user, action, values):
                 return {"error": refused}
             if names:
                 body["clear"] = names
+        if spool_id is None and values.get("key") not in (None, ""):
+            body["key"] = str(values["key"])  # the sheet's own: a repeated add is one spool
         if values.get("active") not in (None, ""):
             body["active"] = values["active"] in ("1", True)
         status, answer = _service().post(f"/v1/spools/{spool_id}" if spool_id else "/v1/spools", body)
@@ -838,15 +841,28 @@ def _chat_module():
     return importlib.import_module("multiclaude.addons.chat")
 
 
+def _button_now(user, message_id, index):
+    """The text of a sent message's button as it is now, None without it. The service changes a print's
+    first button between Pause and Resume, and the page may still show the other one."""
+    from multiclaude.addons.service_notify import messages
+    kept = messages.read_kept(str(user.chat_id), int(message_id)) or {}
+    buttons = [b for row in kept.get("buttons") or [] for b in row]
+    return buttons[index].get("text") if index < len(buttons) else None
+
+
 def _confirm(user, values):
-    """A press on a button of a message the last snapshot listed as pending, by its position."""
+    """A press on a button of a message the last snapshot listed as pending, by its position. With
+    "label", only while the button there still says that."""
     message_id, index = str(values.get("message_id") or ""), _number(values.get("index"), minimum=0)
     person = _people.get(user.name)
     pending = ((person.snapshot or {}).get("pending") or []) if person else []
     entry = next((p for p in pending if str(p.get("message_id")) == message_id), None)
     if entry is None or index is None or index >= len(entry.get("labels") or []) or not message_id.isdigit():
-        return {"error": "Эта кнопка уже неактуальна, обнови вкладку."}
+        return {"error": STALE_BUTTON}
     from multiclaude.addons.service_notify import taps
+    label = values.get("label")
+    if label not in (None, "") and _button_now(user, message_id, index) != label:
+        return {"error": STALE_BUTTON}
     reason = taps.press_from_app(user, SERVICE, int(message_id), index, time.time())
     if reason is not None:
         return {"error": PRESS_REFUSALS.get(reason, f"Не получилось нажать: {reason}.")}

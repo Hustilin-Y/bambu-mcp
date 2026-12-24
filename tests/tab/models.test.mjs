@@ -162,3 +162,14 @@ test("a finished build reloads the catalog once, only when it was loaded", async
   assert.equal(catalogAfterPush(null, new Set(), catalog), false);
   assert.equal(loads.length, 1);
 });
+
+test("a picture the router dropped (the model was built again) is asked again, once", async () => {
+  const sent = [];
+  const thumbs = createModelThumbs(async (names) => { sent.push(names); return { text: "ok" }; });
+  const name = "model:s-0000000000000001";
+  for (const have of [{}, { [name]: { key: "K", at: 1 } }, {}, {}]) {
+    thumbs.want([name], have);
+    await ticks();
+  }
+  assert.equal(sent.length, 2);
+});
