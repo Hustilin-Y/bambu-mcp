@@ -1318,6 +1318,7 @@ def build_mcp(
         """Record a scale reading of a spool (grams, spool and filament together). Remaining =
         gross minus the spool's empty-spool tare, and the spool's remaining grams are set to it.
         `warn` is true when the reading is far from the book; `note` (Russian) says why that may be.
+        While a print runs from the spool, the rest of that print stays deducted and `note` says how much.
         Each call adds a weighing. Refused without a tare (set_spool_tare), below the tare, or retired.
         """
         with _tool_errors():
@@ -1567,7 +1568,8 @@ def build_mcp(
         failure: str | None = None,
         failure_note: str | None = None,
     ) -> dict[str, Any]:
-        """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool.
+        """Set grams, spool or fit (ok/tight/loose/failed); grams are deducted from the spool, unless
+        it was weighed or its weight was set after the print ended: that figure has the print in it.
 
         `failure`: why a print failed or was cancelled (adhesion, spaghetti, layer_shift, extrusion,
         warping, supports, filament, owner, other), `failure_note`: the owner's words (up to 200
@@ -1589,6 +1591,8 @@ def build_mcp(
             outcome_fields["failure"] = failure
         if failure_note is not None:
             outcome_fields["failure_note"] = failure_note.strip() or None
+        if not _finite(grams):
+            raise ToolError("grams must be a finite number")
         if grams is not None and grams < 0:
             raise ToolError("grams must not be negative")
         if filament_index is not None:

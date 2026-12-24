@@ -232,7 +232,8 @@ def spool_routes(service: Any, store: Store, settings: Settings) -> list[Route]:
         except WeighRefused as exc:
             return _refused(409, exc.ru or exc.reason)
         service.check_low_stock()
-        return JSONResponse({"spool": entry(spool_id), "warn": result.warn, "note": result.note_ru})
+        # The tab shows the note only with ``warn``, and every note is one to read.
+        return JSONResponse({"spool": entry(spool_id), "warn": bool(result.note_ru), "note": result.note_ru})
 
     def position(number: int) -> tuple[int, int] | None:
         try:

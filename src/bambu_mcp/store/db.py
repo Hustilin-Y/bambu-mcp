@@ -8,8 +8,8 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping
-from datetime import date, datetime, timezone
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -32,6 +32,7 @@ from bambu_mcp.store.models import (
     PriceOffer,
     PrintRow,
     PrintSpool,
+    RunningGrams,
     Scan,
     SentRef,
     Spool,
@@ -41,7 +42,7 @@ from bambu_mcp.store.models import (
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
 _CONFIRMATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_SCHEMA_VERSION = 26
+_SCHEMA_VERSION = 27
 # schema.sql is the version-1 schema; each later version is one migration script.
 _MIGRATIONS = {
     2: "ALTER TABLE prints ADD COLUMN deducted_spool_id INTEGER REFERENCES spools(id);\n"
@@ -316,8 +317,24 @@ _MIGRATIONS = {
     # Why a print failed or was cancelled (journal.FAILURE_REASONS), and the owner's words for "other".
     26: "ALTER TABLE prints ADD COLUMN failure TEXT;\n"
     "ALTER TABLE prints ADD COLUMN failure_note TEXT;",
+    # When a spool's remaining grams were last weighed or set by the owner: a print that ended before
+    # is in that figure already. And the grams of a running print that were on the scale by then.
+    27: "CREATE TABLE IF NOT EXISTS spool_counts (\n"
+    "    spool_id INTEGER PRIMARY KEY REFERENCES spools(id),\n"
+    "    at TEXT NOT NULL\n"
+    ");\n"
+    "INSERT OR REPLACE INTO spool_counts (spool_id, at)"
+    " SELECT spool_id, MAX(at) FROM weighings GROUP BY spool_id;\n"
+    "CREATE TABLE IF NOT EXISTS print_counted (\n"
+    "    print_id INTEGER NOT NULL REFERENCES prints(id),\n"
+    "    filament_index INTEGER NOT NULL,\n"
+    "    spool_id INTEGER NOT NULL REFERENCES spools(id),\n"
+    "    grams REAL NOT NULL,\n"
+    "    PRIMARY KEY (print_id, filament_index, spool_id)\n"
+    ");",
 }
 _SEEN_TTL_S = 30 * 24 * 3600
+_SAME_G = 0.05  # a remaining weight this close to the book's is the book's, shown rounded
 _DEFAULT_TARIFF = (date(2024, 6, 1), 4.32, None)
 DEFAULT_CURRENCY = ("UAH", "грн")
 DEFAULT_COUNTRY = "UA"
@@ -832,9 +849,12 @@ class Store:
             fields["currency"] = self.currency()[0]
         assignments = ", ".join(f"{name} = ?" for name in fields)
         with self._tx() as conn:
-            cur = conn.execute(f"UPDATE spools SET {assignments} WHERE id = ?", (*fields.values(), id))
-            if cur.rowcount == 0:
+            before = conn.execute("SELECT remaining_g FROM spools WHERE id = ?", (id,)).fetchone()
+            if before is None:
                 raise KeyError(f"no spool {id}")
+            conn.execute(f"UPDATE spools SET {assignments} WHERE id = ?", (*fields.values(), id))
+            if "remaining_g" in fields and abs(fields["remaining_g"] - before["remaining_g"]) > _SAME_G:
+                self._count_spool(conn, id, datetime.now(UTC))
 
     def mark_dried(self, spool_ids: Iterable[int], on: date) -> None:
         """Record the drying date of the given spools in one transaction."""
@@ -856,19 +876,62 @@ class Store:
                 raise KeyError(f"no spool {id}")
 
     def set_spool_weight(self, id: int, remaining_g: float) -> None:
-        self.update_spool(id, remaining_g=remaining_g)
+        with self._tx() as conn:
+            self.update_spool(id, remaining_g=remaining_g)
+            self._count_spool(conn, id, datetime.now(UTC))
+
+    @staticmethod
+    def _count_spool(conn: sqlite3.Connection, spool_id: int, at: datetime) -> None:
+        """The spool's remaining grams are a measured or stated figure of ``at``."""
+        conn.execute("INSERT OR REPLACE INTO spool_counts (spool_id, at) VALUES (?, ?)", (spool_id, at.isoformat()))
 
     # -- weighings and the local catalogue layer --------------------------
 
+    def running_grams(self, spool_id: int) -> list[RunningGrams]:
+        """What the prints still open take from the spool, a multi-colour print per filament. A print
+        started elsewhere is booked at its end, to a spool not known yet: it may be this one."""
+        rows = self._conn().execute(
+            "SELECT id, 0 AS filament_index, COALESCE(grams, plan_g) AS g, deducted_spool_id IS NOT NULL AS booked"
+            " FROM prints WHERE ended_at IS NULL AND COALESCE(grams, plan_g) IS NOT NULL"
+            " AND (deducted_spool_id = ? OR (deducted_spool_id IS NULL AND job_id IS NULL))"
+            " UNION ALL SELECT s.print_id, s.filament_index, s.grams, 1 FROM print_spools s"
+            " JOIN prints p ON p.id = s.print_id WHERE p.ended_at IS NULL AND s.deducted_spool_id = ?",
+            (spool_id, spool_id),
+        )
+        return [RunningGrams(r["id"], r["filament_index"], r["g"], bool(r["booked"])) for r in rows]
+
     def add_weighing(
-        self, spool_id: int, at: datetime, gross_g: float, tare_g: float, remaining_g: float, book_g: float
+        self, spool_id: int, at: datetime, gross_g: float, tare_g: float, remaining_g: float, book_g: float,
+        running: Sequence[tuple[RunningGrams, float]] = (),
     ) -> Weighing:
-        """Record a weighing and set the spool's remaining grams to it; drift is weighed minus booked."""
+        """Record a weighing and set the spool's remaining grams to it; drift is weighed minus booked.
+
+        ``running``: the open prints on the spool, each with the grams it had printed by now. Those
+        are on the scale. The rest of a print booked at its start stays deducted from the spool."""
         drift = remaining_g - book_g
         with self._tx() as conn:
-            cur = conn.execute("UPDATE spools SET remaining_g = ? WHERE id = ?", (remaining_g, spool_id))
+            left = remaining_g
+            for use, printed in running:
+                conn.execute(
+                    "INSERT OR REPLACE INTO print_counted (print_id, filament_index, spool_id, grams)"
+                    " VALUES (?, ?, ?, ?)",
+                    (use.print_id, use.filament_index, spool_id, printed),
+                )
+                if not use.booked:
+                    continue
+                rest = min(max(use.grams - printed, 0.0), max(left, 0.0))
+                left -= rest
+                if use.filament_index:
+                    conn.execute(
+                        "UPDATE print_spools SET deducted_g = ? WHERE print_id = ? AND filament_index = ?",
+                        (rest, use.print_id, use.filament_index),
+                    )
+                else:
+                    conn.execute("UPDATE prints SET deducted_g = ? WHERE id = ?", (rest, use.print_id))
+            cur = conn.execute("UPDATE spools SET remaining_g = ? WHERE id = ?", (left, spool_id))
             if cur.rowcount == 0:
                 raise KeyError(f"no spool {spool_id}")
+            self._count_spool(conn, spool_id, at)
             cur = conn.execute(
                 "INSERT INTO weighings (spool_id, at, gross_g, tare_g, remaining_g, book_g, drift_g)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1455,6 +1518,47 @@ class Store:
             for r in rows
         ]
 
+    @staticmethod
+    def _move_grams(
+        conn: sqlite3.Connection, print_id: int, filament_index: int, old: sqlite3.Row | None,
+        spool_id: int | None, grams: float | None,
+    ) -> tuple[int | None, float | None]:
+        """Give ``old``'s deduction back to its spool and take ``grams`` from ``spool_id``, at most its
+        remaining weight. Returns the new deduction: (spool, grams), or (None, None).
+
+        A spool weighed or set after the print ended is left alone: its figure has the print in it,
+        whatever the book said. Of a print weighed while it ran only the rest is taken."""
+        ended = conn.execute("SELECT ended_at FROM prints WHERE id = ?", (print_id,)).fetchone()["ended_at"]
+
+        def settled(spool: int) -> bool:
+            row = conn.execute("SELECT at FROM spool_counts WHERE spool_id = ?", (spool,)).fetchone()
+            return (
+                ended is not None and row is not None
+                and datetime.fromisoformat(ended) <= datetime.fromisoformat(row["at"])
+            )
+
+        if old is not None and old["deducted_spool_id"] is not None and old["deducted_g"]:
+            if not settled(old["deducted_spool_id"]):
+                conn.execute(
+                    "UPDATE spools SET remaining_g = remaining_g + ? WHERE id = ?",
+                    (old["deducted_g"], old["deducted_spool_id"]),
+                )
+        if spool_id is None:
+            return None, None
+        spool = conn.execute("SELECT remaining_g FROM spools WHERE id = ?", (spool_id,)).fetchone()
+        if spool is None:
+            raise KeyError(f"no spool {spool_id}")  # rolls the refund back
+        if not grams or settled(spool_id):
+            return None, None
+        counted = conn.execute(
+            "SELECT grams FROM print_counted WHERE print_id = ? AND filament_index = ? AND spool_id = ?",
+            (print_id, filament_index, spool_id),
+        ).fetchone()
+        need = max(grams - counted["grams"], 0.0) if counted is not None else grams
+        deducted = min(need, max(spool["remaining_g"], 0.0))
+        conn.execute("UPDATE spools SET remaining_g = remaining_g - ? WHERE id = ?", (deducted, spool_id))
+        return spool_id, deducted
+
     def rebook_print_spool(
         self, print_id: int, filament_index: int, spool_id: int | None, grams: float | None, cost_uah: float | None
     ) -> None:
@@ -1468,20 +1572,7 @@ class Store:
                 "SELECT deducted_spool_id, deducted_g FROM print_spools WHERE print_id = ? AND filament_index = ?",
                 (print_id, filament_index),
             ).fetchone()
-            if old is not None and old["deducted_spool_id"] is not None and old["deducted_g"]:
-                conn.execute(
-                    "UPDATE spools SET remaining_g = remaining_g + ? WHERE id = ?",
-                    (old["deducted_g"], old["deducted_spool_id"]),
-                )
-            deducted_spool, deducted = None, None
-            if spool_id is not None:
-                spool = conn.execute("SELECT remaining_g FROM spools WHERE id = ?", (spool_id,)).fetchone()
-                if spool is None:
-                    raise KeyError(f"no spool {spool_id}")
-                if grams:
-                    deducted_spool = spool_id
-                    deducted = min(grams, max(spool["remaining_g"], 0.0))
-                    conn.execute("UPDATE spools SET remaining_g = remaining_g - ? WHERE id = ?", (deducted, spool_id))
+            deducted_spool, deducted = self._move_grams(conn, print_id, filament_index, old, spool_id, grams)
             conn.execute(
                 "INSERT INTO print_spools (print_id, filament_index, spool_id, grams, cost_uah, deducted_g,"
                 " deducted_spool_id) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -1515,7 +1606,8 @@ class Store:
 
         The grams removed earlier (``deducted_g``, after the floor at 0) go back to
         the spool they were removed from (``deducted_spool_id``). Then ``grams`` are
-        removed from ``spool_id`` (at most its remaining weight) and recorded.
+        removed from ``spool_id`` (at most its remaining weight) and recorded. A spool
+        weighed since the print ended is left as it is (``_move_grams``).
         """
         with self._tx() as conn:
             row = conn.execute(
@@ -1523,25 +1615,7 @@ class Store:
             ).fetchone()
             if row is None:
                 raise KeyError(f"no print {id}")
-            if row["deducted_spool_id"] is not None and row["deducted_g"]:
-                conn.execute(
-                    "UPDATE spools SET remaining_g = remaining_g + ? WHERE id = ?",
-                    (row["deducted_g"], row["deducted_spool_id"]),
-                )
-            deducted_spool, deducted = None, None
-            if spool_id is not None:
-                spool = conn.execute(
-                    "SELECT remaining_g FROM spools WHERE id = ?", (spool_id,)
-                ).fetchone()
-                if spool is None:
-                    raise KeyError(f"no spool {spool_id}")  # rolls the refund back
-                if grams:
-                    deducted_spool = spool_id
-                    deducted = min(grams, max(spool["remaining_g"], 0.0))
-                    conn.execute(
-                        "UPDATE spools SET remaining_g = remaining_g - ? WHERE id = ?",
-                        (deducted, spool_id),
-                    )
+            deducted_spool, deducted = self._move_grams(conn, id, 0, row, spool_id, grams)
             conn.execute(
                 "UPDATE prints SET spool_id = ?, grams = ?, cost_filament_uah = ?,"
                 " deducted_spool_id = ?, deducted_g = ? WHERE id = ?",

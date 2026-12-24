@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from starlette.testclient import TestClient
@@ -371,6 +372,17 @@ def test_weigh_warns_on_drift(api):
     r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 700})
     assert r.status_code == 200
     assert r.json()["warn"] is True and "меньше" in r.json()["note"]
+
+
+def test_weigh_during_a_print_says_what_it_still_takes(api):
+    """The tab shows the note only with ``warn``: the grams left are not what the scale said."""
+    spool_id = create(api)["id"]
+    _with_tare(api, spool_id)
+    print_id = api.store.open_print(("part", "1", ""), datetime.now(UTC), "job")
+    api.store.rebook_print_grams(print_id, spool_id, 40.0, None)
+    r = api.post(f"/v1/spools/{spool_id}/weigh", headers=APP, json={"gross_g": 1250}).json()
+    assert r["spool"]["remaining_g"] == 960.0
+    assert r["warn"] is True and "ещё 40 г" in r["note"]
 
 
 def test_weigh_below_tare_409_russian(api):
