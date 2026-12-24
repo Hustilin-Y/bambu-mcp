@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
@@ -45,6 +45,7 @@ class Event:
     hms: Hms | None = None
     end_unknown: bool = False  # the service did not see the print end (reconciled later)
     lost: bool = False  # ...and the printer no longer knows the job: interrupted unseen
+    repeat: int = 1  # the print's Nth pause (or resume) on this layer
 
     @property
     def dedupe_key(self) -> str:
@@ -54,6 +55,8 @@ class Event:
             key += f"|{hms_code(self.hms)}"
         if self.kind in (EventKind.PAUSED, EventKind.RESUMED):
             key += f"|L{self.state.layer or 0}"
+            if self.repeat > 1:
+                key += f"|{self.repeat}"
         return key
 
 
@@ -61,6 +64,13 @@ class SeenStore(Protocol):
     def seen_contains(self, key: str) -> bool: ...
 
     def seen_add(self, key: str) -> None: ...
+
+
+def next_repeat(event: Event, seen: SeenStore) -> Event:
+    """A pause or resume with the first number on its layer that was not announced yet."""
+    while seen.seen_contains(event.dedupe_key):
+        event = replace(event, repeat=event.repeat + 1)
+    return event
 
 
 class EventDetector:
@@ -98,6 +108,9 @@ class EventDetector:
             if gap and kind in (EventKind.FINISHED, EventKind.FAILED, EventKind.CANCELLED):
                 continue
             event = Event(kind, event_identity(state), at, state, hms)
+            if kind in (EventKind.PAUSED, EventKind.RESUMED):
+                # A change of state seen between two reports: each one is news, on the same layer too.
+                event = next_repeat(event, self._seen)
             key = event.dedupe_key
             if self._seen.seen_contains(key):
                 continue

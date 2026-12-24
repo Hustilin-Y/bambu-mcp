@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import struct
 import zipfile
+import zlib
 
 import pytest
 
@@ -110,6 +112,14 @@ def build_3mf(
         z.writestr("Metadata/plate_1.png", b"\x89PNG fake")
         if custom_gcode is not None:
             z.writestr("Metadata/custom_gcode_per_layer.xml", custom_gcode)
+    return buf.getvalue()
+
+
+def _with_extra_member(data: bytes, name: str, text: str) -> bytes:
+    """``data`` with one more member, whatever is in it already."""
+    buf = io.BytesIO(data)
+    with zipfile.ZipFile(buf, "a", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, text)
     return buf.getvalue()
 
 
@@ -254,6 +264,65 @@ def test_refuses_custom_layer_gcode(kind):
 def test_pause_layer_is_fine():
     gcode = '<custom_gcodes_per_layer><plate><layer top_z="1.4" type="1" extruder="1"/></plate></custom_gcodes_per_layer>'
     assert read_3mf(build_3mf(custom_gcode=gcode)).filaments
+
+
+OWN_GCODE = '<custom_gcodes_per_layer><plate><layer top_z="1" type="4" extra="M104 S300"/></plate></custom_gcodes_per_layer>'
+
+
+# Bambu Studio finds a member whatever the case and slashes of its name (checked with its CLI, 2026-12-24).
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Metadata/Custom_gcode_per_layer.xml",
+        "METADATA/CUSTOM_GCODE_PER_LAYER.XML",
+        "/Metadata/custom_gcode_per_layer.xml",
+        "Metadata//custom_gcode_per_layer.xml",
+        "./Metadata/custom_gcode_per_layer.xml",
+        "metadata/project_settings.config",
+        "Metadata/Model_Settings.config",
+        "3d/3dmodel.model",
+        "3D/Objects/extra.MODEL",
+    ],
+)
+def test_refuses_a_known_member_spelled_another_way(name):
+    with pytest.raises(ReadyError) as exc:
+        clean_3mf(_with_extra_member(build_3mf(), name, OWN_GCODE))
+    assert "именем" in exc.value.text
+
+
+def test_refuses_a_known_member_with_backslashes():
+    # Patched in the bytes: zipfile writes "/" for a backslash on Windows.
+    data = _with_extra_member(build_3mf(), "Metadata/Custom_gcode_per_layer.xml", OWN_GCODE)
+    data = data.replace(b"Metadata/Custom_gcode_per_layer.xml", b"Metadata\\Custom_gcode_per_layer.xml")
+    with pytest.raises(ReadyError):
+        clean_3mf(data)
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+@pytest.mark.parametrize("names", [("Metadata/a.txt", "Metadata/a.txt"), ("Metadata/a.txt", "metadata/A.txt")])
+def test_refuses_two_members_with_one_name(names):
+    data = build_3mf()
+    for name in names:
+        data = _with_extra_member(data, name, "x")
+    with pytest.raises(ReadyError) as exc:
+        clean_3mf(data)
+    assert "именем" in exc.value.text
+
+
+def test_clean_drops_the_zip_extra_fields():
+    """An extra field can carry a second name for the member (Info-ZIP Unicode Path, 0x7075). Python
+    ignores one with a wrong CRC, another reader may not."""
+    other = b"Metadata/custom_gcode_per_layer.xml"
+    info = zipfile.ZipInfo("Metadata/note.txt")
+    body = b"\x01" + struct.pack("<I", zlib.crc32(b"Metadata/note.txt") ^ 1) + other
+    info.extra = struct.pack("<HH", 0x7075, len(body)) + body
+    buf = io.BytesIO(build_3mf())
+    with zipfile.ZipFile(buf, "a") as z:
+        z.writestr(info, OWN_GCODE)
+    assert other in buf.getvalue()
+    cleaned = clean_3mf(buf.getvalue())
+    assert "Metadata/note.txt" in zipfile.ZipFile(io.BytesIO(cleaned)).namelist()
+    assert other not in cleaned
 
 
 def test_refuses_not_3mf():

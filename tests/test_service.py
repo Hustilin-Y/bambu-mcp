@@ -8074,6 +8074,37 @@ async def test_auto_resume_limits(harness):
     assert "Сам не продолжаю: уже 3 раза за эту печать" in last
 
 
+async def test_a_second_pause_on_the_same_layer_reaches_the_owner(harness):
+    _service, printer = await _auto_print(harness, stages=())
+    await _paused(harness, printer, 6)
+    await running(harness, printer, state="RUNNING")
+    await _paused(harness, printer, 35)
+    assert [m.splitlines()[0] for m in _head(harness, "⏸")] == ["⏸ Пауза: закончился филамент", "⏸ Пауза: засор сопла"]
+
+
+async def test_a_pause_held_on_the_layer_of_an_auto_resume_is_told(harness):
+    _service, printer = await _auto_print(harness)
+    await _paused(harness, printer, POWER_LOSS)
+    await running(harness, printer, state="RUNNING")
+    await _paused(harness, printer, POWER_LOSS)
+    assert harness.events.count("resume") == 1
+    first, second = _head(harness, "⏸")
+    assert "Продолжаю автоматически" in first
+    assert "Сам не продолжаю" in second
+
+
+async def test_a_new_pause_found_after_a_restart_on_the_same_layer_is_told(harness):
+    _service, printer = await _auto_print(harness, stages=())
+    await _paused(harness, printer, 6)
+    await running(harness, printer, state="RUNNING")
+    await harness.stop()
+    printer["print"].update(gcode_state="PAUSE", stg_cur=35)
+    await harness.start()
+    await connect_printer(harness, printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    assert [m.splitlines()[0] for m in _head(harness, "⏸")] == ["⏸ Пауза: закончился филамент", "⏸ Пауза: засор сопла"]
+
+
 async def test_no_second_auto_resume_within_ten_minutes(harness):
     _service, printer = await _auto_print(harness)
     await _paused(harness, printer, POWER_LOSS, layer=11)
