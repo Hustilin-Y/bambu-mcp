@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 DRY_WATCH_S = 30.0  # a start shows in the printer's reports within this, or it was not taken
+EARLY_LEFT_MIN = 10  # a run that ended with more minutes left than this was stopped, not finished
 OWN_STOP_S = 300.0  # an end within this after our stop is ours: no Telegram text
 ACTIVE = ("checking", "drying", "cooling", "stopping")
 

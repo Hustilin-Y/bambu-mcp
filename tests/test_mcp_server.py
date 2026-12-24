@@ -1930,6 +1930,20 @@ def test_instructions_name_the_model(h):
     assert "Bambu Lab P2S" in result["instructions"]
 
 
+def test_map_slot_refuses_a_slot_the_printer_does_not_have(h):
+    spool = h.call("add_spool", brand="A", material="PLA", color_name="White", color_hex="#FFFFFF", price_uah=600, net_g=1000)
+    for ams, slot in ((77, 99), (0, 4), (255, 0)):
+        assert h.call_raw("map_slot", ams=ams, slot=slot, spool_id=spool["id"])["isError"] is True
+    assert h.store.spool_slots(spool["id"]) == []
+
+
+def test_map_slot_moves_a_spool_out_of_its_old_slot(h):
+    spool = h.call("add_spool", brand="A", material="PLA", color_name="White", color_hex="#FFFFFF", price_uah=600, net_g=1000)
+    h.call("map_slot", ams=0, slot=0, spool_id=spool["id"])
+    h.call("map_slot", ams=0, slot=1, spool_id=spool["id"])
+    assert h.store.spool_slots(spool["id"]) == [(0, 1)]
+
+
 def test_map_slot_accepts_the_external_spool(h):
     spool = h.call("add_spool", brand="Elegoo", material="PLA", color_name="белый", color_hex="#FFFFFF",
                    price_uah=500.0, net_g=1000.0)

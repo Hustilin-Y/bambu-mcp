@@ -3398,7 +3398,9 @@ async def test_prepare_sends_confirmation_and_starts_nothing(harness):
     assert (conf.kind, conf.state, conf.job_id, conf.plate, conf.outcome) == ("start", "pending", job.id, 1, None)
     assert conf.expires_at - conf.created_at == 600
     assert conf.created_at == harness.clock().timestamp()
-    assert conf.gate_hash == gate_hash(sha(harness.data), 1, 0, 0, SECRETS.serial, "0.4", "Textured PEI Plate")
+    assert conf.gate_hash == gate_hash(
+        sha(harness.data), 1, 0, 0, SECRETS.serial, "0.4", "Textured PEI Plate", spools={0: harness.spool}
+    )
     cache = harness.settings.data_dir / "print-cache"
     assert harness.slicer.fetched == [(job.sliced_file, cache / job.sliced_file)]
     assert (cache / job.sliced_file).read_bytes() == harness.data
@@ -3820,6 +3822,28 @@ async def start_print(harness, service, job) -> None:
     assert await pressed_to_the_end(harness, cid) == "started"
 
 
+async def test_a_start_is_bound_to_the_spool_the_owner_confirmed(harness):
+    service, job, _printer = await print_harness(harness)
+    cid = (await service.prepare_print(job.id)).confirm_id
+    add_spool(harness.store)  # another PETG spool mapped to the same slot since
+    await press(harness, f"start:{cid}:go")
+    assert (await pressed_to_the_end(harness, cid)).startswith("refused:")
+    assert "project_file" not in harness.events
+
+
+async def test_a_start_with_a_warning_the_owner_did_not_see_is_refused(harness):
+    service, job, printer = await print_harness(harness)
+    result = await service.prepare_print(job.id)
+    assert not any("Цвет" in w for w in result.warnings)
+    harness.store.update_spool(harness.spool, color_name="красный", color_hex="#FF0000")  # the owner corrected it
+    printer["print"]["ams"]["ams"][0]["tray"][0]["tray_color"] = "FF0000FF"
+    await harness.feed_report(printer)
+    await press(harness, f"start:{result.confirm_id}:go")
+    assert (await pressed_to_the_end(harness, result.confirm_id)) == "refused:warnings"
+    assert "project_file" not in harness.events
+    assert any("Цвет" in m["text"] and "не запущена" in m["text"] for m in harness.notifier.sent)
+
+
 async def test_start_records_flags_and_firmware(harness):
     service, job, _printer = await print_harness(harness)
     await harness.feed_report(VERSION_REPORT)
@@ -4084,6 +4108,62 @@ STOP_GO_TEXT = "Да, остановить"
 async def running(harness, printer: dict, *, task_id: str = "777", name: str = "other-print", state: str = "RUNNING"):
     printer["print"].update(gcode_state=state, task_id=task_id, subtask_name=name)
     await harness.feed_report(printer)
+
+
+def _bed_notes(harness):
+    return [m for m in harness.notifier.sent if m["text"].startswith("🔥")]
+
+
+async def test_a_bed_left_heating_is_told_every_hour_with_a_button(harness):
+    service, _job, printer = await print_harness(harness)
+    await service.set_bed_temp(60)
+    printer["print"].update(bed_target_temper=60, bed_temper=58)
+    await harness.feed_report(printer, minutes=50)
+    service.check_bed_left_on()
+    assert _bed_notes(harness) == [] and harness.store.outbox_count() == 0
+    await harness.feed_report(printer, minutes=15)
+    service.check_bed_left_on()
+    service.check_bed_left_on()
+    await until(lambda: harness.store.outbox_count() == 0)
+    (note,) = _bed_notes(harness)
+    assert note["text"] == "🔥 Стол греется до 60 °C уже 1 ч, печати нет."
+    ((button,),) = note["buttons"]
+    harness.clock.advance(hours=1)
+    service.check_bed_left_on()
+    await until(lambda: len(_bed_notes(harness)) == 2)
+
+    await press(harness, button.id)
+    await until(lambda: "bed:0" in harness.events)
+    await until(lambda: any("Нагрев стола выключен" in (t or "") for _m, t in harness.notifier.edits))
+    harness.clock.advance(hours=2)
+    service.check_bed_left_on()
+    assert harness.store.outbox_count() == 0 and len(_bed_notes(harness)) == 2
+
+
+@pytest.mark.parametrize("how", ["print", "screen"])
+async def test_a_bed_taken_over_is_not_told(harness, how):
+    service, _job, printer = await print_harness(harness)
+    await service.set_bed_temp(60)
+    printer["print"].update(bed_target_temper=60)
+    await harness.feed_report(printer)
+    if how == "print":
+        await running(harness, printer)
+        await running(harness, printer, state="FINISH")
+    else:
+        printer["print"].update(bed_target_temper=0)
+        await harness.feed_report(printer)
+    await until(lambda: harness.store.outbox_count() == 0)
+    harness.clock.advance(hours=3)
+    service.check_bed_left_on()
+    assert harness.store.outbox_count() == 0 and _bed_notes(harness) == []
+
+
+async def test_the_bed_button_never_touches_a_running_print(harness):
+    service, _job, printer = await print_harness(harness)
+    await running(harness, printer)
+    await press(harness, "bed:off")
+    await until(lambda: any("стол не трогаю" in (t or "") for _m, t in harness.notifier.edits))
+    assert "bed:0" not in harness.events
 
 
 async def test_bed_temp_only_while_no_print_runs(harness):
@@ -6054,7 +6134,8 @@ async def test_multi_prepare_binds_the_mapping_and_the_start_maps_each_filament(
     assert "⚠️ ⚠️" not in result.text
     conf = harness.store.confirmation(result.confirm_id)
     assert conf.gate_hash == gate_hash(
-        sha(harness.data), 1, 0, 0, SECRETS.serial, "0.4", "Textured PEI Plate", slots={1: 1, 3: 2}
+        sha(harness.data), 1, 0, 0, SECRETS.serial, "0.4", "Textured PEI Plate", slots={1: 1, 3: 2},
+        spools={i: harness.store.slot_spool(0, s).id for i, s in ((1, 0), (3, 1))},
     )
     await until(lambda: harness.store.outbox_count() == 0)
     await press(harness, f"start:{result.confirm_id}:go")
@@ -7991,10 +8072,19 @@ async def _paused(harness, printer, stage, *, layer=None, **fields):
     if layer is not None:
         printer["print"]["layer_num"] = layer
     await running(harness, printer, state="PAUSE")
+    if harness.service._resume_settle_s == 0:
+        await _second_look(harness)
+
+
+async def _second_look(harness):
+    """The auto resume's own look at the printer, a moment after the pause, is over."""
+    await until(lambda: not any(t.get_name() == "bambu-auto-resume" for t in harness.service._press_tasks))
+    await until(lambda: harness.store.outbox_count() == 0)
 
 
 async def _auto_print(harness, *, stages=(POWER_LOSS,), on=True):
     service, _job, printer = await print_harness(harness)
+    service._resume_settle_s = harness.service_kwargs["resume_settle_s"] = 0
     harness.settings.auto_resume_stages = stages
     harness.settings.auto_resume = on
     printer["print"].update(stg_cur=0, layer_num=10, total_layer_num=42)
@@ -8079,6 +8169,35 @@ async def test_pause_print_tool_is_the_owners_pause(harness):
     assert "resume" not in harness.events
 
 
+@pytest.mark.parametrize("late", ["hms", "error", "stage", "owner"])
+async def test_an_error_right_after_the_pause_stops_the_auto_resume(harness, late):
+    """The printer may send its reason one report after PAUSE: the service looks again before it resumes."""
+    service, printer = await _auto_print(harness)
+    service._resume_settle_s = 0.3
+    await _paused(harness, printer, POWER_LOSS)
+    assert "resume" not in harness.events
+    if late == "hms":
+        printer["print"]["hms"] = [{"attr": 0x03000300, "code": 0x00010001}]
+    elif late == "error":
+        printer["print"]["print_error"] = 0x03008001
+    elif late == "stage":
+        printer["print"]["stg_cur"] = 6
+    else:
+        service._mark_owner_pause(service.state)
+    await until(lambda: any("Сам не продолжаю" in m["text"] for m in harness.notifier.sent))
+    assert "resume" not in harness.events
+
+
+async def test_an_auto_resume_is_dropped_when_the_print_went_on_or_ended(harness):
+    service, printer = await _auto_print(harness)
+    service._resume_settle_s = 0.2
+    await _paused(harness, printer, POWER_LOSS)
+    await running(harness, printer, state="RUNNING")
+    await asyncio.sleep(0.4)
+    assert "resume" not in harness.events
+    assert not any("Сам не продолжаю" in m["text"] for m in harness.notifier.sent)
+
+
 async def test_auto_resume_limits(harness):
     _service, printer = await _auto_print(harness)
     for layer in (11, 12, 13):
@@ -8140,6 +8259,7 @@ async def test_a_restart_into_a_power_loss_pause_resumes(harness):
     harness.notifier.sent.clear()
     await harness.start()
     await connect_printer(harness, printer)
+    await _second_look(harness)
     await until(lambda: harness.store.outbox_count() == 0)
     assert harness.events.count("resume") == 1
     paused = _head(harness, "⏸")
@@ -8156,6 +8276,7 @@ async def test_the_limits_survive_a_restart(harness):
     printer["print"].update(gcode_state="PAUSE", stg_cur=POWER_LOSS, layer_num=14)
     await harness.start()
     await connect_printer(harness, printer)
+    await _second_look(harness)
     await until(lambda: harness.store.outbox_count() == 0)
     assert harness.events.count("resume") == 3
 

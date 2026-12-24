@@ -112,7 +112,7 @@ from bambu_mcp.spool_edit import (
 )
 from bambu_mcp.spool_lines import effective_tare, spool_defaults
 from bambu_mcp.spool_links import link_candidates
-from bambu_mcp.spools import SpoolRefused, check_ready, load_tray, tray_fields
+from bambu_mcp.spools import SpoolRefused, check_ready, check_slot, load_tray, tray_fields
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import (
     Amortization,
@@ -1431,15 +1431,16 @@ def build_mcp(
     async def map_slot(ams: int, slot: int, spool_id: int | None) -> dict[str, Any]:
         """Record which spool sits in an AMS slot (null clears it). Sends nothing to the printer.
 
-        The external spool holder is ams 255, slot 254 (the owner's slot 0).
+        The external spool holder is ams 255, slot 254 (the owner's slot 0). A spool sits in one place:
+        mapping it here takes it out of any other slot.
         """
-        if ams < 0 or slot < 0:
-            raise ToolError("ams and slot must not be negative")
+        try:
+            check_slot(ams, slot, profile)
+        except SpoolRefused as exc:
+            raise ToolError(exc.reason) from None
         if spool_id is not None:
             _spool_by_id(store, spool_id)
-        with store.transaction():
-            store.map_slot(ams, slot, spool_id)
-            store.answer_slot(ams, slot)
+        store.place_spool(ams, slot, spool_id)
         spool = store.slot_spool(ams, slot)
         return {"ams": ams, "slot": slot, "spool": _spool(spool, catalogue_for(store)) if spool else None}
 
@@ -1992,7 +1993,8 @@ def build_mcp(
 
         Only while the printer is idle (its profile's idle states, IDLE, FINISH or FAILED on a P2S)
         and its state is fresh: a print's G-code owns the bed. The printer keeps heating until
-        it is set again or a print starts and finishes. Sent once: printer_status shows bed_temp
+        it is set again or a print starts and finishes: the service reminds the owner every hour, with a
+        button that turns it off. Sent once: printer_status shows bed_temp
         rising within a minute.
         """
         try:

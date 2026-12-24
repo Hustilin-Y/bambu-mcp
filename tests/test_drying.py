@@ -242,6 +242,10 @@ def test_ams_status_shows_the_dryers_and_the_watch(h):
 STOPPING = "10001043"
 
 
+def stops(h):
+    return [t for t in texts(h.notifier) if "раньше времени" in t]
+
+
 def ends(h):
     return [t for t in texts(h.notifier) if "закончилась" in t]
 
@@ -254,11 +258,29 @@ async def test_end_text_once_per_run_when_the_status_flaps(svc):
     await h.feed_report(unit(dry_time=0), minutes=3)
     await h.feed_report(unit(info=DRYING, dry_time=290), minutes=3)
     await h.feed_report(unit(dry_time=0), minutes=3)
-    assert len(ends(h)) == 1
+    assert len(stops(h)) == 1 and ends(h) == []
+    await h.feed_report(unit(info=DRYING, dry_time=2), minutes=288)  # it did dry to the end
+    await h.feed_report(unit(info=COOLING, dry_time=0))
+    await h.feed_report(unit())
+    assert len(stops(h)) == 1 and len(ends(h)) == 1
     await h.feed_report(unit(info=DRYING, dry_time=720), minutes=10)  # a new run from the printer's screen
+    await h.feed_report(unit(info=DRYING, dry_time=1), minutes=719)
     await h.feed_report(unit(info=COOLING, dry_time=0))
     await h.feed_report(unit())
     assert len(ends(h)) == 2
+
+
+@pytest.mark.parametrize("cooling", [False, True])
+async def test_a_run_stopped_on_the_screen_dries_no_spool(svc, cooling):
+    h, service = svc
+    spool_id = _slot(h, 0, "PETG")
+    await h.feed_report(unit(info=DRYING, dry_time=715))
+    if cooling:
+        await h.feed_report(unit(info=COOLING, dry_time=0))
+    await h.feed_report(unit())
+    assert ends(h) == []
+    assert stops(h) == ["🌬 Сушка AMS 1 остановлена раньше времени, оставалось 11 ч 55 мин. Катушки сухими не отмечены."]
+    assert next(s for s in h.store.spools() if s.id == spool_id).last_dried_on is None
 
 
 async def test_our_start_begins_a_new_run(svc):

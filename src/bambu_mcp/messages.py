@@ -1079,6 +1079,7 @@ def start_buttons(confirm_id: str) -> list[list[Button]]:
 
 
 PAUSE_BUTTON_TEXT = "⏸ Пауза"
+BED_OFF_TEXT = "Выключить стол"
 RESUME_BUTTON_TEXT = "▶️ Продолжить"
 
 
@@ -1216,6 +1217,7 @@ BUTTONS: tuple[dict[str, str], ...] = (
     {"label": RESUME_BUTTON_TEXT, "what": "resumes the paused print (no tool can; the service resumes by itself only a pause neither the owner's nor an emergency)"},
     {"label": STOP_ASK_TEXT, "what": "asks for a stop confirmation"},
     {"label": STOP_GO_TEXT, "what": "stops the print, it cannot be resumed then"},
+    {"label": BED_OFF_TEXT, "what": "turns off a bed left heating with no print"},
     {"label": SNAP_NOW_TEXT, "what": "sends one camera frame of the print now, at most one a minute"},
 )
 

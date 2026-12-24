@@ -83,6 +83,8 @@ from bambu_mcp.manifest import (
     verify_file,
 )
 from bambu_mcp.messages import (
+    BED_OFF_TEXT,
+    _duration,
     EVALUATING_TEXT,
     MAX_BUTTONS,
     UNLOAD_ASK_TEXT,
@@ -201,7 +203,7 @@ from bambu_mcp.slicer import (
 )
 from bambu_mcp.store.db import Store
 from bambu_mcp.store.models import Job, OutboxRow, Spool
-from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
+from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, EARLY_LEFT_MIN, OWN_STOP_S, TEXTS, DryRefused, reason_text
 from bambu_mcp.effects import effect_of
 from bambu_mcp.material_checks import (
     abrasive_problem,
@@ -322,6 +324,7 @@ EVAL_INTERRUPTED_TEXT = (
     "Нажми «🔍 Подобрать» ещё раз"
 )
 JOB_CHANGED_TEXT = "Задание изменилось после подтверждения, подготовь печать заново"
+NEW_WARNING_TEXT = "Этого не было в подтверждении, подготовь печать заново"
 FILE_GONE_TEXT = "Нарезанного файла уже нет на сервере, подготовь печать заново"
 FILE_CHANGED_TEXT = "Нарезанный файл изменился после подтверждения, подготовь печать заново"
 NOT_CONNECTED_TEXT = "Принтер не на связи, команда не отправлена"
@@ -349,14 +352,24 @@ RESUME_RETRY_S = 60  # a resume the printer didn't act on may be pressed again a
 UNSEEN_END_META = "unseen_end:"
 UNSEEN_END_ASKED = "asked"
 # Auto resume (owner 2026-12-10): a pause neither the owner's nor an emergency is resumed at once.
+# The bed set by ``set_bed_temp`` and not taken over since, JSON {target, at, told}: "" when off.
+BED_HEAT_META = "bed_heat"
+BED_CHECK_S = 300.0
+BED_TAKEN_S = 120.0  # the printer reports a new target by then: another one is somebody else's
+BED_OFF_BUTTON = "bed:off"
+BED_ON_TEXT = "🔥 Стол греется до {target} °C уже {hours} ч, печати нет."
+BED_OFF_DONE_TEXT = "Нагрев стола выключен"
+BED_BUSY_TEXT = "Идёт печать, стол не трогаю"
+BED_FAILED_TEXT = "Не получилось: принтер не на связи. Выключи стол на экране принтера"
 AUTO_RESUME_META = "auto_resume"  # the print's auto resumes and the service's own pause, kept across restarts
 AUTO_RESUME_MAX = 3  # auto resumes per print
 AUTO_RESUME_GAP_S = 600  # no auto resume this soon after the previous one
+AUTO_RESUME_SETTLE_S = 5.0  # an error may come a report after the pause: look again before resuming
 AUTO_RESUMED_SAY_S = 600  # the printer's resume this soon after an auto resume is announced as automatic
 OWNER_PAUSE_WAIT_S = 60  # a pause the service sent that the printer did not take by then is forgotten
 PAUSE_TITLE = "⏸ Пауза"
 AUTO_RESUMED_TITLE = "▶️ Печать продолжена автоматически"
-AUTO_RESUME_SENT_TEXT = "Продолжаю автоматически."
+AUTO_RESUME_SENT_TEXT = "Продолжаю автоматически."  # sent unless the second look finds a reason not to
 AUTO_RESUME_HELD_TEXT = "Сам не продолжаю: {why}. Продолжить можно кнопкой «Продолжить»."
 PAUSE_UNKNOWN_TEXT = "Причина паузы не распознана: {raw}. Сам не продолжаю."
 SNAPSHOT_TEXT = "📷 Снимок"
@@ -671,6 +684,7 @@ class Service:
         report_wait_s: float = REPORT_WAIT_S,
         upload_timeout_s: float = UPLOAD_TIMEOUT_S,
         restore_wait_s: float = RESTORE_WAIT_S,
+        resume_settle_s: float = AUTO_RESUME_SETTLE_S,
         prices_client: httpx.AsyncClient | None = None,
         prices_resolver: Any = None,
     ) -> None:
@@ -682,6 +696,7 @@ class Service:
         self._camera = camera
         self._clock = clock
         self._sleep = sleep
+        self._resume_settle_s = resume_settle_s
         self._tz = ZoneInfo(settings.timezone)
         self._journal = Journal(store, settings)
         self._detector = EventDetector(store, settings.plate_cool_c)
@@ -700,6 +715,7 @@ class Service:
         self._dry_watch: dict[int, dict[str, Any]] = {}  # AMS unit -> the last drying start (design 17.4)
         self._dry_stopped: dict[int, float] = {}  # AMS unit -> when we sent a stop
         self._dry_ended: dict[int, int] = {}  # AMS unit -> minutes left when its end text went out
+        self._dry_left: dict[int, int] = {}  # AMS unit -> minutes left last seen while it dried
         self._slot: Slot | None = None  # AMS slot of the current or last print
         self._tray_raw: dict[str, Any] = {}  # last tray_now / tray_tar seen, for the change log
         self._job_seen: tuple[tuple, datetime] | None = None  # job identity, first seen at
@@ -970,7 +986,9 @@ class Service:
 
     def _track_drying(self, prev: PrinterState, new: PrinterState, at: datetime) -> None:
         """A start the reports confirm, and one Telegram text when drying ends by itself, once per run:
-        a status flapping back to drying with no more minutes left than at the end is the same run."""
+        a status flapping back to drying with no more minutes left than at the end is the same run.
+        A run stopped early (on the printer's screen) says so and dries no spool. If it goes on and
+        does end, that is told too."""
         before = {d.ams: d for d in prev.dryers}
         now = at.timestamp()
         for dryer in new.dryers:
@@ -981,12 +999,22 @@ class Service:
             ended = self._dry_ended.get(dryer.ams)
             if ended is not None and dryer.status in ACTIVE and (dryer.minutes_left or 0) > ended + 1:
                 del self._dry_ended[dryer.ams]  # the timer started again: a new run
+            if dryer.status == "drying" and dryer.minutes_left is not None:
+                self._dry_left[dryer.ams] = dryer.minutes_left
             old = before.get(dryer.ams)
             if old is not None and old.status in ("drying", "cooling") and dryer.status == "off":
-                if dryer.ams in self._dry_ended:
+                left = self._dry_left.get(dryer.ams, 0)
+                early = left > EARLY_LEFT_MIN
+                told = self._dry_ended.get(dryer.ams)
+                if told is not None and (early or told <= EARLY_LEFT_MIN):
                     continue
                 if now - self._dry_stopped.get(dryer.ams, float("-inf")) > OWN_STOP_S:
-                    self._dry_ended[dryer.ams] = old.minutes_left or 0
+                    self._dry_ended[dryer.ams] = left
+                    if early:
+                        self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} остановлена раньше времени, оставалось "
+                                      f"{_duration(left)}. Катушки сухими не отмечены.",
+                                      f"dry-early|{dryer.ams}|{int(now // 60)}")
+                        continue
                     self._enqueue("drying", f"🌬 Сушка AMS {dryer.ams + 1} закончилась.",
                                   f"dry-done|{dryer.ams}|{int(now // 60)}")
                     try:
@@ -1034,6 +1062,7 @@ class Service:
             asyncio.create_task(self._tariff_loop(), name="bambu-tariff"),
             asyncio.create_task(self._drying_reminder_loop(), name="bambu-dry-remind"),
             asyncio.create_task(self._low_stock_loop(), name="bambu-low-stock"),
+            asyncio.create_task(self._bed_loop(), name="bambu-bed"),
             asyncio.create_task(self._models_loop(), name="bambu-models"),
         ]
         if self.prices.available:
@@ -1722,6 +1751,9 @@ class Service:
             if press.button_id.startswith("stop:"):
                 await self._on_stop_press(press)
                 return
+            if press.button_id == BED_OFF_BUTTON:
+                await self._on_bed_press(press)
+                return
             if _unload_press(press.button_id) is not None:
                 await self._on_unload_press(press)
                 return
@@ -2071,6 +2103,8 @@ class Service:
             keep_buttons=keep,
             expires_at=expires_at,
         )
+        if event.kind is EventKind.STARTED:
+            self._store.set_meta(BED_HEAT_META, "")  # its G-code owns the bed from here on
         if event.kind is EventKind.STARTED and self._watch is not None and self._watch.task_id == task_id:
             self._watch.announced = True
         # No questions for a print interrupted unseen: there is no finished part to ask about.
@@ -3985,7 +4019,7 @@ class Service:
                 plate=plate,
                 gate_hash=self._gate(target, file_sha),
                 payload_json=json.dumps(
-                    {"file": target.file, "plate": plate, "facts": facts},
+                    {"file": target.file, "plate": plate, "facts": facts, "warnings": list(checked.warnings)},
                     ensure_ascii=False,
                 ),
                 now=self._clock().timestamp(),
@@ -4326,6 +4360,7 @@ class Service:
             nozzle=target.nozzle,
             plate_type=target.plate_type,
             slots=_target_slots(target),
+            spools=_target_spools(target),
         )
 
     def _ftps_problem(self) -> PrintRefused | None:
@@ -4605,13 +4640,16 @@ class Service:
         if pinned is None:
             raise _StartRefused("file_missing", [FILE_GONE_TEXT])
         try:
-            return await self._start_pinned(confirmation, target, pinned)
+            return await self._start_pinned(confirmation, target, pinned, payload.get("warnings"))
         finally:
             with contextlib.suppress(OSError):
                 pinned.unlink()
 
-    async def _start_pinned(self, confirmation: Any, target: _PrintTarget, pinned: Path) -> str:
-        """``pinned``: this press's own link to the cached file, so a later fetch cannot swap it."""
+    async def _start_pinned(
+        self, confirmation: Any, target: _PrintTarget, pinned: Path, shown: list[str] | None = None
+    ) -> str:
+        """``pinned``: this press's own link to the cached file, so a later fetch cannot swap it.
+        ``shown``: the warnings the question had, None for one stored before they were kept."""
         file_sha = await asyncio.to_thread(_sha256_file, pinned)
         if file_sha != target.expected_sha256:
             raise _StartRefused("file_changed", [FILE_CHANGED_TEXT])
@@ -4619,9 +4657,12 @@ class Service:
             info = await self._file_info(pinned, target.plate)
         except PrintRefused as exc:
             raise _StartRefused("file", exc.lines) from None
-        self._preflight_or_refuse(target, info, file_sha)
+        warnings = self._preflight_or_refuse(target, info, file_sha)
         if self._gate(target, file_sha) != confirmation.gate_hash:
             raise _StartRefused("gate", [JOB_CHANGED_TEXT])
+        new = [w for w in warnings if w not in shown] if shown is not None else []
+        if new:  # another colour in the slot by now: the owner confirmed without seeing it
+            raise _StartRefused("warnings", [*new, NEW_WARNING_TEXT])
 
         try:
             await self._upload(pinned, target.file)  # past its deadline nothing is sent for this press
@@ -4681,7 +4722,8 @@ class Service:
             log.exception("reading the print flags for the passport failed")
             return None
 
-    def _preflight_or_refuse(self, target: _PrintTarget, info: PrintFileInfo, file_sha: str) -> None:
+    def _preflight_or_refuse(self, target: _PrintTarget, info: PrintFileInfo, file_sha: str) -> list[str]:
+        """The start's warnings now. ``_StartRefused`` when anything blocks it."""
         check = preflight(
             self._state,
             target.job,
@@ -4703,6 +4745,7 @@ class Service:
             if manual_unload_needed(self.last_feed, target.choice):
                 self._ask_unload()
             raise _StartRefused("preflight", blocking)
+        return check.warnings
 
     def _run_guard(self, target: _PrintTarget) -> list[str]:
         """A calibration run job prints only from a ready run, with the run's spool in the slot."""
@@ -4906,7 +4949,52 @@ class Service:
         except PrinterNotConnected:
             raise ControlRefused("the printer link is not connected, nothing was sent") from None
         log.info("bed target %d C sent", target)
+        heat = {"target": target, "at": self._clock().timestamp()} if target else None
+        self._store.set_meta(BED_HEAT_META, json.dumps(heat) if heat else "")
         return {"target_c": target, "bed_c": state.bed_temp, "state": state.gcode_state}
+
+    def check_bed_left_on(self) -> bool:
+        """Every hour the bed heats on ``set_bed_temp``'s word with no print: one message with a button
+        to turn it off. The printer itself holds the target until something changes it."""
+        try:
+            heat = json.loads(self._store.get_meta(BED_HEAT_META) or "null")
+        except ValueError:
+            heat = None
+        if not isinstance(heat, dict):
+            return False
+        state = self._state
+        if state.gcode_state in ACTIVE_STATES or (
+            self.state_fresh and state.bed_target is not None and round(state.bed_target) != heat["target"]
+            and self._clock().timestamp() - heat["at"] > BED_TAKEN_S
+        ):
+            self._store.set_meta(BED_HEAT_META, "")  # a print, the screen or a finished print's G-code took over
+            return False
+        hours = int((self._clock().timestamp() - heat["at"]) // 3600)
+        if not self.state_fresh or hours <= heat.get("told", 0):
+            return False
+        with self._store.transaction():
+            self._store.set_meta(BED_HEAT_META, json.dumps({**heat, "told": hours}))
+            self._enqueue("bed_on", BED_ON_TEXT.format(target=heat["target"], hours=hours),
+                          f"bed-on|{int(heat['at'])}|{hours}", buttons=[[Button(BED_OFF_BUTTON, BED_OFF_TEXT)]])
+        return True
+
+    async def _bed_loop(self) -> None:
+        while True:
+            try:
+                self.check_bed_left_on()
+            except Exception:
+                log.exception("checking for a bed left on failed")
+            await asyncio.sleep(BED_CHECK_S)
+
+    async def _on_bed_press(self, press: Press) -> None:
+        """«Выключить стол» under the reminder: the same checks as ``set_bed_temp``."""
+        try:
+            await self.set_bed_temp(0)
+            text = BED_OFF_DONE_TEXT
+        except ControlRefused as exc:
+            log.info("bed off press refused: %s", exc)
+            text = BED_BUSY_TEXT if self._state.gcode_state in ACTIVE_STATES else BED_FAILED_TEXT
+        await self._notifier.edit(press.message_id, text)
 
     async def set_print_speed(self, level: int) -> dict[str, Any]:
         """Set the speed level of the current print (1 silent .. 4 ludicrous), sent once.
@@ -5176,11 +5264,37 @@ class Service:
             log.info("pause not resumed automatically: %s's pause", reason.kind)
             self._pause_note = (identity, title, None)
             return
-        now = at.timestamp()
-        held = self._auto_resume_held(key, record, now)
+        held = self._auto_resume_held(key, record, at.timestamp())
+        if held is not None:
+            log.info("auto resume held: %s", held[0])
+            self._pause_note = (identity, title, AUTO_RESUME_HELD_TEXT.format(why=held[1]))
+            return
+        assert key is not None  # _auto_resume_held
+        self._pause_note = (identity, title, AUTO_RESUME_SENT_TEXT)
+        task = asyncio.create_task(self._auto_resume(key), name="bambu-auto-resume")
+        self._press_tasks.add(task)
+        task.add_done_callback(self._press_tasks.discard)
+
+    async def _auto_resume(self, key: str) -> None:
+        """Resume the pause of ``key``'s print after a second look at the printer: its error may come
+        in a report after the one with PAUSE. The owner is told when it is not resumed after all."""
+        await self._sleep(self._resume_settle_s)
+        await self._refresh_state()
+        # Synchronous from here on: no await between the checks and the one send.
+        state = self._state
+        if self.state_fresh and (state.gcode_state != "PAUSE" or self.print_key(state) != key):
+            log.info("auto resume dropped: the print is not paused any more")
+            return
+        record = self._auto if self._auto.get("key") == key else {}
+        reason = classify(state, self._settings.auto_resume_stages, owner_pause=record.get("owner_at") is not None)
+        now = self._clock().timestamp()
+        if reason.kind != "resumable":
+            held: tuple[str, str] | None = (f"{reason.kind}'s pause", md_literal(reason.text))
+        else:
+            held = self._auto_resume_held(key, record, now)
         if held is None:
             link = self._link
-            assert link is not None and key is not None  # _auto_resume_held
+            assert link is not None  # _auto_resume_held
             before = self._auto
             count = int(record.get("count", 0)) + 1
             # Counted before the send: a resume that may have left is never sent past the limits.
@@ -5192,13 +5306,12 @@ class Service:
                 held = ("the link is not connected", "принтер не на связи")
         if held is not None:
             log.info("auto resume held: %s", held[0])
-            self._pause_note = (identity, title, AUTO_RESUME_HELD_TEXT.format(why=held[1]))
+            self._enqueue("auto_resume_held", f"{PAUSE_TITLE}. {AUTO_RESUME_HELD_TEXT.format(why=held[1])}",
+                          f"auto-resume-held|{key}|{int(now)}")
             return
-        assert key is not None  # _auto_resume_held
         self._resumed[key] = now  # the owner's Resume press right after says it was sent
         self._auto_resumed[key] = (reason.text, now)
         log.info("auto resume sent (%d of %d for this print)", count, AUTO_RESUME_MAX)
-        self._pause_note = (identity, title, AUTO_RESUME_SENT_TEXT)
 
     def _auto_resume_held(self, key: str | None, record: Mapping[str, Any], now: float) -> tuple[str, str] | None:
         """Why the auto resume may not be sent now (English for the log, Russian for the owner), None when it may."""
@@ -5641,6 +5754,13 @@ def _target_slots(target: _PrintTarget) -> dict[int, int] | None:
         i: slot_number(c.ams, c.slot) if c.ams is not None and c.slot is not None else -1
         for i, c in target.choices.items()
     }
+
+
+def _target_spools(target: _PrintTarget) -> dict[int, int]:
+    """The spools a start uses now, by filament index (0: a single-colour print's)."""
+    if target.choices:
+        return {i: s.id for i, s in target.spools_by_filament.items() if s is not None}
+    return {0: target.spool.id} if target.spool is not None else {}
 
 
 def _target_feeds(target: _PrintTarget) -> list[tuple[int, int] | None]:
