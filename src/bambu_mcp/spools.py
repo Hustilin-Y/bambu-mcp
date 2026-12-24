@@ -87,8 +87,8 @@ def tray_fields(spool: Spool) -> dict[str, Any]:
     }
 
 
-def check_ready(service: Any, ams: int, slot: int, profile: PrinterProfile) -> None:
-    """The slot exists, the printer is connected, reported since, idle, and reports that unit."""
+def check_slot(ams: int, slot: int, profile: PrinterProfile) -> None:
+    """The printer has such a slot."""
     external = (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
     if external and not profile.external_spool:
         raise SpoolRefused("bad_slot", f"the {profile.model_name} profile has no external spool")
@@ -100,6 +100,12 @@ def check_ready(service: Any, ams: int, slot: int, profile: PrinterProfile) -> N
             f"ams must be 0..{profile.ams_units - 1} and slot 0..{profile.ams_slots - 1}, "
             "or ams 255, slot 254 for the external spool",
         )
+
+
+def check_ready(service: Any, ams: int, slot: int, profile: PrinterProfile) -> None:
+    """The slot exists, the printer is connected, reported since, idle, and reports that unit."""
+    check_slot(ams, slot, profile)
+    external = (ams, slot) == (EXTERNAL_AMS, EXTERNAL_TRAY)
     link = service.link_status
     if link is not LinkStatus.CONNECTED:
         raise SpoolRefused("offline", f"the printer is not connected (link {link.value}), nothing was sent")

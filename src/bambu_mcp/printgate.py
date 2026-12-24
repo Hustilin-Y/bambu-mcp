@@ -72,11 +72,13 @@ def gate_hash(
     nozzle: str,
     plate_type: str,
     slots: dict[int, int] | None = None,
+    spools: dict[int, int] | None = None,
 ) -> str:
     """sha256 hex of a canonical JSON of everything a start confirmation is bound to.
 
     ``slots`` {filament index: slot} binds a multi-colour start to its whole mapping; without it
-    the hash is exactly the single-slot one.
+    the hash is exactly the single-slot one. ``spools`` {filament index (0: the only one): spool id}
+    binds it to the spools the owner read in the question.
 
     The press recomputes it from the current state: any difference means the owner
     confirmed something else, and the start is refused.
@@ -91,6 +93,7 @@ def gate_hash(
             "serial": serial,
             "slot": slot,
             **({"slots": {str(k): v for k, v in sorted(slots.items())}} if slots else {}),
+            **({"spools": {str(k): v for k, v in sorted(spools.items())}} if spools else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
