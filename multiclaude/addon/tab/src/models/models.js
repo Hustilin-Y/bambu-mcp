@@ -51,10 +51,12 @@ export function thumbName(m) {
 }
 
 /* Thumbnails asked for cards on screen: names wanted in one draw go in as few requests as can be (after it), each
- * name once, never one the state already has. A request that fails or is refused lets its names be asked again.
+ * name once, never one the state already has. A request that fails or is refused lets its names be asked again, and so
+ * does a picture that was there and is gone: the router drops it when the model is built again.
  * request(names) -> {text} | {error} (or a promise of one). */
 export function createModelThumbs(request) {
   const asked = new Set();
+  const seen = new Set();
   const queue = new Set();
   let flush = null;
 
@@ -73,6 +75,10 @@ export function createModelThumbs(request) {
 
   /* have: the state's thumbs. */
   function want(names, have = {}) {
+    for (const name of asked) {
+      if (have?.[name]) seen.add(name);
+      else if (seen.delete(name)) asked.delete(name);
+    }
     for (const name of names) if (name && !asked.has(name) && !have?.[name]) queue.add(name);
     if (!queue.size || flush) return;
     flush = setTimeout(() => {

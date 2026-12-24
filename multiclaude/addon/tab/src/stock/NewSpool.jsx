@@ -10,6 +10,8 @@ export function NewSpool({ inv, symbol, run, onDone }) {
   const [draft, setDraft] = useState(() => newSpoolDefaults(inv, firstMaterial(inv)));
   const [number, setNumber] = useState(null);
   const [busy, setBusy] = useState(false);
+  // One spool per sheet: «Добавить» again after an answer that came too late is the same request.
+  const [key] = useState(() => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
 
   function pickMaterial(key) {
@@ -22,7 +24,7 @@ export function NewSpool({ inv, symbol, run, onDone }) {
     setBusy(true);
     let answer;
     try {
-      answer = await run("spool", changedValues(draft, null));
+      answer = await run("spool", { ...changedValues(draft, null), key });
     } finally {
       setBusy(false);
     }

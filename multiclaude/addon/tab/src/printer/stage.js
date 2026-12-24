@@ -28,18 +28,20 @@ export function stageKind(v, now = Date.now() / 1000, flipped = false) {
  * elsewhere), "model" (the job's model, cut at the print's height) or stageKind's frame / empty. big: the owner tapped
  * «Траектории N МБ». bigMb: the toolpaths waiting for that tap. printId: the foreign print the toolpaths are of. */
 export function stageMode(v, now = Date.now() / 1000, big = false) {
-  const base = { kind: stageKind(v, now), jobId: null, printId: null, plate: null, modelId: null, bigMb: null };
+  const base = { kind: stageKind(v, now), jobId: null, printId: null, plate: null, modelId: null, bigMb: null,
+    version: null };
   if (!v || v.down || !BUSY.includes(v.status?.state)) return base;
   const jobId = v.running?.jobId;
   const foreign = jobId == null ? v.running?.paths : null;
   if (foreign) {  // no model to fall back on: the frame while big ones wait for the tap
-    const out = { ...base, printId: foreign.printId, plate: foreign.plate ?? v.running.plate ?? 1 };
+    const out = { ...base, printId: foreign.printId, version: foreign.version ?? null, plate: foreign.plate ?? v.running.plate ?? 1 };
     if (foreign.kb == null || foreign.kb <= PATHS_AUTO_KB || big) return { ...out, kind: "paths" };
     return { ...out, bigMb: Math.round((foreign.kb / 1024) * 10) / 10 };
   }
   const job = jobId == null ? null : (v.jobs || []).find((j) => j.id === jobId);
   if (!job) return base;  // a print started elsewhere without toolpaths, or a job cut from the snapshot
-  const out = { ...base, jobId, plate: v.running.plate ?? job.plates?.[0]?.index ?? 1, modelId: job.model_id || null };
+  const out = { ...base, jobId, plate: v.running.plate ?? job.plates?.[0]?.index ?? 1, modelId: job.model_id || null,
+    version: job.toolpath || null };
   if (job.toolpath) {
     const kb = job.toolpathKb;
     if (kb == null || kb <= PATHS_AUTO_KB || big) return { ...out, kind: "paths" };
@@ -239,7 +241,7 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
 
   function start(want, id, key) {
     drop();
-    const mine = { id, key, kind: want.kind, canvas: makeCanvas(), handle: null, error: null };
+    const mine = { id, key, version: want.version ?? null, kind: want.kind, canvas: makeCanvas(), handle: null, error: null };
     load = mine;
     changed();
     (async () => {
@@ -292,7 +294,9 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     const paths = mode.kind === "paths";
     const foreign = paths && mode.printId != null;
     const id = foreign ? `tp:p${mode.printId}` : paths ? `tp:${mode.jobId}` : mode.modelId;
-    const ask = `${mode.kind}:${id}`;
+    // Toolpaths belong to one slice: a job sliced again has a new version (its file's time, ms).
+    const version = paths ? mode.version : null;
+    const ask = `${mode.kind}:${id}${version == null ? "" : `:${version}`}`;
     if (!asked.has(ask)) {
       asked.add(ask);
       request(paths ? "toolpath" : "model", foreign ? { print_id: String(mode.printId) }
@@ -300,7 +304,10 @@ export function createStage({ request, file, changed = () => {}, makeCanvas, hoo
     }
     if (load && load.id !== id) { drop(); changed(); }
     const f = v.modelFiles?.[id];
-    if (!f) return;  // the router has not put it yet
+    if (!f || (version != null && f.at * 1000 < version)) {  // not put yet, or put before this slice
+      if (load && version != null && load.version !== version) { drop(); changed(); }
+      return;
+    }
     if (!load || load.key !== f.key) start(mode, id, f.key);
     else follow();
   }

@@ -250,6 +250,26 @@ def test_confirm_rejects_unknown_message(mc):
     assert mc.pressed == []
 
 
+def test_confirm_presses_only_the_button_the_page_showed(mc, monkeypatch):
+    """The first button of a print's message is Pause or Resume by the printer's state: a press on
+    «Продолжить» after the print went on must not pause it."""
+    mc.client.snap = {**SNAPSHOT, "pending": [{"message_id": "905", "kind": "control", "text": "t",
+                                               "labels": ["▶️ Продолжить", "⏹ Остановить…"], "expires_at": None}]}
+    mc.chat.open = {"alice"}
+    tick_and_wait(mc)
+    now = {"text": "▶️ Продолжить"}
+    messages = types.ModuleType("multiclaude.addons.service_notify.messages")
+    messages.read_kept = lambda chat, msg_id: {"buttons": [[{"id": "x", "text": now["text"]}]]} if now["text"] else None
+    monkeypatch.setitem(sys.modules, "multiclaude.addons.service_notify.messages", messages)
+    press = {"message_id": "905", "index": "0", "label": "▶️ Продолжить"}
+    assert "text" in mc.bambu.chat_tab_action(OWNER, "confirm", press)
+    assert mc.pressed == [("alice", "bambu", 905, 0)]
+    for text in ("⏸ Пауза", None):
+        now["text"] = text
+        assert "неактуальна" in mc.bambu.chat_tab_action(OWNER, "confirm", press)["error"]
+    assert len(mc.pressed) == 1
+
+
 def test_confirm_maps_refusal_to_text(mc):
     mc.chat.open = {"alice"}
     tick_and_wait(mc)

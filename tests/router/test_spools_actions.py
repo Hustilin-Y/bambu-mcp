@@ -51,6 +51,16 @@ def test_spool_create_converts_strings(mc):
     assert mc.client.reads == ["/v1/spools?all=1", "/v1/spools/13"]
 
 
+def test_spool_create_passes_the_sheets_key_on(mc):
+    serve(mc)
+    mc.client.answers["/v1/spools"] = (200, {"id": 13})
+    mc.bambu.chat_tab_action(OWNER, "spool", {"brand": "SUNLU", "key": "a1b2-c3"})
+    assert mc.client.posts[-1] == ("/v1/spools", {"brand": "SUNLU", "key": "a1b2-c3"})
+    mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
+    mc.bambu.chat_tab_action(OWNER, "spool", {"id": "4", "brand": "X", "key": "a1b2-c3"})
+    assert mc.client.posts[-1] == ("/v1/spools/4", {"brand": "X"})  # an edit is safe to repeat
+
+
 def test_spool_edit_sends_only_given_fields(mc):
     serve(mc)
     mc.client.answers["/v1/spools/4"] = (200, {"id": 4})
@@ -195,7 +205,7 @@ def test_router_clearable_names_match_the_service():
 def test_spool_action_values_fit_the_host_limit():
     # multiclaude's assist_request takes at most 20 values from the page: every key the spool action reads
     from bambu import SPOOL_KB_NUMBERS, SPOOL_KB_TEXT, SPOOL_NUMBERS, SPOOL_TEXT
-    keys = {"id", "active", "clear", *SPOOL_TEXT, *SPOOL_NUMBERS, *SPOOL_KB_TEXT, *SPOOL_KB_NUMBERS}
+    keys = {"id", "active", "clear", "key", *SPOOL_TEXT, *SPOOL_NUMBERS, *SPOOL_KB_TEXT, *SPOOL_KB_NUMBERS}
     assert len(keys) <= 20, sorted(keys)
 
 
