@@ -7,4 +7,4 @@
 - `Store.adjust_spool`, which nothing called.
 
 ### Changed
-- `deploy/README.md`: the list of things not yet checked on the printer is gone (all in daily use). `result.json` of a manual Studio run is git-ignored.
+- `deploy/README.md`: the list of things not yet checked on the printer became a short note on how it answers (all in daily use). `result.json` of a manual Studio run is git-ignored.
