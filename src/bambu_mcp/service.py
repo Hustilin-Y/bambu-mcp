@@ -200,7 +200,7 @@ from bambu_mcp.slicer import (
     WakeError,
 )
 from bambu_mcp.store.db import Store
-from bambu_mcp.store.models import Job, OutboxRow, PrintRow, Spool
+from bambu_mcp.store.models import Job, OutboxRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
 from bambu_mcp.effects import effect_of
 from bambu_mcp.material_checks import (
@@ -2240,7 +2240,7 @@ class Service:
             log.info("print %d: toolpaths of %d segments%s", print_id, info["segments"],
                      ", thinned" if info["simplified"] else "")
 
-    def _tell_split(self, row: PrintRow, parts: list[tuple[Spool | None, float]]) -> None:
+    def _tell_split(self, row: Any, parts: list[tuple[Spool | None, float]]) -> None:
         """The AMS went on from another spool mid-print: how the grams were shared, for the owner to check."""
         lines = [
             f"{f'№{spool.id} {md_literal(spool.color_name)}' if spool is not None else 'катушка не привязана'}: {grams:g} г"
