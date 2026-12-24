@@ -14,6 +14,9 @@ spike/dm/
 spike/cube.gcode.3mf
 /hms*.json
 
+# left by a manual Bambu Studio CLI run
+/result.json
+
 # the owner's private logo for the tab: it lives on workshop in ~/.config/bambu/, never in the repo
 tab-logo.*
 

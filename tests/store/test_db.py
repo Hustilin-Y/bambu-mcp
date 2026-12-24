@@ -46,14 +46,10 @@ def test_tariff_history(store: Store):
 
 def test_spool_remaining(store: Store):
     sid = _spool(store)
-    store.adjust_spool(sid, 14.2)
-    assert store.spools()[0].remaining_g == pytest.approx(985.8)
     store.set_spool_weight(sid, 900)
     spool = store.spools()[0]
     assert spool.remaining_g == 900
     assert spool.price_per_kg_uah == pytest.approx(700)
-    store.adjust_spool(sid, 5000)
-    assert store.spools()[0].remaining_g == 0
 
 
 def test_update_and_inactive_spools(store: Store):

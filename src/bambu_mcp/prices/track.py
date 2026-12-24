@@ -354,7 +354,7 @@ class Drop:
     line_title: str
     colour: str | None
     per_kg: int | None
-    was: int | None  # the lowest price of the 30 days before, None without history
+    was: int | None  # the lowest price of the 30 days before when this one is under it, else None
     paid_per_kg: int | None  # the owner's last purchase per kg of the line and colour
     dedupe: str
 
@@ -437,7 +437,7 @@ def drops(store: Store, checks: Iterable[PriceCheck], settings: PricesSettings, 
             continue
         title = f"{line.name} {line.brand}" if line is not None else link.line_id
         colour = spool.color_name if spool is not None and link.colour_slug else link.colour_slug
-        out.append(Drop(link, check, title, colour, per, was, paid, f"price-drop|{link.id}|{price}"))
+        out.append(Drop(link, check, title, colour, per, was if under_trend else None, paid, f"price-drop|{link.id}|{price}"))
     return out
 
 

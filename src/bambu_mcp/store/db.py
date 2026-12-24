@@ -866,15 +866,6 @@ class Store:
         sql = "SELECT * FROM spools" + (" WHERE active = 1" if active_only else "") + " ORDER BY id"
         return [_spool(r) for r in self._conn().execute(sql)]
 
-    def adjust_spool(self, id: int, used_g: float) -> None:
-        """Subtract used grams from the remaining weight (floored at 0)."""
-        with self._tx() as conn:
-            cur = conn.execute(
-                "UPDATE spools SET remaining_g = MAX(remaining_g - ?, 0) WHERE id = ?", (used_g, id)
-            )
-            if cur.rowcount == 0:
-                raise KeyError(f"no spool {id}")
-
     def set_spool_weight(self, id: int, remaining_g: float) -> None:
         with self._tx() as conn:
             self.update_spool(id, remaining_g=remaining_g)

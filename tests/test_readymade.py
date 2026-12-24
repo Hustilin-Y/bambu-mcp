@@ -325,6 +325,25 @@ def test_clean_drops_the_zip_extra_fields():
     assert other not in cleaned
 
 
+@pytest.mark.parametrize("broken", ["index", "crc", "json"])
+def test_a_broken_file_is_a_refusal_never_a_traceback(broken):
+    from bambu_mcp.jobs import JobError, ready_job_parts
+
+    if broken == "index":
+        data = _patched("3D/Objects/object_1.model", 'v3="7"', 'v3="700"')
+    elif broken == "json":
+        data = _with_member(build_3mf(), "Metadata/project_settings.config", b'{"a":' + b"[" * 200_000)
+    else:
+        data = bytearray(build_3mf())
+        info = zipfile.ZipFile(io.BytesIO(bytes(data))).getinfo("Metadata/project_settings.config")
+        start = info.header_offset + 30 + len(info.filename)
+        data[start + 5:start + 25] = b"\xff" * 20
+        data = bytes(data)
+    with pytest.raises(JobError) as exc:
+        ready_job_parts(data, "x.3mf")
+    assert "испорчен" in str(exc.value)
+
+
 def test_refuses_not_3mf():
     with pytest.raises(ReadyError) as e:
         read_3mf(b"not a zip at all")

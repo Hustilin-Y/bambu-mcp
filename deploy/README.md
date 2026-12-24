@@ -255,7 +255,7 @@ Phase 3 starts prints on the printer, pauses them and stops them. There is no `s
 
 ### Starting a print
 
-1. `prepare_print(job_id, plate)` or the "Печатать…" button under the sliced summary (a kit asks for the plate first) wakes the PC, fetches the sliced file into the print cache, asks the printer for a full report and runs the pre-flight. Hard stops: printer not connected or no fresh report, printer not `IDLE`/`FINISH`/`FAILED`, a fatal or serious HMS, no USB stick, another nozzle diameter, the slot empty or unmapped or holding another material, a plate that uses more than one filament, a retired spool, a spool remainder below the plate's grams x 1.15, the sliced file missing or changed since slicing. Warnings (shown, not blocking): another colour in the slot than at slicing, the part's material intent, the plate's hints. Every blocking reason is listed, and nothing is stored or sent.
+1. `prepare_print(job_id, plate)` or the "Печатать…" button under the sliced summary (a kit asks for the plate first) wakes the PC, fetches the sliced file into the print cache, asks the printer for a full report and runs the pre-flight. Hard stops: printer not connected or no fresh report, printer not `IDLE`/`FINISH`/`FAILED`, a fatal or serious HMS, no USB stick, another nozzle diameter, a slot (each filament's, for a multi-colour plate) empty or unmapped or holding another material, a retired spool, a spool remainder below the plate's grams x 1.15, the sliced file missing or changed since slicing. Warnings (shown, not blocking): another colour in the slot than at slicing, the part's material intent, the plate's hints. Every blocking reason is listed, and nothing is stored or sent.
 2. Otherwise the service sends a confirmation that names the plate type, with "Стол чистый, печатать" and "Отмена". The owner confirms the bed and the plate in the press itself. The button works for 10 minutes and once. It is bound to the file's sha256, the plate, the AMS slot, the printer serial, the nozzle and the plate type.
 3. The press runs the pre-flight again, uploads the file (5 minute deadline), checks once more and sends `project_file` once. Then it watches for **30 s** for a report with the new task id in `PREPARE` or `RUNNING`. Seen: "Печать началась" with a "Остановить…" button. Not seen: the owner is told what the printer last reported, and the start counts as `unconfirmed`.
 
@@ -293,15 +293,6 @@ The service never deletes anything from the stick. Every printed file stays at i
   Beside them the link sends only the reads `get_version` and `pushall`. Files reach the printer's storage over FTPS: the start press and `upload_to_printer`, which starts nothing.
 - Printer commands not reachable from any tool or button: any other G-code, axis moves, nozzle or chamber heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings.
 - Tool results and Telegram texts carry file and job names only: no server paths, printer address, serial, access code or tokens. Confirmation ids stay out of the log, and the outbox dedupe keys carry a hash of them. `prepare_print` and `request_stop` return the id to the client, but it confirms nothing: presses come only from the service-notify add-in.
-
-### Not yet checked on the printer
-
-The live check with the owner present confirms:
-
-- that the P2S reports the task id the service sent (otherwise every start ends as `unconfirmed`),
-- that it answers `project_file` with a `SUCCESS` ack carrying `sequence_id "0"`, and accepts the plate md5 in lower case,
-- the `pause` and `stop` payload shapes, and `stop` during `PREPARE`,
-- TLS session reuse on the FTPS data socket, and the FTPS upload path form.
 
 ## Checks after deploy
 

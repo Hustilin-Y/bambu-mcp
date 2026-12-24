@@ -497,6 +497,9 @@ def ready_job_parts(data: bytes, original_name: str, name: str | None = None) ->
     except ValueError as exc:  # a malformed value the reader did not name: a refusal, never a traceback
         log.warning("ready 3MF %s refused: %s", original_name, exc)
         raise JobError("файл 3MF испорчен: в нём неверное значение") from None
+    except Exception:  # a broken archive or one shaped to trip the reader: the log has what and where
+        log.exception("ready 3MF %s could not be read", original_name)
+        raise JobError("файл 3MF испорчен: не читается") from None
     title = name or Path(original_name).stem
     file = f"{ascii_name(title)}.3mf"
     manifest = manifest_for(

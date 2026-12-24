@@ -238,6 +238,15 @@ def test_microdata_price_with_nested_tags():
     assert extract(page).price == Decimal("1548")
 
 
+@pytest.mark.parametrize("tag", ["del", "s", "strike"])
+def test_microdata_price_leaves_out_the_struck_old_price(tag):
+    currency = '<meta itemprop="priceCurrency" content="UAH">'
+    for inner in (f"<{tag}>749</{tag}> <b>549</b>", f"<b>549</b> <{tag}><i>749</i> грн</{tag}>", f"<{tag}>749</{tag}>549 грн"):
+        assert extract(f'<div itemprop="price">{inner}</div>{currency}').price == Decimal("549")
+    page = f'<div itemprop="price"><{tag}>749</{tag}></div><div itemprop="price">549</div>{currency}'
+    assert extract(page).price == Decimal("549")  # nothing but the old price: the next element has the price
+
+
 def test_tag_with_angle_brackets_or_long_attributes_in_quotes():
     page = '<meta property="product:price:amount" content="906" data-x="<b>"><meta property="product:price:currency" content="UAH">'
     assert extract(page).price == Decimal("906")

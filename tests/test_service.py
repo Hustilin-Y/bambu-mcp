@@ -6550,6 +6550,11 @@ async def _low_check(harness, service):
     return ids, [m["text"] for m in harness.notifier.sent[before:]]
 
 
+def _take(store: Store, spool_id: int, grams: float) -> None:
+    left = next(s.remaining_g for s in store.spools(active_only=False) if s.id == spool_id)
+    store.update_spool(spool_id, remaining_g=max(left - grams, 0.0))
+
+
 async def test_low_stock_notifies_once_with_the_last_purchase(harness):
     service = await harness.start()  # its loop has run already: spools come after
     sid = _low_spool(harness.store, 140, seller="Rozetka")
@@ -6628,7 +6633,7 @@ async def test_low_stock_weighed_back_up_then_low_again_notifies_again(harness):
     assert await _low_check(harness, service) == ([], [])
     assert harness.store.spools()[0].low_notified_at is None  # cleared
     harness.clock.advance(hours=1)
-    harness.store.adjust_spool(sid, 500)  # a print books it below again
+    _take(harness.store, sid, 500)  # a print books it below again
     ids, sent = await _low_check(harness, service)
     assert ids == [sid] and len(sent) == 1
 
@@ -6640,8 +6645,8 @@ async def test_low_stock_multicolour_print_notifies_each_crossing_spool_once(har
     c = _low_spool(harness.store, 900)
     ids, sent = await _low_check(harness, service)
     assert ids == [a, b] and len(sent) == 2
-    harness.store.adjust_spool(a, 10)  # a rebook of the same print: still low, no new message
-    harness.store.adjust_spool(c, 10)
+    _take(harness.store, a, 10)  # a rebook of the same print: still low, no new message
+    _take(harness.store, c, 10)
     assert await _low_check(harness, service) == ([], [])
 
 
@@ -6683,7 +6688,7 @@ async def test_low_stock_first_run_stamps_low_spools_silently(harness):
     assert service.check_low_stock() == []
     harness.store.update_spool(old, remaining_g=600)  # weighed above
     assert service.check_low_stock() == []
-    harness.store.adjust_spool(old, 500)  # printed below again
+    _take(harness.store, old, 500)  # printed below again
     ids, sent = await _low_check(harness, service)
     assert ids == [old] and len(sent) == 1
 
