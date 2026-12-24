@@ -192,6 +192,17 @@ class PrintSpool:
 
 
 @dataclass(frozen=True)
+class RunningGrams:
+    """What a print still open takes from a spool: its planned grams, ``booked`` when they are
+    deducted already (a print of ours, at its start)."""
+
+    print_id: int
+    filament_index: int  # 0: a single-colour print
+    grams: float
+    booked: bool
+
+
+@dataclass(frozen=True)
 class Calibration:
     """Calibrated filament preset values of a catalogue line, or of one colour, batch or spool of it."""
 

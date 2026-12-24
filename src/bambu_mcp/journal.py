@@ -34,6 +34,14 @@ NO_SPOOL = "none"
 # A multi-colour print's filaments the spool question answered (they had no spool): meta key plus the
 # print id, the filament indexes comma-separated. A later answer moves or gives back only these.
 SPOOL_ANSWER_META = "spool_answer:"
+# The spools a print closed as interrupted unseen was booked to, JSON {filament index: spool id or null}
+# ("0" for a single-colour print): meta key plus the print id. «Допечаталась» books them again.
+LOST_SPOOLS_META = "lost_spools:"
+# The open print's last seen progress, JSON {row, percent, layer, remaining, at}: after a restart or a
+# link drop it tells a reprint of the same file from the screen (same name, task id "0") from the print
+# the open row was opened for (``_reprinted``). One printer prints one thing at a time: one key.
+# A weighing reads the percent: what was printed by then is on the scale already.
+PROGRESS_META = "print_progress"
 
 Slot = tuple[int, int]  # (AMS unit, slot in the unit)
 
@@ -260,6 +268,9 @@ class Journal:
             self._store.set_print_fields(row.id, end_percent=float(percent))
 
         refunded = False
+        if event.lost and row.job_id is not None:
+            booked = {r.filament_index: r.spool_id for r in self._store.print_spools(row.id)} or {0: row.spool_id}
+            self._store.set_meta(f"{LOST_SPOOLS_META}{row.id}", json.dumps(booked))
         if row.job_id is not None:
             try:
                 with self._store.transaction():
@@ -361,8 +372,8 @@ class Journal:
     def book_unseen_finish(self, print_id: int) -> bool:
         """The owner says a print closed as interrupted unseen did finish: book it as a FINISH
         found after a restart is booked. Outcome ``finished``, the plate's grams on the spool
-        a print of the job books at its start (or the file's grams of a print started
-        elsewhere), the plastic's cost. The end time stays unknown, so no duration and no
+        they were booked to at the start (or the file's grams of a print started
+        elsewhere), the plastic's cost. A spool set by hand since is kept. The end time stays unknown, so no duration and no
         power cost. False when the row is gone or still open."""
         row = self._store.print_by_id(print_id)
         if row is None or row.ended_at is None:
@@ -371,11 +382,26 @@ class Journal:
         if row.job_id is None:
             self.book_plan(row.id)
             return True
-        job = self._store.job(row.job_id)
+        raw = self._store.get_meta(f"{LOST_SPOOLS_META}{row.id}")
+        if raw is not None:
+            self._book_again(row, json.loads(raw))
+            return True
+        job = self._store.job(row.job_id)  # closed before the spools were kept
         match = _job_match(self._store, job, row.plate) if job is not None else None
         if match is not None:
             self._book(row.id, match)
         return True
+
+    def _book_again(self, row: PrintRow, booked: dict[str, int | None]) -> None:
+        """The grams given back at the close, taken from the same spools again. The spool in the slot
+        by now may be another. One that was not known stays so: the spool question asks."""
+        filaments = self._store.print_spools(row.id)
+        for r in filaments:
+            if r.spool_id is None:
+                spool = self._spool_by_id(booked.get(str(r.filament_index)))
+                self._rebook_spool(row.id, r.filament_index, spool, r.grams, row.currency)
+        if not filaments and row.spool_id is None:
+            rebook_grams(self._store, row.id, self._spool_by_id(booked.get("0")), row.grams)
 
     def cost_line(self, row: PrintRow) -> CostBreakdown | CurrencyMismatch | None:
         """The cost of a closed row as recorded, for the finished message. None: no power cost.

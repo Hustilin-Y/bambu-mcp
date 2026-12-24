@@ -30,8 +30,8 @@ def test_migration_21_to_22_keeps_data(tmp_path: Path):
         " ALTER TABLE prints DROP COLUMN failure; ALTER TABLE prints DROP COLUMN failure_note; PRAGMA user_version = 21; COMMIT;"
     )
     s.migrate()
-    assert _SCHEMA_VERSION == 26
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 26
+    assert _SCHEMA_VERSION == 27
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 27
     (sp,) = s.spools()
     assert (sp.id, sp.brand, sp.price_uah) == (sid, "SUNLU", 700)
     assert s.price_links() == []

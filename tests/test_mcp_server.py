@@ -1141,6 +1141,16 @@ def test_print_history_says_why_grams_are_unknown(h):
     assert h.call("print_history")["prints"][0]["grams_note"] is None
 
 
+@pytest.mark.parametrize("grams", ["inf", "nan"])
+def test_update_print_refuses_grams_that_are_no_number(h, grams):
+    start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
+    print_id = _run_print(h.store, h.settings, "gear", start, start.replace(hour=11))
+    spool = h.call("add_spool", brand="A", material="PLA", color_name="White", color_hex="#FFFFFF", price_uah=600, net_g=1000)
+    bad = h.call_raw("update_print", print_id=print_id, grams=grams, spool_id=spool["id"])
+    assert bad["isError"] is True and "finite" in bad["content"][0]["text"]
+    assert h.store.spools()[0].remaining_g == 1000.0 and h.store.print_by_id(print_id).grams is None
+
+
 def test_update_print_deducts_and_moves_grams(h):
     start = datetime(2027, 1, 2, 10, 0, tzinfo=KYIV)
     print_id = _run_print(h.store, h.settings, "gear", start, start.replace(hour=11))

@@ -71,7 +71,7 @@ from bambu_mcp.evaluation import (
 from bambu_mcp.filament_resolve import Resolution, resolve
 from bambu_mcp.foreign import FOREIGN_DIR, Plan, file_picker, foreign_toolpaths, plate_plan
 from bambu_mcp.jobs import EvaluationFailed, JobBusy, SliceStart
-from bambu_mcp.journal import NO_SPOOL, TERMINAL_KINDS, Journal, Slot
+from bambu_mcp.journal import NO_SPOOL, PROGRESS_META, TERMINAL_KINDS, Journal, Slot
 from bambu_mcp.logthrottle import Throttle
 from bambu_mcp.manifest import (
     GOAL_KEYS,
@@ -225,10 +225,6 @@ SERVICE_START_PREFIX = "svc:"
 # The start time of a print this service started: its task id is the epoch second of the start
 # (``_new_task_id``), and the printer echoes the task id in every report.
 TASK_START_PREFIX = "task:"
-# The open print's last seen progress, JSON {row, percent, layer, remaining, at}: after a restart or a
-# link drop it tells a reprint of the same file from the screen (same name, task id "0") from the print
-# the open row was opened for (``_reprinted``). One printer prints one thing at a time: one key.
-PROGRESS_META = "print_progress"
 # A print first seen after a gap whose start, worked out from its percent and remaining minutes, is
 # this much later than the open row's print should have ended is another print: the margin covers the
 # printer's estimate. A pause during the gap longer than the whole print reads as a reprint too.
@@ -2307,7 +2303,11 @@ class Service:
             return
         row = self._store.print_by_id(print_id)
         spools = self._store.spools()
-        if row is None or row.spool_id is not None or not spools:
+        if row is None or not spools:
+            return
+        filaments = self._store.print_spools(print_id)
+        # A multi-colour print's own spool is its first filament's: any of them may lack one.
+        if not (any(r.spool_id is None and r.grams for r in filaments) if filaments else row.spool_id is None):
             return
         rows = spool_buttons(print_id, spools[:MAX_SPOOL_BUTTONS])
         # Replace the generic last row: phase 1 deducts nothing unless the owner says so.

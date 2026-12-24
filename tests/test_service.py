@@ -6653,8 +6653,7 @@ async def test_low_stock_text_has_no_dash_or_semicolon(harness):
 
 
 async def test_low_stock_checked_after_the_spool_press_books_grams(harness):
-    spool = harness.store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 1000.0)
-    harness.store.update_spool(spool, remaining_g=200)
+    spool = harness.store.add_spool("Elegoo", "PETG", "Black", "#000000", None, 600.0, 200.0)
     await harness.start()
     await harness.feed("running_layer0", "running_layer2", "finish")
     row = row_of(harness.store)
@@ -6776,6 +6775,25 @@ async def test_low_stock_multicolour_print_booking_notifies_each_crossing_spool_
     service.check_low_stock()
     await until(lambda: store.outbox_count() == 0)
     assert len([m for m in harness.notifier.sent if m["text"].startswith("Катушка №")]) == 2
+
+
+@pytest.mark.parametrize("gone", ["first", "second", "none"])
+async def test_a_multicolour_print_asks_for_the_filament_without_a_spool(harness, gone):
+    from bambu_mcp.events import EventKind
+
+    service = await harness.start()
+    store = harness.store
+    a = store.add_spool("Elegoo", "PLA", "White", "#FFFFFF", None, 600.0, 1000.0)
+    b = store.add_spool("Elegoo", "PLA", "Ruby", "#D32F2F", None, 800.0, 1000.0)
+    store.add_spool("Elegoo", "PLA", "Grey", "#888888", None, 500.0, 1000.0)
+    name = f"paw-{_multi_job(store, a, b)}-p1"
+    if gone != "none":
+        store.update_spool(a if gone == "first" else b, active=False)  # retired after the slice
+    service._process(_job_event(EventKind.STARTED, name, T0))
+    service._process(_job_event(EventKind.FINISHED, name, T0 + timedelta(hours=1)))
+    await until(lambda: store.outbox_count() == 0)
+    asked = [m for m in harness.notifier.sent if any(b.id.startswith("spool:") for r in m["buttons"] for b in r)]
+    assert len(asked) == (0 if gone == "none" else 1)
 
 
 async def test_low_stock_notice_comes_after_the_event_message(harness):
