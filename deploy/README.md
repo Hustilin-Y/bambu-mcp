@@ -294,14 +294,9 @@ The service never deletes anything from the stick. Every printed file stays at i
 - Printer commands not reachable from any tool or button: any other G-code, axis moves, nozzle or chamber heating, AMS load or unload, HMS clearing, file deletion, LAN and Developer Mode settings.
 - Tool results and Telegram texts carry file and job names only: no server paths, printer address, serial, access code or tokens. Confirmation ids stay out of the log, and the outbox dedupe keys carry a hash of them. `prepare_print` and `request_stop` return the id to the client, but it confirms nothing: presses come only from the service-notify add-in.
 
-### Not yet checked on the printer
+### How the printer answers
 
-The live check with the owner present confirms:
-
-- that the P2S reports the task id the service sent (otherwise every start ends as `unconfirmed`),
-- that it answers `project_file` with a `SUCCESS` ack carrying `sequence_id "0"`, and accepts the plate md5 in lower case,
-- the `pause` and `stop` payload shapes, and `stop` during `PREPARE`,
-- TLS session reuse on the FTPS data socket, and the FTPS upload path form.
+The P2S reports the task id the service sent, which is how a start is confirmed. It answers `project_file` with a `SUCCESS` ack carrying `sequence_id "0"` and accepts the plate md5 in lower case. Its FTPS data socket needs the TLS session of the control one reused.
 
 ## Checks after deploy
 

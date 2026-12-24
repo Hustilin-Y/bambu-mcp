@@ -8,7 +8,7 @@ API (bearer SLICE_AGENT_TOKEN on everything but /health):
   200: {file, plates, slicer_version, sha256, toolpath, lint}, sha256 of the sliced file (lower-case hex),
   toolpath the name of its CWTP toolpath file (slice_agent.toolpath) or null, lint the G-code linter's
   findings (slice_agent.lint) as {"<plate>": {layers, outer_wall_mm_s, slowed_layers, slowed_ranges_mm,
-  flow_limit_mm3_s, max_flow_mm3_s, over_flow_moves}} for each requested plate it could read, or null
+  flow_limit_mm3_s, max_flow_mm3_s, over_flow_moves, cooling_layers, layer_time_s}} for each requested plate it could read, or null
   when none (a linter failure never fails the slice). Each plate:
   {index, minutes, grams, features?, layer_height?}, features = extruded mm³ per role (output.FEATURES),
   left out when the gcode could not be measured, layer_height in mm, left out when unknown.

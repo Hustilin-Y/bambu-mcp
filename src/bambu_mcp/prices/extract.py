@@ -48,6 +48,7 @@ _SMALL_PAGE = 4096
 _PRICE_META = ("product:price:amount", "og:price:amount")
 _CURRENCY_META = ("product:price:currency", "og:price:currency")
 _AVAILABILITY_META = ("product:availability", "og:availability")
+_STRUCK_TAGS = frozenset({"del", "s", "strike"})  # an old price, crossed out beside the new one
 _VOID_TAGS = frozenset({"meta", "link", "br", "img", "input", "hr", "wbr", "source"})
 
 
@@ -341,6 +342,7 @@ class _TagScan:
         self._capture: str | None = None
         self._depth = 0  # open elements inside the captured price element
         self._captured = 0  # characters captured so far
+        self._struck: int | None = None  # the depth of the crossed-out element being skipped
         self._text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str]], closed: bool = False) -> None:
@@ -349,6 +351,8 @@ class _TagScan:
             # by the raw-text skip: only the others open an element to wait for.
             if not (closed or tag in _VOID_TAGS or tag in _RAW_TEXT):
                 self._depth += 1
+                if tag in _STRUCK_TAGS and self._struck is None:
+                    self._struck = self._depth
             return
         a = {k.lower(): (v or "") for k, v in attrs}
         if tag == "meta":
@@ -362,11 +366,14 @@ class _TagScan:
                 self.micro[prop] = value
             elif prop == "price" and not closed and tag not in _VOID_TAGS and tag not in _RAW_TEXT:
                 self._capture, self._text, self._depth, self._captured = prop, [], 0, 0
+                self._struck = None
 
     def handle_endtag(self, tag: str) -> None:
         if self._capture and (tag in _VOID_TAGS or tag in _RAW_TEXT):
             return
         if self._capture and self._depth > 0:
+            if self._struck == self._depth:
+                self._struck = None
             self._depth -= 1
             return
         if self._capture:
@@ -376,7 +383,7 @@ class _TagScan:
             self._capture = None
 
     def handle_data(self, data: str) -> None:
-        if self._capture and data and self._captured < _MAX_CAPTURE:
+        if self._capture and self._struck is None and data and self._captured < _MAX_CAPTURE:
             data = data[: _MAX_CAPTURE - self._captured]
             self._captured += len(data)
             self._text.append(unescape(data))

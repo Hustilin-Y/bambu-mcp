@@ -363,6 +363,17 @@ def test_drop_under_the_price_paid(store):
     assert drops(store, [_priced(store, other, 50000, T0)], settings) == []
 
 
+def test_a_drop_under_the_price_paid_only_does_not_claim_a_30_day_low(store):
+    """«784, за 30 дней было от 700» contradicts itself: the note names what the price is under."""
+    settings = PricesSettings(drop_alert_pct=10)
+    store.add_spool("SUNLU", "PETG", "чёрный", "#000000", None, 1000.0, 1000.0, line_id=LINE, colour_slug="black",
+                    bought_on="2026-11-01")
+    link = add(store, "https://a.example.ua/p", colour_slug="black")
+    _priced(store, link, 70000, T0 - timedelta(days=5))  # it was cheaper a few days ago
+    (drop,) = drops(store, [_priced(store, link, 78400, T0)], settings)
+    assert (drop.was, drop.paid_per_kg) == (None, 100000)
+
+
 def test_drops_compare_only_uah_in_stock(store):
     settings = PricesSettings(drop_alert_pct=10)
     link = add(store, "https://a.example.ua/p")
