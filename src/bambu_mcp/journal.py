@@ -6,13 +6,14 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from bambu_mcp.config import Settings
 from bambu_mcp.cost import CostBreakdown, CurrencyMismatch, Money, full_cost, plastic_cost, print_kwh
-from bambu_mcp.events import Event, EventKind
+from bambu_mcp.events import Event, EventKind, event_identity
 from bambu_mcp.foreign import Plan, note_text
 from bambu_mcp.messages import failure_buttons, post_print_buttons
 from bambu_mcp.names import slug
@@ -42,6 +43,11 @@ LOST_SPOOLS_META = "lost_spools:"
 # the open row was opened for (``_reprinted``). One printer prints one thing at a time: one key.
 # A weighing reads the percent: what was printed by then is on the scale already.
 PROGRESS_META = "print_progress"
+# Minutes the open print has spent paused, JSON {row, since (epoch s or null), min}: not printing time.
+PAUSED_META = "print_paused"
+# Which spool fed the open print from which percent on, JSON {row, feeds: [[slot, spool id or null, percent]]}.
+FEEDS_META = "print_feeds"
+MAX_REFILLS = 4  # more changes of the source than this are colours, not refills
 
 Slot = tuple[int, int]  # (AMS unit, slot in the unit)
 
@@ -76,6 +82,8 @@ class Journal:
         self._store = store
         self._settings = settings
         self._tz = ZoneInfo(settings.timezone)
+        self._noted: tuple[tuple, bool, Slot | None] | None = None  # what note_state wrote last
+        self.on_split: Callable[[PrintRow, list[tuple[Spool | None, float]]], None] | None = None
 
     # -- events --------------------------------------------------------------
 
@@ -93,6 +101,86 @@ class Journal:
         if event.kind in TERMINAL_KINDS:
             return self._close(event, slot, first_seen)
         return None
+
+    def note_state(self, state: PrinterState, slot: Slot | None, at: datetime) -> None:
+        """After every state report: the open print's pauses, and the spool that feeds it. Written only
+        when either changes, kept in meta, so a restart goes on from there."""
+        if state.gcode_state not in ("PREPARE", "RUNNING", "PAUSE"):
+            return
+        # The first layer on: before it the printer may still report the last print's slot, or load.
+        feeding = slot if state.gcode_state == "RUNNING" and (state.layer or 0) >= 1 else None
+        paused = state.gcode_state == "PAUSE"
+        identity = event_identity(state)
+        if self._noted is not None and self._noted[:2] == (identity, paused) and feeding in (None, self._noted[2]):
+            return
+        row = next((r for r in self._store.open_prints() if r.identity == identity), None)
+        if row is None:
+            return
+        self._note_pause(row.id, paused, at)
+        if feeding is not None:
+            self._note_feed(row.id, feeding, state.percent)
+        self._noted = (identity, paused, feeding if feeding is not None else self._noted[2] if self._noted else None)
+
+    def _row_meta(self, key: str, print_id: int) -> dict:
+        try:
+            kept = json.loads(self._store.get_meta(key) or "null")
+        except ValueError:
+            kept = None
+        return kept if isinstance(kept, dict) and kept.get("row") == print_id else {"row": print_id}
+
+    def _note_pause(self, print_id: int, paused: bool, at: datetime) -> None:
+        kept = self._row_meta(PAUSED_META, print_id)
+        since = kept.get("since")
+        if paused == (since is not None):
+            return
+        if paused:
+            kept["since"] = at.timestamp()
+        else:
+            kept.update(since=None, min=kept.get("min", 0.0) + max(at.timestamp() - since, 0.0) / 60)
+        self._store.set_meta(PAUSED_META, json.dumps(kept))
+
+    def _paused_min(self, print_id: int, ended: datetime) -> float:
+        kept = self._row_meta(PAUSED_META, print_id)
+        since = kept.get("since")
+        return kept.get("min", 0.0) + (max(ended.timestamp() - since, 0.0) / 60 if since is not None else 0.0)
+
+    def _note_feed(self, print_id: int, slot: Slot, percent: int | None) -> None:
+        kept = self._row_meta(FEEDS_META, print_id)
+        feeds = kept.get("feeds", [])
+        if feeds and feeds[-1][0] == list(slot):
+            return
+        spool = self._store.slot_spool(*slot)
+        feeds.append([list(slot), spool.id if spool is not None else None, percent if feeds else 0])
+        self._store.set_meta(FEEDS_META, json.dumps({**kept, "feeds": feeds[: MAX_REFILLS + 2]}))
+
+    def _split_feeds(self, print_id: int) -> None:
+        """A single-colour print the AMS went on with from another spool (auto refill): its grams are
+        shared by the percent of each change. Left alone when the changes are not known well enough."""
+        row = self._store.print_by_id(print_id)
+        feeds = self._row_meta(FEEDS_META, print_id).get("feeds", [])
+        if row is None or not row.grams or self._store.print_spools(print_id) or not 2 <= len(feeds) <= MAX_REFILLS + 1:
+            return
+        end = 100.0 if row.outcome == str(EventKind.FINISHED) else row.end_percent
+        starts = [p for _slot, _spool, p in feeds]
+        if not end or any(p is None for p in starts) or starts != sorted(starts):
+            return
+        if row.job_id is not None and row.spool_id != feeds[0][1]:
+            return  # it did not start from the spool it was booked to: no guess
+        shares: dict[int | None, float] = {}
+        for (_slot, spool_id, start), stop in zip(feeds, [*starts[1:], end], strict=True):
+            shares[spool_id] = shares.get(spool_id, 0.0) + max(min(stop, end) - start, 0.0) / end
+        parts = [(self._spool_by_id(i), round(row.grams * share, 1)) for i, share in shares.items() if share > 0]
+        if len(parts) < 2:
+            return
+        costed = []
+        for spool, grams in parts:
+            cost = plastic_cost(grams, spool, row.currency)
+            amount = cost.amount if cost is not None and not isinstance(cost, CurrencyMismatch) else None
+            costed.append((spool.id if spool else None, grams, amount))
+        self._store.split_print(print_id, costed)
+        log.info("print %d: fed from %d spools, its grams shared", print_id, len(parts))
+        if self.on_split is not None:
+            self.on_split(row, parts)
 
     def _open(self, event: Event) -> int:
         row = self._store.print_by_identity(event.identity)
@@ -261,7 +349,9 @@ class Journal:
             return row.id
         ended = _utc(event.at)
         started = _utc(row.started_at)
-        minutes = None if event.end_unknown else max((ended - started).total_seconds() / 60, 0.0)
+        # Printing time: a pause of hours costs no energy worth the name and no wear.
+        paused = self._paused_min(row.id, ended)
+        minutes = None if event.end_unknown else max((ended - started).total_seconds() / 60 - paused, 0.0)
         self._store.close_print(row.id, str(event.kind), ended, minutes)
         percent = event.state.percent
         if percent is not None and 0 <= percent <= 100 and not event.lost:
@@ -289,6 +379,12 @@ class Journal:
                     self.book_plan(row.id)  # a print started elsewhere whose file was read already
             except Exception:
                 log.exception("booking the file grams of a %s print failed", event.kind)
+        elif not event.lost and not refunded:
+            try:
+                with self._store.transaction():
+                    self._split_feeds(row.id)
+            except Exception:
+                log.exception("sharing the grams of a %s print between its spools failed", event.kind)
         if minutes is None:
             return row.id  # no duration, so no energy or cost either
         try:
@@ -368,6 +464,7 @@ class Journal:
         else:
             return
         rebook_grams(self._store, print_id, self._spool_by_id(row.spool_id), grams)
+        self._split_feeds(print_id)
 
     def book_unseen_finish(self, print_id: int) -> bool:
         """The owner says a print closed as interrupted unseen did finish: book it as a FINISH

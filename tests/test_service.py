@@ -5521,6 +5521,39 @@ async def _foreign_print(harness, fetcher, *, sdcard=True, name="Spool Ring", pe
     return service, harness.store.print_by_id(row.id)
 
 
+async def test_a_foreign_file_that_did_not_read_at_the_start_is_read_at_the_end(harness):
+    files = {"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))}
+
+    class Flaky(FakeFetcher):
+        def __call__(self, *args):
+            self.error = None if self.calls else RuntimeError("the printer was busy")
+            return super().__call__(*args)
+
+    fetcher = Flaky(files)
+    service, row = await _foreign_print(harness, fetcher)
+    await until(lambda: not service._plan_tasks)
+    row = harness.store.print_by_id(row.id)
+    assert len(fetcher.calls) == 2
+    assert (row.grams, row.plan_note, row.spool_id) == (pytest.approx(20.0), None, harness.spool)
+
+
+async def test_a_refill_is_told_with_the_share_of_each_spool(harness):
+    service, job, printer = await print_harness(harness)
+    other = add_spool(harness.store, slot=(0, 1))
+    name = job.sliced_file.removesuffix(".gcode.3mf")
+    printer["print"].update(mc_percent=1, layer_num=2)
+    printer["print"]["ams"]["tray_now"] = "0"
+    await _printing(harness, printer, name=name)
+    printer["print"].update(mc_percent=50)
+    printer["print"]["ams"]["tray_now"] = "1"
+    await _printing(harness, printer, name=name)
+    await running(harness, printer, name=name, state="FINISH")
+    await until(lambda: harness.store.outbox_count() == 0)
+    (told,) = [m["text"] for m in harness.notifier.sent if "другую катушку" in m["text"]]
+    assert f"№{harness.spool} белый: 7 г" in told and f"№{other} белый: 7 г" in told
+    assert f"Если катушка №{harness.spool} кончилась" in told
+
+
 async def test_foreign_print_books_grams_and_cost_from_its_file(harness):
     fetcher = FakeFetcher({"Spool Ring.gcode.3mf": sliced_bytes(((1, 600, (("1", "PETG", "20.0"),)),))})
     _service, row = await _foreign_print(harness, fetcher)

@@ -561,7 +561,7 @@ def _print(row: PrintRow, tz: ZoneInfo, store: Store | None = None) -> dict[str,
 
 
 def _print_spools(row: PrintRow, store: Store | None) -> dict[str, Any]:
-    """``{"spools": [...]}`` for a multi-colour print, ``{}`` otherwise (single prints unchanged)."""
+    """``{"spools": [...]}`` for a print from several spools (colours, or an AMS refill), else ``{}``."""
     rows = store.print_spools(row.id) if store is not None else []
     if not rows:
         return {}
@@ -1576,7 +1576,7 @@ def build_mcp(
         warping, supports, filament, owner, other), `failure_note`: the owner's words (up to 200
         characters, "" clears it). The Telegram buttons after a failed print set `failure` too.
 
-        For a multi-colour print (its history row lists `spools`), `filament_index` corrects that
+        For a print from several spools, multi-colour or refilled by the AMS (its history row lists `spools`), `filament_index` corrects that
         one filament's grams and spool; the totals follow."""
         row = store.print_by_id(print_id)
         if row is None:
@@ -1618,7 +1618,7 @@ def build_mcp(
         if (grams is not None or spool_id is not None) and store.print_spools(print_id):
             indexes = [r.filament_index for r in store.print_spools(print_id)]
             raise ToolError(
-                f"print {print_id} is multi-colour: pass filament_index (one of {indexes}) with grams or spool_id"
+                f"print {print_id} is multi-colour or refilled: pass filament_index (one of {indexes}) with grams or spool_id"
             )
         new_spool_id = row.spool_id if spool_id is None else spool_id
         new_grams = row.grams if grams is None else grams
