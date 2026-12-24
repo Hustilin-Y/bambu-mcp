@@ -200,7 +200,7 @@ from bambu_mcp.slicer import (
     WakeError,
 )
 from bambu_mcp.store.db import Store
-from bambu_mcp.store.models import Job, OutboxRow, Spool
+from bambu_mcp.store.models import Job, OutboxRow, PrintRow, Spool
 from bambu_mcp.drying import ACTIVE, DRY_WATCH_S, OWN_STOP_S, TEXTS, DryRefused, reason_text
 from bambu_mcp.effects import effect_of
 from bambu_mcp.material_checks import (
@@ -684,6 +684,7 @@ class Service:
         self._sleep = sleep
         self._tz = ZoneInfo(settings.timezone)
         self._journal = Journal(store, settings)
+        self._journal.on_split = self._tell_split
         self._detector = EventDetector(store, settings.plate_cool_c)
         # scripts/extract_hms.py output for the profile's device prefix, kept in data_dir.
         hms_name = settings.profile.hms_file
@@ -1823,6 +1824,11 @@ class Service:
                 except Exception:
                     log.exception("handling a %s event failed", event.kind)
             try:
+                if state_report:
+                    self._journal.note_state(new, self._slot, at)
+            except Exception:
+                log.exception("keeping the print's pauses and spools failed")
+            try:
                 self._note_progress(new, at)
             except Exception:
                 log.exception("keeping the print's progress failed")
@@ -2151,7 +2157,10 @@ class Service:
         background (design 2026-11-29 section 2). Our own prints have them from the job."""
         try:
             row = self._store.print_by_id(print_id)
-            if row is None or row.source != "external" or row.plan_g is not None or row.plan_note is not None:
+            if row is None or row.source != "external" or row.plan_g is not None:
+                return
+            # A read that failed at the start is tried once more at the end. Any other note stands.
+            if row.plan_note is not None and not (row.plan_note == "ftps_failed" and row.ended_at is not None):
                 return
             if print_id in self._plan_reading:
                 return
@@ -2230,6 +2239,20 @@ class Service:
         else:
             log.info("print %d: toolpaths of %d segments%s", print_id, info["segments"],
                      ", thinned" if info["simplified"] else "")
+
+    def _tell_split(self, row: PrintRow, parts: list[tuple[Spool | None, float]]) -> None:
+        """The AMS went on from another spool mid-print: how the grams were shared, for the owner to check."""
+        lines = [
+            f"{f'№{spool.id} {md_literal(spool.color_name)}' if spool is not None else 'катушка не привязана'}: {grams:g} г"
+            for spool, grams in parts
+        ]
+        first = parts[0][0]
+        if first is not None:
+            lines.append(f"Если катушка №{first.id} кончилась, спиши её.")
+        self._enqueue(
+            "refill", "\n".join([f"🧵 «{job_name(row.identity[0])}»: AMS перешла на другую катушку, граммы разделил", *lines]),
+            f"refill|{row.id}",
+        )
 
     def _wants_fit(self, print_id: int) -> bool:
         """Whether to ask «Как села деталь»: always or never as ask_fit says, by default only for a print

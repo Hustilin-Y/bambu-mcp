@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -269,3 +270,116 @@ def test_said_finished_keeps_a_correction_made_before_the_answer(store, spools):
     assert (row.outcome, row.spool_id, row.grams) == ("finished", red, 9.0)
     assert remaining(store, white) == pytest.approx(1000.0)
     assert remaining(store, red) == pytest.approx(991.0)
+
+
+# -- the AMS goes on from another spool (auto refill) -----------------------------------------
+
+
+def running(journal, name, slot, percent, *, state="RUNNING", minutes=5, layer=2):
+    event = job_ev(EventKind.STARTED, name, percent=percent)
+    journal.note_state(replace(event.state, gcode_state=state, layer=layer), slot, T0 + timedelta(minutes=minutes))
+
+
+def test_a_refilled_print_is_shared_between_its_spools(store, spools):
+    white, red = spools
+    store.map_slot(0, 0, white)
+    store.map_slot(0, 1, red)
+    told = []
+    journal, print_id, name = started(store, white)
+    journal.on_split = lambda row, parts: told.append([(s.id, g) for s, g in parts])
+    running(journal, name, (0, 0), 1)
+    running(journal, name, (0, 1), 40)
+
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER), slot=(0, 1))
+
+    assert [(p.spool_id, p.grams, p.cost_uah) for p in store.print_spools(print_id)] == [
+        (white, 5.0, pytest.approx(3.0)), (red, 7.5, pytest.approx(6.0))]
+    row = store.print_by_id(print_id)
+    assert (row.grams, row.cost_filament_uah) == (pytest.approx(12.5), pytest.approx(9.0))
+    assert remaining(store, white) == pytest.approx(995.0)
+    assert remaining(store, red) == pytest.approx(992.5)
+    assert told == [[(white, 5.0), (red, 7.5)]]
+
+
+def test_a_refilled_print_cancelled_later_shares_what_it_printed(store, spools):
+    white, red = spools
+    store.map_slot(0, 0, white)
+    store.map_slot(0, 1, red)
+    journal, print_id, name = started(store, white)
+    running(journal, name, (0, 0), 1)
+    running(Journal(store, Settings()), name, (0, 1), 20)  # after a restart of the service
+    journal.on_event(job_ev(EventKind.CANCELLED, name, LATER, percent=40), slot=(0, 1))  # 5 g
+    assert [(p.spool_id, p.grams) for p in store.print_spools(print_id)] == [(white, 2.5), (red, 2.5)]
+    assert (remaining(store, white), remaining(store, red)) == (pytest.approx(997.5), pytest.approx(997.5))
+
+
+def test_a_print_started_elsewhere_and_refilled_is_shared_too(store, spools):
+    white, red = spools
+    store.map_slot(0, 0, white)
+    store.map_slot(0, 1, red)
+    journal = Journal(store, Settings())
+    print_id = journal.on_event(job_ev(EventKind.STARTED, "from-studio"))
+    running(journal, "from-studio", (0, 0), 1)
+    running(journal, "from-studio", (0, 1), 95)
+    journal.on_event(job_ev(EventKind.FINISHED, "from-studio", LATER), slot=(0, 1))
+    journal.set_plan(print_id, Plan(100.0))  # its file read after the end
+    assert remaining(store, white) == pytest.approx(905.0)
+    assert remaining(store, red) == pytest.approx(995.0)
+
+
+@pytest.mark.parametrize("feeds", [[(0, 0)], [(0, 0), (0, 0)], [(0, 1), (0, 0)], [(0, 0), (0, 1)] * 4])
+def test_no_refill_is_guessed(store, spools, feeds):
+    """One source, a print that began elsewhere than booked, or a colour print's many changes."""
+    white, red = spools
+    store.map_slot(0, 0, white)
+    store.map_slot(0, 1, red)
+    journal, print_id, name = started(store, white)
+    for i, slot in enumerate(feeds):
+        running(journal, name, slot, 10 * i + 1)
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER))
+    assert store.print_spools(print_id) == []
+    assert remaining(store, white) == pytest.approx(987.5)
+
+
+def test_the_slot_of_the_last_print_before_the_first_layer_is_no_refill(store, spools):
+    white, red = spools
+    store.map_slot(0, 0, white)
+    store.map_slot(0, 1, red)
+    journal, print_id, name = started(store, white)
+    running(journal, name, (0, 1), 0, state="PREPARE", layer=0)
+    running(journal, name, (0, 1), 0, layer=0)
+    running(journal, name, (0, 0), 1, layer=1)
+    journal.on_event(job_ev(EventKind.FINISHED, name, LATER))
+    assert store.print_spools(print_id) == []
+
+
+# -- pauses are not printing time -------------------------------------------------------------
+
+
+def test_a_pause_costs_no_energy(store, spools):
+    white, _red = spools
+    journal, print_id, name = started(store, white)
+    running(journal, name, None, 10, minutes=10)
+    running(journal, name, None, 10, minutes=15, state="PAUSE")
+    after = Journal(store, Settings())  # the service restarted during the pause
+    running(after, name, None, 10, minutes=40, state="PAUSE")
+    running(after, name, None, 10, minutes=45)
+    after.on_event(job_ev(EventKind.FINISHED, name, LATER))
+    row = store.print_by_id(print_id)
+    assert row.actual_min == pytest.approx(30.0)
+    assert row.kwh == pytest.approx(started_kwh(30))
+
+
+def test_a_print_cancelled_while_paused_counts_to_the_pause(store, spools):
+    white, _red = spools
+    journal, print_id, name = started(store, white)
+    running(journal, name, None, 10, minutes=10)
+    running(journal, name, None, 10, minutes=20, state="PAUSE")
+    journal.on_event(job_ev(EventKind.CANCELLED, name, LATER, percent=10))
+    assert store.print_by_id(print_id).actual_min == pytest.approx(20.0)
+
+
+def started_kwh(minutes):
+    from bambu_mcp.cost import print_kwh
+
+    return print_kwh(minutes, "PLA", Settings())

@@ -807,3 +807,56 @@ def test_jobs_compile_json_round_trip(tmp_path: Path):
     assert s.transition_job(job_id, (s.job(job_id).status,), compile_json='{"copies": 2}')
     assert s.job(job_id).compile_json == '{"copies": 2}'
     s.close()
+
+
+def test_a_database_of_newer_code_is_refused(tmp_path: Path):
+    s = Store(tmp_path / "a.db")
+    s.migrate()
+    s._conn().execute("PRAGMA user_version = 99")
+    with pytest.raises(RuntimeError, match="v99"):
+        s.migrate()
+    s.close()
+
+
+def test_a_migration_keeps_a_copy_of_the_old_file(tmp_path: Path):
+    s = Store(tmp_path / "a.db")
+    s.migrate()
+    assert [p.name for p in tmp_path.glob("*before*")] == []  # a new database: nothing to keep
+    a = _spool(s)
+    s._conn().executescript("BEGIN; DROP TABLE print_counted; PRAGMA user_version = 26; COMMIT;")
+    s.migrate()
+    s.migrate()
+    (copy,) = tmp_path.glob("*before*")
+    old = Store(copy)
+    assert old._conn().execute("PRAGMA user_version").fetchone()[0] == 26
+    assert _remaining(old) == {a: 1000}
+    old.close()
+    s.close()
+
+
+def test_a_write_waits_for_another_threads_write(tmp_path: Path):
+    """Read first, then write, while another connection commits in between."""
+    import threading
+    import time
+
+    s = Store(tmp_path / "a.db")
+    s.migrate()
+    inside, errors = threading.Event(), []
+
+    def other():
+        inside.wait(5)
+        try:
+            s.set_meta("b", "2")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=other)
+    t.start()
+    with s.transaction():
+        s.get_meta("a")
+        inside.set()
+        time.sleep(0.3)
+        s.set_meta("a", "1")
+    t.join(10)
+    assert errors == [] and (s.get_meta("a"), s.get_meta("b")) == ("1", "2")
+    s.close()

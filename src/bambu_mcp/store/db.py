@@ -647,6 +647,10 @@ def _job(row: sqlite3.Row) -> Job:
     )
 
 
+class SchemaTooNew(RuntimeError):
+    """The database was migrated by newer code."""
+
+
 class Store:
     """SQLite store. One connection per thread (asyncio loop + paho thread), WAL mode."""
 
@@ -679,7 +683,9 @@ class Store:
         if depth == 0:
             with conn:  # commits, or rolls back on an exception
                 if not conn.in_transaction:
-                    conn.execute("BEGIN")
+                    # At once: a deferred one fails with "database is locked", without waiting, when
+                    # another thread commits between its first read and its first write.
+                    conn.execute("BEGIN IMMEDIATE")
                 self._local.depth = 1
                 try:
                     yield conn
@@ -719,8 +725,18 @@ class Store:
     # -- schema ---------------------------------------------------------
 
     def migrate(self) -> None:
+        """Bring the database to this code's schema, a copy of the old file kept beside it. Refuses one
+        that newer code has migrated: this code would misread it, or write what the newer misreads."""
         conn = self._conn()
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > _SCHEMA_VERSION:
+            raise SchemaTooNew(
+                f"{self._path.name} has schema v{version}, this code knows up to v{_SCHEMA_VERSION}: "
+                f"run the newer code, or restore the copy it left ({self._path.name}.before-v{version})"
+            )
+        if 1 <= version < _SCHEMA_VERSION:
+            conn.commit()  # a copy never ends over this connection's own open write
+            self._back_up(conn, self._path.with_name(f"{self._path.name}.before-v{_SCHEMA_VERSION}"))
         if version < 1:
             conn.executescript(
                 "BEGIN;\n" + _SCHEMA.read_text(encoding="utf-8") + "\nPRAGMA user_version = 1;\nCOMMIT;"
@@ -736,6 +752,16 @@ class Store:
                 (_DEFAULT_TARIFF[0].isoformat(), _DEFAULT_TARIFF[1], _DEFAULT_TARIFF[2]),
             )
             conn.execute("DELETE FROM seen WHERE seen_at < ?", (time.time() - _SEEN_TTL_S,))
+
+    @staticmethod
+    def _back_up(conn: sqlite3.Connection, dest: Path) -> None:
+        """A whole copy at ``dest`` (WAL included), for the owner's eyes only like the database."""
+        part = dest.with_name(dest.name + ".part")
+        part.unlink(missing_ok=True)
+        part.touch(mode=0o600)
+        with contextlib.closing(sqlite3.connect(part)) as copy:
+            conn.backup(copy)
+        part.replace(dest)
 
     # -- dedupe keys (SeenStore) ------------------------------------------
 
@@ -1594,6 +1620,21 @@ class Store:
                 "UPDATE prints SET spool_id = ?, grams = ?, cost_filament_uah = ? WHERE id = ?",
                 (totals["s"], totals["g"], totals["c"], print_id),
             )
+
+    def split_print(
+        self, print_id: int, parts: Sequence[tuple[int | None, float, float | None]]
+    ) -> None:
+        """A single-colour print fed from several spools (AMS auto refill): its deduction goes back, then
+        each part (spool, grams, plastic cost) becomes a row of ``print_spools``, 1 on."""
+        with self._tx() as conn:
+            self.rebook_print_grams(print_id, None, None, None)
+            for index, (spool_id, grams, cost) in enumerate(parts, 1):
+                # What a scale saw of the print by then stays counted.
+                conn.execute(
+                    "UPDATE print_counted SET filament_index = ? WHERE print_id = ? AND filament_index = 0"
+                    " AND spool_id = ?", (index, print_id, spool_id),
+                )
+                self.rebook_print_spool(print_id, index, spool_id, grams, cost)
 
     def rebook_print_grams(
         self,
