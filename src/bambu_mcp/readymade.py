@@ -12,7 +12,6 @@ with a DOCTYPE or ENTITY is refused before parsing.
 from __future__ import annotations
 
 import codecs
-import copy
 import functools
 import io
 import json
@@ -229,10 +228,39 @@ def _scan(z: zipfile.ZipFile, name: str, sink: _ModelReader | None = None) -> No
         sink.close()
 
 
+def _plain_name(name: str) -> str:
+    """A member name as Bambu Studio looks it up: any case, either slash, no empty or "." parts."""
+    return "/".join(p for p in name.replace("\\", "/").split("/") if p not in ("", ".")).lower()
+
+
+_KNOWN = {_plain_name(name): name for name in (_MAIN, _SETTINGS, _PROJECT, _LAYER_GCODE)}
+
+
+def _check_names(infos: list[zipfile.ZipInfo]) -> None:
+    """Every member the checks and the cleaning look for is named exactly as they look for it, and
+    no two members share a name. Studio matches names loosely (its CLI took the G-code of a
+    ``Metadata/Custom_gcode_per_layer.xml``), so another spelling would pass them unread."""
+    seen: set[str] = set()
+    for info in infos:
+        name, plain = info.filename, _plain_name(info.filename)
+        model = plain.startswith("3d/") and plain.endswith(".model")
+        misspelled = name != _KNOWN.get(plain, name) or (
+            model and not (name.startswith("3D/") and name.endswith(".model"))
+        )
+        if misspelled or plain in seen:
+            raise ReadyError(
+                f"odd member name {name!r}",
+                "в архиве 3MF файл с подозрительным именем (другой регистр или повтор): такие файлы не "
+                "принимаю, пересохрани проект в Bambu Studio",
+            )
+        seen.add(plain)
+
+
 def _check_members(z: zipfile.ZipFile) -> None:
     infos = z.infolist()
     if len(infos) > MAX_MEMBERS:
         raise ReadyError("too many members", f"в архиве больше {MAX_MEMBERS} файлов: такие файлы не принимаю")
+    _check_names(infos)
     total = 0
     for info in infos:
         if info.file_size > MAX_MEMBER_BYTES:
@@ -683,19 +711,22 @@ def _copy_model(src: IO[bytes], dst: IO[bytes]) -> None:
 
 def _clean(data: bytes) -> bytes:
     """``clean_3mf`` without the checks, for a file ``read_3mf`` has accepted. Members are
-    streamed from the old zip into the new one; only the two settings members are read whole."""
+    streamed from the old zip into the new one; only the two settings members are read whole.
+    Their zip headers are written anew: an extra field can name a member a second time."""
     z = _open(data)
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as w:
         for info in z.infolist():
             name = info.filename
+            entry = zipfile.ZipInfo(name, info.date_time)
+            entry.compress_type = zipfile.ZIP_DEFLATED
             if name == _SETTINGS:
-                w.writestr(info, _clean_settings(z.read(info)))
+                w.writestr(entry, _clean_settings(z.read(info)))
             elif name == _PROJECT:
-                w.writestr(info, _clean_project(z.read(info)))
+                w.writestr(entry, _clean_project(z.read(info)))
             else:
-                # a copy: ``w`` rewrites the sizes and offsets of the entry it writes
-                with z.open(info) as src, w.open(copy.copy(info), "w") as dst:
+                entry.file_size = info.file_size  # a hint for zip64
+                with z.open(info) as src, w.open(entry, "w") as dst:
                     if name.startswith("3D/") and name.endswith(".model"):
                         _copy_model(src, dst)
                     else:

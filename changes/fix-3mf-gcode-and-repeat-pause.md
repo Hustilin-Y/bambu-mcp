@@ -1,0 +1,3 @@
+### Fixed
+- A ready 3MF could bring its own per-layer G-code past the filter: the check looked for `Metadata/custom_gcode_per_layer.xml` exactly, while Bambu Studio finds the member whatever its case. A known member spelled another way (case, slashes) and two members with one name are now refused, and the cleaned file gets new zip headers, so an extra field cannot name a member a second time.
+- Every pause reaches Telegram: a second pause on the same layer (a runout, then a clog) was dropped as a repeat, together with "Сам не продолжаю" after an auto resume. A pause that came while the service was restarting is told too when the previous one on that layer was seen to end.

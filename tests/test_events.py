@@ -143,9 +143,20 @@ def test_repeated_pause_resume_at_different_layers_emitted():
     assert kinds(events) == [EventKind.PAUSED, EventKind.RESUMED] * 2
     assert events[0].dedupe_key.endswith("|paused|L1")
     assert events[3].dedupe_key.endswith("|resumed|L5")
-    # Same layer after a restart (fresh detector, same store) stays deduped.
-    again = run(EventDetector(seen), seq[:2], start=l1)
-    assert again == []
+
+
+@pytest.mark.synthetic
+def test_every_pause_on_one_layer_is_an_event_of_its_own():
+    """A runout, then a clog on the same layer: the second pause must reach the owner too."""
+    seen = FakeSeen()
+    layer1 = fx("running_layer1")
+    pause = replace(layer1, gcode_state="PAUSE")
+    events = run(EventDetector(seen), [pause, pause, layer1, pause, layer1], start=layer1)
+    assert kinds(events) == [EventKind.PAUSED, EventKind.RESUMED] * 2
+    # Seen running again after a restart, then paused: a new pause as well.
+    events += run(EventDetector(seen), [pause], start=layer1)
+    keys = [e.dedupe_key for e in events]
+    assert len(set(keys)) == len(keys) == 5  # the outbox and the add-in drop a repeated key
 
 
 @pytest.mark.synthetic

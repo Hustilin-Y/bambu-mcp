@@ -53,7 +53,7 @@ from bambu_mcp.cost import (
     tariff_check_due,
     tariff_reminder_enabled,
 )
-from bambu_mcp.events import CANCEL_ERROR, Event, EventDetector, EventKind, event_identity
+from bambu_mcp.events import CANCEL_ERROR, Event, EventDetector, EventKind, event_identity, next_repeat
 from bambu_mcp.evaluation import (
     DEFAULT_GOAL,
     GOALS,
@@ -5239,8 +5239,9 @@ class Service:
         unless the detector announces it or it went out before."""
         if any(e.kind is EventKind.PAUSED for e in events) or not (state.subtask_name or state.task_id):
             return []
-        event = Event(EventKind.PAUSED, event_identity(state), at, state)
-        if self._store.seen_contains(event.dedupe_key):
+        event = next_repeat(Event(EventKind.PAUSED, event_identity(state), at, state), self._store)
+        resumed = next_repeat(Event(EventKind.RESUMED, event.identity, at, state), self._store)
+        if event.repeat > resumed.repeat:  # the last pause told on this layer was not seen to end: this one
             return []
         self._store.seen_add(event.dedupe_key)
         return [event]
