@@ -7,4 +7,4 @@
 - `Store.adjust_spool`, which nothing called.
 
 ### Changed
-- `deploy/README.md`: the list of things not yet checked on the printer is gone (all in daily use), and the start's hard stops cover multi-colour plates. `result.json` of a manual Studio run is git-ignored.
+- `deploy/README.md`: the list of things not yet checked on the printer is gone (all in daily use). `result.json` of a manual Studio run is git-ignored.
